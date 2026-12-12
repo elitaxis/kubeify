@@ -212,7 +212,14 @@ pub async fn get_instance_origin(
     }
     // The same in-memory list the documents and the panel's trust use.
     let ranges = state.cloudflare_ranges.get();
-    let proxied = crate::cloudflare::proxied::Proxied::load(&state.pool).await?;
+    let proxied = {
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        crate::cloudflare::proxied::Proxied::load_all(&mut conn).await?
+    };
     Ok(Json(InstanceOriginView {
         behind_cloudflare: origin::behind_cloudflare(&settings, &proxied),
         setting_behind_cloudflare: settings.behind_cloudflare,

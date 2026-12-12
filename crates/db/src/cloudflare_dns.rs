@@ -71,6 +71,9 @@ pub struct DnsName {
     pub wildcard_overlap: Value,
     /// The overlapping names an admin accepted ("apply anyway").
     pub wildcard_approved: Value,
+    /// Another client certificate's origin-pull association an admin
+    /// approved replacing with Kubeify's (its certificate ID; one-shot).
+    pub aop_take_over: Option<String>,
 }
 
 /// What the reconciler wants for a name.
@@ -105,7 +108,8 @@ pub async fn list_names<'e>(e: impl PgExecutor<'e>) -> Result<Vec<DnsName>, DbEr
         r#"SELECT hostname, kind, org_id AS "org_id: OrgId", domain_id, connection_id, zone_id,
                   zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,
                   take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at,
-                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved
+                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved,
+                  aop_take_over
            FROM cloudflare_dns_names ORDER BY hostname"#
     )
     .fetch_all(e)
@@ -122,7 +126,8 @@ pub async fn get_name<'e>(
         r#"SELECT hostname, kind, org_id AS "org_id: OrgId", domain_id, connection_id, zone_id,
                   zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,
                   take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at,
-                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved
+                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved,
+                  aop_take_over
            FROM cloudflare_dns_names WHERE hostname = $1"#,
         hostname
     )
@@ -140,7 +145,8 @@ pub async fn names_for_domains<'e>(
         r#"SELECT hostname, kind, org_id AS "org_id: OrgId", domain_id, connection_id, zone_id,
                   zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,
                   take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at,
-                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved
+                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved,
+                  aop_take_over
            FROM cloudflare_dns_names WHERE domain_id = ANY ($1) ORDER BY hostname"#,
         domains
     )
@@ -233,6 +239,7 @@ pub async fn upsert_wanted<'e>(
             proxied_off_at: None,
             wildcard_overlap: Value::Null,
             wildcard_approved: Value::Null,
+            aop_take_over: None,
         },
         r.changed,
     ))
@@ -350,6 +357,41 @@ pub async fn set_take_over<'e>(
     .await?
     .rows_affected()
         > 0)
+}
+
+/// Approves replacing someone else's per-hostname origin-pull association
+/// of a name with Kubeify's (Sol H4; one-shot): only the one with the
+/// certificate `cert_id` that was shown.
+pub async fn set_aop_take_over<'e>(
+    e: impl PgExecutor<'e>,
+    hostname: &str,
+    cert_id: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE cloudflare_dns_names SET aop_take_over = $2, updated_at = now()
+           WHERE hostname = $1"#,
+        hostname,
+        cert_id
+    )
+    .execute(e)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Forgets an approved origin-pull take-over (used, or the association
+/// changed since it was shown).
+pub async fn clear_aop_take_over<'e>(
+    e: impl PgExecutor<'e>,
+    hostname: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE cloudflare_dns_names SET aop_take_over = NULL WHERE hostname = $1",
+        hostname
+    )
+    .execute(e)
+    .await?;
+    Ok(())
 }
 
 /// Releases a name: Kubeify stops changing its records (they stay at
@@ -472,6 +514,9 @@ pub struct ZoneState {
     pub strict_blocked: bool,
     /// Names wait because the zone is not active at Cloudflare yet.
     pub inactive_blocked: bool,
+    /// When Kubeify last read the zone's configuration rules and found
+    /// what `ssl_overrides` says (None: not read, or the read failed).
+    pub overrides_checked_at: Option<OffsetDateTime>,
 }
 
 /// Every zone's state.
@@ -481,7 +526,7 @@ pub async fn list_zone_states<'e>(e: impl PgExecutor<'e>) -> Result<Vec<ZoneStat
         r#"SELECT zone_id, connection_id, zone_name, aop, aop_detail, ssl_mode, ruleset_id, rules,
                   rules_state, rules_detail, updated_at, refreshed_at, aop_mode, aop_ca,
                   aop_certs, aop_hosts, rules_verified_at, ssl_overrides, zone_status,
-                  zone_status_at, strict_blocked, inactive_blocked
+                  zone_status_at, strict_blocked, inactive_blocked, overrides_checked_at
            FROM cloudflare_zone_state ORDER BY zone_name, connection_id"#
     )
     .fetch_all(e)
@@ -495,16 +540,16 @@ pub async fn put_zone_state<'e>(e: impl PgExecutor<'e>, z: &ZoneState) -> Result
                (zone_id, connection_id, zone_name, aop, aop_detail, ssl_mode, ruleset_id, rules,
                 rules_state, rules_detail, updated_at, refreshed_at, aop_mode, aop_ca, aop_certs,
                 aop_hosts, rules_verified_at, ssl_overrides, zone_status, zone_status_at,
-                strict_blocked, inactive_blocked)
+                strict_blocked, inactive_blocked, overrides_checked_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), $11, $12, $13, $14, $15, $16,
-                   $17, $18, $19, $20, $21)
+                   $17, $18, $19, $20, $21, $22)
            ON CONFLICT (zone_id, connection_id) DO UPDATE
            SET zone_name = $3, aop = $4, aop_detail = $5, ssl_mode = $6,
                ruleset_id = $7, rules = $8, rules_state = $9, rules_detail = $10,
                updated_at = now(), refreshed_at = $11, aop_mode = $12, aop_ca = $13,
                aop_certs = $14, aop_hosts = $15, rules_verified_at = $16, ssl_overrides = $17,
                zone_status = $18, zone_status_at = $19, strict_blocked = $20,
-               inactive_blocked = $21"#,
+               inactive_blocked = $21, overrides_checked_at = $22"#,
         z.zone_id,
         z.connection_id,
         z.zone_name,
@@ -526,6 +571,7 @@ pub async fn put_zone_state<'e>(e: impl PgExecutor<'e>, z: &ZoneState) -> Result
         z.zone_status_at,
         z.strict_blocked,
         z.inactive_blocked,
+        z.overrides_checked_at,
     )
     .execute(e)
     .await?;
@@ -1151,6 +1197,71 @@ pub struct OwnershipReset {
     pub full_rules: u64,
 }
 
+/// A Cloudflare writer's pass in progress (Sol H10): holds the shared
+/// [`crate::lock::LockKey::CLOUDFLARE_WRITERS`] advisory lock on a
+/// connection of its own, so the ownership reset (exclusive) waits until
+/// no pass is running and no pass starts until it committed: no writer
+/// ever works under the old marker or with forgotten IDs after a reset.
+/// Release it with [`WriterFence::release`]; dropped without (a cancelled
+/// pass), its connection is closed, which ends the lock.
+#[derive(Debug)]
+pub struct WriterFence {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+}
+
+impl WriterFence {
+    /// Takes the shared lock (waits while a reset holds it).
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    pub async fn acquire(pool: &sqlx::PgPool) -> Result<Self, DbError> {
+        let mut conn = pool.acquire().await?;
+        let key = crate::lock::LockKey::CLOUDFLARE_WRITERS;
+        if let Err(e) = sqlx::query("SELECT pg_advisory_lock_shared($1, $2)")
+            .bind(key.namespace)
+            .bind(key.id)
+            .execute(&mut *conn)
+            .await
+        {
+            drop(conn.detach());
+            return Err(e.into());
+        }
+        Ok(Self { conn: Some(conn) })
+    }
+
+    /// Ends the pass: unlocks (the connection goes back to the pool), or
+    /// closes the connection when that fails.
+    pub async fn release(mut self) {
+        let Some(mut conn) = self.conn.take() else {
+            return;
+        };
+        let key = crate::lock::LockKey::CLOUDFLARE_WRITERS;
+        let r = sqlx::query("SELECT pg_advisory_unlock_shared($1, $2)")
+            .bind(key.namespace)
+            .bind(key.id)
+            .execute(&mut *conn)
+            .await;
+        if r.is_err() {
+            drop(conn.detach());
+        }
+    }
+}
+
+impl Drop for WriterFence {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            // Never back to the pool with the lock held: closing the
+            // connection ends it.
+            drop(conn.detach());
+        }
+    }
+}
+
+/// How long the ownership reset waits for running Cloudflare passes (its
+/// `lock_timeout`).
+pub const RESET_WAIT: &str = "20s";
+
 /// Gives this installation a new marker and forgets every Cloudflare
 /// object ID it stored (a database cloned from another installation, Opus
 /// L-e): the copied installation's records, rules, client certificates,
@@ -1170,12 +1281,34 @@ pub struct OwnershipReset {
 /// are found by their ref, which carries the old marker: another
 /// installation's from now on).
 ///
-/// None (nothing changed): a customer domain operation holds its lease
-/// (it may be talking to Cloudflare right now); try again once it ended
-/// (at most [`OPERATION_LEASE_SECS`]).
+/// Fenced against the Cloudflare writers (Sol H10): it takes the
+/// [`WriterFence`] lock exclusively for the rest of the transaction, so
+/// it waits (up to [`RESET_WAIT`]) for running DNS and customer domain
+/// passes, and none starts before it committed. Run it inside a
+/// transaction.
+///
+/// None (nothing changed; the caller rolls back): a Cloudflare pass is
+/// still running after [`RESET_WAIT`], or a customer domain operation
+/// holds its lease (it may be talking to Cloudflare right now); try again
+/// once it ended (at most [`OPERATION_LEASE_SECS`]).
 pub async fn reset_ownership(
     conn: &mut sqlx::PgConnection,
 ) -> Result<Option<OwnershipReset>, DbError> {
+    sqlx::query("SET LOCAL lock_timeout = '20s'")
+        .execute(&mut *conn)
+        .await?;
+    let key = crate::lock::LockKey::CLOUDFLARE_WRITERS;
+    match sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(key.namespace)
+        .bind(key.id)
+        .execute(&mut *conn)
+        .await
+    {
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03") => return Ok(None),
+        r => {
+            r?;
+        }
+    }
     // Every customer domain row is locked first: no operation can take a
     // lease until this commits, and none holds one now (an operation
     // under way could otherwise record the forgotten ID again).
@@ -1221,6 +1354,8 @@ pub async fn reset_ownership(
                state = 'conflict',
                conflict_reason = CASE WHEN cf_id IS NOT NULL THEN 'existing' ELSE 'unproven' END,
                conflict_cf_id = cf_id,
+               conflict_candidate = CASE WHEN cf_id IS NOT NULL
+                                         THEN jsonb_build_object('id', cf_id) END,
                cf_id = NULL, cf_status = NULL, ssl_status = NULL, ownership = '{}',
                ssl_records = '[]',
                errors = ARRAY['Kubeify forgot this customer domain''s Cloudflare object (Cloudflare ownership was reset for a copied database): say whether the custom hostname at Cloudflare is this app''s'],
@@ -1244,7 +1379,8 @@ pub async fn reset_ownership(
     .await?;
     sqlx::query!(
         r#"UPDATE cloudflare_saas_zones
-           SET fallback_set = FALSE, fallback_record_id = NULL, updated_at = now()"#
+           SET fallback_set = FALSE, fallback_record_id = NULL, fallback_created_at = NULL,
+               fallback_updated_at = NULL, updated_at = now()"#
     )
     .execute(&mut *conn)
     .await?;

@@ -240,6 +240,29 @@ async fn proxied_names_require_cloudflares_client_certificate() {
     // Kubeify's own per-zone client certificate (Opus M5).
     let own = kubeify_server::cloudflare::aop::generate("abcde12345", "example.com").unwrap();
     let own_client = format!("{}{}", own.leaf_pem, own.key_pem.as_str());
+    // Sol H4: what the control plane requires for a name with someone
+    // else's per-hostname association (Cloudflare presents *that*
+    // certificate for it) next to one with Kubeify's own, from the managed
+    // state (`Proxied::client_auth_cas`, what `client_auth_names` builds
+    // the document from): nothing for the foreign one.
+    let proxied = foreign_and_own(&own.ca_pem);
+    assert!(
+        proxied
+            .client_auth_cas("foreign.example.com", false)
+            .is_empty()
+    );
+    assert!(
+        proxied
+            .client_auth_cas("foreign.example.com", true)
+            .is_empty()
+    );
+    assert!(proxied.trust_conflict("foreign.example.com"));
+    assert_eq!(
+        proxied.client_auth_cas("own.example.com", false),
+        [kubeify_server::cloudflare::proxied::AopCa::Own(
+            own.ca_pem.clone()
+        )]
+    );
     let cloudflare = CloudflareOrigin {
         ranges: vec!["198.41.128.0/17".into()],
         firewall_only: false,
@@ -269,6 +292,7 @@ async fn proxied_names_require_cloudflares_client_certificate() {
             },
             route("dgrey", "grey.example.com"),
             route("down", "own.example.com"),
+            route("dforeign", "foreign.example.com"),
             HttpRoute {
                 customer_hosts: vec!["shop.bob.test".into()],
                 ..route("downsaas", "ownsaas.example.com")
@@ -474,6 +498,25 @@ async fn proxied_names_require_cloudflares_client_certificate() {
     assert!(r.is_err(), "customer domain without a certificate: {r:?}");
     assert!(get("shop.bob.test", port, None).await.is_err());
     assert_eq!(get("shop.bob.test", port, Some(&own_client)).await, Ok(200));
+    // Sol H4: the name with someone else's association is not in the
+    // document's lists, so the edge requires no client certificate for it:
+    // the certificate Cloudflare presents there (another CA's, here
+    // `stranger`) passes, as does none.
+    assert!(
+        !cloudflare
+            .client_auth
+            .contains(&"foreign.example.com".to_owned())
+            && !cloudflare
+                .client_auth_groups
+                .iter()
+                .any(|g| g.hosts.contains(&"foreign.example.com".to_owned()))
+    );
+    assert_eq!(
+        get("foreign.example.com", port, Some(&stranger)).await,
+        Ok(200),
+        "foreign association: the other certificate passes"
+    );
+    assert_eq!(get("foreign.example.com", port, None).await, Ok(200));
     // Still served for grey names and unknown ones (the catch-all's
     // default options) without a certificate.
     assert_eq!(get("grey.example.com", port, None).await, Ok(200));
@@ -522,4 +565,74 @@ async fn proxied_names_require_cloudflares_client_certificate() {
     .await;
     assert!(customer_b_without.is_err(), "{customer_b_without:?}");
     assert_eq!(get("grey.example.com", port_b, None).await, Ok(200));
+}
+
+/// A managed proxied name with someone else's per-hostname association
+/// (`foreign.example.com`) and one with Kubeify's own, active
+/// (`own.example.com`), in a zone with global AOP on and read as active.
+fn foreign_and_own(own_ca: &str) -> kubeify_server::cloudflare::proxied::Proxied {
+    use kubeify_db::cloudflare_dns::{DnsName, ZoneState};
+    use serde_json::json;
+    use time::OffsetDateTime;
+    let row = |host: &str| DnsName {
+        hostname: host.into(),
+        kind: "domain".into(),
+        org_id: None,
+        domain_id: None,
+        connection_id: uuid::Uuid::nil(),
+        zone_id: "z".into(),
+        zone_name: "example.com".into(),
+        proxied: true,
+        desired: json!([]),
+        state: "ok".into(),
+        detail: None,
+        records: json!([{"id": "1", "type": "A", "content": "203.0.113.7", "proxied": true}]),
+        proxied_live: true,
+        conflicts: json!([]),
+        take_over_ids: json!([]),
+        keep_proxied: false,
+        cert_mode: "origin_ca".into(),
+        synced_at: None,
+        created_at: OffsetDateTime::UNIX_EPOCH,
+        updated_at: OffsetDateTime::UNIX_EPOCH,
+        authority: true,
+        adopted_grey: false,
+        proxied_off_at: None,
+        wildcard_overlap: json!([]),
+        wildcard_approved: json!([]),
+        aop_take_over: None,
+    };
+    let zone = ZoneState {
+        zone_id: "z".into(),
+        connection_id: uuid::Uuid::nil(),
+        zone_name: "example.com".into(),
+        aop: "on".into(),
+        aop_detail: None,
+        ssl_mode: Some("strict".into()),
+        ruleset_id: None,
+        rules: json!([]),
+        rules_state: "ok".into(),
+        rules_detail: None,
+        updated_at: OffsetDateTime::now_utc(),
+        refreshed_at: Some(OffsetDateTime::now_utc()),
+        aop_mode: "own".into(),
+        aop_ca: Some(own_ca.to_owned()),
+        aop_certs: json!([]),
+        aop_hosts: json!({
+            "foreign.example.com": {"cert": "", "status": "foreign", "foreign": "ext-aopc1"},
+            "own.example.com": {"cert": "aopc1", "status": "active"},
+        }),
+        rules_verified_at: None,
+        ssl_overrides: "none".into(),
+        zone_status: Some("active".into()),
+        zone_status_at: Some(OffsetDateTime::now_utc()),
+        strict_blocked: false,
+        inactive_blocked: false,
+        overrides_checked_at: None,
+    };
+    kubeify_server::cloudflare::proxied::Proxied::from_rows(&[
+        row("foreign.example.com"),
+        row("own.example.com"),
+    ])
+    .with_zones(&[zone])
 }

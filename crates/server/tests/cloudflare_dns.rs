@@ -1477,8 +1477,9 @@ async fn released_proxied_names_keep_their_origin_certificate() {
 async fn org_deletion_waits_for_cloudflare_cleanup() {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, _org) = common::first_owner(&db).await;
-    let s = common::start(&db, &[]).await;
+    // Held before the server starts (its own leader would take it first).
     let _dns = common::hold_role(&db, kubeify_server::cloudflare::dns::ROLE).await;
+    let s = common::start(&db, &[]).await;
     let api = Api::new(&s, Some(&owner));
     let b = expect(
         &api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
@@ -1760,21 +1761,110 @@ async fn round2_proxy_semantics_authority_and_strict() {
     assert_eq!(g[0]["id"], grey.as_str());
     assert_eq!(g[0]["proxied"], false, "adopting never turns it orange");
 
-    // Opus L-b: someone else's association is left alone (the name falls
-    // back to the shared certificate); the zone's other names keep
-    // Kubeify's own.
-    let n = wait_for("the shared fallback", || async {
+    // Opus L-b, Sol H4: someone else's association is left alone, and since
+    // Cloudflare presents that certificate for the name, its edges require
+    // no client certificate for it (neither the shared nor Kubeify's CA:
+    // either would refuse every request); the name shows a trust
+    // conflict with the other certificate's ID; the zone's other names
+    // keep Kubeify's own.
+    let n = wait_for("the trust conflict", || async {
         let n = name_state(&api, &d_aop, "aop.kbtest.net").await?;
-        (n["origin_pull_certificate"] == "shared").then_some(n)
+        (n["trust_conflict"].is_string() && n["origin_pull_certificate"] == "none").then_some(n)
     })
     .await;
-    assert!(n["warning"].as_str().is_some(), "{n}");
+    assert_eq!(
+        n["foreign_origin_pull_certificate"],
+        their_cert.as_str(),
+        "{n}"
+    );
+    assert_eq!(n["authenticated_origin_pulls"], false, "{n}");
     let a = m
         .aop_hosts()
         .into_iter()
         .find(|a| a["hostname"] == "aop.kbtest.net")
         .unwrap();
     assert_eq!(a["cert_id"], their_cert.as_str(), "never overwritten");
+    let doc = wait_for("the document without the foreign name", || async {
+        let d = document(&s, node).await;
+        d.cloudflare.clone().filter(|c| {
+            c.client_auth_groups
+                .iter()
+                .any(|g| g.hosts.contains(&"app.kbtest.net".to_owned()))
+        })
+    })
+    .await;
+    assert!(
+        !doc.client_auth.contains(&"aop.kbtest.net".to_owned())
+            && !doc
+                .client_auth_groups
+                .iter()
+                .any(|g| g.hosts.contains(&"aop.kbtest.net".to_owned())),
+        "no client certificate required for the foreign name: {doc:?}"
+    );
+    wait_for("the trust conflict notification", || async {
+        (count(
+            &db,
+            "SELECT count(*) FROM notification_events WHERE kind = 'cloudflare.policy_conflict'",
+        )
+        .await
+            >= 1)
+            .then_some(())
+    })
+    .await;
+    // Taking it over is explicit and bound to the certificate shown.
+    let r = api
+        .post(
+            &format!("/api/v1/domains/{d_aop}/cloudflare/origin-pull-take-over"),
+            json!({"hostname": "aop.kbtest.net", "certificate_id": "ext-other"}),
+        )
+        .await;
+    assert_eq!(r.0.as_u16(), 409, "{}", r.1);
+    assert_eq!(
+        m.aop_hosts()
+            .into_iter()
+            .find(|a| a["hostname"] == "aop.kbtest.net")
+            .unwrap()["cert_id"],
+        their_cert.as_str()
+    );
+    expect(
+        &api.post(
+            &format!("/api/v1/domains/{d_aop}/cloudflare/origin-pull-take-over"),
+            json!({"hostname": "aop.kbtest.net", "certificate_id": their_cert}),
+        )
+        .await,
+        200,
+    );
+    wait_for("Kubeify's own association", || async {
+        let a = m
+            .aop_hosts()
+            .into_iter()
+            .find(|a| a["hostname"] == "aop.kbtest.net")?;
+        (a["cert_id"] != their_cert.as_str()).then_some(())
+    })
+    .await;
+    let n = wait_for("the trust conflict resolved", || async {
+        let n = name_state(&api, &d_aop, "aop.kbtest.net").await?;
+        (n["trust_conflict"].is_null() && n["origin_pull_certificate"] != "none").then_some(n)
+    })
+    .await;
+    assert!(n["foreign_origin_pull_certificate"].is_null(), "{n}");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_log WHERE action = 'domain.cloudflare.origin_pull_take_over'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM cloudflare_dns_names WHERE aop_take_over IS NOT NULL"
+        )
+        .await,
+        0,
+        "one-shot"
+    );
     wait_for("Kubeify's own for the other name", || async {
         let n = name_state(&api, &d_app, "app.kbtest.net").await?;
         (n["origin_pull_certificate"] == "own").then_some(())
@@ -1855,6 +1945,11 @@ async fn round2_proxy_semantics_authority_and_strict() {
             .execute(&db.pool)
             .await
             .unwrap();
+        // (The connection's own check listed it pending more recently.)
+        sqlx::query("UPDATE cloudflare_connections SET last_check_at = now() - interval '2 hours'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
         deliver(&db).await;
         m.records_named("app.pend.net")
             .first()
@@ -1897,7 +1992,35 @@ async fn round2_proxy_semantics_authority_and_strict() {
     );
     assert_eq!(r["ssl_mode"], "strict");
     assert_eq!(m.setting(&norules, "ssl"), json!("strict"));
+    // Sol H8: alone it does not unblock while the token cannot read the
+    // zone's Configuration Rules (one of them could override the mode).
+    let did_norules = d_norules.clone();
+    let n = wait_for("the unverifiable zone mode", || async {
+        let n = name_state(&api, &did_norules, "app.norules.net").await?;
+        n["detail"]
+            .as_str()?
+            .contains("cannot read its Configuration Rules")
+            .then_some(n)
+    })
+    .await;
+    assert_eq!(n["state"], "blocked", "{n}");
+    for _ in 0..5 {
+        deliver(&db).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(m.records_named("app.norules.net").is_empty());
+    // With Config Rules Read the zone's mode is verified: published.
+    m.edit_token("tok", |t| {
+        t.perms
+            .get_mut(&norules)
+            .unwrap()
+            .insert(Perm::ConfigRulesRead);
+    });
     wait_for("the unblocked name", || async {
+        sqlx::query("UPDATE cloudflare_zone_state SET refreshed_at = now() - interval '2 hours' WHERE zone_name = 'norules.net'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
         deliver(&db).await;
         m.records_named("app.norules.net")
             .first()
@@ -2148,4 +2271,665 @@ async fn round2_wildcard_routes_and_customer_names() {
         );
     }
     s.shutdown().await;
+}
+
+/// One managed DNS pass, run by the test (the leader role is held).
+async fn dns_pass(s: &kubeify_server::RunningServer) {
+    kubeify_server::cloudflare::dns::pass(s.state())
+        .await
+        .unwrap();
+}
+
+/// Whether Kubeify's SSL rules name `host`.
+fn rule_names_host(m: &MockCloudflare, zone: &str, host: &str) -> bool {
+    m.phase_rules(zone, PHASE).iter().any(|r| {
+        r["ref"]
+            .as_str()
+            .is_some_and(|x| x.starts_with("kubeify_ssl_"))
+            && r["expression"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("\"{host}\""))
+    })
+}
+
+fn aop_cert_of(m: &MockCloudflare, host: &str) -> Option<String> {
+    m.aop_hosts()
+        .into_iter()
+        .find(|a| a["hostname"] == host)
+        .and_then(|a| a["cert_id"].as_str().map(str::to_owned))
+}
+
+/// Review round 3. Sol H3: a name gains Kubeify's SSL rule and origin-pull
+/// association only on a listing of its records taken in the same pass —
+/// a waiting name whose record someone else published meanwhile gets
+/// neither. Opus N-1: a live name keeps both when a conflict appears there
+/// (shown and notified, never dropped from a live site). Sol H9: a client
+/// certificate whose delete fails stays recorded, and every other
+/// certificate's CA stays trusted.
+#[tokio::test]
+async fn round3_policy_needs_a_fresh_listing_and_stays_on_live_names() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("tok", None, &[(&zone, &ALL_PERMS)]);
+    // The zone's own mode is Flexible: Kubeify's per-host rule is what
+    // keeps its names on Full (strict).
+    m.set_setting(&zone, "ssl", json!("flexible"));
+    let base = m.serve().await;
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let _dns = common::hold_role(&db, kubeify_server::cloudflare::dns::ROLE).await;
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CLOUDFLARE_API_URL", &base),
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1s"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let org = org.to_string();
+    let node = add_server(&db, "node-1", false).await;
+    expect(
+        &api.put(
+            &format!("/api/v1/servers/{node}/routing"),
+            json!({"public_address": "203.0.113.10"}),
+        )
+        .await,
+        200,
+    );
+    expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/cloudflare-connections"),
+            json!({"api_token": "tok"}),
+        )
+        .await,
+        201,
+    );
+    let res = app(&api, &org, "web", node).await;
+    let d_app = add_domain(&api, &res, "app.kbtest.net").await;
+    let d_race = add_domain(&api, &res, "race.kbtest.net").await;
+
+    // First pass: nothing at either name, both wait unpublished (their
+    // authority comes from this look; no policy yet).
+    dns_pass(&s).await;
+    for (d, h) in [(&d_app, "app.kbtest.net"), (&d_race, "race.kbtest.net")] {
+        let n = name_state(&api, d, h).await.unwrap();
+        assert!(
+            matches!(n["state"].as_str(), Some("waiting" | "blocked")),
+            "{n}"
+        );
+        assert!(!rule_names_host(&m, &zone, h));
+    }
+    // Sol H3: the zone owner publishes an orange record to another origin
+    // at one of them before the next pass.
+    let theirs = m.add_record(&zone, "A", "race.kbtest.net", "192.0.2.99");
+    m.edit_record(&theirs, |r| r["proxied"] = json!(true));
+    dns_pass(&s).await;
+    assert!(
+        rule_names_host(&m, &zone, "app.kbtest.net"),
+        "a clear name gets the rule"
+    );
+    assert!(
+        !rule_names_host(&m, &zone, "race.kbtest.net"),
+        "no Full (strict) for a live site someone else publishes there"
+    );
+    assert!(
+        aop_cert_of(&m, "race.kbtest.net").is_none(),
+        "nor an association"
+    );
+    let n = name_state(&api, &d_race, "race.kbtest.net").await.unwrap();
+    assert_eq!(n["state"], "conflict", "{n}");
+    // Later passes never add it either.
+    dns_pass(&s).await;
+    assert!(!rule_names_host(&m, &zone, "race.kbtest.net"));
+
+    // The clear name goes live.
+    wait_for("app live", || async {
+        deliver(&db).await;
+        dns_pass(&s).await;
+        m.records_named("app.kbtest.net")
+            .first()
+            .filter(|r| r["proxied"] == true)
+            .map(|_| ())
+    })
+    .await;
+    let ours = wait_for("Kubeify's association", || async {
+        dns_pass(&s).await;
+        aop_cert_of(&m, "app.kbtest.net")
+    })
+    .await;
+
+    // Sol H9: a stale client certificate of Kubeify's that Cloudflare
+    // refuses to delete (still in use there) next to the active one.
+    let stale = kubeify_server::cloudflare::aop::generate("stale00000", "kbtest.net").unwrap();
+    {
+        let mut i = m.inner.lock().unwrap();
+        i.aop_certs.insert(
+            "aopc-stale".into(),
+            json!({"id": "aopc-stale", "zone_id": zone, "certificate": stale.leaf_pem, "status": "active"}),
+        );
+        i.aop_hosts.insert(
+            (zone.clone(), "old.kbtest.net".into()),
+            json!({"hostname": "old.kbtest.net", "cert_id": "aopc-stale", "enabled": true,
+                   "status": "active", "zone_id": zone}),
+        );
+    }
+    sqlx::query(
+        "UPDATE cloudflare_zone_state SET aop_certs = aop_certs || jsonb_build_array(
+             jsonb_build_object('id', 'aopc-stale', 'ca', $1::text, 'pem', $2::text, 'hosts', '[]'::jsonb))",
+    )
+    .bind(&stale.ca_pem)
+    .bind(&stale.leaf_pem)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    dns_pass(&s).await;
+    let (certs, ca): (Value, Option<String>) =
+        sqlx::query_as("SELECT aop_certs, aop_ca FROM cloudflare_zone_state")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let ids: Vec<&str> = certs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .collect();
+    assert!(
+        ids.contains(&"aopc-stale"),
+        "the failed delete keeps its ID: {certs}"
+    );
+    assert!(
+        ids.contains(&ours.as_str()),
+        "the active certificate stays: {certs}"
+    );
+    let ca = ca.unwrap_or_default();
+    let active_ca = certs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == ours.as_str())
+        .and_then(|c| c["ca"].as_str())
+        .unwrap()
+        .to_owned();
+    assert!(ca.contains(active_ca.trim()), "the active CA stays trusted");
+    let doc = document(&s, node).await;
+    assert!(
+        doc.cloudflare.as_ref().is_some_and(|c| c
+            .client_auth_groups
+            .iter()
+            .any(|g| g.hosts.contains(&"app.kbtest.net".to_owned()))),
+        "the edge still requires Kubeify's certificate for the live name"
+    );
+    // Freed at Cloudflare: the next pass deletes it and forgets it.
+    m.inner
+        .lock()
+        .unwrap()
+        .aop_hosts
+        .remove(&(zone.clone(), "old.kbtest.net".to_owned()));
+    dns_pass(&s).await;
+    let certs: Value = sqlx::query_scalar("SELECT aop_certs FROM cloudflare_zone_state")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        certs
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"] != "aopc-stale"),
+        "{certs}"
+    );
+    assert!(!m.aop_certs().iter().any(|c| c["id"] == "aopc-stale"));
+
+    // Opus N-1: someone adds an IPv6 record by hand at the live name. It
+    // turns `conflict`, but keeps its rule and association.
+    m.add_record(&zone, "AAAA", "app.kbtest.net", "2001:db8::99");
+    sqlx::query("UPDATE cloudflare_dns_names SET synced_at = now() - interval '1 hour'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    dns_pass(&s).await;
+    dns_pass(&s).await;
+    let n = name_state(&api, &d_app, "app.kbtest.net").await.unwrap();
+    assert_eq!(n["state"], "conflict", "{n}");
+    assert_eq!(n["proxied_live"], true, "{n}");
+    assert!(
+        rule_names_host(&m, &zone, "app.kbtest.net"),
+        "Full (strict) stays on the live name"
+    );
+    assert_eq!(
+        aop_cert_of(&m, "app.kbtest.net").as_deref(),
+        Some(ours.as_str())
+    );
+    assert_eq!(n["ssl_strict_rule"], true, "{n}");
+    assert!(
+        count(
+            &db,
+            "SELECT count(*) FROM notification_events WHERE kind = 'cloudflare.policy_conflict'"
+        )
+        .await
+            >= 1
+    );
+}
+
+/// Review round 3. Sol H2: the zone's `paused` flag is kept and read
+/// with its status; an already-paused zone publishes nothing proxied, and
+/// a zone that becomes paused turns its live names `blocked: zone paused`,
+/// no longer protected (firewall evidence), with a notification. Sol H8:
+/// the zone's own Full (strict) counts only with a fresh read of the rules
+/// that could override it — unreadable without Config Rules permission
+/// (blocked, even on a strict zone), `some` while another rule sets the
+/// mode, published once none does (Config Rules *Read* is enough).
+#[tokio::test]
+async fn round3_paused_zones_and_unverifiable_strict() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    let paused = m.zone("paused.net", "acc1", false);
+    m.set_zone_paused(&paused, true);
+    let strict = m.zone("strict.net", "acc1", false);
+    m.set_setting(&strict, "ssl", json!("strict"));
+    // Someone else's rule that sets Flexible for the name.
+    m.add_foreign_rule(
+        &strict,
+        PHASE,
+        json!({"ref": "theirs", "expression": "(http.host eq \"app.strict.net\")",
+               "action": "set_config", "action_parameters": {"ssl": "flexible"}, "enabled": true}),
+    );
+    let no_rules: &[Perm] = &[Perm::ZoneRead, Perm::Dns, Perm::Ssl, Perm::ZoneSettings];
+    m.token(
+        "tok",
+        None,
+        &[
+            (&zone, &ALL_PERMS),
+            (&paused, &ALL_PERMS),
+            (&strict, no_rules),
+        ],
+    );
+    let base = m.serve().await;
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CLOUDFLARE_API_URL", &base),
+            ("KUBEIFY_CLOUDFLARE_DNS_INTERVAL", "1s"),
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1s"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let org = org.to_string();
+    let node = add_server(&db, "node-1", false).await;
+    expect(
+        &api.put(
+            &format!("/api/v1/servers/{node}/routing"),
+            json!({"public_address": "203.0.113.10"}),
+        )
+        .await,
+        200,
+    );
+    expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/cloudflare-connections"),
+            json!({"api_token": "tok"}),
+        )
+        .await,
+        201,
+    );
+    let res = app(&api, &org, "web", node).await;
+    let d_app = add_domain(&api, &res, "app.kbtest.net").await;
+    let d_paused = add_domain(&api, &res, "app.paused.net").await;
+    let d_strict = add_domain(&api, &res, "app.strict.net").await;
+
+    wait_for("app live", || async {
+        deliver(&db).await;
+        m.records_named("app.kbtest.net")
+            .first()
+            .filter(|r| r["proxied"] == true)
+            .map(|_| ())
+    })
+    .await;
+    // An already-paused zone: nothing published, the name says why.
+    let n = wait_for("the paused zone's name", || async {
+        let n = name_state(&api, &d_paused, "app.paused.net").await?;
+        (n["state"] == "blocked").then_some(n)
+    })
+    .await;
+    assert!(n["detail"].as_str().unwrap().contains("zone paused"), "{n}");
+    // Sol H8: a strict zone whose rules the token cannot read: blocked.
+    let n = wait_for("the unverifiable strict zone", || async {
+        let n = name_state(&api, &d_strict, "app.strict.net").await?;
+        (n["state"] == "blocked").then_some(n)
+    })
+    .await;
+    assert!(
+        n["detail"]
+            .as_str()
+            .unwrap()
+            .contains("cannot read its Configuration Rules"),
+        "{n}"
+    );
+    for _ in 0..5 {
+        deliver(&db).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(m.records_named("app.paused.net").is_empty());
+    assert!(
+        m.records_named("app.strict.net").is_empty(),
+        "never published on an unverified Full (strict)"
+    );
+    let ov: String = sqlx::query_scalar(
+        "SELECT ssl_overrides FROM cloudflare_zone_state WHERE zone_name = 'strict.net'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(ov, "unreadable");
+    // With Config Rules Read: the other rule is seen, still blocked.
+    m.edit_token("tok", |t| {
+        t.perms
+            .get_mut(&strict)
+            .unwrap()
+            .insert(Perm::ConfigRulesRead);
+    });
+    let n = wait_for("the override seen", || async {
+        sqlx::query("UPDATE cloudflare_zone_state SET refreshed_at = now() - interval '2 hours' WHERE zone_name = 'strict.net'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let n = name_state(&api, &d_strict, "app.strict.net").await?;
+        n["detail"]
+            .as_str()?
+            .contains("another Configuration Rule sets the SSL mode")
+            .then_some(n)
+    })
+    .await;
+    assert_eq!(n["state"], "blocked", "{n}");
+    assert!(m.records_named("app.strict.net").is_empty());
+    // Their rule goes: the zone's own Full (strict), verified, publishes it.
+    {
+        let mut i = m.inner.lock().unwrap();
+        for rs in i.rulesets.values_mut() {
+            if rs["zone_id"] == strict.as_str() {
+                rs["rules"] = json!([]);
+            }
+        }
+    }
+    wait_for("the strict zone's name published", || async {
+        sqlx::query("UPDATE cloudflare_zone_state SET refreshed_at = now() - interval '2 hours' WHERE zone_name = 'strict.net'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        deliver(&db).await;
+        m.records_named("app.strict.net")
+            .first()
+            .filter(|r| r["proxied"] == true)
+            .map(|_| ())
+    })
+    .await;
+
+    // Sol H2: the live name's zone gets paused.
+    let protected = |db: &TestDatabase| {
+        let pool = db.pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.unwrap();
+            kubeify_server::cloudflare::proxied::Proxied::load_all(&mut conn)
+                .await
+                .unwrap()
+                .counts_proxied("app.kbtest.net")
+        }
+    };
+    assert!(protected(&db).await, "live and protected before");
+    m.set_zone_paused(&zone, true);
+    let n = wait_for("zone paused", || async {
+        sqlx::query("UPDATE cloudflare_zone_state SET zone_status_at = now() - interval '10 minutes' WHERE zone_name = 'kbtest.net'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE cloudflare_connections SET last_check_at = now() - interval '1 hour'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let n = name_state(&api, &d_app, "app.kbtest.net").await?;
+        (n["state"] == "blocked").then_some(n)
+    })
+    .await;
+    assert!(n["detail"].as_str().unwrap().contains("zone paused"), "{n}");
+    assert_eq!(n["proxied_live"], false, "{n}");
+    assert!(!protected(&db).await, "a paused zone protects nothing");
+    assert_eq!(
+        m.records_named("app.kbtest.net")[0]["proxied"],
+        true,
+        "its records are left as they are"
+    );
+    wait_for("the paused notification", || async {
+        (count(
+            &db,
+            "SELECT count(*) FROM notification_events WHERE kind = 'cloudflare.zone_not_active'",
+        )
+        .await
+            >= 1)
+            .then_some(())
+    })
+    .await;
+    // Resumed: live again.
+    m.set_zone_paused(&zone, false);
+    wait_for("zone resumed", || async {
+        sqlx::query("UPDATE cloudflare_zone_state SET zone_status_at = now() - interval '10 minutes' WHERE zone_name = 'kbtest.net'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE cloudflare_connections SET last_check_at = now() - interval '1 hour'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let n = name_state(&api, &d_app, "app.kbtest.net").await?;
+        (n["state"] == "ok" && n["proxied_live"] == true).then_some(())
+    })
+    .await;
+    assert!(protected(&db).await);
+}
+
+/// Review round 3, Sol H7 and Opus N-1: an explicit wildcard's overlap is
+/// judged by the records at Cloudflare (a name Kubeify tracks as a
+/// `conflict` has someone else's records and counts), a failed scan adds
+/// no wildcard coverage even after approval, and once the rule is live,
+/// names found under it later are reported (notified, listed for
+/// approval), never a reason to drop it.
+#[tokio::test]
+async fn round3_wildcard_overlap_by_remote_ownership() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.token("tok", None, &[(&zone, &ALL_PERMS)]);
+    let graf = m.add_record(&zone, "A", "grafana.kbtest.net", "192.0.2.60");
+    m.edit_record(&graf, |r| r["proxied"] = json!(true));
+    let base = m.serve().await;
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CLOUDFLARE_API_URL", &base),
+            ("KUBEIFY_CLOUDFLARE_DNS_INTERVAL", "1s"),
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1s"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let org = org.to_string();
+    let node = add_server(&db, "node-1", false).await;
+    expect(
+        &api.put(
+            &format!("/api/v1/servers/{node}/routing"),
+            json!({"public_address": "203.0.113.10"}),
+        )
+        .await,
+        200,
+    );
+    expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/cloudflare-connections"),
+            json!({"api_token": "tok"}),
+        )
+        .await,
+        201,
+    );
+    let res = app(&api, &org, "web", node).await;
+    // Kubeify tracks grafana (a conflict: someone else's live site).
+    let d_graf = add_domain(&api, &res, "grafana.kbtest.net").await;
+    wait_for("the grafana conflict", || async {
+        let n = name_state(&api, &d_graf, "grafana.kbtest.net").await?;
+        (n["state"] == "conflict").then_some(())
+    })
+    .await;
+    let did = add_domain(&api, &res, "*.kbtest.net").await;
+    let n = wait_for("the overlap", || async {
+        let n = name_state(&api, &did, "*.kbtest.net").await?;
+        (n["state"] == "blocked" && !n["wildcard_overlap"].as_array()?.is_empty()).then_some(n)
+    })
+    .await;
+    assert_eq!(n["wildcard_overlap"], json!(["grafana.kbtest.net"]), "{n}");
+    let wildcard_rule = |m: &MockCloudflare| {
+        m.phase_rules(&zone, PHASE).iter().any(|r| {
+            r["expression"]
+                .as_str()
+                .unwrap()
+                .contains("wildcard \"*.kbtest.net\"")
+        })
+    };
+    assert!(!wildcard_rule(&m), "no rule over grafana's live site");
+    // Approved while scans fail: still nothing (a fresh scan is needed).
+    m.inner.lock().unwrap().fail_endswith = true;
+    expect(
+        &api.post(
+            &format!("/api/v1/domains/{did}/cloudflare/wildcard-rule"),
+            json!({"hostname": "*.kbtest.net", "names": ["grafana.kbtest.net"]}),
+        )
+        .await,
+        200,
+    );
+    for _ in 0..10 {
+        deliver(&db).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(
+        !wildcard_rule(&m),
+        "a failed scan adds no wildcard coverage"
+    );
+    m.inner.lock().unwrap().fail_endswith = false;
+    wait_for("the wildcard rule", || async {
+        wildcard_rule(&m).then_some(())
+    })
+    .await;
+    wait_for("the wildcard live", || async {
+        deliver(&db).await;
+        m.records_named("*.kbtest.net")
+            .first()
+            .filter(|r| r["proxied"] == true)
+            .map(|_| ())
+    })
+    .await;
+    // Live: someone adds a site under it. Reported, the rule stays.
+    m.add_record(&zone, "A", "new.kbtest.net", "192.0.2.61");
+    let n = wait_for("the new overlap", || async {
+        sqlx::query("UPDATE cloudflare_zone_state SET refreshed_at = now() - interval '2 hours'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let n = name_state(&api, &did, "*.kbtest.net").await?;
+        n["wildcard_overlap"]
+            .as_array()?
+            .contains(&json!("new.kbtest.net"))
+            .then_some(n)
+    })
+    .await;
+    assert_ne!(n["state"], "blocked", "{n}");
+    assert_eq!(n["proxied_live"], true, "{n}");
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(wildcard_rule(&m), "the live wildcard keeps Full (strict)");
+    wait_for("the overlap notification", || async {
+        (count(
+            &db,
+            "SELECT count(*) FROM notification_events WHERE kind = 'cloudflare.policy_conflict'",
+        )
+        .await
+            >= 1)
+            .then_some(())
+    })
+    .await;
+}
+
+/// Review round 3, Sol H10: the ownership reset is fenced against the
+/// Cloudflare writers. While a pass runs it waits (and gives up with `409
+/// operation_running`, nothing changed); while it runs, no pass starts,
+/// and the next one works under the new marker.
+#[tokio::test]
+async fn round3_ownership_reset_is_fenced_against_passes() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _org) = common::first_owner(&db).await;
+    let _dns = common::hold_role(&db, kubeify_server::cloudflare::dns::ROLE).await;
+    let _saas = common::hold_role(&db, kubeify_server::cloudflare::saas::ROLE).await;
+    let s = common::start(&db, &[]).await;
+    let api = Api::new(&s, Some(&owner));
+    let before = marker(&db).await;
+    // A pass in progress (its fence held).
+    let fence = kubeify_db::cloudflare_dns::WriterFence::acquire(&db.pool)
+        .await
+        .unwrap();
+    let r = api
+        .post(
+            "/api/v1/instance/cloudflare/reset-ownership",
+            json!({"confirm": "reset cloudflare ownership"}),
+        )
+        .await;
+    assert_eq!(r.0.as_u16(), 409, "{}", r.1);
+    assert_eq!(r.1["reason"], "operation_running");
+    assert_eq!(marker(&db).await, before, "nothing changed");
+    fence.release().await;
+    // A reset in progress: passes wait for it.
+    let mut tx = db.pool.begin().await.unwrap();
+    let reset = kubeify_db::cloudflare_dns::reset_ownership(&mut tx)
+        .await
+        .unwrap();
+    assert!(reset.is_some());
+    let state = s.state().clone();
+    let dns = tokio::spawn(async move { kubeify_server::cloudflare::dns::pass(&state).await });
+    let state = s.state().clone();
+    let saas = tokio::spawn(async move { kubeify_server::cloudflare::saas::pass(&state).await });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !dns.is_finished() && !saas.is_finished(),
+        "no pass under the old marker"
+    );
+    tx.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), dns)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), saas)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_ne!(marker(&db).await, before);
+    // Nothing held: a reset goes through at once.
+    expect(
+        &api.post(
+            "/api/v1/instance/cloudflare/reset-ownership",
+            json!({"confirm": "reset cloudflare ownership"}),
+        )
+        .await,
+        200,
+    );
 }

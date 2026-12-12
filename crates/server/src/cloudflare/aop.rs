@@ -159,11 +159,27 @@ pub struct HostEntry {
     pub status: String,
     /// When Kubeify last read it at Cloudflare (Unix seconds; 0: never).
     pub checked: i64,
+    /// [`FOREIGN`]: the other certificate's ID (what a take-over must name).
+    pub foreign: Option<String>,
+}
+
+/// Host names whose association is someone else's ([`FOREIGN`]), with the
+/// other certificate's ID when known.
+#[must_use]
+pub fn foreign_hosts(zs: &ZoneState) -> BTreeMap<String, Option<String>> {
+    host_entries(zs)
+        .into_iter()
+        .filter(|(_, e)| e.status == FOREIGN)
+        .map(|(h, e)| (h, e.foreign))
+        .collect()
 }
 
 /// The host name has an association with a certificate that is not
-/// Kubeify's: never changed or removed (Sol R2-3, Opus L-b); the edges
-/// accept Cloudflare's shared certificate for it.
+/// Kubeify's: never changed or removed (Sol R2-3, Opus L-b) unless an
+/// admin approves replacing exactly that one. Cloudflare presents that
+/// certificate for the name (per-hostname associations take precedence),
+/// so the edges require no client certificate for it (Sol H4): the name
+/// shows a trust conflict until the association is removed or taken over.
 pub const FOREIGN: &str = "foreign";
 /// Cloudflare refused to associate the host name (for that name only).
 pub const REFUSED: &str = "refused";
@@ -180,6 +196,7 @@ fn host_entries(zs: &ZoneState) -> BTreeMap<String, HostEntry> {
                             cert: v["cert"].as_str().unwrap_or_default().to_owned(),
                             status: v["status"].as_str().unwrap_or_default().to_owned(),
                             checked: v["checked"].as_i64().unwrap_or(0),
+                            foreign: v["foreign"].as_str().map(str::to_owned),
                         },
                     )
                 })
@@ -194,7 +211,8 @@ fn store_hosts(zs: &mut ZoneState, m: &BTreeMap<String, HostEntry>) {
             .map(|(h, e)| {
                 (
                     h.clone(),
-                    json!({"cert": e.cert, "status": e.status, "checked": e.checked}),
+                    json!({"cert": e.cert, "status": e.status, "checked": e.checked,
+                           "foreign": e.foreign}),
                 )
             })
             .collect(),
@@ -244,6 +262,20 @@ pub struct Sync<'a> {
     pub drift: bool,
     /// Per-hostname AOP is wanted at all (`cloudflare.authenticated_origin_pulls`).
     pub enabled: bool,
+    /// Foreign associations an admin approved replacing with Kubeify's
+    /// (host → the foreign certificate ID shown; Sol H4). Any other
+    /// foreign association is left alone.
+    pub take_over: &'a BTreeMap<String, String>,
+}
+
+/// What [`sync`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// What the edges should trust changed.
+    pub changed: bool,
+    /// Host names whose approved take-over was handled (replaced, or the
+    /// association changed since it was shown): the approval is used up.
+    pub take_over_done: Vec<String>,
 }
 
 /// Brings the zone's per-hostname client certificates and associations in
@@ -258,8 +290,12 @@ pub struct Sync<'a> {
 /// name Cloudflare refuses ([`REFUSED`], tried again on drift) never
 /// moves the rest of the zone to the shared certificate. Association
 /// states are read again least recently read first (Sol S10), and one of
-/// Kubeify's found disabled is enabled again.
-pub async fn sync<F, Fut>(s: &Sync<'_>, zs: &mut ZoneState, mut save: F) -> bool
+/// Kubeify's found disabled is enabled again. A foreign association is
+/// replaced only when an admin approved replacing exactly that one
+/// (`s.take_over`, Sol H4). A certificate leaves the stored list only once
+/// Cloudflare confirmed deleting it (Sol H9: a failed delete keeps it, and
+/// every other certificate's CA stays trusted).
+pub async fn sync<F, Fut>(s: &Sync<'_>, zs: &mut ZoneState, mut save: F) -> Outcome
 where
     F: FnMut(ZoneState) -> Fut,
     Fut: std::future::Future<Output = ()>,
@@ -284,7 +320,10 @@ where
         }
         .into();
         store_entries(zs, &certs);
-        return before != (zs.aop_mode.clone(), zs.aop_ca.clone(), zs.aop_hosts.clone());
+        return Outcome {
+            changed: before != (zs.aop_mode.clone(), zs.aop_ca.clone(), zs.aop_hosts.clone()),
+            take_over_done: Vec::new(),
+        };
     }
     if !want.is_empty() && !plan::may(s.zone, Capability::SslCertificates) {
         zs.aop_mode = "shared".into();
@@ -292,9 +331,13 @@ where
             "Kubeify's own origin-pull certificate needs SSL and Certificates Edit on {}; Cloudflare's shared certificate is used (any Cloudflare customer can present it)",
             s.zone.name
         ));
-        return before != (zs.aop_mode.clone(), zs.aop_ca.clone(), zs.aop_hosts.clone());
+        return Outcome {
+            changed: before != (zs.aop_mode.clone(), zs.aop_ca.clone(), zs.aop_hosts.clone()),
+            take_over_done: Vec::new(),
+        };
     }
     let now = OffsetDateTime::now_utc().unix_timestamp();
+    let mut take_over_done: Vec<String> = Vec::new();
     let result: Result<(), CfError> = async {
         // 1. Certificates uploaded without an answer: found by their PEM,
         //    else forgotten (their key is gone; a new pair replaces them).
@@ -317,7 +360,8 @@ where
         //    else associated are left alone; refused ones wait for drift.
         let blocked = |h: &str, states: &BTreeMap<String, HostEntry>| {
             states.get(h).is_some_and(|e| {
-                e.status == FOREIGN || (e.status == REFUSED && !s.drift)
+                (e.status == FOREIGN && !s.take_over.contains_key(h))
+                    || (e.status == REFUSED && !s.drift)
             })
         };
         for c in &mut certs {
@@ -368,7 +412,14 @@ where
                 Err(CfError::NotFound(_)) => None,
                 Err(e) => return Err(e),
             };
-            if let Some(other) = remote.filter(|c| !ours.contains(c)) {
+            let approved = s.take_over.get(h);
+            if approved.is_some() {
+                take_over_done.push(h.clone());
+            }
+            if let Some(other) = remote
+                .filter(|c| !ours.contains(c))
+                .filter(|c| approved != Some(c))
+            {
                 tracing::info!(zone = %s.zone.name, hostname = %h, cert = %other, "a host name has someone else's origin-pull certificate; Kubeify leaves it");
                 states.insert(
                     h.clone(),
@@ -376,6 +427,7 @@ where
                         cert: String::new(),
                         status: FOREIGN.into(),
                         checked: now,
+                        foreign: Some(other),
                     },
                 );
                 continue;
@@ -398,6 +450,7 @@ where
                             cert: id.clone(),
                             status,
                             checked: now,
+                            foreign: None,
                         },
                     );
                 }
@@ -409,6 +462,7 @@ where
                             cert: String::new(),
                             status: REFUSED.into(),
                             checked: now,
+                            foreign: None,
                         },
                     );
                 }
@@ -477,6 +531,7 @@ where
                         match remote {
                             Some(c) if !ours.contains(&c) => Some(HostEntry {
                                 checked: now,
+                                foreign: (e.status == FOREIGN).then_some(c),
                                 ..e.clone()
                             }),
                             _ => None,
@@ -488,6 +543,7 @@ where
                                 cert: String::new(),
                                 status: FOREIGN.into(),
                                 checked: now,
+                                foreign: Some(c),
                             }),
                             // Cleared: associated again next time.
                             _ => None,
@@ -542,18 +598,16 @@ where
             c.hosts
                 .retain(|h| states.get(h).is_some_and(|e| id.as_deref() == Some(e.cert.as_str())));
         }
-        // 6. Certificates nothing uses any more.
-        let mut kept = Vec::new();
-        for c in certs.drain(..) {
-            if c.hosts.is_empty() {
-                if let Some(id) = &c.id {
-                    s.client.delete_hostname_client_cert(&s.zone.id, id).await?;
-                }
-            } else {
-                kept.push(c);
+        // 6. Certificates nothing uses any more: each leaves the list only
+        //    once Cloudflare confirmed deleting it (Sol H9). On a failure
+        //    the rest stays as it is (their CAs stay trusted, the failed
+        //    one's ID stays for the next try).
+        while let Some(i) = certs.iter().position(|c| c.hosts.is_empty()) {
+            if let Some(id) = certs[i].id.clone() {
+                s.client.delete_hostname_client_cert(&s.zone.id, &id).await?;
             }
+            certs.remove(i);
         }
-        certs = kept;
         Ok(())
     }
     .await;
@@ -603,7 +657,10 @@ where
     }
     store_entries(zs, &certs);
     store_hosts(zs, &states);
-    before != (zs.aop_mode.clone(), zs.aop_ca.clone(), zs.aop_hosts.clone())
+    Outcome {
+        changed: before != (zs.aop_mode.clone(), zs.aop_ca.clone(), zs.aop_hosts.clone()),
+        take_over_done,
+    }
 }
 
 #[cfg(test)]
@@ -647,6 +704,7 @@ mod tests {
             zone_status_at: None,
             strict_blocked: false,
             inactive_blocked: false,
+            overrides_checked_at: None,
         };
         let e = vec![
             CertEntry {
@@ -676,6 +734,7 @@ mod tests {
                 cert: "1".to_owned(),
                 status: "active".to_owned(),
                 checked: 7,
+                foreign: None,
             },
         );
         store_hosts(&mut zs, &m);

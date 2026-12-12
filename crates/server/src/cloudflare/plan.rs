@@ -490,8 +490,12 @@ pub fn changes(
         }
     }
     // Records of another type turn into the first wanted ones (in place),
-    // the others go first.
-    let left: Vec<&DnsRecord> = ours.iter().filter(|r| !kept.contains(&r.id)).collect();
+    // the others go first. Proxied ones are the survivors (Sol H1): one
+    // proxied record proxies the whole name, so deleting the grey ones
+    // first and rewriting an orange one last never leaves the name with
+    // only DNS-only records, between two calls or after a failed one.
+    let mut left: Vec<&DnsRecord> = ours.iter().filter(|r| !kept.contains(&r.id)).collect();
+    left.sort_by_key(|r| r.proxied == Some(true));
     let reuse = left.len().min(rest.len());
     let (gone, turned) = left.split_at(left.len() - reuse);
     for r in gone {
@@ -757,22 +761,28 @@ pub fn explicit_wildcard(want: &Want) -> bool {
 }
 
 /// The names Cloudflare's `wildcard` operator would also match for an
-/// explicit wildcard route `wildcard` (`*.base`): every A/AAAA/CNAME
-/// record under the base, at any depth, except the wildcard's own records
-/// and names Kubeify manages (`managed`). Sorted, unique.
+/// explicit wildcard route `wildcard` (`*.base`): every name under the
+/// base, at any depth, with an A/AAAA/CNAME record Kubeify does not own
+/// now (Sol H7: by the records Cloudflare has, never by Kubeify's local
+/// rows — a name whose row is a `conflict` has someone else's records):
+/// not marked with this installation's `marker` and not among `owned`
+/// (the record IDs Kubeify stored for this zone and connection). The
+/// wildcard's own records are not counted. Sorted, unique.
 #[must_use]
 pub fn wildcard_overlap(
     wildcard: &str,
     found: &[DnsRecord],
-    managed: &BTreeSet<String>,
+    marker: &str,
+    owned: &BTreeSet<String>,
 ) -> Vec<String> {
     let base = wildcard.trim_start_matches("*.");
     let suffix = format!(".{base}");
     let mut out: Vec<String> = found
         .iter()
         .filter(|r| managed_type(&r.record_type))
+        .filter(|r| !owned.contains(&r.id) && r.owner(marker) != MarkOwner::Ours)
         .map(|r| r.name.trim_end_matches('.').to_ascii_lowercase())
-        .filter(|n| n != wildcard && n.ends_with(&suffix) && !managed.contains(n))
+        .filter(|n| n != wildcard && n.ends_with(&suffix))
         .collect();
     out.sort();
     out.dedup();
@@ -803,18 +813,27 @@ pub struct PolicyInput {
 /// (resolvers still hold Cloudflare's addresses for the records' TTL).
 pub const POLICY_AFTER_PROXY: time::Duration = time::Duration::minutes(10);
 
-/// Whether a name gets Kubeify's SSL rule and origin-pull association:
-/// only with authority over its records (Sol R2-3: a live site someone
-/// else runs there never inherits them), while meant to be proxied, while
-/// Cloudflare still proxies it, and for [`POLICY_AFTER_PROXY`] after
-/// that (Sol R2-6: a name leaving the proxy keeps Full (strict) until
-/// Cloudflare stopped proxying it).
+/// Whether a name may *gain* Kubeify's SSL rule and origin-pull
+/// association: only with authority over its records (Sol R2-3, H3: a
+/// live site someone else runs there never inherits them; the pass also
+/// confirms it with a listing right before the write), while meant to be
+/// proxied, while Cloudflare still proxies it, and for
+/// [`POLICY_AFTER_PROXY`] after that (Sol R2-6).
 #[must_use]
 pub fn has_policy(p: &PolicyInput) -> bool {
-    p.authority
-        && !p.conflict
-        && !p.fallback
-        && (p.proxied
+    p.authority && !p.conflict && keeps_policy(p)
+}
+
+/// Whether a name *keeps* the SSL rule and origin-pull association it
+/// already has: while Kubeify means it to be proxied (with authority),
+/// while Cloudflare proxies it, and for [`POLICY_AFTER_PROXY`] after
+/// Cloudflare stopped — whatever appeared at the name since (Opus N-1: a
+/// conflict on a live name is shown and notified; dropping Full (strict)
+/// from it could break the site). Fallback origins carry none.
+#[must_use]
+pub fn keeps_policy(p: &PolicyInput) -> bool {
+    !p.fallback
+        && ((p.proxied && p.authority && !p.conflict)
             || p.proxied_live
             || p.proxied_off_at
                 .is_some_and(|t| t > p.now - POLICY_AFTER_PROXY))
@@ -840,6 +859,7 @@ mod tests {
             id: format!("id-{name}"),
             name: name.into(),
             status: "active".into(),
+            paused: false,
             account_id: "a".into(),
             account_name: "A".into(),
             plan: "Free Website".into(),
@@ -1201,6 +1221,98 @@ mod tests {
         );
     }
 
+    /// Applies `ch` to `ours` one change at a time, as the reconciler does,
+    /// stopping before change `fail_at` (a refused call). Returns the
+    /// records after each applied change.
+    fn apply(ours: &[DnsRecord], ch: &[Change], fail_at: Option<usize>) -> Vec<Vec<DnsRecord>> {
+        let mut cur = ours.to_vec();
+        let mut states = Vec::new();
+        for (i, c) in ch.iter().enumerate() {
+            if fail_at == Some(i) {
+                break;
+            }
+            match c {
+                Change::Delete { id } => cur.retain(|r| &r.id != id),
+                Change::Update { id, record } => {
+                    let r = cur.iter_mut().find(|r| &r.id == id).unwrap();
+                    r.record_type.clone_from(&record.record_type);
+                    r.content.clone_from(&record.content);
+                    r.proxied = record.proxied;
+                }
+                Change::Create { record } => cur.push(DnsRecord {
+                    id: format!("new{i}"),
+                    name: record.name.clone(),
+                    record_type: record.record_type.clone(),
+                    content: record.content.clone(),
+                    proxied: record.proxied,
+                    ttl: Some(1),
+                    comment: record.comment.clone(),
+                    tags: vec![],
+                }),
+            }
+            states.push(cur.clone());
+        }
+        states
+    }
+
+    /// Sol H1: converting a mixed set (one orange A before a grey AAAA) to
+    /// a proxied CNAME keeps the orange record as the survivor: the grey
+    /// one goes first, the orange one is rewritten last. The name stays
+    /// proxied after every call, and after a failed overwrite.
+    #[test]
+    fn mixed_sets_keep_an_orange_survivor() {
+        let c = comment(MARK, NameKind::Domain);
+        let cn = Desired {
+            record_type: "CNAME".into(),
+            content: "ingress.example.com".into(),
+        };
+        for ours in [
+            vec![
+                rec("1", "A", "203.0.113.7", true, true),
+                rec("2", "AAAA", "2001:db8::7", false, true),
+            ],
+            vec![
+                rec("2", "AAAA", "2001:db8::7", false, true),
+                rec("1", "A", "203.0.113.7", true, true),
+            ],
+            vec![
+                rec("1", "A", "203.0.113.7", true, true),
+                rec("2", "AAAA", "2001:db8::7", false, true),
+                rec("3", "A", "203.0.113.8", false, true),
+            ],
+        ] {
+            assert!(effectively_proxied(&ours));
+            let ch = changes(
+                "app.example.com",
+                std::slice::from_ref(&cn),
+                true,
+                &c,
+                &ours,
+            );
+            assert!(
+                matches!(ch.last(), Some(Change::Update { id, record }) if id == "1" && record.record_type == "CNAME"),
+                "the orange A is the survivor: {ch:?}"
+            );
+            for (i, st) in apply(&ours, &ch, None).iter().enumerate() {
+                assert!(
+                    effectively_proxied(st),
+                    "after change {i} of {ch:?}: {st:?}"
+                );
+            }
+            // The overwrite fails: the deletes happened, the orange A is
+            // still there.
+            let failed = apply(&ours, &ch, Some(ch.len() - 1));
+            let last = failed.last().cloned().unwrap_or_else(|| ours.clone());
+            assert!(effectively_proxied(&last), "{last:?}");
+            assert_eq!(last.len(), 1);
+            // The finished state: one orange CNAME.
+            let done = apply(&ours, &ch, None).pop().unwrap();
+            assert!(
+                matches!(&done[..], [r] if r.record_type == "CNAME" && r.proxied == Some(true))
+            );
+        }
+    }
+
     #[test]
     fn ssl_rules_cover_the_names_in_few_rules() {
         let hosts: Vec<String> = (0..300).map(|i| format!("app{i}.example.com")).collect();
@@ -1362,28 +1474,38 @@ mod tests {
         assert!(proxied(&w, "example.com").0);
     }
 
-    /// Sol R2-7: names under an explicit wildcard's base that Kubeify
-    /// does not manage, at any depth, are what its rule would also cover.
+    /// Sol R2-7, H7: names under an explicit wildcard's base with a record
+    /// Kubeify does not own now, at any depth, are what its rule would also
+    /// cover. Ownership is the record's (marker or stored ID), never a
+    /// local row: a name Kubeify tracks as a `conflict` still counts.
     #[test]
     fn wildcard_overlap_lists_unmanaged_names_under_the_base() {
-        let r = |name: &str, t: &str| {
-            let mut x = rec("1", t, "192.0.2.1", false, false);
+        let r = |id: &str, name: &str, t: &str, ours: bool| {
+            let mut x = rec(id, t, "192.0.2.1", false, ours);
             x.name = name.into();
             x
         };
         let found = vec![
-            r("*.apps.example.com", "CNAME"),
-            r("a.apps.example.com", "A"),
-            r("api.team.apps.example.com", "A"),
-            r("_acme-challenge.apps.example.com", "TXT"),
-            r("Kube.apps.example.com.", "A"),
-            r("apps.example.com", "A"),
-            r("other.example.com", "A"),
+            r("w", "*.apps.example.com", "CNAME", false),
+            r("1", "a.apps.example.com", "A", false),
+            r("2", "api.team.apps.example.com", "A", false),
+            r("3", "_acme-challenge.apps.example.com", "TXT", false),
+            r("4", "Kube.apps.example.com.", "A", false),
+            r("5", "apps.example.com", "A", false),
+            r("6", "other.example.com", "A", false),
+            r("7", "marked.apps.example.com", "A", true),
+            // Kubeify manages `grafana` (a row), but the record there is
+            // someone else's: overlap all the same.
+            r("8", "grafana.apps.example.com", "A", false),
         ];
-        let managed: BTreeSet<String> = ["a.apps.example.com".to_owned()].into();
+        let owned: BTreeSet<String> = ["1".to_owned()].into();
         assert_eq!(
-            wildcard_overlap("*.apps.example.com", &found, &managed),
-            ["api.team.apps.example.com", "kube.apps.example.com"]
+            wildcard_overlap("*.apps.example.com", &found, MARK, &owned),
+            [
+                "api.team.apps.example.com",
+                "grafana.apps.example.com",
+                "kube.apps.example.com"
+            ]
         );
     }
 
@@ -1434,5 +1556,29 @@ mod tests {
             ..grey
         };
         assert!(!has_policy(&later));
+        assert!(!keeps_policy(&later));
+        // Opus N-1: a live name that got a conflict, or lost authority,
+        // keeps what it has (never gains more); not live any more and past
+        // the delay, it goes.
+        let live_conflict = PolicyInput {
+            proxied_live: true,
+            conflict: true,
+            authority: false,
+            ..base
+        };
+        assert!(keeps_policy(&live_conflict) && !has_policy(&live_conflict));
+        assert!(!keeps_policy(&PolicyInput {
+            proxied_live: false,
+            ..live_conflict
+        }));
+        assert!(keeps_policy(&PolicyInput {
+            proxied_live: false,
+            proxied_off_at: Some(now - time::Duration::minutes(1)),
+            ..live_conflict
+        }));
+        assert!(!keeps_policy(&PolicyInput {
+            fallback: true,
+            ..live_conflict
+        }));
     }
 }

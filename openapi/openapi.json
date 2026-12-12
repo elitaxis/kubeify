@@ -3969,7 +3969,7 @@
         },
         "responses": {
           "200": {
-            "description": "Adopted (`ours`).",
+            "description": "Adopted (`ours`; for a customer domain being removed: removed at Cloudflare next).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5380,6 +5380,79 @@
           },
           "404": {
             "description": "No such domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/domains/{domain_id}/cloudflare/origin-pull-take-over": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Lets Kubeify take over a name's per-hostname origin-pull association\nthat uses someone else's client certificate (Sol H4): Kubeify then\nassociates its own, and its servers require it again. Whoever relied\non the other certificate for this name loses it there. Explicit and\naudited; one-shot (an association changed since it was shown is left\nalone and needs approval again).",
+        "operationId": "takeOverDomainCloudflareOriginPull",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareOriginPullTakeOver"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Approved; Kubeify replaces the association within seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain or managed name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name has no such association any more (`reason: records_changed`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -9806,7 +9879,7 @@
             }
           },
           "409": {
-            "description": "A customer domain operation is talking to Cloudflare right now (`reason: operation_running`); nothing changed, try again in a few minutes.",
+            "description": "A Cloudflare pass or a customer domain operation is talking to Cloudflare right now (`reason: operation_running`; the reset waits up to 20 s for passes); nothing changed, try again in a few minutes.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -29124,6 +29197,13 @@
             "format": "uuid",
             "description": "The domain it belongs to (domains, www aliases, database domains)."
           },
+          "foreign_origin_pull_certificate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "That certificate's ID (send it to take the association over)."
+          },
           "hostname": {
             "type": "string",
             "description": "Host name (`*.base` for the generated names' wildcard)."
@@ -29165,6 +29245,13 @@
               "null"
             ],
             "description": "Last sync with Cloudflare (RFC 3339)."
+          },
+          "trust_conflict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A trust conflict (Sol H4): the name has someone else's\nper-hostname origin-pull certificate at Cloudflare, so its servers\nrequire no client certificate for it. Remove that association in\nCloudflare, or let Kubeify take it over (`POST\n/domains/{id}/cloudflare/origin-pull-take-over`)."
           },
           "warning": {
             "type": [
@@ -29354,6 +29441,25 @@
             "description": "Its name."
           }
         }
+      },
+      "CloudflareOriginPullTakeOver": {
+        "type": "object",
+        "description": "Replace someone else's origin-pull association of a name with\nKubeify's.",
+        "required": [
+          "hostname",
+          "certificate_id"
+        ],
+        "properties": {
+          "certificate_id": {
+            "type": "string",
+            "description": "The other certificate's ID shown (`foreign_origin_pull_certificate`):\nexactly that association is replaced, or `409` (look again)."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "The name (`hostname` of the domain's Cloudflare state)."
+          }
+        },
+        "additionalProperties": false
       },
       "CloudflareOwnershipReset": {
         "type": "object",
@@ -29603,6 +29709,10 @@
           "name": {
             "type": "string",
             "description": "Zone name."
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "Cloudflare is paused for the zone (it serves the records DNS only,\nwhatever their proxy status: Sol H2)."
           },
           "plan": {
             "type": "string",
@@ -32082,6 +32192,61 @@
           }
         }
       },
+      "CustomHostnameCandidate": {
+        "type": "object",
+        "description": "A custom hostname a conflict found, as Cloudflare reported it.",
+        "properties": {
+          "certificate_validation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Certificate validation (`http` or `txt`)."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When Cloudflare created it."
+          },
+          "custom_origin_server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its custom origin (this app's would be the origin domain)."
+          },
+          "custom_origin_sni": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its custom origin SNI (Kubeify never sets one)."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cloudflare's ID."
+          },
+          "min_tls_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Minimum TLS version (Kubeify asks for 1.2)."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cloudflare's status."
+          }
+        }
+      },
       "CustomHostnameCheck": {
         "type": "object",
         "description": "A customer domain's end-to-end check.",
@@ -32138,11 +32303,23 @@
       },
       "CustomHostnameConflict": {
         "type": "object",
-        "description": "A customer domain's conflict.",
+        "description": "A customer domain's conflict: Cloudflare has a custom hostname of the\nname whose ID Cloudflare never returned to Kubeify's own create, so only\nthe owner can say whether it is the app's (Sol H5).",
         "required": [
-          "reason"
+          "reason",
+          "removal"
         ],
         "properties": {
+          "candidate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CustomHostnameCandidate",
+                "description": "What Cloudflare reported of it, to compare with this app's."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "cloudflare_id": {
             "type": [
               "string",
@@ -32152,7 +32329,11 @@
           },
           "reason": {
             "type": "string",
-            "description": "`existing` (Cloudflare had it before Kubeify asked) or `unproven`\n(found after an unclear create, not matching it exactly)."
+            "description": "`existing` (Cloudflare had it before Kubeify asked) or `unproven`\n(found after a create of Kubeify's that got no clear answer, or was\nrefused as a duplicate)."
+          },
+          "removal": {
+            "type": "boolean",
+            "description": "`true`: the customer domain is being removed (state `deleting`):\n\"This is ours\" removes the custom hostname found at Cloudflare,\n\"Not ours\" forgets the customer domain here."
           }
         }
       },

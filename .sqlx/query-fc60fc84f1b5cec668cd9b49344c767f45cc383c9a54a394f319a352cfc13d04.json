@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM custom_hostnames\n           WHERE id = $1 AND state = 'deleting' AND cf_id IS NULL\n             AND cleanup_blocked = 'unproven'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fc60fc84f1b5cec668cd9b49344c767f45cc383c9a54a394f319a352cfc13d04"
+}

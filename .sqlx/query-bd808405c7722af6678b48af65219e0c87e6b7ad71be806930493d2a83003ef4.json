@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE custom_hostnames SET\n               cf_id = COALESCE($2, cf_id), state = $3, cf_status = $4, ssl_status = $5,\n               ownership = $6, ssl_records = $7, errors = $8, ssl_expires_at = $9,\n               checks = $10, next_check_at = $11, last_checked_at = now(), last_error = NULL,\n               activated_at = CASE WHEN $3 = 'active' THEN COALESCE(activated_at, now())\n                                   ELSE activated_at END,\n               -- A customer domain turning active is checked end to end now.\n               probe_next_at = CASE WHEN $3 = 'active' AND state <> 'active' THEN now()\n                                    ELSE probe_next_at END,\n               conflict_reason = NULL, conflict_cf_id = NULL,\n               updated_at = now()\n           WHERE id = $1 AND state <> 'deleting'\n           RETURNING id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                     next_check_at, last_checked_at, last_error, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                     create_requested_at, create_origin, op_token, op_until, create_answer_at,\n                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,\n                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,\n                  strict_526_at, ssl_exception, ssl_exception_at",
+  "query": "UPDATE custom_hostnames SET\n               cf_id = COALESCE($2, cf_id), state = $3, cf_status = $4, ssl_status = $5,\n               ownership = $6, ssl_records = $7, errors = $8, ssl_expires_at = $9,\n               checks = $10, next_check_at = $11, last_checked_at = now(), last_error = NULL,\n               activated_at = CASE WHEN $3 = 'active' THEN COALESCE(activated_at, now())\n                                   ELSE activated_at END,\n               -- A customer domain turning active is checked end to end now.\n               probe_next_at = CASE WHEN $3 = 'active' AND state <> 'active' THEN now()\n                                    ELSE probe_next_at END,\n               conflict_reason = NULL, conflict_cf_id = NULL, conflict_candidate = NULL,\n               updated_at = now()\n           WHERE id = $1 AND state <> 'deleting'\n           RETURNING id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                     next_check_at, last_checked_at, last_error, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                     create_requested_at, create_origin, op_token, op_until, create_answer_at,\n                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,\n                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,\n                  strict_526_at, ssl_exception, ssl_exception_at, conflict_candidate",
   "describe": {
     "columns": [
       {
@@ -453,6 +453,17 @@
             "name": "ssl_exception_at"
           }
         }
+      },
+      {
+        "ordinal": 41,
+        "name": "conflict_candidate",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "conflict_candidate"
+          }
+        }
       }
     ],
     "parameters": {
@@ -511,8 +522,9 @@
       true,
       true,
       false,
+      true,
       true
     ]
   },
-  "hash": "d1b4e52750d05c45c6656e1b7a8f8dc220ff3b97cb6cff24fafb47bd9f5eb532"
+  "hash": "bd808405c7722af6678b48af65219e0c87e6b7ad71be806930493d2a83003ef4"
 }

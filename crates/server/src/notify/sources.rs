@@ -468,15 +468,50 @@ pub fn cloudflare_strict_blocked(
         format!("Names in {zone} are not published"),
     )
     .severity(Severity::Warning)
-    .detail(format!(
-        "Kubeify publishes {}{more} only once Cloudflare checks the origin's certificate (SSL Full (strict)). The token of the connection {} cannot write Configuration Rules and the zone's SSL mode is {}. Either add \"Zone → Config Rules → Edit\" to the token (Cloudflare dashboard → My Profile → API Tokens), or set the zone's SSL mode to Full (strict) from the connection's page (this changes it for every site in the zone).",
-        shown.join(", "),
-        c.name,
-        mode.unwrap_or("unknown")
-    ))
+    .detail(if mode == Some("strict") {
+        format!(
+            "Kubeify publishes {}{more} only once Cloudflare verifiably checks the origin's certificate (SSL Full (strict)). The zone is Full (strict), but the token of the connection {} cannot read its Configuration Rules, so Kubeify cannot verify that no rule overrides that for these names. Add \"Zone → Config Rules → Edit\" (or at least \"→ Read\") to the token (Cloudflare dashboard → My Profile → API Tokens).",
+            shown.join(", "),
+            c.name,
+        )
+    } else {
+        format!(
+            "Kubeify publishes {}{more} only once Cloudflare checks the origin's certificate (SSL Full (strict)). The token of the connection {} cannot write Configuration Rules and the zone's SSL mode is {}. Add \"Zone → Config Rules → Edit\" to the token (Cloudflare dashboard → My Profile → API Tokens). Setting the zone's SSL mode to Full (strict) from the connection's page (this changes it for every site in the zone) is enough only together with \"Zone → Config Rules → Read\", so Kubeify can verify no rule overrides it.",
+            shown.join(", "),
+            c.name,
+            mode.unwrap_or("unknown")
+        )
+    })
     .link(cloudflare_link(c))
     .coalesce(format!("cloudflare.ssl_strict_blocked:{}:{zone}", c.id))
     .meta(json!({"connection_id": c.id, "name": c.name, "zone": zone, "hostnames": names}));
+    if let Some(o) = c.org_id {
+        e = e.org(o.as_uuid());
+    }
+    e
+}
+
+/// `cloudflare.policy_conflict`: a name Cloudflare proxies with Kubeify's
+/// SSL Full (strict) rule or origin-pull association has a conflict
+/// (records, names under its wildcard, or another origin-pull
+/// certificate). Kubeify keeps what it set up (removing it from a live
+/// name would break it) and says how to resolve it (Opus N-1, Sol H3, H4,
+/// H7).
+#[must_use]
+pub fn cloudflare_policy_conflict(
+    c: &kubeify_db::cloudflare::Connection,
+    host: &str,
+    why: &str,
+) -> Event {
+    let mut e = Event::new(
+        "cloudflare.policy_conflict",
+        format!("{host} needs a decision at Cloudflare"),
+    )
+    .severity(Severity::Warning)
+    .detail(why)
+    .link(cloudflare_link(c))
+    .coalesce(format!("cloudflare.policy_conflict:{}:{host}", c.id))
+    .meta(json!({"connection_id": c.id, "name": c.name, "hostname": host}));
     if let Some(o) = c.org_id {
         e = e.org(o.as_uuid());
     }

@@ -651,6 +651,88 @@ pub async fn approve_wildcard_rule(
     Ok(Json(view))
 }
 
+/// Replace someone else's origin-pull association of a name with
+/// Kubeify's.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = CloudflareOriginPullTakeOver)]
+pub struct OriginPullTakeOverRequest {
+    /// The name (`hostname` of the domain's Cloudflare state).
+    pub hostname: String,
+    /// The other certificate's ID shown (`foreign_origin_pull_certificate`):
+    /// exactly that association is replaced, or `409` (look again).
+    pub certificate_id: String,
+}
+
+/// Lets Kubeify take over a name's per-hostname origin-pull association
+/// that uses someone else's client certificate (Sol H4): Kubeify then
+/// associates its own, and its servers require it again. Whoever relied
+/// on the other certificate for this name loses it there. Explicit and
+/// audited; one-shot (an association changed since it was shown is left
+/// alone and needs approval again).
+#[utoipa::path(
+    post, path = "/api/v1/domains/{domain_id}/cloudflare/origin-pull-take-over", tag = "routing", operation_id = "takeOverDomainCloudflareOriginPull",
+    params(("domain_id" = Uuid, Path, description = "Domain ID")),
+    request_body = OriginPullTakeOverRequest,
+    responses(
+        (status = 200, description = "Approved; Kubeify replaces the association within seconds.", body = crate::routing::domains::DomainView),
+        (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such domain or managed name.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The name has no such association any more (`reason: records_changed`).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn take_over_origin_pull(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(domain_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<OriginPullTakeOverRequest>,
+) -> Result<Json<crate::routing::domains::DomainView>, ApiError> {
+    let (d, _) =
+        super::routing::load_domain(&state, &caller, domain_id, Permission::DomainManage).await?;
+    let host = req
+        .hostname
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let n = db::get_name(&state.pool, &host)
+        .await?
+        .filter(|n| n.domain_id == Some(d.id))
+        .ok_or_else(|| CoreError::NotFound {
+            kind: "cloudflare_dns_name",
+            id: host.clone(),
+        })?;
+    let zones = db::list_zone_states(&state.pool).await?;
+    let shown = zones
+        .iter()
+        .find(|z| z.zone_id == n.zone_id && z.connection_id == n.connection_id)
+        .and_then(|z| crate::cloudflare::aop::foreign_hosts(z).remove(&host))
+        .flatten();
+    if shown.as_deref() != Some(req.certificate_id.as_str()) {
+        return Err(changed_since(&host));
+    }
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    db::set_aop_take_over(&mut *m.conn(), &host, &req.certificate_id).await?;
+    m.commit(
+        AuditEntry::new(
+            "domain.cloudflare.origin_pull_take_over",
+            super::routing::domain_audit(&d),
+        )
+        .metadata(json!({"hostname": host, "zone": n.zone_name,
+                         "replaced_certificate": req.certificate_id})),
+    )
+    .await?;
+    crate::cloudflare::dns::changed(&state);
+    let mut view = crate::routing::domains::DomainView::from(&d);
+    crate::routing::domains::with_middlewares(&state.pool, std::slice::from_mut(&mut view)).await?;
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    crate::routing::domains::with_cloudflare(&mut conn, std::slice::from_mut(&mut view)).await?;
+    Ok(Json(view))
+}
+
 /// Set a zone's own SSL mode to Full (strict).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -797,7 +879,7 @@ pub const RESET_CONFIRM: &str = "reset cloudflare ownership";
     responses(
         (status = 200, description = "Reset; Kubeify starts over and treats what it finds at Cloudflare as someone else's.", body = OwnershipResetView),
         (status = 403, description = "Not an instance admin.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "A customer domain operation is talking to Cloudflare right now (`reason: operation_running`); nothing changed, try again in a few minutes.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "A Cloudflare pass or a customer domain operation is talking to Cloudflare right now (`reason: operation_running`; the reset waits up to 20 s for passes); nothing changed, try again in a few minutes.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -812,7 +894,7 @@ pub async fn reset_ownership(
     let Some(r) = db::reset_ownership(m.conn()).await? else {
         return Err(crate::auth::with_reason(
             CoreError::Conflict(format!(
-                "A customer domain operation is talking to Cloudflare right now; nothing changed. Try again in {} minutes.",
+                "Kubeify is talking to Cloudflare right now (a DNS or customer domains pass, or a customer domain operation); nothing changed. Try again in {} minutes.",
                 db::OPERATION_LEASE_SECS.div_ceil(60)
             )),
             "operation_running",

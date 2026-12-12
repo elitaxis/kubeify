@@ -33,6 +33,8 @@ pub enum Perm {
     ConfigRules,
     /// Zone → Zone Settings → Edit.
     ZoneSettings,
+    /// Zone → Config Rules → Read (no edit).
+    ConfigRulesRead,
 }
 
 /// Every zone permission.
@@ -72,6 +74,8 @@ pub struct Zone {
     pub saas: bool,
     /// `active` (default), `pending`, ...
     pub status: String,
+    /// Cloudflare is paused for the zone.
+    pub paused: bool,
 }
 
 /// Mutable state.
@@ -95,6 +99,19 @@ pub struct Inner {
     pub custom_hostnames: BTreeMap<String, Value>,
     /// Fallback origin per zone.
     pub fallback: BTreeMap<String, String>,
+    /// When each fallback origin was created (set by a `PUT` that found
+    /// none; RFC 3339). Missing: answered without timestamps.
+    pub fallback_created: BTreeMap<String, String>,
+    /// The next fallback origin `PUT`s take effect but answer 500.
+    pub lose_fallback_answers: u32,
+    /// DNS record IDs whose `PUT` is refused (400).
+    pub refuse_record_updates: BTreeSet<String>,
+    /// Record listings under a name (`name.endswith`) fail (400).
+    pub fail_endswith: bool,
+    /// Host names someone else creates (with exactly the settings of the
+    /// request) right before Kubeify's create of them arrives: the create
+    /// then gets Cloudflare's duplicate answer.
+    pub race_creates: BTreeSet<String>,
     /// Per-hostname origin-pull client certificates by ID (each has
     /// `zone_id`).
     pub aop_certs: BTreeMap<String, Value>,
@@ -202,8 +219,28 @@ impl MockCloudflare {
             account: account.into(),
             saas,
             status: "active".into(),
+            paused: false,
         });
         id
+    }
+
+    /// Pauses (or resumes) Cloudflare for a zone.
+    pub fn set_zone_paused(&self, zone: &str, paused: bool) {
+        for z in &mut self.inner.lock().unwrap().zones {
+            if z.id == zone {
+                z.paused = paused;
+            }
+        }
+    }
+
+    /// Refuses `PUT`s of a DNS record from now on (or accepts them again).
+    pub fn refuse_record_update(&self, id: &str, on: bool) {
+        let mut i = self.inner.lock().unwrap();
+        if on {
+            i.refuse_record_updates.insert(id.to_owned());
+        } else {
+            i.refuse_record_updates.remove(id);
+        }
     }
 
     /// Sets a zone's status (`pending` until its nameservers point at
@@ -716,7 +753,7 @@ async fn dispatch(
                 .filter(|z| q.get("name").is_none_or(|n| *n == z.name))
                 .map(|z| {
                     let acc = i.accounts.iter().find(|(id, _)| *id == z.account);
-                    json!({"id": z.id, "name": z.name, "status": z.status, "paused": false,
+                    json!({"id": z.id, "name": z.name, "status": z.status, "paused": z.paused,
                            "account": {"id": z.account, "name": acc.map(|a| a.1.clone()).unwrap_or_default()},
                            "plan": {"name": "Free Website"}})
                 })
@@ -737,16 +774,19 @@ async fn dispatch(
                 .unwrap_or_default();
             match (method.as_str(), rest) {
                 ("GET", []) => {
-                    let status = i
+                    let (status, paused) = i
                         .zones
                         .iter()
                         .find(|z| z.id == zone)
-                        .map(|z| z.status.clone())
+                        .map(|z| (z.status.clone(), z.paused))
                         .unwrap_or_default();
-                    ok(json!({"id": zone, "name": zone_name, "status": status}))
+                    ok(json!({"id": zone, "name": zone_name, "status": status, "paused": paused}))
                 }
                 // ---- DNS records
                 (_, ["dns_records", ..]) if !can(&zone, Perm::Dns) => denied(),
+                ("GET", ["dns_records"]) if i.fail_endswith && q.contains_key("name.endswith") => {
+                    err(StatusCode::BAD_REQUEST, 9999, "listing failed")
+                }
                 ("GET", ["dns_records"]) => {
                     let items = i
                         .records
@@ -802,6 +842,12 @@ async fn dispatch(
                             "An A, AAAA, or CNAME record with that host already exists.",
                         );
                     }
+                    if own_id
+                        .as_ref()
+                        .is_some_and(|id| i.refuse_record_updates.contains(id))
+                    {
+                        return err(StatusCode::BAD_REQUEST, 9000, "DNS record update refused");
+                    }
                     let id = match own_id {
                         Some(id) => {
                             if !i.records.contains_key(&id) {
@@ -836,7 +882,12 @@ async fn dispatch(
                     None => err(StatusCode::NOT_FOUND, 81044, "Record does not exist."),
                 },
                 // ---- rulesets
-                (_, ["rulesets", ..]) if !can(&zone, Perm::ConfigRules) => denied(),
+                ("GET", ["rulesets", ..])
+                    if !can(&zone, Perm::ConfigRules) && !can(&zone, Perm::ConfigRulesRead) =>
+                {
+                    denied()
+                }
+                (m, ["rulesets", ..]) if m != "GET" && !can(&zone, Perm::ConfigRules) => denied(),
                 ("GET", ["rulesets", "phases", phase, "entrypoint"]) => {
                     match i
                         .rulesets
@@ -1072,16 +1123,35 @@ async fn dispatch(
                     "This zone is not entitled to use custom hostnames (Cloudflare for SaaS is not enabled)",
                 ),
                 ("GET", ["custom_hostnames", "fallback_origin"]) => match i.fallback.get(&zone) {
-                    Some(o) => ok(json!({"origin": o, "status": "active", "errors": []})),
+                    Some(o) => ok(json!({"origin": o, "status": "active", "errors": [],
+                                         "created_at": i.fallback_created.get(&zone),
+                                         "updated_at": i.fallback_created.get(&zone)})),
                     None => err(StatusCode::NOT_FOUND, 1551, "No fallback origin"),
                 },
                 ("PUT", ["custom_hostnames", "fallback_origin"]) => {
                     let o = body["origin"].as_str().unwrap_or_default().to_owned();
+                    if !i.fallback.contains_key(&zone) {
+                        // A new setting: a new identity (`created_at`, to
+                        // the nanosecond like Cloudflare's).
+                        let now = time::OffsetDateTime::now_utc()
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .unwrap();
+                        i.fallback_created.insert(zone.clone(), now);
+                    }
                     i.fallback.insert(zone.clone(), o.clone());
-                    ok(json!({"origin": o, "status": "pending_deployment", "errors": []}))
+                    if i.lose_fallback_answers > 0 {
+                        i.lose_fallback_answers -= 1;
+                        return err(StatusCode::INTERNAL_SERVER_ERROR, 0, "internal error");
+                    }
+                    ok(
+                        json!({"origin": o, "status": "pending_deployment", "errors": [],
+                              "created_at": i.fallback_created.get(&zone),
+                              "updated_at": i.fallback_created.get(&zone)}),
+                    )
                 }
                 ("DELETE", ["custom_hostnames", "fallback_origin"]) => {
                     i.fallback.remove(&zone);
+                    i.fallback_created.remove(&zone);
                     ok(json!({"id": zone}))
                 }
                 ("GET", ["custom_hostnames"]) => {
@@ -1101,6 +1171,15 @@ async fn dispatch(
                     let host = body["hostname"].as_str().unwrap_or_default().to_owned();
                     if host.is_empty() || !host.contains('.') {
                         return err(StatusCode::BAD_REQUEST, 1411, "Invalid custom hostname");
+                    }
+                    if i.race_creates.remove(&host) {
+                        let id = next_id(&mut i, "ext-ch");
+                        let h = json!({"id": id, "zone_id": zone, "hostname": host, "status": "pending",
+                            "ssl": {"id": format!("ssl-{id}"), "status": "pending_validation", "method": body["ssl"]["method"], "type": "dv",
+                                    "settings": body["ssl"]["settings"], "validation_records": []},
+                            "custom_origin_server": body["custom_origin_server"], "custom_origin_sni": body["custom_origin_sni"],
+                            "verification_errors": [], "created_at": now_rfc3339()});
+                        i.custom_hostnames.insert(id, h);
                     }
                     if i.custom_hostnames
                         .values()

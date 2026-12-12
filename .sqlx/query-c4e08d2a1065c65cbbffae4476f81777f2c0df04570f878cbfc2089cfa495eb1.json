@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames SET\n               state = 'conflict',\n               conflict_reason = CASE WHEN cf_id IS NOT NULL THEN 'existing' ELSE 'unproven' END,\n               conflict_cf_id = cf_id,\n               conflict_candidate = CASE WHEN cf_id IS NOT NULL\n                                         THEN jsonb_build_object('id', cf_id) END,\n               cf_id = NULL, cf_status = NULL, ssl_status = NULL, ownership = '{}',\n               ssl_records = '[]',\n               errors = ARRAY['Kubeify forgot this customer domain''s Cloudflare object (Cloudflare ownership was reset for a copied database): say whether the custom hostname at Cloudflare is this app''s'],\n               create_requested_at = NULL, create_answer_at = NULL, create_origin = NULL,\n               op_token = NULL, op_until = NULL,\n               cleanup_failing_since = NULL, cleanup_blocked = NULL, last_error = NULL,\n               probe_next_at = NULL, probe_result = NULL, probe_at = NULL, probe_detail = NULL,\n               tls_verified_at = NULL, strict_526_at = NULL,\n               ssl_exception = CASE WHEN ssl_exception = 'on' THEN 'none' ELSE ssl_exception END,\n               checks = 0, next_check_at = now(), updated_at = now()\n           WHERE cf_id IS NOT NULL OR create_requested_at IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "c4e08d2a1065c65cbbffae4476f81777f2c0df04570f878cbfc2089cfa495eb1"
+}

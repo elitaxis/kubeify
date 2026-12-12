@@ -599,7 +599,7 @@ async fn admin(config: &Config, cmd: AdminCommand) -> ExitCode {
                     )),
                     Ok(None) => {
                         eprintln!(
-                            "kubeify-server admin reset-cloudflare-ownership: a customer domain operation is talking to Cloudflare; nothing changed, try again in {} seconds",
+                            "kubeify-server admin reset-cloudflare-ownership: a Cloudflare pass or a customer domain operation is talking to Cloudflare; nothing changed, try again in {} seconds",
                             kubeify_db::cloudflare_dns::OPERATION_LEASE_SECS
                         );
                         ExitCode::FAILURE

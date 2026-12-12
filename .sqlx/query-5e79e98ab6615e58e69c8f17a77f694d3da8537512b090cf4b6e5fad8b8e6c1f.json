@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE custom_hostnames SET\n               cf_id = $2, state = 'pending', errors = '{}', conflict_reason = NULL,\n               conflict_cf_id = NULL, next_check_at = now(), checks = 0, updated_at = now()\n           WHERE id = $1 AND state = 'conflict' AND cf_id IS NULL AND conflict_cf_id = $2\n           RETURNING id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                     next_check_at, last_checked_at, last_error, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                     create_requested_at, create_origin, op_token, op_until, create_answer_at,\n                     conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,\n                     probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,\n                     strict_526_at, ssl_exception, ssl_exception_at",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                  connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                  ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                  next_check_at, last_checked_at, last_error, alerted,\n                  created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                  create_requested_at, create_origin, op_token, op_until, create_answer_at,\n                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,\n                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,\n                  strict_526_at, ssl_exception, ssl_exception_at, conflict_candidate\n           FROM custom_hostnames WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -453,12 +453,22 @@
             "name": "ssl_exception_at"
           }
         }
+      },
+      {
+        "ordinal": 41,
+        "name": "conflict_candidate",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "conflict_candidate"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Text"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -502,8 +512,9 @@
       true,
       true,
       false,
+      true,
       true
     ]
   },
-  "hash": "2d81d54053f5442dcb86ccee7baa8ba978c7dfd79865b5faa41194ba14d4c678"
+  "hash": "5e79e98ab6615e58e69c8f17a77f694d3da8537512b090cf4b6e5fad8b8e6c1f"
 }

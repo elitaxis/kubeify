@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                  connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                  ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                  next_check_at, last_checked_at, last_error, alerted,\n                  created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                  create_requested_at, create_origin, op_token, op_until, create_answer_at,\n                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,\n                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,\n                  strict_526_at, ssl_exception, ssl_exception_at\n           FROM custom_hostnames\n           WHERE state = 'active' AND cf_id IS NOT NULL AND resource_id IS NOT NULL\n             AND (probe_next_at IS NULL OR probe_next_at <= now())\n           ORDER BY probe_next_at NULLS FIRST, id LIMIT $1",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                  connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                  ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                  next_check_at, last_checked_at, last_error, alerted,\n                  created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                  create_requested_at, create_origin, op_token, op_until, create_answer_at,\n                  conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,\n                  probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,\n                  strict_526_at, ssl_exception, ssl_exception_at, conflict_candidate\n           FROM custom_hostnames WHERE next_check_at <= now()\n           ORDER BY next_check_at, id LIMIT $1",
   "describe": {
     "columns": [
       {
@@ -453,6 +453,17 @@
             "name": "ssl_exception_at"
           }
         }
+      },
+      {
+        "ordinal": 41,
+        "name": "conflict_candidate",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "conflict_candidate"
+          }
+        }
       }
     ],
     "parameters": {
@@ -501,8 +512,9 @@
       true,
       true,
       false,
+      true,
       true
     ]
   },
-  "hash": "8a633b546736f2706279e755539646d26e48694e5b5c565fab011061e704469a"
+  "hash": "5d3452db657b3978eef9a9f2453c16d5700dbc57df2aa5887aa0e34ea005d75e"
 }

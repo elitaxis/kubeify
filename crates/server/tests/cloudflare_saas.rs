@@ -943,10 +943,11 @@ fn now_rfc3339() -> String {
         .unwrap()
 }
 
-/// Sol S3, Opus L3: a custom hostname Kubeify did not create — found on a
-/// duplicate answer or while recovering a create without an answer — is
-/// never adopted, changed or removed; Kubeify's own (created after it
-/// asked, with its settings) is.
+/// Sol S3, Opus L3, H5: a custom hostname Kubeify did not create — found
+/// on a duplicate answer or while recovering a create without an answer —
+/// is never adopted, changed or removed by itself; Kubeify owns one only by
+/// the ID Cloudflare returned to its own create, and its own create whose
+/// answer was lost is the owner's call ("This is ours" with the ID shown).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_custom_hostnames_kubeify_created_are_adopted() {
     let fx = fixture(&[]).await;
@@ -975,8 +976,9 @@ async fn only_custom_hostnames_kubeify_created_are_adopted() {
     assert_eq!(fx.rows("taken.carol.net").await, 0);
 
     // Kubeify's own create whose answer was lost (no retry of a create):
-    // kept, and "Check now" finds the one Cloudflare made is Kubeify's
-    // (created after it asked, its origin and method): adopted, once.
+    // kept, and "Check now" finds one under the name — Kubeify's or not,
+    // it cannot tell (Sol H5): a conflict showing its ID and settings,
+    // never adopted by matching; the owner says it is the app's.
     fx.m.inner.lock().unwrap().lose_create_answers = 1;
     let h = expect(
         &fx.api
@@ -991,8 +993,22 @@ async fn only_custom_hostnames_kubeify_created_are_adopted() {
             .await,
         200,
     );
+    assert_eq!(h["state"], "conflict", "{h}");
+    let cand = &h["conflict"]["candidate"];
+    assert_eq!(cand["custom_origin_server"], "shop.example.com", "{h}");
+    assert_eq!(cand["certificate_validation"], "http", "{h}");
+    assert_eq!(cand["id"], h["conflict"]["cloudflare_id"], "{h}");
+    assert!(customer_hosts(&document(&fx.s, fx.node).await, "shop.example.com").is_empty());
+    let h = expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/custom-hostnames/{dave}/conflict"),
+                json!({"decision": "ours", "cloudflare_id": h["conflict"]["cloudflare_id"]}),
+            )
+            .await,
+        200,
+    );
     assert_eq!(h["status"], "pending", "{h}");
-    assert!(h["last_error"].is_null(), "{h}");
     assert_eq!(fx.at_cf("store.dave.net").len(), 1);
     assert_eq!(
         customer_hosts(&document(&fx.s, fx.node).await, "shop.example.com"),
@@ -1007,11 +1023,14 @@ async fn only_custom_hostnames_kubeify_created_are_adopted() {
     fx.s.shutdown().await;
 }
 
-/// Sol S6, Opus L3: a create without a clear answer keeps its row (not
-/// routed) and the sync job resolves it by proof; a recovered row whose
-/// name turns out to be someone else's becomes a `conflict` and its
-/// removal leaves Cloudflare's object alone; a removal racing a create
-/// still in flight waits for it and removes what it created.
+/// Sol S6, Opus L3, H5: a create without a clear answer keeps its row (not
+/// routed); what the sync job finds under the name then is a `conflict`
+/// for the owner (Kubeify owns only what Cloudflare's answer to its own
+/// create named) — even when it has exactly Kubeify's settings and was
+/// created right after Kubeify asked (another operator's create in that
+/// window looks the same). Its removal leaves Cloudflare's object alone
+/// until the owner says it is the app's; a removal racing a create still in
+/// flight waits for it, then asks the owner too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unclear_creates_are_resolved_by_proof() {
     let fx = fixture(&[("KUBEIFY_CLOUDFLARE_MAX_RETRIES", "0")]).await;
@@ -1029,7 +1048,8 @@ async fn unclear_creates_are_resolved_by_proof() {
     assert_eq!(h["state"], "pending");
     assert!(h["last_error"].is_string(), "{h}");
     assert!(customer_hosts(&document(&fx.s, fx.node).await, "shop.example.com").is_empty());
-    // The sync job finds Kubeify's own and adopts it.
+    // The sync job finds one with Kubeify's very settings, created right
+    // after it asked: still only the owner can say it is Kubeify's.
     pass(&fx.s).await;
     let v = expect(
         &fx.api
@@ -1037,8 +1057,19 @@ async fn unclear_creates_are_resolved_by_proof() {
             .await,
         200,
     );
+    assert_eq!(v["state"], "conflict", "{v}");
+    assert_eq!(v["conflict"]["reason"], "unproven", "{v}");
+    assert!(customer_hosts(&document(&fx.s, fx.node).await, "shop.example.com").is_empty());
+    let v = expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/custom-hostnames/{erin}/conflict"),
+                json!({"decision": "ours", "cloudflare_id": v["conflict"]["cloudflare_id"]}),
+            )
+            .await,
+        200,
+    );
     assert_eq!(v["status"], "pending", "{v}");
-    assert!(v["last_error"].is_null(), "{v}");
     assert_eq!(fx.at_cf("store.erin.net").len(), 1);
     assert_eq!(
         customer_hosts(&document(&fx.s, fx.node).await, "shop.example.com"),
@@ -1071,7 +1102,7 @@ async fn unclear_creates_are_resolved_by_proof() {
         200,
     );
     assert_eq!(v["state"], "conflict", "{v}");
-    assert!(v["errors"].to_string().contains("cannot prove"), "{v}");
+    assert!(v["errors"].to_string().contains("cannot tell"), "{v}");
     assert_eq!(v["conflict"]["reason"], "unproven", "{v}");
     assert!(
         !customer_hosts(&document(&fx.s, fx.node).await, "shop.example.com")
@@ -1084,11 +1115,29 @@ async fn unclear_creates_are_resolved_by_proof() {
         204,
     );
     pass(&fx.s).await;
+    // Removing a customer domain without Cloudflare's ID that finds one
+    // there: left alone and shown to the owner, who says "Not ours".
+    assert_eq!(fx.at_cf("store.frank.net").len(), 1, "never removed");
+    let v = hostname_view(&fx, &frank).await;
+    assert_eq!(v["state"], "deleting", "{v}");
+    assert_eq!(v["cleanup"]["blocked"], "unproven", "{v}");
+    assert_eq!(v["conflict"]["removal"], true, "{v}");
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/custom-hostnames/{frank}/conflict"),
+                json!({"decision": "not_ours"}),
+            )
+            .await,
+        204,
+    );
     assert_eq!(fx.rows("store.frank.net").await, 0);
     assert_eq!(fx.at_cf("store.frank.net").len(), 1, "never removed");
 
     // Removed while its create is still under way: the row waits (it is
-    // the only record), then removes what the create made.
+    // the only record); what appears under the name then — Kubeify's
+    // create, or someone else's with the same settings in that window
+    // (Sol H5) — is removed only once the owner says it is the app's.
     sqlx::query(
         "INSERT INTO custom_hostnames (id, org_id, resource_id, connection_id, zone_id, hostname,
                                        state, create_requested_at, create_origin)
@@ -1108,11 +1157,45 @@ async fn unclear_creates_are_resolved_by_proof() {
         1,
         "kept while the create may land"
     );
-    fx.m.add_custom_hostname(
+    let gina_cf = fx.m.add_custom_hostname(
         &fx.zone,
         "late.gina.net",
         "shop.example.com",
         &now_rfc3339(),
+    );
+    pass(&fx.s).await;
+    assert_eq!(fx.rows("late.gina.net").await, 1, "kept for the owner");
+    assert_eq!(
+        fx.at_cf("late.gina.net").len(),
+        1,
+        "not removed by matching"
+    );
+    let gina: String = sqlx::query_scalar(
+        "SELECT id::text FROM custom_hostnames WHERE hostname = 'late.gina.net'",
+    )
+    .fetch_one(&fx.db.pool)
+    .await
+    .unwrap();
+    let v = hostname_view(&fx, &gina).await;
+    assert_eq!(v["cleanup"]["blocked"], "unproven", "{v}");
+    assert_eq!(v["conflict"]["cloudflare_id"], gina_cf.as_str(), "{v}");
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/custom-hostnames/{gina}/conflict"),
+                json!({"decision": "ours", "cloudflare_id": "someone-else"}),
+            )
+            .await,
+        409,
+    );
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/custom-hostnames/{gina}/conflict"),
+                json!({"decision": "ours", "cloudflare_id": gina_cf}),
+            )
+            .await,
+        200,
     );
     pass(&fx.s).await;
     assert_eq!(fx.rows("late.gina.net").await, 0);
@@ -1916,12 +1999,11 @@ async fn single_org_members_use_the_instance_connection() {
 
 // ======================================================= review round 2
 
-/// Sol R2-4 / S6, decision M: Kubeify looks the name up before it asks;
-/// one there first is someone else's (refused, untouched). After an
-/// unclear create only a custom hostname created inside that attempt's
-/// window with exactly Kubeify's settings is adopted; anything else is a
-/// conflict the owner resolves ("This is ours" with the ID shown, or "Not
-/// ours"), audited. One operation per customer domain at a time.
+/// Sol R2-4 / S6, decision M, H5: Kubeify looks the name up before it
+/// asks; one there first is someone else's (refused, untouched). After an
+/// unclear create anything found under the name is a conflict the owner
+/// resolves ("This is ours" with the ID shown, or "Not ours"), audited.
+/// One operation per customer domain at a time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ownership_by_pre_check_window_and_owner_choice() {
     let fx = fixture(&[("KUBEIFY_CLOUDFLARE_MAX_RETRIES", "0")]).await;
@@ -2089,7 +2171,8 @@ async fn ownership_by_pre_check_window_and_owner_choice() {
         !customer_hosts(&document(&fx.s, fx.node).await, "shop.example.com")
             .contains(&"store.rosa.net".to_owned())
     );
-    // Once the lease ends, the sync job resolves it by proof.
+    // Once the lease ends, the sync job looks: a conflict for the owner
+    // (Sol H5: never adopted by matching).
     sqlx::query(
         "UPDATE custom_hostnames SET op_until = now() - interval '1 second' WHERE id = $1::uuid",
     )
@@ -2099,8 +2182,8 @@ async fn ownership_by_pre_check_window_and_owner_choice() {
     .unwrap();
     pass(&fx.s).await;
     let v = hostname_view(&fx, &rosa).await;
-    assert_eq!(v["state"], "pending", "{v}");
-    assert!(v["last_error"].is_null(), "{v}");
+    assert_eq!(v["state"], "conflict", "{v}");
+    assert_eq!(v["conflict"]["reason"], "unproven", "{v}");
     assert_eq!(fx.at_cf("store.rosa.net").len(), 1);
     fx.s.shutdown().await;
 }
@@ -2730,5 +2813,367 @@ async fn pending_zone_gets_no_fallback_origin() {
             .map(String::as_str),
         Some(ours.as_str())
     );
+    fx.s.shutdown().await;
+}
+
+// ======================================================= review round 3
+
+/// Review round 3, Sol H5 (fallback origin) and H2: the fallback origin is
+/// Kubeify's only after Cloudflare answered its own `PUT`, with the
+/// identity Cloudflare returned; cleanup removes it only while it still
+/// has that identity — one recreated since, or set by a request whose
+/// answer was lost, is kept (with its record) and shown for review. No
+/// fallback origin is set in a zone a fresh read shows paused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round3_fallback_origin_identity() {
+    let fx = fixture(&[]).await;
+    let ours = saas::fallback_name(&fx.marker, "example.com");
+    let fallback = |fx: &Fixture| fx.m.inner.lock().unwrap().fallback.get(&fx.zone).cloned();
+    let puts = |fx: &Fixture| {
+        fx.m.calls()
+            .iter()
+            .filter(|c| c.starts_with("PUT") && c.ends_with("/fallback_origin"))
+            .count()
+    };
+    // Sol H2: the zone is paused when the record is ready: nothing set.
+    kubeify_server::cloudflare::dns::pass(fx.s.state())
+        .await
+        .unwrap();
+    fx.m.set_zone_paused(&fx.zone, true);
+    let v = expect(
+        &fx.api
+            .post(&format!("{}/check", fx.settings()), json!({}))
+            .await,
+        200,
+    );
+    assert!(fallback(&fx).is_none(), "nothing set in a paused zone");
+    assert_eq!(puts(&fx), 0);
+    assert!(v["problems"].to_string().contains("paused"), "{v}");
+    fx.m.set_zone_paused(&fx.zone, false);
+
+    // Set by Kubeify's own PUT: the identity Cloudflare answered.
+    saas::pass(fx.s.state()).await.unwrap();
+    expect(
+        &fx.api
+            .post(&format!("{}/check", fx.settings()), json!({}))
+            .await,
+        200,
+    );
+    assert_eq!(fallback(&fx).as_deref(), Some(ours.as_str()));
+    let (set, created): (bool, Option<time::OffsetDateTime>) =
+        sqlx::query_as("SELECT fallback_set, fallback_created_at FROM cloudflare_saas_zones")
+            .fetch_one(&fx.db.pool)
+            .await
+            .unwrap();
+    assert!(set && created.is_some(), "recorded after the answer");
+    // Someone removes it and sets it again (same origin, a new setting).
+    fx.m.inner
+        .lock()
+        .unwrap()
+        .fallback_created
+        .insert(fx.zone.clone(), "2031-01-01T00:00:00Z".into());
+    expect(&fx.api.delete(&fx.settings(), None).await, 204);
+    pass(&fx.s).await;
+    kubeify_server::cloudflare::dns::pass(fx.s.state())
+        .await
+        .unwrap();
+    assert_eq!(
+        fallback(&fx).as_deref(),
+        Some(ours.as_str()),
+        "not the setting Kubeify made: never removed"
+    );
+    assert_eq!(fx.m.records_named(&ours).len(), 1, "its record stays too");
+    let (rows, set): (i64, bool) =
+        sqlx::query_as("SELECT count(*), bool_or(fallback_set) FROM cloudflare_saas_zones")
+            .fetch_one(&fx.db.pool)
+            .await
+            .unwrap();
+    assert_eq!((rows, set), (1, false), "kept for review, not Kubeify's");
+
+    // A PUT whose answer is lost (it took effect): not recorded as
+    // Kubeify's; the setup says so; never removed by Kubeify.
+    {
+        let mut i = fx.m.inner.lock().unwrap();
+        i.fallback.remove(&fx.zone);
+        i.fallback_created.remove(&fx.zone);
+        i.lose_fallback_answers = 20;
+    }
+    let body = json!({"connection_id": fx.conn_id, "origin_hostname": "shop.example.com"});
+    expect(&fx.api.put(&fx.settings(), body).await, 200);
+    kubeify_server::cloudflare::dns::pass(fx.s.state())
+        .await
+        .unwrap();
+    expect(
+        &fx.api
+            .post(&format!("{}/check", fx.settings()), json!({}))
+            .await,
+        200,
+    );
+    assert_eq!(
+        fallback(&fx).as_deref(),
+        Some(ours.as_str()),
+        "it took effect"
+    );
+    fx.m.inner.lock().unwrap().lose_fallback_answers = 0;
+    let v = expect(
+        &fx.api
+            .post(&format!("{}/check", fx.settings()), json!({}))
+            .await,
+        200,
+    );
+    assert!(
+        kinds(&v["problems"]).contains(&"fallback_unconfirmed".to_owned()),
+        "{v}"
+    );
+    let set: bool = sqlx::query_scalar("SELECT fallback_set FROM cloudflare_saas_zones")
+        .fetch_one(&fx.db.pool)
+        .await
+        .unwrap();
+    assert!(!set);
+    expect(&fx.api.delete(&fx.settings(), None).await, 204);
+    pass(&fx.s).await;
+    kubeify_server::cloudflare::dns::pass(fx.s.state())
+        .await
+        .unwrap();
+    assert_eq!(fallback(&fx).as_deref(), Some(ours.as_str()));
+    assert_eq!(fx.m.records_named(&ours).len(), 1);
+    fx.s.shutdown().await;
+}
+
+/// Review round 3, Sol H6: eligibility is checked at the write boundary.
+/// Once a second organization ends the instance connection's single-org
+/// rule, a setup still waiting for its fallback origin creates no zone
+/// setup, publishes no fallback record and sets no fallback origin through
+/// it. Opus R3 note: a removal whose connection's token cannot be opened
+/// is recorded (`auth`), so it shows as stuck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round3_eligibility_at_the_write_boundary() {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("example.com", "acc1", true);
+    m.token("inst", None, &[(&zone, &ALL_PERMS)]);
+    m.add_record(&zone, "A", "shop.example.com", "192.0.2.10");
+    {
+        let mut i = m.inner.lock().unwrap();
+        for r in i.records.values_mut() {
+            r["proxied"] = json!(true);
+        }
+    }
+    let base = m.serve().await;
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let _held = common::hold_role(&db, saas::ROLE).await;
+    let _held_dns = common::hold_role(&db, kubeify_server::cloudflare::dns::ROLE).await;
+    let probe = probe_url(&base);
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CLOUDFLARE_API_URL", &base),
+            ("KUBEIFY_CLOUDFLARE_CUSTOM_HOSTNAMES_PROBE_URL", &probe),
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let org = org.to_string();
+    let conn = expect(
+        &api.post(
+            "/api/v1/instance/cloudflare-connections",
+            json!({"api_token": "inst", "manage_dns": false}),
+        )
+        .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let node = add_server(&db, "node-1").await;
+    let res = app(&api, &org, "shop", node).await;
+    expect(
+        &api.post(
+            &format!("/api/v1/resources/{res}/domains"),
+            json!({"hostname": "shop.example.com"}),
+        )
+        .await,
+        201,
+    );
+    let maint = common::user(&db, "maint@example.com").await;
+    common::add_member(
+        &api,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": maint.id,
+               "role_id": kubeify_core::authz::BuiltinRole::Maintainer.id().to_string()}),
+    )
+    .await;
+    let mapi = api.with_user_id(&maint.id.to_string());
+    let settings = format!("/api/v1/resources/{res}/custom-hostnames/settings");
+    expect(
+        &mapi
+            .put(
+                &settings,
+                json!({"connection_id": conn, "origin_hostname": "shop.example.com"}),
+            )
+            .await,
+        200,
+    );
+    let coll = format!("/api/v1/resources/{res}/custom-hostnames");
+    let nina = expect(
+        &mapi
+            .post(&coll, json!({"hostname": "store.nina.net"}))
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The setup waits for its fallback origin (its record is not published
+    // yet) when a second organization appears.
+    expect(
+        &api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    );
+    // The zone setup row is gone (as before a first check): not created
+    // again through an ineligible connection.
+    sqlx::query("DELETE FROM cloudflare_saas_zones")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let v = expect(
+        &mapi.post(&format!("{settings}/check"), json!({})).await,
+        200,
+    );
+    assert!(
+        kinds(&v["problems"]).contains(&"connection_not_eligible".to_owned()),
+        "{v}"
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM cloudflare_saas_zones").await,
+        0,
+        "no zone setup created"
+    );
+    // With the zone row back (made while eligible), the fallback record is
+    // not provisioned and no fallback origin is set either.
+    sqlx::query(
+        "INSERT INTO cloudflare_saas_zones (zone_id, connection_id, zone_name) VALUES ($1, $2::uuid, 'example.com')",
+    )
+    .bind(&zone)
+    .bind(&conn)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        kubeify_server::cloudflare::dns::pass(s.state())
+            .await
+            .unwrap();
+        expect(
+            &mapi.post(&format!("{settings}/check"), json!({})).await,
+            200,
+        );
+    }
+    let marker = kubeify_db::cloudflare_dns::instance_marker(&s.state().pool)
+        .await
+        .unwrap();
+    assert!(
+        m.records_named(&saas::fallback_name(&marker, "example.com"))
+            .is_empty(),
+        "no fallback record through an ineligible connection"
+    );
+    assert!(
+        !m.calls()
+            .iter()
+            .any(|c| c.starts_with("PUT") && c.ends_with("/fallback_origin"))
+    );
+    assert!(m.inner.lock().unwrap().fallback.is_empty());
+    // Existing customer domains are still read and removed through it.
+    assert!(m.hostname("store.nina.net").is_some());
+
+    // Opus R3 note: a removal whose token cannot be opened is recorded.
+    sqlx::query("UPDATE cloudflare_connections SET token = '\\x00'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let st = api
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/custom-hostnames/{nina}"),
+            None,
+        )
+        .await;
+    assert_eq!(st.0, 204, "{}", st.1);
+    // (Other steps of the pass fail on the token too; the removal ran.)
+    let _ = saas::pass(s.state()).await;
+    let (blocked, since): (Option<String>, Option<time::OffsetDateTime>) = sqlx::query_as(
+        "SELECT cleanup_blocked, cleanup_failing_since FROM custom_hostnames WHERE hostname = 'store.nina.net'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(blocked.as_deref(), Some("auth"));
+    assert!(since.is_some());
+    s.shutdown().await;
+}
+
+/// Review round 3, Sol H5: someone creates the same custom hostname with
+/// exactly Kubeify's settings between Kubeify's pre-check and its create;
+/// Cloudflare answers Kubeify's create as a duplicate. That one is never
+/// taken for Kubeify's (round 2 adopted it by its time and settings): a
+/// conflict showing its ID and settings, nothing routed, and it is never
+/// removed by Kubeify unless the owner says it is the app's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round3_a_competing_create_is_never_adopted() {
+    let fx = fixture(&[("KUBEIFY_CLOUDFLARE_MAX_RETRIES", "0")]).await;
+    fx.m.inner
+        .lock()
+        .unwrap()
+        .race_creates
+        .insert("store.uma.net".into());
+    let h = expect(
+        &fx.api
+            .post(&fx.coll(), json!({"hostname": "store.uma.net"}))
+            .await,
+        202,
+    );
+    let uma = h["id"].as_str().unwrap().to_owned();
+    assert_eq!(h["state"], "conflict", "{h}");
+    assert_eq!(h["conflict"]["reason"], "unproven", "{h}");
+    let theirs = fx.at_cf("store.uma.net");
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(h["conflict"]["cloudflare_id"], theirs[0]["id"], "{h}");
+    assert_eq!(
+        h["conflict"]["candidate"]["custom_origin_server"], "shop.example.com",
+        "{h}"
+    );
+    assert!(
+        !customer_hosts(&document(&fx.s, fx.node).await, "shop.example.com")
+            .contains(&"store.uma.net".to_owned())
+    );
+    pass(&fx.s).await;
+    assert_eq!(hostname_view(&fx, &uma).await["state"], "conflict");
+    // Removing it here never removes theirs.
+    expect(
+        &fx.api
+            .delete(&format!("/api/v1/custom-hostnames/{uma}"), None)
+            .await,
+        204,
+    );
+    pass(&fx.s).await;
+    assert_eq!(
+        fx.at_cf("store.uma.net").len(),
+        1,
+        "never removed by matching"
+    );
+    let v = hostname_view(&fx, &uma).await;
+    assert_eq!(v["cleanup"]["blocked"], "unproven", "{v}");
+    expect(
+        &fx.api
+            .post(
+                &format!("/api/v1/custom-hostnames/{uma}/conflict"),
+                json!({"decision": "not_ours"}),
+            )
+            .await,
+        204,
+    );
+    assert_eq!(fx.rows("store.uma.net").await, 0);
+    assert_eq!(fx.at_cf("store.uma.net").len(), 1);
     fx.s.shutdown().await;
 }

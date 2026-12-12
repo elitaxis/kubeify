@@ -24,6 +24,11 @@ impl LockKey {
     /// concurrent indexes after startup.
     pub const INDEX_REPAIR: Self = Self::named("kubeify.index_repair");
 
+    /// Fences the Cloudflare writers (managed DNS reconciler, customer
+    /// domains sync job: shared) against the ownership reset (exclusive),
+    /// Sol H10.
+    pub const CLOUDFLARE_WRITERS: Self = Self::named("kubeify.cloudflare_writers");
+
     /// Derives a stable key from a name with 32-bit FNV-1a. Stable across
     /// builds and platforms (unlike `std` hashers), so every instance and
     /// version agrees on the key.

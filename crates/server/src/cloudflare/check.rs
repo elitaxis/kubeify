@@ -193,6 +193,10 @@ pub struct ZoneEntry {
     /// `active`, `pending`, ...
     #[serde(default)]
     pub status: String,
+    /// Cloudflare is paused for the zone (it serves the records DNS only,
+    /// whatever their proxy status: Sol H2).
+    #[serde(default)]
+    pub paused: bool,
     /// Account ID.
     #[serde(default)]
     pub account_id: String,
@@ -215,6 +219,7 @@ impl ZoneEntry {
             id: z.id.clone(),
             name: z.name.to_ascii_lowercase(),
             status: z.status.clone(),
+            paused: z.paused,
             account_id: z.account.id.clone(),
             account_name: z.account.name.clone(),
             plan: z.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
@@ -646,6 +651,7 @@ mod tests {
             id: format!("id-{name}"),
             name: name.into(),
             status: "active".into(),
+            paused: false,
             account_id: String::new(),
             account_name: String::new(),
             plan: String::new(),

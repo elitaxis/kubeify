@@ -18,7 +18,8 @@
 //!   API allows it, reported where only the owner can act.
 //! - [`register`] / [`poll`] / [`remove`]: one customer domain at
 //!   Cloudflare, one operation at a time under the row's lease
-//!   ([`db::claim`]); ownership only by proof ([`created_by_kubeify`]).
+//!   ([`db::claim`]); ownership only by the ID Cloudflare returned to
+//!   Kubeify's own create (Sol H5; anything else is the owner's call).
 //! - [`probe_pass`]: the end-to-end check of each active customer domain
 //!   (only through Cloudflare's addresses, answered by Kubeify's route);
 //!   [`sync_full_rules`]: `ssl: full` exceptions per customer domain.
@@ -45,7 +46,8 @@ use uuid::Uuid;
 
 use super::check::{self, Grant};
 use super::client::{
-    CfError, Client, CustomHostname, DnsRecordFilter, NewCustomHostname, NewCustomHostnameSsl, Rule,
+    CfError, Client, CustomHostname, DnsRecordFilter, FallbackOrigin, NewCustomHostname,
+    NewCustomHostnameSsl, Rule,
 };
 use super::connections;
 use crate::audit::{AuditEntry, AuditTarget, record_system};
@@ -63,10 +65,8 @@ pub const FALLBACK_LABEL: &str = "kubeify-saas-fallback";
 pub const FULL_RULE_REF: &str = "kubeify_saas_full_";
 /// Description of those rules.
 pub const FULL_RULE_DESCRIPTION: &str = "Kubeify: SSL Full for customer domains (Cloudflare for SaaS custom origin; managed by Kubeify, do not edit)";
-/// Cloudflare's date of a custom hostname Kubeify created may run this far
-/// ahead of Kubeify's pre-check (clock skew)...
-const CREATED_SKEW_BEFORE: time::Duration = time::Duration::seconds(5);
-/// ... and this far behind the create request's answer (or timeout).
+/// A create request may still take effect at Cloudflare this long after
+/// its answer (or timeout).
 const CREATED_SKEW_AFTER: time::Duration = time::Duration::seconds(60);
 /// The window's end for rows of review round 1, which recorded no answer.
 const CREATE_SETTLE: time::Duration = time::Duration::minutes(15);
@@ -210,8 +210,12 @@ fn transient(e: &CfError) -> bool {
 ///
 /// Database or key failures.
 pub async fn check_setup(state: &AppState, s: &Settings) -> Result<Vec<SetupProblem>, CoreError> {
-    let (mut problems, unreachable) = inspect_setup(state, s).await?;
-    if let Err(why) = eligible(state, s).await? {
+    // Eligibility first (Sol H6): a connection no longer eligible for this
+    // organization creates no zone setup, publishes no fallback record and
+    // sets no fallback origin; it still reads and cleans up what exists.
+    let may = eligible(state, s).await?;
+    let (mut problems, unreachable) = inspect_setup(state, s, may.is_ok()).await?;
+    if let Err(why) = may {
         problems.push(SetupProblem::new(
             "connection_not_eligible",
             true,
@@ -277,6 +281,7 @@ async fn origin_restrictions(
 async fn inspect_setup(
     state: &AppState,
     s: &Settings,
+    may_write: bool,
 ) -> Result<(Vec<SetupProblem>, bool), CoreError> {
     let mut out = Vec::new();
     let Some(c) = kubeify_db::cloudflare::get_connection(&state.pool, s.connection_id).await?
@@ -475,7 +480,7 @@ async fn inspect_setup(
         )),
     }
     }
-    if let Some(p) = ensure_fallback(state, &client, &c, s, &dns_page).await? {
+    if let Some(p) = ensure_fallback(state, &client, &c, s, &dns_page, may_write).await? {
         out.push(p);
     }
     // The zone's SSL mode applies to customer domains too.
@@ -519,20 +524,31 @@ async fn inspect_setup(
 /// The zone's setup is written only through the connection that holds it
 /// (`cloudflare_saas_zones.connection_id`: the first that set it up, kept
 /// while it works) — never through another organization's connection
-/// (decision N of review round 2); others only read. And the fallback
-/// origin is Kubeify's (to remove later) only when Kubeify recorded
-/// setting it while none was set (decision M) — never inferred from its
-/// name or the records there.
+/// (decision N of review round 2); others only read. Only when `may_write`
+/// (the settings' connection is still eligible, Sol H6) is a zone row
+/// created, the holder replaced, or the fallback origin set: otherwise
+/// what exists is only read.
+///
+/// The fallback origin is Kubeify's only after Cloudflare answered
+/// Kubeify's own `PUT` (Sol H5), with the identity it returned (its
+/// timestamps): never recorded before the call, never inferred from its
+/// name. One that names Kubeify's record without that answer (a lost
+/// answer) is kept, with its record, and shown for review; Kubeify never
+/// removes it by itself.
 async fn ensure_fallback(
     state: &AppState,
     client: &Client,
     c: &Connection,
     s: &Settings,
     dns_page: &str,
+    may_write: bool,
 ) -> Result<Option<SetupProblem>, CoreError> {
     let marker = own_marker(state).await?;
     let name = fallback_name(&marker, &s.zone_name);
     let known = db::get_zone(&state.pool, &s.zone_id).await?;
+    if known.is_none() && !may_write {
+        return Ok(read_fallback(client, s, None).await);
+    }
     let mut zone = known
         .clone()
         .unwrap_or_else(|| SaasZone::new(&s.zone_id, c.id, &s.zone_name));
@@ -544,9 +560,10 @@ async fn ensure_fallback(
             kubeify_db::cloudflare::get_connection(&state.pool, zone.connection_id).await?;
         match holder {
             Some(k) if k.status != "failed" => {
-                return Ok(read_fallback(client, s, &k.name).await);
+                return Ok(read_fallback(client, s, Some(&k.name)).await);
             }
-            _ => zone.connection_id = c.id,
+            _ if may_write => zone.connection_id = c.id,
+            _ => return Ok(read_fallback(client, s, None).await),
         }
     }
     // Kubeify's record at the fallback name (the managed DNS reconciler's,
@@ -566,14 +583,20 @@ async fn ensure_fallback(
     };
     let problem = if let Some(f) = current {
         let origin = f.origin.clone().unwrap_or_default();
-        // Kubeify's only while it still names what Kubeify set: recorded
-        // before, never inferred from the name.
-        zone.fallback_set = zone.fallback_set && origin == name;
+        // Kubeify's only while it still has the identity Kubeify recorded
+        // from Cloudflare's answer (Sol H5): another origin, or another
+        // creation time, means someone else set it since.
+        if zone.fallback_set && fallback_identity(&zone, &f) == Identity::Other {
+            zone.fallback_set = false;
+            zone.fallback_created_at = None;
+            zone.fallback_updated_at = None;
+        }
         zone.fallback_origin = Some(origin.clone());
         zone.fallback_status.clone_from(&f.status);
         match f.status.as_deref() {
-            Some("active") => None,
-            Some(other) if !f.errors.is_empty() || other.contains("fail") => {
+            Some(other)
+                if other != "active" && (!f.errors.is_empty() || other.contains("fail")) =>
+            {
                 Some(SetupProblem::new(
                     "fallback_origin",
                     true,
@@ -584,6 +607,15 @@ async fn ensure_fallback(
                     ),
                 ))
             }
+            _ if origin == name && !zone.fallback_set => Some(SetupProblem::new(
+                "fallback_unconfirmed",
+                false,
+                format!(
+                    "{}'s fallback origin is Kubeify's record {name}, but Kubeify never got Cloudflare's answer setting it (or cannot tell it is the setting it made): Kubeify keeps the record and never removes the setting by itself. Remove it under SSL/TLS → Custom Hostnames when no customer domains need it any more.",
+                    s.zone_name
+                ),
+            )),
+            Some("active") => None,
             _ => Some(SetupProblem::new(
                 "fallback_pending",
                 false,
@@ -600,24 +632,58 @@ async fn ensure_fallback(
         zone.fallback_set = false;
         zone.fallback_record_id = None;
         zone.fallback_status = None;
+        zone.fallback_created_at = None;
+        zone.fallback_updated_at = None;
         match record {
             // Only over Kubeify's own record, proxied in an active zone:
             // authority before policy (review round 2, decision A; a
             // record at the name that Kubeify does not own never becomes
             // the fallback origin), and a pending zone publishes nothing
             // (decision B: `proxied_live` needs an active zone).
+            Some(n) if n.authority && n.proxied_live && n.state != "conflict" && !may_write => {
+                Some(SetupProblem::new(
+                    "fallback_origin",
+                    true,
+                    format!(
+                        "{} has no fallback origin, and this resource's Cloudflare connection may no longer set one up (see the connection problem)",
+                        s.zone_name
+                    ),
+                ))
+            }
             Some(n) if n.authority && n.proxied_live && n.state != "conflict" => {
-                // Recorded before the call, while none is set: an answer
-                // lost on the way still leaves the setting known as
-                // Kubeify's.
-                let mut intent = zone.clone();
-                intent.fallback_origin = Some(name.clone());
-                intent.fallback_set = true;
-                db::upsert_zone(&state.pool, &intent).await?;
+                // A fresh, affirmative observation that the zone is active
+                // and not paused first (Sol H2): a paused zone serves the
+                // record DNS only.
+                match client.zone(&s.zone_id).await {
+                    Ok(z) if z.status == "active" && !z.paused => {}
+                    Ok(z) => {
+                        return Ok(Some(SetupProblem::new(
+                            "fallback_origin",
+                            true,
+                            format!(
+                                "{} has no fallback origin, and Kubeify sets one only while Cloudflare proxies the zone (it is {})",
+                                s.zone_name,
+                                if z.paused { "paused".to_owned() } else { z.status }
+                            ),
+                        )));
+                    }
+                    Err(e) => {
+                        return Ok(Some(SetupProblem::new(
+                            "fallback_origin",
+                            transient(&e),
+                            format!("cannot read {}'s status at Cloudflare: {e}", s.zone_name),
+                        )));
+                    }
+                }
+                // Kubeify's only once Cloudflare answered (Sol H5): a lost
+                // answer leaves it unconfirmed (kept, shown for review).
                 match client.set_fallback_origin(&s.zone_id, &name).await {
                     Ok(f) => {
-                        zone = intent;
+                        zone.fallback_set = true;
+                        zone.fallback_origin = Some(f.origin.clone().unwrap_or_else(|| name.clone()));
                         zone.fallback_status.clone_from(&f.status);
+                        zone.fallback_created_at = parse_time(f.created_at.as_deref());
+                        zone.fallback_updated_at = parse_time(f.updated_at.as_deref());
                         (f.status.as_deref() != Some("active")).then(|| {
                             SetupProblem::new(
                                 "fallback_pending",
@@ -629,20 +695,14 @@ async fn ensure_fallback(
                             )
                         })
                     }
-                    Err(e) => {
-                        if transient(&e) {
-                            // Maybe set: the next read tells.
-                            zone = intent;
-                        }
-                        Some(SetupProblem::new(
-                            "fallback_origin",
-                            !transient(&e),
-                            format!(
-                                "cannot set {name} as {}'s fallback origin: {e}",
-                                s.zone_name
-                            ),
-                        ))
-                    }
+                    Err(e) => Some(SetupProblem::new(
+                        "fallback_origin",
+                        !transient(&e),
+                        format!(
+                            "cannot set {name} as {}'s fallback origin: {e}",
+                            s.zone_name
+                        ),
+                    )),
                 }
             }
             Some(n) if n.state == "conflict" => Some(
@@ -694,29 +754,79 @@ async fn ensure_fallback(
     Ok(problem)
 }
 
-/// The fallback origin as another connection's setup keeps it: read
-/// through this connection, never changed through it.
-async fn read_fallback(client: &Client, s: &Settings, holder: &str) -> Option<SetupProblem> {
+/// Whether the fallback origin Cloudflare has now is the one Kubeify set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// Same origin and the same creation time as Cloudflare answered
+    /// Kubeify's `PUT`.
+    Same,
+    /// Same origin, but a creation time is missing (on either side): it
+    /// cannot be told apart from one someone else set since.
+    Unknown,
+    /// Another origin or another creation time: someone else's now.
+    Other,
+}
+
+/// Compares Cloudflare's fallback origin with what Kubeify recorded from
+/// its own `PUT` (Sol H5).
+#[must_use]
+pub fn fallback_identity(zone: &SaasZone, f: &FallbackOrigin) -> Identity {
+    if f.origin.is_none() || f.origin != zone.fallback_origin {
+        return Identity::Other;
+    }
+    // Compared to the microsecond (what the database keeps).
+    let micros = |t: OffsetDateTime| t.unix_timestamp_nanos() / 1000;
+    match (
+        zone.fallback_created_at,
+        parse_time(f.created_at.as_deref()),
+    ) {
+        (Some(a), Some(b)) if micros(a) == micros(b) => Identity::Same,
+        (Some(_), Some(_)) => Identity::Other,
+        _ => Identity::Unknown,
+    }
+}
+
+/// The fallback origin as another connection's setup keeps it (`holder`),
+/// or while this connection may not set one up (None): read through this
+/// connection, never changed through it.
+async fn read_fallback(
+    client: &Client,
+    s: &Settings,
+    holder: Option<&str>,
+) -> Option<SetupProblem> {
+    let via = holder.map_or_else(String::new, |h| {
+        format!(" (set up through the Cloudflare connection {h})")
+    });
     match client.fallback_origin(&s.zone_id).await {
         Ok(Some(f)) if f.status.as_deref() == Some("active") => None,
         Ok(Some(f)) => Some(SetupProblem::new(
             "fallback_pending",
             false,
             format!(
-                "{}'s fallback origin {} is {} (set up through the Cloudflare connection {holder})",
+                "{}'s fallback origin {} is {}{via}",
                 s.zone_name,
                 f.origin.unwrap_or_default(),
                 f.status.unwrap_or_else(|| "pending".into())
             ),
         )),
-        Ok(None) => Some(SetupProblem::new(
-            "fallback_pending",
-            false,
-            format!(
-                "{} has no fallback origin yet: Kubeify sets it up through the Cloudflare connection {holder}, which holds this zone's customer domains setup",
-                s.zone_name
+        Ok(None) => Some(match holder {
+            Some(h) => SetupProblem::new(
+                "fallback_pending",
+                false,
+                format!(
+                    "{} has no fallback origin yet: Kubeify sets it up through the Cloudflare connection {h}, which holds this zone's customer domains setup",
+                    s.zone_name
+                ),
             ),
-        )),
+            None => SetupProblem::new(
+                "fallback_origin",
+                true,
+                format!(
+                    "{} has no fallback origin, and this resource's Cloudflare connection may no longer set one up (see the connection problem)",
+                    s.zone_name
+                ),
+            ),
+        }),
         Err(e) => Some(SetupProblem::new(
             "fallback_origin",
             transient(&e),
@@ -838,11 +948,13 @@ fn parse_time(s: Option<&str>) -> Option<OffsetDateTime> {
 /// The minimum TLS version Kubeify asks for.
 const MIN_TLS: &str = "1.2";
 
-/// The window in which a custom hostname Cloudflare created can be the
-/// one a create attempt of Kubeify's asked for: from the pre-check that
-/// found no custom hostname of the name (minus [`CREATED_SKEW_BEFORE`])
-/// to when the request answered or timed out (plus
-/// [`CREATED_SKEW_AFTER`]).
+/// The window in which a create attempt of Kubeify's may still produce a
+/// custom hostname at Cloudflare: from the pre-check that found none of
+/// the name to when the request answered or timed out (plus
+/// [`CREATED_SKEW_AFTER`]). Kubeify never adopts what it finds by matching
+/// it against an attempt (Sol H5): it owns a custom hostname only by the
+/// ID Cloudflare returned to its own create; anything found after an
+/// attempt without that answer goes to the owner ([`adopt_conflict`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Window {
     /// The pre-check.
@@ -862,12 +974,6 @@ impl Window {
         Some(Self { from, to })
     }
 
-    /// Whether Cloudflare's date `created` falls in it.
-    #[must_use]
-    pub fn holds(&self, created: OffsetDateTime) -> bool {
-        created >= self.from - CREATED_SKEW_BEFORE && created <= self.to + CREATED_SKEW_AFTER
-    }
-
     /// Whether nothing the attempt asked for can still appear.
     #[must_use]
     pub fn settled(&self, now: OffsetDateTime) -> bool {
@@ -875,34 +981,23 @@ impl Window {
     }
 }
 
-/// Whether a custom hostname Cloudflare has for `row`'s name is the one
-/// Kubeify's create attempt in `window` asked for: no custom hostname of
-/// the name existed at the pre-check, Cloudflare created this one inside
-/// the window, with exactly the settings Kubeify sends (the custom origin,
-/// no custom SNI, the certificate validation method and type, the minimum
-/// TLS version). A missing field is no proof. Without that it is someone
-/// else's (another Kubeify instance's, the owner's) and Kubeify never
-/// adopts, changes or removes it by itself (the owner may say it is
-/// Kubeify's: [`adopt_conflict`]).
+/// What the owner is shown of a custom hostname a conflict found (Sol H5):
+/// its ID and settings, to decide whether it is the app's.
 #[must_use]
-pub fn created_by_kubeify(h: &CustomHostname, row: &Row, origin: &str, window: Window) -> bool {
-    let Some(created) = parse_time(h.created_at.as_deref()) else {
-        return false;
-    };
-    let Some(ssl) = h.ssl.as_ref() else {
-        return false;
-    };
-    h.hostname == row.hostname
-        && h.custom_origin_server.as_deref() == Some(origin)
-        && h.custom_origin_sni.as_deref().is_none_or(str::is_empty)
-        && ssl.method.as_deref() == Some(row.ssl_method.as_str())
-        && ssl.cert_type.as_deref() == Some("dv")
-        && ssl
-            .settings
-            .as_ref()
-            .and_then(|s| s["min_tls_version"].as_str())
-            == Some(MIN_TLS)
-        && window.holds(created)
+pub fn candidate_of(h: &CustomHostname) -> Value {
+    let ssl = h.ssl.as_ref();
+    json!({
+        "id": h.id,
+        "custom_origin_server": h.custom_origin_server,
+        "custom_origin_sni": h.custom_origin_sni.as_deref().filter(|s| !s.is_empty()),
+        "certificate_validation": ssl.and_then(|s| s.method.clone()),
+        "certificate_type": ssl.and_then(|s| s.cert_type.clone()),
+        "min_tls_version": ssl
+            .and_then(|s| s.settings.as_ref())
+            .and_then(|s| s["min_tls_version"].as_str()),
+        "created_at": h.created_at,
+        "status": h.status,
+    })
 }
 
 fn conflict_message(hostname: &str, reason: &str) -> String {
@@ -912,7 +1007,7 @@ fn conflict_message(hostname: &str, reason: &str) -> String {
         )
     } else {
         format!(
-            "Cloudflare has a custom hostname {hostname} that Kubeify cannot prove it created (an earlier request of Kubeify's got no clear answer, and this one does not match it exactly); Kubeify leaves it alone. Choose \"This is ours\" if it is this app's, or \"Not ours\" to forget it here (nothing changes at Cloudflare)."
+            "Cloudflare has a custom hostname {hostname}, and Kubeify never got Cloudflare's answer to its own request for it (lost, or refused as a duplicate), so it cannot tell whether this one is Kubeify's or someone else's; Kubeify leaves it alone. Compare its ID and settings: choose \"This is ours\" if it is this app's, or \"Not ours\" to forget it here (nothing changes at Cloudflare)."
         )
     }
 }
@@ -933,10 +1028,11 @@ pub enum Step {
     /// Cloudflare has Kubeify's custom hostname (created now, or proven to
     /// be an earlier attempt's).
     Created(Box<CustomHostname>),
-    /// Cloudflare has a custom hostname of the name that is not proven
-    /// Kubeify's: `(reason, its ID)`; `existing` when it was there before
-    /// Kubeify ever asked.
-    Conflict(&'static str, String),
+    /// Cloudflare has a custom hostname of the name whose ID Cloudflare
+    /// never returned to a create of Kubeify's: `(reason, it)`; `existing`
+    /// when it was there before Kubeify ever asked, `unproven` after an
+    /// attempt without an answer.
+    Conflict(&'static str, Box<CustomHostname>),
     /// An earlier attempt may still produce one: look again later.
     Wait,
 }
@@ -952,10 +1048,13 @@ async fn named(client: &Client, zone_id: &str, host: &str) -> Result<Vec<CustomH
 }
 
 /// One step of a customer domain's create state machine, under its lease
-/// `token` (the caller holds it): resolves an earlier attempt by proof,
-/// else (when `may_create`) pre-checks the name and asks Cloudflare once.
-/// The pre-check moment and the latest possible answer are recorded
-/// before the request, the real answer's moment after it.
+/// `token` (the caller holds it): a custom hostname of the name at
+/// Cloudflare is a conflict for the owner (Sol H5: never adopted by
+/// matching; `existing` when Kubeify never asked, else `unproven`), else
+/// (when `may_create`, and once an earlier attempt settled) Kubeify asks
+/// Cloudflare once and owns what Cloudflare's answer names. The pre-check
+/// moment and the latest possible answer are recorded before the request,
+/// the real answer's moment after it.
 ///
 /// # Errors
 ///
@@ -974,19 +1073,12 @@ async fn create_step(
     let found = named(client, zone_id, &row.hostname).await?;
     let earlier = Window::of(row);
     if let Some(h) = found.first() {
-        if let Some(w) = earlier
-            && let Some(ours) = found.iter().find(|h| {
-                created_by_kubeify(h, row, row.create_origin.as_deref().unwrap_or(origin), w)
-            })
-        {
-            return Ok(Step::Created(Box::new(ours.clone())));
-        }
         let reason = if earlier.is_some() {
             "unproven"
         } else {
             "existing"
         };
-        return Ok(Step::Conflict(reason, h.id.clone()));
+        return Ok(Step::Conflict(reason, Box::new(h.clone())));
     }
     if earlier.is_some_and(|w| !w.settled(OffsetDateTime::now_utc())) {
         return Ok(Step::Wait);
@@ -1014,25 +1106,15 @@ async fn create_step(
         Err(_) => Err(CfError::Network("Cloudflare did not answer in time".into())),
     };
     match answered {
+        // Cloudflare's answer to Kubeify's own request: the only proof.
         Ok(h) => Ok(Step::Created(Box::new(h))),
         Err(e) if duplicate(&e) => {
             // Someone created it between the pre-check and the request, or
-            // a retry of this very request met its own first try: only the
-            // latter matches this attempt's window and settings.
-            let fresh = db::get(&state.pool, row.id)
-                .await
-                .map_err(CoreError::from)?
-                .unwrap_or_else(|| row.clone());
-            let w = Window::of(&fresh).unwrap_or(Window {
-                from: checked_at,
-                to: OffsetDateTime::now_utc(),
-            });
+            // a retry of this very request met its own first try: Kubeify
+            // cannot tell which, so the owner decides (Sol H5).
             let found = named(client, zone_id, &row.hostname).await?;
-            if let Some(h) = found.iter().find(|h| created_by_kubeify(h, row, origin, w)) {
-                return Ok(Step::Created(Box::new(h.clone())));
-            }
             match found.first() {
-                Some(h) => Ok(Step::Conflict("unproven", h.id.clone())),
+                Some(h) => Ok(Step::Conflict("unproven", Box::new(h.clone()))),
                 // Refused as a duplicate the token does not see (another
                 // zone's): Cloudflare's definitive answer.
                 None => Err(e.into()),
@@ -1101,7 +1183,7 @@ async fn conflict(
     state: &AppState,
     row: &Row,
     reason: &str,
-    found: &str,
+    found: &CustomHostname,
 ) -> Result<Option<Row>, CoreError> {
     let next = OffsetDateTime::now_utc() + as_time(FINAL_POLL);
     Ok(db::record_conflict(
@@ -1110,7 +1192,8 @@ async fn conflict(
         &conflict_message(&row.hostname, reason),
         next,
         reason,
-        Some(found),
+        Some(&found.id),
+        Some(&candidate_of(found)),
     )
     .await?)
 }
@@ -1145,7 +1228,8 @@ pub enum RegisterError {
 impl RegisterError {
     /// Whether Cloudflare may have created the custom hostname anyway (no
     /// clear answer, or Kubeify failed after it answered): the row stays
-    /// and the sync job finds out (see [`created_by_kubeify`]).
+    /// and the sync job finds out (a custom hostname found then goes to
+    /// the owner: Sol H5).
     #[must_use]
     pub fn unclear(&self) -> bool {
         match self {
@@ -1218,6 +1302,27 @@ pub async fn eligible(state: &AppState, s: &Settings) -> Result<Result<(), Strin
     Ok(Ok(()))
 }
 
+/// Whether a zone's customer domains setup may provision something new
+/// through `connection` (its fallback origin record and setting, Sol H6):
+/// some resource using the zone through that connection is still eligible
+/// ([`eligible`]).
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn may_provision(
+    state: &AppState,
+    zone_id: &str,
+    connection: Uuid,
+) -> Result<bool, CoreError> {
+    for s in db::settings_of_zone(&state.pool, zone_id).await? {
+        if s.connection_id == connection && eligible(state, &s).await?.is_ok() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Creates `row` at Cloudflare (custom origin = the settings' origin
 /// domain) under the lease `token` the caller holds (the API's insert)
 /// and stores the answer. A custom hostname of that name that was there
@@ -1260,8 +1365,8 @@ pub async fn register(
             Registered::Created(Box::new(updated.unwrap_or_else(|| row.clone())))
         }
         Step::Conflict("existing", _) => Registered::Existing,
-        Step::Conflict(reason, id) => {
-            let updated = conflict(state, row, reason, &id).await?;
+        Step::Conflict(reason, h) => {
+            let updated = conflict(state, row, reason, &h).await?;
             Registered::Unproven(Box::new(updated.unwrap_or_else(|| row.clone())))
         }
         // A first attempt never waits.
@@ -1327,8 +1432,8 @@ async fn poll(state: &AppState, row: &Row, token: Uuid) -> Result<(), CoreError>
                 kick_resource(state, resource).await;
             }
         }
-        Ok(Step::Conflict(reason, id)) => {
-            conflict(state, row, reason, &id).await?;
+        Ok(Step::Conflict(reason, h)) => {
+            conflict(state, row, reason, &h).await?;
         }
         Ok(Step::Wait) => {
             failed_call(
@@ -1387,7 +1492,7 @@ async fn check_conflict(state: &AppState, s: &Settings, row: &Row) -> Result<(),
         }
         Ok(list) => {
             let reason = row.conflict_reason.as_deref().unwrap_or("existing");
-            conflict(state, row, reason, &list[0].id).await?;
+            conflict(state, row, reason, &list[0]).await?;
         }
         Err(e) => failed_call(state, row, &e).await?,
     }
@@ -1501,9 +1606,12 @@ async fn failed_removal(
 /// then its row. The row is the only record of what to remove, so it
 /// stays until Cloudflare confirmed (or the owner explicitly forgets it,
 /// listed in the audit log); connections and organizations cannot be
-/// deleted meanwhile. A row without Cloudflare's ID whose create may have
-/// reached Cloudflare is looked up first (only a proven one is removed;
-/// another of the name means Kubeify's create cannot have succeeded).
+/// deleted meanwhile. Only a custom hostname whose ID Cloudflare returned
+/// to Kubeify's own create (or the owner confirmed) is removed (Sol H5): a
+/// row without one whose create may have reached Cloudflare is looked up
+/// first, and one found there is left alone and shown to the owner
+/// (`cleanup_blocked = unproven`, its ID and settings: "This is ours"
+/// removes it, "Not ours" forgets the row).
 async fn remove(state: &AppState, row: &Row) -> Result<(), CoreError> {
     let window = Window::of(row);
     if row.cf_id.is_none() && window.is_none() {
@@ -1529,27 +1637,48 @@ async fn remove(state: &AppState, row: &Row) -> Result<(), CoreError> {
         )
         .await;
     };
-    let client = connections::client_for(state, &c)
-        .await
-        .map_err(CoreError::from)?;
+    // A token that cannot be opened (unsealing failed) is a cleanup that
+    // cannot succeed as things stand: recorded (`auth`), so the row shows
+    // as stuck and the owner can act (Opus R3 note).
+    let client = match connections::client_for(state, &c).await {
+        Ok(cl) => cl,
+        Err(e) => {
+            return failed_removal(
+                state,
+                None,
+                row,
+                &CfError::Network(format!(
+                    "cannot open the Cloudflare connection's token: {e}"
+                )),
+            )
+            .await;
+        }
+    };
     let cf_id = match (&row.cf_id, window) {
         (Some(id), _) => id.clone(),
         (None, None) => unreachable!("handled above"),
         (None, Some(w)) => {
-            let origin = row.create_origin.clone().unwrap_or_default();
             let found = match named(&client, &row.zone_id, &row.hostname).await {
                 Ok(f) => f,
                 Err(e) => return failed_removal(state, Some(&client), row, &e).await,
             };
-            if let Some(h) = found
-                .iter()
-                .find(|h| created_by_kubeify(h, row, &origin, w))
-            {
-                h.id.clone()
-            } else if !found.is_empty() {
-                // Someone else's of that name: Kubeify's create cannot
-                // have succeeded (one custom hostname per name).
-                db::delete_row(&state.pool, row.id).await?;
+            if let Some(h) = found.first() {
+                // Kubeify's lost create, or someone else's: it cannot tell
+                // (Sol H5). Left alone, and shown to the owner.
+                let checks = row.checks.saturating_add(1);
+                db::record_unproven_removal(
+                    &state.pool,
+                    row.id,
+                    &h.id,
+                    &candidate_of(h),
+                    &format!(
+                        "Cloudflare has a custom hostname {} (ID {}) that Kubeify cannot tell is its own (its request got no clear answer); Kubeify leaves it. Choose \"This is ours\" to remove it at Cloudflare, or \"Not ours\" to forget it here",
+                        row.hostname, h.id
+                    ),
+                    checks,
+                    OffsetDateTime::now_utc() + as_time(FAILED_POLL),
+                )
+                .await?;
                 return Ok(());
             } else if w.settled(OffsetDateTime::now_utc()) {
                 db::delete_row(&state.pool, row.id).await?;
@@ -2528,6 +2657,15 @@ async fn run(state: AppState, leadership: Leadership) {
 ///
 /// Database errors.
 pub async fn pass(state: &AppState) -> Result<(), CoreError> {
+    // Fenced against the ownership reset (Sol H10): see
+    // [`kubeify_db::cloudflare_dns::WriterFence`].
+    let fence = kubeify_db::cloudflare_dns::WriterFence::acquire(&state.pool).await?;
+    let r = pass_fenced(state).await;
+    fence.release().await;
+    r
+}
+
+async fn pass_fenced(state: &AppState) -> Result<(), CoreError> {
     let mut kicked = false;
     for resource in db::settings_of_deleted_resources(&state.pool).await? {
         let mut tx = state
@@ -2597,12 +2735,27 @@ pub async fn pass(state: &AppState) -> Result<(), CoreError> {
     cleanup_zones(state).await
 }
 
+/// A fallback origin kept for review is read again this often.
+const REVIEW_RECHECK: Duration = Duration::from_secs(3600);
+
+fn review_checked()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static M: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
 /// Zones no resource and no customer domain uses any more: the fallback
-/// origin goes if Kubeify recorded setting it and it still names this
-/// installation's record, then (through the reconciler) that record. The
-/// zone row stays until Cloudflare confirmed (it is the only record of
-/// what to remove). (The `ssl: full` rules follow their customer domains:
-/// [`sync_full_rules`].)
+/// origin goes only while it still has the identity Cloudflare returned to
+/// Kubeify's own `PUT` (Sol H5: same origin, same creation time), then
+/// (through the reconciler) its record. One that names Kubeify's record
+/// but whose identity Kubeify cannot confirm (a lost answer, no creation
+/// time) is kept with its record and its zone row (listed when the
+/// connection or organization is deleted), and read again hourly: gone or
+/// changed there, the zone row goes. The zone row stays until Cloudflare
+/// confirmed (it is the only record of what to remove). (The `ssl: full`
+/// rules follow their customer domains: [`sync_full_rules`].)
 async fn cleanup_zones(state: &AppState) -> Result<(), CoreError> {
     let unused = db::unused_zones(&state.pool).await?;
     if unused.is_empty() {
@@ -2613,40 +2766,75 @@ async fn cleanup_zones(state: &AppState) -> Result<(), CoreError> {
         let Some(z) = db::get_zone(&state.pool, &zone_id).await? else {
             continue;
         };
+        let name = fallback_name(&marker, &z.zone_name);
+        let review = !z.fallback_set && z.fallback_origin.as_deref() == Some(name.as_str());
+        if !z.fallback_set && !review {
+            // Never Kubeify's setting: only the row (and the record) go.
+            db::delete_zone(&state.pool, &zone_id).await?;
+            super::dns::changed(state);
+            continue;
+        }
+        if review
+            && review_checked()
+                .lock()
+                .map(|m| {
+                    m.get(&zone_id)
+                        .is_some_and(|t| t.elapsed() < REVIEW_RECHECK)
+                })
+                .unwrap_or(false)
+        {
+            continue;
+        }
         let Some(c) = kubeify_db::cloudflare::get_connection(&state.pool, z.connection_id).await?
         else {
             // Not possible since the connection is kept (older rows).
             db::delete_zone(&state.pool, &zone_id).await?;
             continue;
         };
-        let client = connections::client_for(state, &c)
-            .await
-            .map_err(CoreError::from)?;
-        let name = fallback_name(&marker, &z.zone_name);
-        // Only a fallback origin Kubeify recorded setting (while none was
-        // set) that still names this installation's record, read again
-        // first (decision M of review round 2).
-        let current = if z.fallback_set {
-            client.fallback_origin(&zone_id).await
-        } else {
-            Ok(None)
+        let client = match connections::client_for(state, &c).await {
+            Ok(cl) => cl,
+            Err(e) => {
+                tracing::warn!(zone = %z.zone_name, error = %e, "cannot open a Cloudflare token to clean up a customer domains zone");
+                continue;
+            }
+        };
+        if let Ok(mut m) = review_checked().lock() {
+            m.insert(zone_id.clone(), std::time::Instant::now());
+        }
+        let current = match client.fallback_origin(&zone_id).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(zone = %z.zone_name, error = %e, "cannot read the fallback origin");
+                continue;
+            }
         };
         match current {
-            Ok(Some(f)) if f.origin.as_deref() == Some(name.as_str()) => {
+            Some(f) if z.fallback_set && fallback_identity(&z, &f) == Identity::Same => {
                 if let Err(e) = client.delete_fallback_origin(&zone_id).await {
                     tracing::warn!(zone = %z.zone_name, error = %e, "cannot remove the fallback origin Kubeify set");
                     continue;
                 }
             }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(zone = %z.zone_name, error = %e, "cannot read the fallback origin");
+            Some(f) if f.origin.as_deref() == Some(name.as_str()) => {
+                // Kubeify's record, but not provably the setting Kubeify
+                // made: kept for review, never removed by itself.
+                if z.fallback_set {
+                    let mut kept = z.clone();
+                    kept.fallback_set = false;
+                    db::upsert_zone(&state.pool, &kept).await?;
+                    tracing::warn!(zone = %z.zone_name, "the fallback origin names Kubeify's record but Kubeify cannot confirm it set it; left at Cloudflare for review");
+                }
                 continue;
             }
+            // Gone, or someone else's now: nothing of Kubeify's to remove.
+            _ => {}
         }
         // Kubeify's fallback record goes with the zone row (the managed DNS
         // reconciler removes records no longer wanted).
         db::delete_zone(&state.pool, &zone_id).await?;
+        if let Ok(mut m) = review_checked().lock() {
+            m.remove(&zone_id);
+        }
         super::dns::changed(state);
     }
     Ok(())
@@ -2759,6 +2947,7 @@ mod tests {
             strict_526_at: None,
             ssl_exception: "none".into(),
             ssl_exception_at: None,
+            conflict_candidate: None,
         }
     }
 
@@ -2787,50 +2976,29 @@ mod tests {
         OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).unwrap()
     }
 
-    /// Sol R2-4 / S6, decision M: only a custom hostname created inside the
-    /// attempt's window (pre-check − 5 s … answer + 60 s), with exactly
-    /// Kubeify's settings, is Kubeify's; a missing field is no proof.
+    /// Sol H5: what a conflict shows of the custom hostname found (its ID
+    /// and settings, missing ones as null), and when an earlier attempt
+    /// settled (nothing it asked for can still appear).
     #[test]
-    fn ownership_needs_proof() {
+    fn candidates_and_settled_attempts() {
         let asked = t("2026-12-11T10:00:00Z");
         let r = row(Some(asked));
         let w = Window::of(&r).unwrap();
         assert_eq!(w.to, t("2026-12-11T10:00:02Z"));
-        let o = "shop.example.com";
-        let yes = |h: &CustomHostname| created_by_kubeify(h, &r, o, w);
-        assert!(yes(&at_cf("2026-12-11T10:00:01Z", o, "http")));
-        // Clock skew: 5 s before the pre-check, 60 s after the answer.
-        assert!(yes(&at_cf("2026-12-11T09:59:56Z", o, "http")));
-        assert!(yes(&at_cf("2026-12-11T10:01:01Z", o, "http")));
-        // Round 1 accepted two minutes before and anything after: no more.
-        assert!(!yes(&at_cf("2026-12-11T09:59:00Z", o, "http")));
-        assert!(!yes(&at_cf("2026-12-11T10:01:03Z", o, "http")));
-        assert!(!yes(&at_cf("2026-12-11T12:00:00Z", o, "http")));
-        // Another origin, method, SNI, type or TLS minimum; missing fields.
-        assert!(!yes(&at_cf(
-            "2026-12-11T10:00:01Z",
-            "x.example.com",
-            "http"
-        )));
-        assert!(!yes(&at_cf("2026-12-11T10:00:01Z", o, "txt")));
-        let mut h = at_cf("2026-12-11T10:00:01Z", o, "http");
-        h.custom_origin_sni = Some("x.example.com".into());
-        assert!(!yes(&h));
-        for f in [
-            |h: &mut CustomHostname| h.ssl.as_mut().unwrap().method = None,
-            |h: &mut CustomHostname| h.ssl.as_mut().unwrap().cert_type = None,
-            |h: &mut CustomHostname| h.ssl.as_mut().unwrap().settings = None,
-            |h: &mut CustomHostname| {
-                h.ssl.as_mut().unwrap().settings = Some(json!({"min_tls_version": "1.0"}));
-            },
-            |h: &mut CustomHostname| h.ssl = None,
-            |h: &mut CustomHostname| h.created_at = None,
-            |h: &mut CustomHostname| h.custom_origin_server = None,
-        ] {
-            let mut h = at_cf("2026-12-11T10:00:01Z", o, "http");
-            f(&mut h);
-            assert!(!yes(&h));
-        }
+        let h = at_cf("2026-12-11T10:00:01Z", "shop.example.com", "http");
+        let c = candidate_of(&h);
+        assert_eq!(c["id"], json!(h.id));
+        assert_eq!(c["custom_origin_server"], json!("shop.example.com"));
+        assert_eq!(c["custom_origin_sni"], Value::Null);
+        assert_eq!(c["certificate_validation"], json!("http"));
+        assert_eq!(c["min_tls_version"], json!("1.2"));
+        assert_eq!(c["created_at"], json!("2026-12-11T10:00:01Z"));
+        let mut bare = h.clone();
+        bare.ssl = None;
+        bare.created_at = None;
+        let c = candidate_of(&bare);
+        assert_eq!(c["certificate_validation"], Value::Null);
+        assert_eq!(c["created_at"], Value::Null);
         // No attempt recorded: no window at all.
         assert!(Window::of(&row(None)).is_none());
         // Settled only after the window's end plus the skew.

@@ -200,15 +200,62 @@ pub struct CustomHostnameView {
     pub cleanup: Option<CustomHostnameCleanup>,
 }
 
-/// A customer domain's conflict.
+/// A customer domain's conflict: Cloudflare has a custom hostname of the
+/// name whose ID Cloudflare never returned to Kubeify's own create, so only
+/// the owner can say whether it is the app's (Sol H5).
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CustomHostnameConflict {
     /// `existing` (Cloudflare had it before Kubeify asked) or `unproven`
-    /// (found after an unclear create, not matching it exactly).
+    /// (found after a create of Kubeify's that got no clear answer, or was
+    /// refused as a duplicate).
     pub reason: String,
     /// Cloudflare's ID of the custom hostname found: what "This is ours"
     /// adopts (send it back to confirm).
     pub cloudflare_id: Option<String>,
+    /// What Cloudflare reported of it, to compare with this app's.
+    pub candidate: Option<CustomHostnameCandidate>,
+    /// `true`: the customer domain is being removed (state `deleting`):
+    /// "This is ours" removes the custom hostname found at Cloudflare,
+    /// "Not ours" forgets the customer domain here.
+    pub removal: bool,
+}
+
+/// A custom hostname a conflict found, as Cloudflare reported it.
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+pub struct CustomHostnameCandidate {
+    /// Cloudflare's ID.
+    pub id: Option<String>,
+    /// Its custom origin (this app's would be the origin domain).
+    pub custom_origin_server: Option<String>,
+    /// Its custom origin SNI (Kubeify never sets one).
+    pub custom_origin_sni: Option<String>,
+    /// Certificate validation (`http` or `txt`).
+    pub certificate_validation: Option<String>,
+    /// Minimum TLS version (Kubeify asks for 1.2).
+    pub min_tls_version: Option<String>,
+    /// When Cloudflare created it.
+    pub created_at: Option<String>,
+    /// Cloudflare's status.
+    pub status: Option<String>,
+}
+
+fn candidate_view(v: &serde_json::Value) -> CustomHostnameCandidate {
+    let f = |k: &str| v[k].as_str().map(str::to_owned);
+    CustomHostnameCandidate {
+        id: f("id"),
+        custom_origin_server: f("custom_origin_server"),
+        custom_origin_sni: f("custom_origin_sni"),
+        certificate_validation: f("certificate_validation"),
+        min_tls_version: f("min_tls_version"),
+        created_at: f("created_at"),
+        status: f("status"),
+    }
+}
+
+/// Whether a customer domain being removed waits for the owner: Cloudflare
+/// has a custom hostname of the name Kubeify cannot tell is its own.
+fn unproven_removal(h: &CustomHostname) -> bool {
+    h.state == "deleting" && h.cf_id.is_none() && h.cleanup_blocked.as_deref() == Some("unproven")
 }
 
 /// A customer domain's end-to-end check.
@@ -299,12 +346,17 @@ fn view(h: &CustomHostname, cname_target: Option<&str>) -> CustomHostnameView {
         activated_at: rfc3339(h.activated_at),
         last_checked_at: rfc3339(h.last_checked_at),
         next_check_at: rfc3339(Some(h.next_check_at)).unwrap_or_default(),
-        conflict: (h.state == "conflict").then(|| CustomHostnameConflict {
-            reason: h
-                .conflict_reason
-                .clone()
-                .unwrap_or_else(|| "existing".into()),
+        conflict: (h.state == "conflict" || unproven_removal(h)).then(|| CustomHostnameConflict {
+            reason: if unproven_removal(h) {
+                "unproven".into()
+            } else {
+                h.conflict_reason
+                    .clone()
+                    .unwrap_or_else(|| "existing".into())
+            },
             cloudflare_id: h.conflict_cf_id.clone(),
+            candidate: h.conflict_candidate.as_ref().map(candidate_view),
+            removal: h.state == "deleting",
         }),
         ssl_exception: h.ssl_exception.clone(),
         check: CustomHostnameCheck {
@@ -1229,7 +1281,7 @@ pub struct ResolveConflictRequest {
     params(("id" = Uuid, Path, description = "Customer domain ID")),
     request_body = ResolveConflictRequest,
     responses(
-        (status = 200, description = "Adopted (`ours`).", body = CustomHostnameView),
+        (status = 200, description = "Adopted (`ours`; for a customer domain being removed: removed at Cloudflare next).", body = CustomHostnameView),
         (status = 204, description = "Forgotten (`not_ours`)."),
         (status = 403, description = "Missing permission.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such customer domain (or no access).", body = Problem, content_type = "application/problem+json"),
@@ -1245,6 +1297,9 @@ pub async fn resolve_conflict(
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
     let (h, r) = load_hostname(&state, &caller, id, true).await?;
+    if unproven_removal(&h) {
+        return resolve_unproven_removal(&state, &caller, &h, &r, &req).await;
+    }
     if h.state != "conflict" {
         return Err(CoreError::Conflict("this customer domain has no conflict".into()).into());
     }
@@ -1310,6 +1365,81 @@ pub async fn resolve_conflict(
             "`ours` or `not_ours`",
         )),
     }
+}
+
+/// The owner's answer for a customer domain being removed whose custom
+/// hostname Kubeify cannot tell is its own (Sol H5): `ours` removes the
+/// one shown at Cloudflare (`domain:manage`), `not_ours` forgets the row
+/// here (`custom_hostname:manage`). Audited.
+async fn resolve_unproven_removal(
+    state: &AppState,
+    caller: &Caller,
+    h: &CustomHostname,
+    r: &Resource,
+    req: &ResolveConflictRequest,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let (ok, action) = match req.decision.as_str() {
+        "ours" => {
+            caller.authorize(Permission::DomainManage, &resource_target(r))?;
+            let Some(cf_id) = req.cloudflare_id.as_deref().filter(|c| !c.is_empty()) else {
+                return Err(ApiError::invalid_field(
+                    "cloudflare_id",
+                    "required",
+                    "send the Cloudflare ID of the custom hostname shown",
+                ));
+            };
+            let mut m = Mutation::begin(&state.pool, caller).await?;
+            let ok = db::confirm_unproven_removal(m.conn(), h.id, cf_id).await?;
+            if ok {
+                m.commit(
+                    AuditEntry::new("custom_hostname.adopt", audit_target(h, r))
+                        .metadata(json!({"resource_id": r.id, "cloudflare_id": cf_id,
+                               "reason": "unproven", "removal": true})),
+                )
+                .await?;
+            }
+            (ok, "ours")
+        }
+        "not_ours" => {
+            let mut m = Mutation::begin(&state.pool, caller).await?;
+            let ok = db::forget_unproven_removal(m.conn(), h.id).await?;
+            if ok {
+                m.commit(
+                    AuditEntry::new("custom_hostname.forget", audit_target(h, r)).metadata(
+                        json!({"resource_id": r.id, "cloudflare_id": h.conflict_cf_id,
+                               "reason": "unproven", "removal": true,
+                               "left_at_cloudflare": true}),
+                    ),
+                )
+                .await?;
+            }
+            (ok, "not_ours")
+        }
+        _ => {
+            return Err(ApiError::invalid_field(
+                "decision",
+                "invalid",
+                "`ours` or `not_ours`",
+            ));
+        }
+    };
+    if !ok {
+        return Err(CoreError::Conflict(
+            "Cloudflare's custom hostname changed since it was shown; check again and review it"
+                .into(),
+        )
+        .into());
+    }
+    if action == "ours" {
+        saas::wake();
+        let h = db::get(&state.pool, h.id)
+            .await?
+            .unwrap_or_else(|| h.clone());
+        let s = db::get_settings(&state.pool, r.id).await?;
+        return Ok(Json(view(&h, s.as_ref().map(|s| s.origin_hostname.as_str()))).into_response());
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Removes Kubeify's `ssl: full` exception of one customer domain (review
@@ -1435,6 +1565,7 @@ mod tests {
             strict_526_at: None,
             ssl_exception: "none".into(),
             ssl_exception_at: None,
+            conflict_candidate: None,
         }
     }
 

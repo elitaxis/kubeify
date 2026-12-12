@@ -70,6 +70,9 @@ pub struct Proxied {
     aop: BTreeMap<(String, Uuid), ZoneAop>,
     /// Evidence for names Kubeify does not manage (proxied or not).
     evidence: BTreeMap<String, bool>,
+    /// Zones (with their connection) read recently as active and not
+    /// paused (Sol H2): only there do proxied records protect a name.
+    zones_active: std::collections::BTreeSet<(String, Uuid)>,
 }
 
 impl Proxied {
@@ -98,12 +101,24 @@ impl Proxied {
                 .collect(),
             aop: BTreeMap::new(),
             evidence: BTreeMap::new(),
+            zones_active: std::collections::BTreeSet::new(),
         }
     }
 
-    /// With the zones' Authenticated Origin Pulls.
+    /// With the zones' Authenticated Origin Pulls, and which zones were
+    /// read recently (within [`super::evidence::EVIDENCE_MAX_AGE`]) as
+    /// active and not paused.
     #[must_use]
     pub fn with_zones(mut self, zones: &[ZoneState]) -> Self {
+        let oldest = time::OffsetDateTime::now_utc() - super::evidence::EVIDENCE_MAX_AGE;
+        self.zones_active = zones
+            .iter()
+            .filter(|z| {
+                z.zone_status.as_deref() == Some("active")
+                    && z.zone_status_at.is_some_and(|t| t >= oldest)
+            })
+            .map(|z| (z.zone_id.clone(), z.connection_id))
+            .collect();
         self.aop = zones
             .iter()
             .map(|z| {
@@ -150,7 +165,9 @@ impl Proxied {
 
     /// Whether `host` counts as proxied for origin protection (the
     /// firewall's `auto`, the exposure report): a managed name whose record
-    /// is proxied now (in an active zone), or that is meant to be and that
+    /// is proxied now in a zone read recently as active and not paused
+    /// (Sol H2: a paused zone serves the records DNS only; stale evidence
+    /// counts for nothing; needs [`Self::with_zones`]), or that is meant to be and that
     /// Kubeify saw unpublished at Cloudflare (no record reveals an
     /// address; a name not looked at yet is unknown, Sol S13); any other
     /// name on fresh evidence.
@@ -158,7 +175,10 @@ impl Proxied {
     pub fn counts_proxied(&self, host: &str) -> bool {
         match self.entry(host) {
             Some(e) => {
-                e.live
+                (e.live
+                    && self
+                        .zones_active
+                        .contains(&(e.zone_id.clone(), e.connection_id)))
                     || (e.wanted
                         && !e.published
                         && e.authority
@@ -207,7 +227,8 @@ impl Proxied {
     /// when the name carries customer domains (`customers`: which
     /// certificate their requests present is not documented); the shared
     /// CA alone when Kubeify's own certificate is not in use there and
-    /// global AOP is on.
+    /// global AOP is on; none while someone else's per-hostname
+    /// association is in place ([`Self::trust_conflict`]).
     #[must_use]
     pub fn client_auth_cas(&self, host: &str, customers: bool) -> Vec<AopCa> {
         if host.starts_with("*.") {
@@ -225,6 +246,10 @@ impl Proxied {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let own = z.own_ca.clone().map(AopCa::Own);
         match (z.hosts.get(&host).map(String::as_str), own) {
+            // Someone else's association (Sol H4): Cloudflare presents its
+            // certificate for the name, which the edges cannot know; they
+            // require none (the name shows a trust conflict).
+            (Some(super::aop::FOREIGN), _) => Vec::new(),
             (Some("active"), Some(own)) if !customers => vec![own],
             (Some("active" | "initializing" | "pending_deployment"), Some(own)) if z.global_on => {
                 vec![own, AopCa::Shared]
@@ -232,6 +257,20 @@ impl Proxied {
             _ if z.global_on => vec![AopCa::Shared],
             _ => Vec::new(),
         }
+    }
+
+    /// Whether `host` has someone else's per-hostname origin-pull
+    /// association (Sol H4): Kubeify leaves it, and the edges require no
+    /// client certificate for the name until it is removed or taken over.
+    #[must_use]
+    pub fn trust_conflict(&self, host: &str) -> bool {
+        let Some(e) = self.entry(host) else {
+            return false;
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.aop
+            .get(&(e.zone_id.clone(), e.connection_id))
+            .is_some_and(|z| z.hosts.get(&host).map(String::as_str) == Some(super::aop::FOREIGN))
     }
 
     /// Whether the edges must require a Cloudflare client certificate for
@@ -377,6 +416,7 @@ mod tests {
             proxied_off_at: None,
             wildcard_overlap: json!([]),
             wildcard_approved: json!([]),
+            aop_take_over: None,
         }
     }
 
@@ -404,6 +444,7 @@ mod tests {
             zone_status_at: None,
             strict_blocked: false,
             inactive_blocked: false,
+            overrides_checked_at: None,
         }
     }
 
@@ -471,14 +512,30 @@ mod tests {
         );
         assert_eq!(p.client_auth_cas("c.example.com", false), [AopCa::Shared]);
         assert_eq!(p.aop_kind("c.example.com", false), "shared");
-        // Someone else's association (or a refused one): the shared
-        // certificate, like a name without Kubeify's.
+        // A refused association: the shared certificate, like a name
+        // without Kubeify's.
         let p = Proxied::from_rows(&rows).with_zones(&[zone(
             "on",
             Some("CA"),
-            json!({"a.example.com": {"cert": "", "status": "foreign"}}),
+            json!({"a.example.com": {"cert": "", "status": "refused"}}),
         )]);
         assert_eq!(p.client_auth_cas("a.example.com", false), [AopCa::Shared]);
+        assert!(!p.trust_conflict("a.example.com"));
+        // Sol H4: someone else's association. Cloudflare presents that
+        // certificate for the name (per-hostname first), so requiring the
+        // shared CA (or Kubeify's) would refuse every request: none is
+        // required, with or without customer domains, and the name shows a
+        // trust conflict.
+        let p = Proxied::from_rows(&rows).with_zones(&[zone(
+            "on",
+            Some("CA"),
+            json!({"a.example.com": {"cert": "", "status": "foreign", "foreign": "ext-1"}}),
+        )]);
+        assert!(p.client_auth_cas("a.example.com", false).is_empty());
+        assert!(p.client_auth_cas("a.example.com", true).is_empty());
+        assert_eq!(p.aop_kind("a.example.com", false), "none");
+        assert!(p.trust_conflict("a.example.com"));
+        assert!(!p.trust_conflict("b.example.com"));
         // Global AOP off: only an active association is required.
         let p = Proxied::from_rows(&rows).with_zones(&[zone("off", Some("CA"), hosts)]);
         assert_eq!(p.client_auth_cas("a.example.com", false), [own]);
@@ -529,5 +586,25 @@ mod tests {
         assert!(!p.counts_proxied("direct.example.org"));
         assert!(!p.counts_proxied("unknown.example.org"));
         assert!(!p.counts_proxied("old.example.org"), "stale evidence");
+        // Sol H2: a live name counts only while its zone was read recently
+        // as active and not paused.
+        let live = row("live.example.com", true, true);
+        let mut z = zone("on", None, json!({}));
+        z.zone_status = Some("active".into());
+        z.zone_status_at = Some(now);
+        let p =
+            Proxied::from_rows(std::slice::from_ref(&live)).with_zones(std::slice::from_ref(&z));
+        assert!(p.counts_proxied("live.example.com"));
+        let mut paused = z.clone();
+        paused.zone_status = Some("paused".into());
+        let p = Proxied::from_rows(std::slice::from_ref(&live)).with_zones(&[paused]);
+        assert!(!p.counts_proxied("live.example.com"), "paused zone");
+        let mut stale = z;
+        stale.zone_status_at =
+            Some(now - super::super::evidence::EVIDENCE_MAX_AGE - time::Duration::minutes(1));
+        let p = Proxied::from_rows(std::slice::from_ref(&live)).with_zones(&[stale]);
+        assert!(!p.counts_proxied("live.example.com"), "stale zone status");
+        let p = Proxied::from_rows(&[live]);
+        assert!(!p.counts_proxied("live.example.com"), "zone never read");
     }
 }

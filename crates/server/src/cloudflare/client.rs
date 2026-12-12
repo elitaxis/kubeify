@@ -1587,6 +1587,12 @@ pub struct FallbackOrigin {
     /// Activation problems.
     #[serde(default)]
     pub errors: Vec<String>,
+    /// When the setting was created (RFC 3339).
+    #[serde(default)]
+    pub created_at: Option<String>,
+    /// When it last changed (RFC 3339).
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 /// `GET /ips`.

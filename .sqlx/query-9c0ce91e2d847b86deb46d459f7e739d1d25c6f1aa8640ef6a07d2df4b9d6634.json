@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT hostname, kind, org_id AS \"org_id: OrgId\", domain_id, connection_id, zone_id,\n                  zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,\n                  take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at,\n                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved\n           FROM cloudflare_dns_names ORDER BY hostname",
+  "query": "SELECT hostname, kind, org_id AS \"org_id: OrgId\", domain_id, connection_id, zone_id,\n                  zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,\n                  take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at,\n                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved,\n                  aop_take_over\n           FROM cloudflare_dns_names ORDER BY hostname",
   "describe": {
     "columns": [
       {
@@ -277,6 +277,17 @@
             "name": "wildcard_approved"
           }
         }
+      },
+      {
+        "ordinal": 25,
+        "name": "aop_take_over",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "aop_take_over"
+          }
+        }
       }
     ],
     "parameters": {
@@ -307,8 +318,9 @@
       false,
       true,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "1ddd203d24ba3afe67d87622eba5790e95a6d9ae24fc6fef48123a108a341672"
+  "hash": "9c0ce91e2d847b86deb46d459f7e739d1d25c6f1aa8640ef6a07d2df4b9d6634"
 }
