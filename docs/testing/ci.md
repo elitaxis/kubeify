@@ -49,8 +49,10 @@ The `rest` shard runs every test binary not listed in the script, the lib
 and bin unit tests and the doctests. Split targets always keep one
 catch-all `--skip` sub-shard so newly added tests inside a split file run
 automatically, while named `--exact` sub-shards verify via `--list` that
-their test still exists. The script fails if a listed target no longer
-exists or is listed twice.
+their test still exists. A short `--exact` slice can also run whole test
+binaries after it (`SPLIT_EXTRAS`, in a second `cargo test` command), so
+its runner isn't idle while `rest` runs long. The script fails if a listed
+target no longer exists or is listed twice.
 
 Each shard still runs `cargo test --workspace --locked` (with `--test`
 filters), so features and dependencies are the same as one unsharded run.

@@ -3,7 +3,7 @@
 
 A shard is a list of integration test target names (the files under
 `crates/*/tests/`), or a single test slice of a heavy target listed in
-`SPLIT_TARGETS`. The catch-all shard `rest` runs everything else: every
+`SPLIT_TARGETS` (plus any whole targets `SPLIT_EXTRAS` adds to that slice). The catch-all shard `rest` runs everything else: every
 test target not listed here, the lib and bin unit tests, and the doctests. So
 a new test file runs in `rest` until someone moves it into a shard of its own.
 
@@ -62,8 +62,19 @@ SHARDS = {
     "backups": ["backups", "backup_review", "routing"],  # 187+37+51
     "server-ops": ["operations", "builds", "clusters"],  # 122+120+54
     "server-deploy": ["project_summary", "rolling", "deploy"],  # 193+104+39
-    "server-flows": ["isolation", "github_e2e", "self_update", "agents", "github"],  # 122+85+73+70+33 (faster w/ shared PG)
-    # REST: everything else (~45 fast binaries + lib/bin unit tests + doctests, ~3.5-4.3 min w/ shared PG).
+    "server-flows": ["isolation", "github_e2e", "self_update", "agents"],  # 122+85+73+70 (faster w/ shared PG)
+    # REST: everything else (~50 fast binaries + lib/bin unit tests + doctests, ~3.5 min w/ shared PG).
+}
+
+# Whole test targets that also run on a split sub-shard (after its single
+# test), to use the time a short slice leaves free. Run 48962881458:
+# k8s-edge-registry tested for 56 s while rest took 423 s.
+SPLIT_EXTRAS = {
+    # 31+28+27+24+21+21+19+19+33 (rest, rest, ..., server-flows)
+    "k8s-edge-registry": [
+        "vulnscan", "certs_e2e", "auth", "hardening", "deploy_controls",
+        "routing_review", "docker_reconcile", "certs", "github",
+    ],
 }
 
 # Target kinds `cargo test` runs by default and how the catch-all selects them.
@@ -127,13 +138,14 @@ def test_targets(metadata):
     return tests
 
 
-def plan(metadata, shards=SHARDS, split_targets=SPLIT_TARGETS):
+def plan(metadata, shards=SHARDS, split_targets=SPLIT_TARGETS, split_extras=SPLIT_EXTRAS):
     """Returns ({shard: ShardSpec}, tests) with every test target placed exactly once.
 
     Each ShardSpec is a dict with:
       - targets: list of integration test target names
       - filter_args: optional list of test-harness args after `--`
       - exact_test: optional test name whose presence must be verified via `--list`
+      - extra_targets: whole targets run in a second command (split sub-shards only)
     """
     tests = test_targets(metadata)
     errors = []
@@ -171,6 +183,7 @@ def plan(metadata, shards=SHARDS, split_targets=SPLIT_TARGETS):
                     "targets": [target],
                     "filter_args": ["--exact", test_name],
                     "exact_test": test_name,
+                    "extra_targets": [],
                 }
             else:
                 skip_args = [arg for n in named for arg in ("--skip", n)]
@@ -178,7 +191,21 @@ def plan(metadata, shards=SHARDS, split_targets=SPLIT_TARGETS):
                     "targets": [target],
                     "filter_args": skip_args,
                     "exact_test": None,
+                    "extra_targets": [],
                 }
+
+    for shard, names in split_extras.items():
+        if shard not in out:
+            errors.append(f"SPLIT_EXTRAS names {shard}, which is not a split sub-shard")
+            continue
+        for name in names:
+            if name in seen_targets:
+                errors.append(f"test target {name} is in {seen_targets[name]} and {shard}")
+                continue
+            seen_targets[name] = shard
+            if name not in tests:
+                errors.append(f"shard {shard} lists {name}, which is not a test target of any workspace package")
+        out[shard]["extra_targets"] = list(names)
 
     for shard, names in shards.items():
         if shard in seen_shards:
@@ -197,6 +224,7 @@ def plan(metadata, shards=SHARDS, split_targets=SPLIT_TARGETS):
             "targets": list(names),
             "filter_args": [],
             "exact_test": None,
+            "extra_targets": [],
         }
 
     if errors:
@@ -206,9 +234,10 @@ def plan(metadata, shards=SHARDS, split_targets=SPLIT_TARGETS):
         "targets": sorted(n for n in tests if n not in seen_targets),
         "filter_args": [],
         "exact_test": None,
+        "extra_targets": [],
     }
     # Every test name lands in at least one shard (split targets appear once per sub-shard).
-    placed = {n for spec in out.values() for n in spec["targets"]}
+    placed = {n for spec in out.values() for n in spec["targets"] + spec["extra_targets"]}
     assert placed == set(tests), "shard plan lost or duplicated a target"
     return out, tests
 
@@ -219,13 +248,16 @@ def commands(shard, planned, no_run=False):
         raise ShardError(f"unknown shard {shard}; expected one of {list(planned)}")
     spec = planned[shard]
     filters = [arg for name in spec["targets"] for arg in ("--test", name)]
+    extras = [arg for name in spec["extra_targets"] for arg in ("--test", name)]
     if shard != REST:
         cmd = base + filters
         if no_run:
-            return [cmd + ["--no-run"]]
+            return [cmd + extras + ["--no-run"]]
         if spec["filter_args"]:
             cmd = cmd + ["--"] + spec["filter_args"]
-        return [cmd]
+        # Extras run whole, in their own command: the harness filters above
+        # (`--exact`/`--skip`) would apply to every binary of one command.
+        return [cmd] + ([base + extras] if extras else [])
     # `--doc` cannot be combined with other target filters, and `--no-run` does
     # not apply to doctests (`cargo test --doc --no-run` is unsupported).
     unit_and_tests = base + ["--lib", "--bins"] + filters
@@ -239,7 +271,7 @@ def shard_images(shard, planned, tests):
     if shard not in planned:
         raise ShardError(f"unknown shard {shard}; expected one of {list(planned)}")
     images = set()
-    for target in planned[shard]["targets"]:
+    for target in planned[shard]["targets"] + planned[shard]["extra_targets"]:
         for _, src_path in tests[target]:
             try:
                 with open(src_path, encoding="utf-8") as fh:
@@ -317,6 +349,8 @@ def main(argv):
                 if spec["filter_args"]:
                     extra = f" [{' '.join(spec['filter_args'])}]"
                 shown = [f"{n} ({', '.join(pkg for pkg, _ in tests[n])})" for n in spec["targets"]]
+                if spec["extra_targets"]:
+                    extra += f"; then {', '.join(spec['extra_targets'])}"
                 print(f"{shard}: {', '.join(shown) or '-'}{extra}")
         elif cmd == "images" and len(argv) == 3:
             for img in shard_images(argv[2], planned, tests):
