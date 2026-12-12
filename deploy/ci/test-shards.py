@@ -30,9 +30,11 @@ which test binaries are built and run differs. Examples are not built here
     test-shards.py run [--no-run] SHARD  run one shard's cargo test commands
     test-shards.py commands [--no-run] SHARD  print them instead
 
-Timings (seconds, GitHub's ubuntu-24.04 runner, runs 48850568908 & 48891921988)
-sized the 11 shards to keep every shard around 4-6.5 minutes of test time plus
-~1.7-2.5 minutes of compile, and peak workflow concurrency within 20 jobs.
+Timings (test-step seconds on GitHub's 4-vCPU ubuntu-24.04 runner, run
+48968106481, plus local runs of the k3s tests after they were split) size the
+11 shards so every job (~30 s setup, 2-3 min compile, tests) ends in about
+8.5 minutes, with peak workflow concurrency within 20 jobs. The three k3s
+tests are each about 2-4 minutes; the comments give each target's seconds.
 """
 
 import concurrent.futures
@@ -48,33 +50,33 @@ REST = "rest"
 # do not contend on one 4-vCPU runner. Each target maps {shard_name: exact_test
 # or None}. Exactly one entry per target must be None (catch-all via --skip).
 SPLIT_TARGETS = {
-    "k8s_edge": {
-        "k8s-edge-registry": "managed_registry_pulls_on_cluster_nodes",
-        "k8s-edge-certs": None,
+    "k8s_workloads": {
+        # kubernetes_workloads_rollouts, ~230 s
+        "k8s-workloads": None,
+        # ~140 s
+        "k8s-workloads-isolation": "kubernetes_workloads_cron_storage_and_isolation",
     },
 }
 
 SHARDS = {
-    "k8s-workloads": ["k8s_workloads"],  # ~385s
-    "hostmaint-auto": ["hostmaint_auto", "hostmaint"],  # 303+39
-    "k8s-backups": ["k8s_backups", "k8s_council", "k8s_lock", "self_backup"],  # 269+16+4+7
-    "railpack": ["railpack", "railpack_gates"],  # 181+126
-    "backups": ["backups", "backup_review", "routing"],  # 187+37+51
-    "server-ops": ["operations", "builds", "clusters"],  # 122+120+54
-    "server-deploy": ["project_summary", "rolling", "deploy"],  # 193+104+39
-    "server-flows": ["isolation", "github_e2e", "self_update", "agents"],  # 122+85+73+70 (faster w/ shared PG)
-    # REST: everything else (~50 fast binaries + lib/bin unit tests + doctests, ~3.5 min w/ shared PG).
+    "k8s-edge": ["k8s_edge", "github", "certs_e2e", "vulnscan"],  # 215 (local)+29+27+19
+    "hostmaint-auto": ["hostmaint_auto", "hostmaint"],  # 302+39
+    "k8s-backups": ["k8s_backups", "k8s_council", "k8s_lock", "self_backup", "auth", "certs"],  # 276+14+4+6+15+16
+    "railpack": ["railpack", "clusters"],  # 197+87
+    "backups": ["backups", "backup_review", "routing"],  # 186+38+55
+    "server-ops": ["operations", "builds", "routing_review", "docker_reconcile"],  # 139+121+18+17
+    # The fastest compile (~105 s) leaves room for more test time.
+    "server-deploy": ["project_summary", "rolling", "deploy", "hardening", "deploy_controls"],  # 192+97+47+16+15
+    "server-flows": ["isolation", "github_e2e", "self_update"],  # 129+89+71 (faster w/ shared PG)
+    # REST: everything else (~50 fast binaries + lib/bin unit tests + doctests,
+    # ~3 min w/ shared PG; its compile is the longest, ~5 min).
 }
 
-# Whole test targets that also run on a split sub-shard (after its single
-# test), to use the time a short slice leaves free. Run 48962881458:
-# k8s-edge-registry tested for 56 s while rest took 423 s.
+# Whole test targets that also run on a split sub-shard (after its test), to
+# use the time a k3s test leaves on its runner.
 SPLIT_EXTRAS = {
-    # 31+28+27+24+21+21+19+19+33 (rest, rest, ..., server-flows)
-    "k8s-edge-registry": [
-        "vulnscan", "certs_e2e", "auth", "hardening", "deploy_controls",
-        "routing_review", "docker_reconcile", "certs", "github",
-    ],
+    "k8s-workloads": ["agents"],  # 56
+    "k8s-workloads-isolation": ["railpack_gates"],  # 129
 }
 
 # Target kinds `cargo test` runs by default and how the catch-all selects them.
