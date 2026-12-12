@@ -1016,25 +1016,39 @@ in its DNS column.
   services keep what they once saw). A name that is already DNS only stays
   so until it can turn orange. Kubeify turns a name orange only on a
   Full (strict) it checked at Cloudflare within the last 15 minutes (its
-  rule in place and last, or the zone's own mode), and only in an
-  **active** zone: a zone still pending (its nameservers not yet at
-  Cloudflare) publishes nothing proxied, and its names say so.
+  rule in place and last, or the zone's own mode together with a read of
+  the zone's Configuration Rules that found none overriding it), and only
+  in a zone it read within the last 5 minutes as **active and not
+  paused**: a zone still pending (its nameservers not yet at Cloudflare)
+  publishes nothing proxied, and its names say so. If you pause
+  Cloudflare for a zone, its records are served DNS only: Kubeify marks
+  the proxied names *blocked: zone paused*, stops counting them as
+  protected (the firewall's *Automatic* opens 80/443 again for them) and
+  notifies you; it continues once the zone is resumed.
 - **When Kubeify cannot set Full (strict).** If the token lacks *Config
   Rules Edit* and the zone's SSL mode is not Full (strict), names meant to
   be proxied are **blocked** (never published DNS only instead): each says
-  so, *Settings → Cloudflare* shows the zone with the two fixes, and you
+  so, *Settings → Cloudflare* shows the zone with the fixes, and you
   get one notification. Either add *Zone → Config Rules → Edit* to the
   token (Kubeify then sets Full (strict) for its own names only), or use
   *Set zone SSL to Full (strict)…* (type the zone's name): it changes the
   zone's own mode, so every site in the zone — also ones Kubeify doesn't
-  run — must then present a certificate Cloudflare trusts.
+  run — must then present a certificate Cloudflare trusts. The zone's own
+  mode counts only while Kubeify can verify that no Configuration Rule
+  overrides it for the name: the token needs at least *Zone → Config
+  Rules → Read* for that (Edit includes it); without it, or when another
+  rule sets the SSL mode and Kubeify cannot write its own after it, the
+  names stay blocked.
 - **Explicit wildcard domains** (`*.shop.example.com`): Cloudflare's
   wildcard rule also matches deeper names (`api.team.shop.example.com`).
-  Kubeify looks for records under the wildcard's base it doesn't manage
-  and, if there are any, waits with the list (*Apply anyway…* on the
-  domain applies Full (strict) to them too; names that appear later need
-  approval again). The generated names' wildcard always lists its names
-  exactly.
+  Kubeify looks for records under the wildcard's base that aren't its own
+  (judged by the records at Cloudflare, also for names it tracks as a
+  conflict) and, if there are any, waits with the list (*Apply anyway…* on
+  the domain applies Full (strict) to them too). Once the wildcard is
+  live, names that appear under it later don't take its rule away: the
+  domain lists them with *Apply anyway…* and you get a notification. The
+  generated names' wildcard always lists its names exactly, and leaves out
+  a name someone else has a record for.
 - **Authenticated origin pulls.** For proxied names Kubeify uploads a
   client certificate of its own per zone (a CA it generates; the private
   keys are not kept) and has Cloudflare present it for exactly those names
@@ -1049,9 +1063,14 @@ in its DNS column.
   `cloudflare.origin_pull_ca_file` replaces it) and the name warns that IP
   allowlists and per-visitor rate limits are then only as strong as that.
   Kubeify reads a name's association before writing it: a name already
-  associated with someone else's client certificate is left alone (it
-  keeps the shared certificate, with the warning), and a name Cloudflare
-  refuses falls back alone, not the whole zone. Not covered (known
+  associated with someone else's client certificate is left alone, and
+  since Cloudflare then presents that certificate for it, your servers
+  require no client certificate for that name (so the site keeps
+  working); the domain shows *uses another origin-pull certificate* with
+  the certificate's ID: remove that association in Cloudflare, or *Take
+  over origin pulls…* (typed confirmation, audited) to have Kubeify
+  replace exactly that one with its own. A name Cloudflare refuses falls
+  back alone, not the whole zone. Not covered (known
   limitation): the panel domain (served by the installer's Traefik) and
   wildcard domains — their allowlists and rate limits are only as strong
   as the shared certificate. A domain whose app carries customer domains
@@ -1061,6 +1080,13 @@ in its DNS column.
   Kubeify re-reads the zone every 30 minutes while it proxies names there
   (a setting switched off at Cloudflare is turned on again, and the
   servers stop asking for a certificate Cloudflare stopped sending).
+- **Conflicts on live names.** When records Kubeify didn't create appear
+  at a name Cloudflare proxies with Kubeify's SSL rule (someone adds an
+  IPv6 record by hand), Kubeify shows the conflict and notifies you, but
+  keeps the rule and the origin-pull association: dropping Full (strict)
+  from a live site could break it. It adds a name to its rule or
+  association only right after listing the name's records and finding
+  only its own.
 - **Turning the proxy off** for a name (*DNS only* in its dialog) first gets
   it a Let's Encrypt certificate and stops requiring Cloudflare's client
   certificate, then turns the cloud grey; the name says "Turning the proxy
@@ -1108,7 +1134,9 @@ in its DNS column.
   Cloudflare ID, so it never changes or deletes production's objects.
   Customer domains then show a conflict: answer *This is ours* only for
   those the copy really serves. A restore of the same installation does
-  not need it.
+  not need it. The reset waits (up to 20 seconds) for Kubeify's own
+  Cloudflare passes to finish and none starts until it is done, so it is
+  also safe while servers of the copy are running.
 - **Each name through its owner's token.** Records are written only with
   the connection that holds the name for its owner; a zone shared by two
   organizations' connections gets each one's SSL rules separately.
@@ -1117,7 +1145,7 @@ in its DNS column.
   Encrypt certificates (through DNS-01 while not published yet) and the
   shared origin-pull certificate; without *Config Rules Edit* a name meant
   to be proxied is blocked (unless the zone's own SSL mode is already
-  Full (strict); see above); without *Zone Settings Edit* there is no global
+  Full (strict) and the token can read Configuration Rules; see above); without *Zone Settings Edit* there is no global
   authenticated origin pull fallback.
 - **Upgrading from a Cloudflare DNS provider**: the migrated connection does
   not manage records until you turn on *Manage DNS records* on it, so the
@@ -1245,8 +1273,11 @@ domains itself through the API.
    its other managed records, also through a connection that does not
    manage your other records; it goes once no app uses the zone). A
    fallback origin you (or another Kubeify instance) set is used and never
-   changed or removed — Kubeify removes only one it recorded setting while
-   the zone had none. A zone set up through one connection is only read
+   changed or removed — Kubeify removes only one Cloudflare confirmed
+   setting for it, and only while it is still that very setting (same
+   creation time). If Kubeify's request to set it got no answer, the
+   setup says so (*fallback unconfirmed*) and Kubeify never removes it by
+   itself. A zone set up through one connection is only read
    through the others (another organization's apps on the same zone). Anything left for you (Cloudflare for SaaS off, the
    origin record missing or grey, the SSL mode Off/Flexible) is listed
    with a link into Cloudflare's dashboard; *Check setup again* after
@@ -1271,10 +1302,14 @@ domains itself through the API.
    hostname of that name (yours, or another Kubeify instance's), Kubeify
    refuses it and leaves Cloudflare's alone. When Cloudflare's answer is
    unclear (unreachable, an error after it may have created it) the domain
-   stays *Validating* while Kubeify finds out, adopting only one created
-   within a minute of its request with exactly its settings; anything else
-   shows as *Taken at Cloudflare* with *This is ours…* (adopt the one
-   shown) and *Not ours…* (forget it here; Cloudflare's stays).
+   stays *Validating* while Kubeify finds out. Kubeify owns a custom
+   hostname only by the ID Cloudflare returned to its own request, so one
+   it finds then (its own with a lost answer, or someone else's created
+   meanwhile with the same settings) shows as *Taken at Cloudflare* with
+   its ID and settings, *This is ours…* (adopt the one shown) and *Not
+   ours…* (forget it here; Cloudflare's stays). The same choice appears
+   when you remove such a domain: *This is ours* removes it at Cloudflare,
+   *Not ours* only forgets it.
 5. **From the app**: *Create a token for the app* (section menu) mints a
    token that can only manage this app's customer domains:
 

@@ -2442,8 +2442,10 @@ What changes in exposure:
   zones; with Cloudflare's shared certificate only that it comes from
   Cloudflare, and the name says so). The *Behind Cloudflare* setting only
   decides this header trust: the Cloudflare-only firewall's `auto` needs
-  each served name to be proxied through a record Kubeify manages (in an
-  active zone; or meant to be and seen unpublished at Cloudflare), or to
+  each served name to be proxied through a record Kubeify manages (in a
+  zone read within 30 minutes as active and not paused — a paused zone
+  serves its records DNS only; or meant to be and seen unpublished at
+  Cloudflare), or to
   resolve only to Cloudflare's addresses (looked up every 10 minutes; a
   failed lookup is unknown, and an observation older than 30 minutes
   counts for nothing), so a DNS-only site never loses its direct visitors
@@ -2455,7 +2457,9 @@ What changes in exposure:
   kubeify_ssl_<marker>_<connection>_…`), per-hostname origin-pull
   certificates (stored IDs). Objects of another Kubeify installation are
   someone else's; a database cloned to start another installation resets
-  its ownership first (new marker, every stored ID forgotten; audited). A record nobody marked is adopted only when it already
+  its ownership first (new marker, every stored ID forgotten; audited;
+  fenced against Kubeify's own Cloudflare passes by an advisory lock, so
+  no pass works under the old marker or IDs after it, review round 3). A record nobody marked is adopted only when it already
   points where Kubeify would point the name (same type and content; its
   proxy is kept), otherwise it blocks the name (`conflict`) until someone
   with `domain:manage` (an org's name), instance settings (the instance's)
@@ -2474,12 +2478,18 @@ What changes in exposure:
   the instance and that org are the same team, as in n63), and each name
   is written with the connection chosen for it; zone-wide objects (SSL
   rules, origin-pull certificates) are kept per connection for its own
-  names, so one org's token never writes another's names. A name's SSL
-  rule and origin-pull association are written only once Kubeify has
-  authority over its records (it found nothing there it does not own), so
-  a live site someone else runs at a name never inherits Kubeify's strict
-  mode; an association with someone else's certificate is never
-  overwritten or removed (each is read first). When Kubeify loses write
+  names, so one org's token never writes another's names. A host is added
+  to Kubeify's SSL rule or origin-pull association only right after a
+  listing of its records in the same pass found nothing there Kubeify does
+  not own (review round 3, Sol H3), so a live site someone else runs at a
+  name never inherits Kubeify's strict mode; one already covered keeps
+  them while Cloudflare proxies it, even when a conflict appears (shown and
+  notified; dropping Full (strict) from a live site could break it, Opus
+  N-1). An association with someone else's certificate is never
+  overwritten or removed (each is read first) unless an admin approves
+  replacing exactly that one (audited); meanwhile the edges require no
+  client certificate for that name, because Cloudflare presents the other
+  certificate there (Sol H4) — the name shows it as a trust conflict. When Kubeify loses write
   authority over a name (a second org appears, the connection stops
   managing DNS or is disconnected) it releases it: nothing is changed or
   deleted at Cloudflare, it only watches whether Cloudflare still proxies
@@ -2502,12 +2512,17 @@ What changes in exposure:
   other rules and the zone's own SSL mode are never touched — except by
   the explicit, typed and audited *Set zone SSL to Full (strict)*. A name
   meant to be proxied is never published DNS only: its record is created
-  proxied, in an active zone, once a recently verified Full (strict) and
-  its certificate are in place; without a way to Full (strict) it stays
-  unpublished (`blocked`, the owner is notified). An explicit wildcard
+  proxied, in a zone freshly read as active and not paused, once a
+  recently verified Full (strict) and its certificate are in place (the
+  zone's own mode counts only with a fresh read of the rules that could
+  override it; Config Rules Read suffices for that, Sol H8); without a
+  way to Full (strict) it stays unpublished (`blocked`, the owner is
+  notified). A mixed orange/grey set rewritten into one record keeps an
+  orange record until the last call (Sol H1). An explicit wildcard
   route's rule (Cloudflare's wildcard operator matches every depth) waits
-  while other names live under its base, until an admin accepts exactly
-  those. Full (strict) stays until Cloudflare stopped proxying a name,
+  while names with records that are not Kubeify's (by the records at
+  Cloudflare) live under its base, until an admin accepts exactly those;
+  once live, names found later are reported, not a reason to drop it. Full (strict) stays until Cloudflare stopped proxying a name,
   plus 10 minutes. Origin CA
   private keys are generated on the control plane and sealed with the
   owner's data key like every certificate key; Cloudflare only receives the
@@ -2529,8 +2544,12 @@ What changes in exposure:
   back to global AOP (`tls_client_auth`) with the shared certificate, which
   every Cloudflare customer's zone presents, and the name warns that IP
   allowlists and rate limits are only as strong as that (also for a name
-  that has someone else's association, or that Cloudflare refused, and
-  for an origin carrying customer domains: its domain view says so). Not
+  that Cloudflare refused, and for an origin carrying customer domains:
+  its domain view says so; a name with someone else's association
+  requires no client certificate at all until it is resolved). A client
+  certificate is forgotten only once Cloudflare confirmed deleting it, so
+  a failed delete never drops another certificate's CA from the edges
+  (Sol H9). Not
   covered (known limitation): wildcard routes (`HostRegexp` carries no
   per-host TLS options) and the panel domain (installer's Traefik);
   allowlists and rate limits there are only as strong as the shared
@@ -2815,24 +2834,27 @@ DNS credentials.
     someone else's (refused, nothing sent). The pre-check's moment and the
     latest moment the request can answer are recorded before it, the real
     answer after; without an ID (a lost answer, a crash, a duplicate
-    answer) a custom hostname found under the name is Kubeify's only when
-    Cloudflare created it within [pre-check − 5 s, answer + 60 s] with
-    exactly the settings Kubeify sent (custom origin, no custom SNI,
-    validation method, `dv`, minimum TLS) — a missing field is no proof.
-    Otherwise the row is a `conflict` and Cloudflare's object is never
-    touched by Kubeify on its own; the owner may say it is the app's
-    ("This is ours", `domain:manage`, bound to the Cloudflare ID shown) or
-    forget it ("Not ours"), both audited (custom metadata, a better marker,
-    is Enterprise-only). A residual: someone who creates the same name
-    with identical settings within that minute of Kubeify's request is
-    indistinguishable from Kubeify's own create.
+    answer) a custom hostname found under the name is **never** taken by
+    matching (review round 3, Sol H5: another operator or installation can
+    create the same name with the same settings in the same minute): the
+    row is a `conflict` that shows the candidate's ID and settings, and
+    Cloudflare's object is never touched by Kubeify on its own; the owner
+    may say it is the app's ("This is ours", `domain:manage`, bound to the
+    Cloudflare ID shown) or forget it ("Not ours"), both audited (custom
+    metadata, a better marker, is Enterprise-only). A removal without an
+    ID that finds one waits for the same choice instead of deleting it.
   - *Fallback origin*: its name carries this installation's marker (n76's
     random installation marker, the same one record comments and rule refs
     carry; `kubeify-saas-fallback-<marker>.<zone>`), but a fallback origin
-    is Kubeify's only when Kubeify recorded setting it while the zone had
-    none (written before the call) and it still names that record — never
-    inferred from the name or the records there. Another installation's or
-    the owner's is used and never changed or removed.
+    is Kubeify's only after Cloudflare answered Kubeify's own `PUT`, with
+    the identity Cloudflare returned (its creation time; review round 3,
+    Sol H5), and cleanup removes it only while it still has that identity
+    — never inferred from the name or the records there. One without a
+    confirmed identity (a lost answer) is kept and shown for review.
+    Another installation's or the owner's is used and never changed or
+    removed. A connection no longer eligible for the organization creates
+    no zone setup, publishes no fallback record and sets no fallback
+    origin (Sol H6); it still reads and cleans up what exists.
   - *SSL rules*: only rules whose `ref` starts with this installation's
     and the connection's `kubeify_saas_full_<marker>_<connection>_` (see
     "SSL mode").

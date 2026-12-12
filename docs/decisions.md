@@ -3146,7 +3146,16 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   for its owner to answer "This is ours" / "Not ours"; its create window,
   end-to-end check and `ssl: full` exception are forgotten and its lease
   cleared; one being removed is dropped (removing it would delete the
-  original's). The reset waits (`409 operation_running`) while a customer
+  original's). The reset is fenced against every Cloudflare writer
+  (review round 3, Sol H10): the managed DNS reconciler's and the customer
+  domains job's passes each hold a shared advisory lock
+  (`kubeify.cloudflare_writers`) from before they read the marker until
+  they end, and the reset takes it exclusively in its transaction — it
+  waits up to 20 s for running passes, and no pass starts before it
+  committed, so no writer ever works under the old marker or with
+  forgotten IDs after it (the CLI uses the same fence, so it is safe with
+  the servers running too). The reset waits (`409 operation_running`) while
+  a pass is still running after 20 s or a customer
   domain operation holds its lease, since it may be talking to Cloudflare
   and record the forgotten ID again), Origin CA (`POST /certificates` with
   an API token holding SSL and Certificates Edit; validity 7…5475 days),
@@ -3418,6 +3427,10 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     (Opus L-g): rewritten in place where the type stays; leftovers deleted;
     then one record of another type is rewritten in place into the wanted
     type (CNAME ↔ A/AAAA, `PUT` may change the type); the rest created.
+    The record rewritten in place is a proxied one whenever the name has
+    one (review round 3, Sol H1): the DNS-only ones go first, so a mixed
+    set converted to a CNAME stays proxied after every call and after a
+    failed rewrite.
     *Adopted DNS-only records* stay DNS only under `auto`
     (`adopted_grey`; review round 2, Opus L-a): adopting never changes how
     a name behaves. The connection's page lists them ("DNS only –
@@ -3477,30 +3490,46 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   - **Ordering** (no name is ever served without a valid certificate, and
     the address of a name meant to be proxied is never published; review
     fixes Sol #5/#9/#11, Opus M1; round 2, Sol R2-1/R2-2/R2-8, Opus M-b):
-    a record is proxied only in an **active** zone (a pending zone serves
-    its records DNS only: the name is `blocked`, "the zone is not active
-    yet", nothing is published, and the owner gets
-    `cloudflare.zone_not_active` once; the zone's status is read again
-    every 5 minutes while names wait) once Cloudflare validates the origin with a
+    a record is proxied only in a zone read within the last 5 minutes as
+    **active and not paused** (review round 3, Sol H2: the zone's `paused`
+    flag is kept in the connection's zone cache and read with the status;
+    a pending or paused zone serves its records DNS only: the name is
+    `blocked` — "the zone is not active yet" / "zone paused" — nothing is
+    published, and the owner gets `cloudflare.zone_not_active` once; the
+    status is read again every 5 minutes while Kubeify proxies or means to
+    proxy names in the zone, and a name waits while it cannot be read). A
+    zone that becomes paused turns its proxied names `blocked: zone
+    paused` (their records stay as they are; `proxied_live` false, so the
+    firewall's `auto` stops counting them) and notifies; for origin
+    protection a proxied record counts only while its zone was read as
+    active and not paused within 30 minutes. A record is proxied once
+    Cloudflare validates the origin with a
     **current, verified Full (strict)** for it — Kubeify's rule read back
     within the last 15 minutes, in place and after every other rule that
     sets the SSL mode (`rules_verified_at`; a failed rule write clears it),
-    or the zone's own mode `strict` read within 15 minutes with no other
-    rule setting the mode (`ssl_overrides`: `none`, or `unknown` when the
-    token cannot read rules: then the zone's mode is taken as it is);
-    `full` does not check the certificate — and a certificate for it (a
+    or the zone's own mode `strict` read within 15 minutes **and** a read of
+    the zone's configuration rules within 15 minutes that found no other
+    rule setting the mode (review round 3, Sol H8: `ssl_overrides` `none`
+    with `overrides_checked_at`; Config Rules *Read* is enough for that
+    read, Edit includes it; `unreadable` when the token cannot read them,
+    `some` when another rule sets the mode; an unread or stale `none` is
+    not verified) — `full` does not check the certificate — and a certificate for it (a
     wildcard: for every routed name it covers; an explicit wildcard route:
     the route itself) reached every edge routing it (`cert_distributions`
     confirmed). Without the Config Rules permission and a zone not in Full
     (strict) such a name is **blocked**, never published DNS only instead:
     the name says so with both fixes, the connection's page shows the zone,
     and the owner gets `cloudflare.ssl_strict_blocked` once (audited
-    `cloudflare.dns.ssl_strict_blocked`). The fixes: add "Zone → Config
-    Rules → Edit" to the token, or the one-click, confirmed (typed zone
-    name) and audited `POST
+    `cloudflare.dns.ssl_strict_blocked`). The same holds for a zone in Full
+    (strict) whose rules the token cannot read (`unreadable`), or where
+    another rule sets the mode and Kubeify cannot write its own after it.
+    The fixes: add "Zone → Config Rules → Edit" to the token, or the
+    one-click, confirmed (typed zone name) and audited `POST
     /cloudflare-connections/{id}/zones/{zone_id}/ssl-strict` (needs Zone
     Settings Edit; it changes the mode of every site in the zone, which
-    the dialog says). Cloudflare's own view of a name decides "proxied":
+    the dialog says) — which alone unblocks nothing while the rules cannot
+    be read (it then needs at least "Zone → Config Rules → Read"; the
+    token template already asks for Edit, which includes Read). Cloudflare's own view of a name decides "proxied":
     one proxied A/AAAA/CNAME record proxies the whole name (Cloudflare's
     documented semantics for a mixed set), so no orange record ever turns
     grey by taking over or adopting a set; only an explicit Off, once ready
@@ -3514,16 +3543,36 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     then the name says `waiting` and why. For origin protection a managed
     name not published yet counts as proxied (no record reveals an
     address) once Kubeify saw it unpublished at Cloudflare.
-  - **Authority before policy** (review round 2, Sol R2-3, Opus L-b). A
-    name's SSL rule and origin-pull association are written only after
-    Kubeify's last look at the name's records found nothing it does not
-    own (`authority`: owned, adopted or taken over records, or none at
-    all); a live site someone else runs at a name in conflict never
-    inherits Kubeify's strict mode. Each origin-pull association is read
+  - **Authority before policy; policy stays on live names** (review
+    round 2, Sol R2-3, Opus L-b; round 3, Opus N-1, Sol H3). *Adding* a
+    host to Kubeify's SSL rule or origin-pull association needs a listing
+    of the name's records taken in the same pass, right before the write,
+    that finds only Kubeify's (owned, adopted or taken over; for the
+    generated names' wildcard also each routed name under it, whose exact
+    record would be another site); a failed listing adds nothing, and the
+    stored `authority` of an earlier look is never enough on its own. A
+    host *already covered* keeps its policy while Cloudflare proxies it and
+    for the 10 minutes after it goes grey, even when a conflict or a
+    foreign record appears there: the name shows the conflict, the owner
+    gets `cloudflare.policy_conflict` (audited
+    `cloudflare.dns.policy_conflict`), and Full (strict) is never silently
+    dropped from a live name. Each origin-pull association is read
     before Kubeify writes or removes it: one with a certificate that is not
-    Kubeify's is `foreign` and never touched (the name falls back to the
-    shared certificate, with a warning); cleanup removes an association
-    only while it is still on Kubeify's certificate. Names are associated
+    Kubeify's is `foreign` and never touched (review round 3, Sol H4:
+    Cloudflare presents that certificate for the name — per-hostname
+    associations take precedence — so the edges require **no** client
+    certificate for it, preserving the owner's working setup; the name
+    shows a trust conflict with the other certificate's ID and how to
+    resolve it: remove that association in Cloudflare, or let Kubeify take
+    it over — `POST /domains/{id}/cloudflare/origin-pull-take-over
+    {hostname, certificate_id}`, explicit and audited
+    `domain.cloudflare.origin_pull_take_over`, one-shot: only the
+    association with that certificate is replaced, one that changed since
+    is left and needs approval again); cleanup removes an association
+    only while it is still on Kubeify's certificate, and a client
+    certificate leaves Kubeify's list only once Cloudflare confirmed
+    deleting it (Sol H9: a failed delete keeps its ID for the next try and
+    every other certificate's CA stays trusted). Names are associated
     one at a time, so a name Cloudflare refuses (`refused`, tried again on
     drift) never moves the rest of the zone to the shared certificate.
     Association states are read again least recently read first (at most
@@ -3549,14 +3598,21 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     generated names' wildcard always lists the routed names it covers,
     exactly; an explicit wildcard route (a domain `*.x`) gets
     `(http.host wildcard "*.x")` only once Kubeify listed the zone's
-    A/AAAA/CNAME records under `x` (any depth, `name.endswith`) and found
-    none it does not manage, or an admin accepted exactly the ones found
-    (*Apply anyway*, `POST /domains/{id}/cloudflare/wildcard-rule {hostname,
-    names}`, audited `domain.cloudflare.wildcard_rule`; names found there
-    later need approval again). Until then the route is `blocked` and
-    lists them (`wildcard_overlap`); its record is published only after
-    the rule, like any proxied name, and its own certificate distribution
-    gates it. A name proxied
+    A/AAAA/CNAME records under `x` (any depth, `name.endswith`) **in the
+    same pass** and found none that is not Kubeify's — by current remote
+    ownership in this zone and connection (its marker or a record ID it
+    stored), never by its own rows: a name Kubeify tracks as a `conflict`
+    has someone else's records and counts (review round 3, Sol H7) — or an
+    admin accepted exactly the ones found (*Apply anyway*, `POST
+    /domains/{id}/cloudflare/wildcard-rule {hostname, names}`, audited
+    `domain.cloudflare.wildcard_rule`); a failed listing adds nothing. Until
+    then the route is `blocked` and lists them (`wildcard_overlap`); its
+    record is published only after the rule, like any proxied name, and
+    its own certificate distribution gates it. Approval applies only
+    before the rule is first applied (Opus N-1): names found later under a
+    live wildcard are listed on the name, the owner gets
+    `cloudflare.policy_conflict` with an approval request, and the rule
+    stays. A name proxied
     now joins a rule only once a certificate for it is in place. It
     creates the entry point only when the zone has none (`POST
     /zones/{id}/rulesets`, phase `http_config_settings`) and otherwise
@@ -3645,7 +3701,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     fields; both are left out when empty (unchanged hashes).
   - **Behind Cloudflare, real state** (replaces n77's interim): a managed
     name is proxied when its record is proxied at Cloudflare now
-    (`proxied_live`); the instance is behind Cloudflare once any managed
+    (`proxied_live`; for origin protection only while its zone was read
+    as active and not paused within 30 minutes, review round 3); the instance is behind Cloudflare once any managed
     record is (the setting stays as an explicit override for DNS kept at
     Cloudflare by hand; names Kubeify does not manage count as proxied only
     on evidence, n77). `routing::origin::behind_cloudflare`
@@ -3869,17 +3926,23 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     one every Cloudflare object Kubeify creates carries — record comments,
     rule refs, this name —, which a self-backup restore keeps since it is
     part of the dump; a CNAME to the ingress host name only while that one is proxied, else proxied A/AAAA records of the forwarding servers' addresses; without route from any server, a CNAME to the origin domain; kept by n78's reconciler,
-    never overwriting a record it does not own), records the fallback as
-    set, then sets it once the record is proxied. **A fallback origin is
-    Kubeify's only when Kubeify recorded setting it while none was set**
-    (`fallback_set`, written before the call; review round 2, decision M)
-    and it still names this installation's record — never inferred from
-    the name or the records there: an owner who sets the fallback to that
-    name by hand keeps it. Anything else is used and never changed or
-    removed. When no resource and no customer domain uses the zone any
-    more, Kubeify removes the fallback origin only while it is Kubeify's
-    by that record and names its record (read again first), then the
-    reconciler its record; the `ssl: full` rules follow their customer
+    never overwriting a record it does not own), then sets it once the
+    record is proxied and a fresh read shows the zone active and not
+    paused (review round 3, Sol H2). **A fallback origin is Kubeify's only
+    after Cloudflare answered Kubeify's own `PUT`** (review round 3, Sol
+    H5): `fallback_set` and the identity Cloudflare returned
+    (`fallback_created_at` / `fallback_updated_at`) are recorded after the
+    answer, never before the call and never inferred from the name or the
+    records there. One that names Kubeify's record without that answer (a
+    lost answer) is kept with its record and shown for review
+    (`fallback_unconfirmed`, non-blocking); Kubeify never removes it by
+    itself. Anything else is used and never changed or removed. When no
+    resource and no customer domain uses the zone any more, Kubeify
+    removes the fallback origin only while it still has that identity
+    (same origin and the same creation time, read again first; an
+    unknown time on either side is ambiguous: kept, with its record and
+    the zone row, listed when the connection or organization is deleted,
+    read again hourly), then the reconciler its record; the `ssl: full` rules follow their customer
     domains. The zone's setup stays with the connection that made it
     while that connection works (resources of several orgs may share a
     zone; the setup's objects are the instance's, not a token's), and is
@@ -3888,6 +3951,13 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     ("set up through the Cloudflare connection X"). A failing or deleted
     holder hands the setup on (to the checking connection, or on
     deletion to another connection the zone's customer domains use).
+    *Eligibility at the write boundary* (review round 3, Sol H6): the
+    setup check decides `eligible` first; a connection no longer eligible
+    creates no zone setup row, takes over no holder, sets no fallback
+    origin, and the reconciler publishes the fallback record for a zone
+    without one only while some resource using the zone through its
+    holder connection is eligible; reads and cleanup of what exists keep
+    working.
   - **Customer domains.** `POST /resources/{id}/custom-hostnames
     {hostname, certificate_validation: http | txt}` (`custom_hostname:manage`):
     exact names only (wildcards need Enterprise), not in the app's own zone
@@ -3905,23 +3975,25 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     time* (review round 2, Sol S6): create, poll, "Check now" and removal
     — in the API or the sync job — each take the row's lease first
     (`custom_hostnames::claim`) and skip a row another operation holds; a
-    crash lets the lease expire. **Ownership by proof (review round
-    2, decision M, Sol R2-4):** before a create Kubeify looks the name up
-    at Cloudflare; one there already is someone else's (`409` in the
-    request, the row removed, nothing sent; Kubeify never asked). The
-    attempt records the pre-check's moment and, before the request, the
-    latest moment it can answer (the lease's end), then the real answer's
-    moment (`create_requested_at`, `create_answer_at`). After an unclear
-    outcome (unreachable, a server error, a timeout, a database failure
-    after the answer: `202`, `pending`, `last_error`, not routed) or a
-    duplicate answer, a custom hostname of the name is Kubeify's only
-    when Cloudflare created it within [pre-check − 5 s, answer + 60 s]
-    with exactly Kubeify's settings — the custom origin, no custom SNI,
-    the validation method, `dv`, minimum TLS 1.2 — a missing field being
-    no proof (custom metadata would be better but is Enterprise-only).
-    Anything else is a **conflict** (state `conflict`, `conflict.reason`
-    `existing` or `unproven`, `conflict.cloudflare_id` the one found; never
-    adopted, changed or removed; not routed): the owner chooses `POST
+    crash lets the lease expire. **Ownership only by Cloudflare's answer
+    (review round 2, decision M, Sol R2-4; round 3, Sol H5):** before a
+    create Kubeify looks the name up at Cloudflare; one there already is
+    someone else's (`409` in the request, the row removed, nothing sent;
+    Kubeify never asked). The attempt records the pre-check's moment and,
+    before the request, the latest moment it can answer (the lease's end),
+    then the real answer's moment (`create_requested_at`,
+    `create_answer_at`). Kubeify owns a custom hostname **only by the ID
+    Cloudflare returned to its own create**: matching by creation time
+    and settings is no proof (another operator or installation can create
+    the same name with the same settings in that window). After an
+    unclear outcome (unreachable, a server error, a timeout, a database
+    failure after the answer: `202`, `pending`, `last_error`, not routed)
+    or a duplicate answer, a custom hostname of the name found later is a
+    **conflict** (state `conflict`, `conflict.reason` `existing` or
+    `unproven`, `conflict.cloudflare_id` the one found, `conflict.candidate`
+    its custom origin, SNI, validation method, minimum TLS version,
+    creation time and status to compare; never adopted, changed or
+    removed; not routed): the owner chooses `POST
     /custom-hostnames/{id}/conflict {decision: "ours", cloudflare_id}`
     (`domain:manage`; adopts exactly the one shown, `409` when it changed;
     audited `custom_hostname.adopt`) or `{decision: "not_ours"}`
@@ -3938,9 +4010,13 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     `DELETE /custom-hostnames/{id}` stops routing at once and the sync job
     removes it at Cloudflare (`cf_id` is recorded even on a row being
     removed meanwhile; a row without one whose create may still be in
-    flight is looked up by proof, waiting until its window is over; one
-    of the name that is not Kubeify's means Kubeify's create cannot have
-    succeeded);
+    flight waits until its window is over; a custom hostname of the name
+    found then is never removed: the row shows it for review —
+    `cleanup.blocked` `unproven`, `conflict` with `removal: true` and the
+    candidate — and the same `POST …/conflict` answers it: `ours` removes
+    exactly the one shown, `not_ours` forgets the row; until then it is
+    listed as stuck when the connection or organization is deleted; a
+    token that cannot be opened is recorded as `auth`, Opus R3 note);
     `POST /custom-hostnames/{id}/check` polls now.
   - **Sync job** (leader `cloudflare_saas`, every 10 s or on a local wake):
     polls due customer domains — pending ones after

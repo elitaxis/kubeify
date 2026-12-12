@@ -2109,18 +2109,29 @@ refresh.
                  / keep (connection failing: unknown, retried)
    names still routed but not writable ─▶ released (observed: records or lookup;
                  failed observation = unknown, kept) / untouched (connection failing)
-   per (zone, connection): zone status (re-read while names wait) ─▶ explicit wildcards'
-             overlap (name.endswith) ─▶ settings (tls_client_auth on; refreshed_at)
-             ─▶ SSL rules for names with authority (plan::has_policy; own refs, kept
-             last; rules_verified_at, ssl_overrides) ─▶ aop::sync (read before write,
-             per host; foreign/refused) ─▶ strict_blocked (notify once)
+   pass holds db::WriterFence (shared advisory lock; the ownership reset takes it
+   exclusively) from before it reads the marker until it ends
+   per (zone, connection): zone status + paused (re-read every 5 min while names are
+             or should be proxied; zone_active = fresh active & unpaused) ─▶ explicit
+             wildcards' overlap (name.endswith, by remote ownership: marker / stored IDs)
+             ─▶ settings (tls_client_auth on; refreshed_at)
+             ─▶ policy hosts: kept while live (plan::keeps_policy), added only with a
+             fresh listing (fresh_authority; plan::has_policy; wildcards on a fresh
+             approved scan) ─▶ SSL rules (own refs, kept last; rules_verified_at,
+             ssl_overrides + overrides_checked_at, read_overrides with Read access)
+             ─▶ aop::sync (read before write, per host; foreign → no client auth +
+             trust conflict, approved take-over; certs dropped only after delete)
+             ─▶ strict_blocked / zone_not_active (paused) (notify once)
              ─▶ per name, through its connection: GET dns_records?name.exact
                 ─▶ plan::classify (ours / adopted / approved take-over IDs / conflicts)
-                ─▶ ordering gates (active zone; fresh verified Full (strict) and
+                ─▶ conflict on a covered live name: policy kept, policy_conflict notified
+                ─▶ paused zone: blocked (records untouched, proxied_live false)
+                ─▶ ordering gates (fresh active zone; fresh verified Full (strict) and
                    certificate delivered: else blocked / waiting, not published;
                    leaving: trusted certificate delivered, client_auth dropped;
                    one orange record = proxied, never turned grey otherwise)
-                ─▶ plan::changes (in place, never without a record)
+                ─▶ plan::changes (in place, never without a record; an orange record
+                   is the survivor of a type change)
                 ─▶ record_sync (records, proxied_live, authority, adopted_grey,
                    proxied_off_at) ─▶ audit
    proxied_live or AOP changed ─▶ routing::kick_all (origin plan, client_auth) + certs NOTIFY
@@ -2148,10 +2159,15 @@ dropped by the contract `…120001`); round 2 `20280228120000`
 `wildcard_overlap`, `wildcard_approved`, state `blocked`;
 `cloudflare_zone_state.rules_verified_at`, `ssl_overrides`,
 `zone_status`, `zone_status_at`, `strict_blocked`;
-`cloudflare_name_evidence.failed_at`; `manage_dns` default off).
+`cloudflare_name_evidence.failed_at`; `manage_dns` default off); round 3
+`20280305120000` (`cloudflare_zone_state.overrides_checked_at`,
+`cloudflare_dns_names.aop_take_over`, `custom_hostnames.conflict_candidate`,
+`cloudflare_saas_zones.fallback_created_at` / `fallback_updated_at`; the
+zones cache's `paused` lives in the connection's `zones` JSON).
 
 **Readers.** `cloudflare::proxied::Proxied` (names, zones' AOP and the
-evidence) answers "managed?", "proxied now?" (`counts_proxied`: live, or
+evidence) answers "managed?", "proxied now?" (`counts_proxied`: live in a
+zone read as active and unpaused within 30 minutes, or
 meant to be and seen unpublished with authority, or fresh evidence),
 "which client-certificate CAs?"
 (`client_auth_cas`) and "which Origin CA certificate?" for
@@ -2289,7 +2305,9 @@ through.
   IDs, these rows, zones' setup, `ssl: full` rule records): one `409`
   listing all of it (`left_at_cloudflare` in the problem), one
   confirmation, one audit entry. `reset_ownership` (cloned database)
-  locks every row, refuses while a lease is live, and turns rows with a
+  takes the writers' fence exclusively (`lock_timeout` 20 s; the DNS and
+  SaaS passes hold it shared), locks every row, refuses while a lease is
+  live, and turns rows with a
   Cloudflare ID or a create attempt into conflicts (the old ID as
   `conflict_cf_id`), drops `deleting` rows, clears fallback ownership and
   `custom_hostname_full_rules`. The `cloudflare_saas`
@@ -2299,9 +2317,17 @@ through.
   disables settings of deleted resources, re-checks setups (10 min while
   action is needed, daily when ready), runs the end-to-end checks, syncs
   the `ssl: full` rules and cleans up zones nothing uses
-  (`delete_fallback_origin` only when `fallback_set` and it names this
-  installation's record, read again; then the zone row; the managed DNS
-  reconciler removes the record).
+  (`delete_fallback_origin` only when `fallback_identity` is `Same`: the
+  origin and creation time Cloudflare returned to Kubeify's `PUT`, read
+  again; an unknown identity naming Kubeify's record is kept for review,
+  re-read hourly; then the zone row; the managed DNS reconciler removes
+  the record). Ownership of custom hostnames: only `Step::Created` from
+  Kubeify's own create answer; a name found after an unclear create or a
+  duplicate is `Step::Conflict("unproven")` with `candidate_of(h)`
+  stored in `conflict_candidate`; a removal without an ID that finds one
+  records `cleanup_blocked = unproven` (`record_unproven_removal`), answered
+  through the conflict endpoint (`confirm_unproven_removal` /
+  `forget_unproven_removal`).
 - **End-to-end check** (`saas::probe_pass`, up to 10 due customer
   domains per pass, `probe_next_at`): `probe` makes a nonce, resolves the
   name (`routing::dns::resolve`) and connects only when
@@ -2338,10 +2364,15 @@ through.
   its record.
 - **Fallback origin** (`saas::ensure_fallback`). Written only through the
   connection holding the zone's setup (`cloudflare_saas_zones.connection_id`,
-  kept while it works; others only `read_fallback`). One of someone
-  else's is used and never touched: `fallback_set` is true only when
-  Kubeify recorded setting it (before the `PUT`, while none was set; an
-  unclear answer keeps it) and it still names this installation's record.
+  kept while it works; others only `read_fallback`). `check_setup` asks
+  `eligible` first and passes `may_write`: an ineligible connection
+  creates no zone row, takes over no holder and sets nothing (reads
+  only); `dns::wanted` adds a new fallback record only while
+  `saas::may_provision`. One of someone else's is used and never touched:
+  `fallback_set` is true only after Cloudflare answered Kubeify's `PUT`
+  (preceded by a fresh `GET /zones/{id}`: active and not paused), with
+  the returned timestamps (`fallback_identity`); one naming this
+  installation's record without that is `fallback_unconfirmed`.
   Without one, the zone row says so; n78's
   reconciler then keeps the proxied record `kubeify-saas-fallback-<marker>.<zone>`
   (a CNAME to the ingress host name only while that one is proxied, else proxied A/AAAA records of the forwarding servers' addresses; without route from any server, a CNAME to the origin domain) through the
