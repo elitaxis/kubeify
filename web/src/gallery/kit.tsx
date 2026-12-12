@@ -3,6 +3,7 @@
 import Link from "next/link"
 import { Plus, RotateCw } from "lucide-react"
 import { useState, type ReactNode } from "react"
+import { TopbarSlotProvider } from "@/components/shell/topbar-slot"
 import { BrandMark } from "@/components/shell/brand"
 import { ActivityFeed } from "@/components/ui/activity"
 import { ApprovalCard } from "@/components/ui/approval-card"
@@ -67,6 +68,7 @@ const swatches = [
   ["--color-fill-hover", "Hover", "#F0F0EE", "#1B1B1A"],
   ["--color-border", "Line", "#E7E7E4", "#262624"],
   ["--color-border-strong", "Line, strong", "#D3D3CF", "#363633"],
+  ["--color-fill-current", "Current item", "#E6E6E2", "#292927"],
   ["--color-control-edge", "Control edge", "#8A8A85", "#6A6A66"],
   ["--color-text", "Text", "#121212", "#EDEDEA"],
   ["--color-text-2", "Text 2", "#52524E", "#ACACA7"],
@@ -81,9 +83,11 @@ const swatches = [
 
 const typeScale = [
   ["24 / 32 · 600", "var(--text-xl)", "var(--leading-xl)", 600, "Sign-in title"],
-  ["20 / 28 · 600", "var(--text-lg)", "var(--leading-lg)", 600, "Page title"],
-  ["15 / 24 · 600", "var(--text-md)", "var(--leading-md)", 600, "Dialog and empty-state title"],
-  ["13 / 20 · 400", "var(--text-sm)", "var(--leading-sm)", 400, "Body, controls, tables, section titles at 600"],
+  ["20 / 28 · 600", "var(--text-lg)", "var(--leading-lg)", 600, "Page and dialog titles"],
+  ["15 / 24 · 600", "var(--text-md)", "var(--leading-md)", 600, "Page sections and empty states"],
+  ["13 / 20 · 600", "var(--text-sm)", "var(--leading-sm)", 600, "Panel and settings sections"],
+  ["13 / 20 · 500", "var(--text-sm)", "var(--leading-sm)", 500, "Names, labels and buttons"],
+  ["13 / 20 · 400", "var(--text-sm)", "var(--leading-sm)", 400, "Body, statuses and table values"],
   ["12 / 16 · 400", "var(--text-xs)", "var(--leading-xs)", 400, "Column headers, hints, timestamps"],
 ] as const
 
@@ -164,7 +168,7 @@ export function KitGallery() {
   const [replicas, setReplicas] = useState<number | null>(3)
   return (
     <>
-      <PageHeader title="Design kit" topbarEnd={<SampleTag />} description={`${SAMPLE_NOTE} This route only exists in development builds and builds made with KUBEIFY_GALLERY=1.`} />
+      <PageHeader title="Design kit" crumb="Design kit" topbarEnd={<SampleTag />} description={`${SAMPLE_NOTE} This route only exists in development builds and builds made with KUBEIFY_GALLERY=1.`} />
       <nav aria-label="Gallery sections" className={styles.toc}>
         <ul className={styles.tocList}>
           {sections.map(([id, label]) => (
@@ -501,19 +505,24 @@ export function KitGallery() {
         <div className={styles.specimens}>
           <Specimen name="PageHeader" note="Breadcrumbs in the topbar; title, status and facts; the one primary action">
             <div className={styles.frame}>
-              <PageHeader
-                title="api"
-                trail={[{ label: "Projects" }, { label: "larchwood" }, { label: "production", locked: true }]}
-                status={<Status tone="success" label="Running" detail="3 of 3 healthy" />}
-                meta={
-                  <>
-                    <span>App</span>
-                    <span className="mono">ghcr.io/larchwood/api:4.12.1</span>
-                  </>
-                }
-                actions={<Button variant="primary">Redeploy</Button>}
-              />
+              <TopbarSlotProvider slots={null}>
+                <PageHeader
+                  title="api"
+                  trail={[{ label: "Projects" }, { label: "larchwood" }, { label: "production", locked: true }]}
+                  status={<Status tone="success" label="Running" detail="3 of 3 healthy" />}
+                  meta={
+                    <>
+                      <span>App</span>
+                      <span className="mono">ghcr.io/larchwood/api:4.12.1</span>
+                    </>
+                  }
+                  actions={<Button variant="primary">Redeploy</Button>}
+                />
+              </TopbarSlotProvider>
             </div>
+          </Specimen>
+          <Specimen name="Section" note="Title, a short aside, an action at the end">
+            <Section id="gallery-section" title="Domains" description="2" actions={<Button size="sm">Add domain</Button>} />
           </Specimen>
           <Specimen name="Tag" note="A fixed property, never status">
             <span className={styles.row}>
@@ -530,9 +539,6 @@ export function KitGallery() {
             <ResourceTabs label="Server" tabs={tabsFrom(SERVER_TABS)} defaultValue="workloads">
               {(value) => <p className="faint">The {value} panel renders here.</p>}
             </ResourceTabs>
-          </Specimen>
-          <Specimen name="Section" note="Title, a short aside, an action at the end">
-            <Section id="gallery-section" title="Domains" description="2" actions={<Button size="sm">Add domain</Button>} />
           </Specimen>
         </div>
       </Section>

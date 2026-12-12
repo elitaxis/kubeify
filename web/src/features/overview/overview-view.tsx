@@ -172,31 +172,33 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
         </EmptyState>
       ) : null}
 
-      <Section id="attention" title="Needs attention" description={attention.length ? String(attention.length) : undefined}>
-        <AttentionList entries={attention} now={now} loading={attentionLoading} />
-      </Section>
+      <div className={styles.columns}>
+        <Section id="attention" title="Needs attention" description={attention.length ? String(attention.length) : undefined}>
+          <AttentionList entries={attention} now={now} loading={attentionLoading} />
+        </Section>
 
-      <Section
-        id="projects"
-        title="Projects"
-        description={projects?.length ? String(projects.length) : undefined}
-        actions={
-          <Link href={"/projects" as Route} className="link muted">
-            All projects
-          </Link>
-        }
-      >
-        <DataTable
-          label="Projects"
-          columns={projectColumns}
-          rows={[...(projects ?? [])].sort(byAttention).slice(0, PROJECT_ROWS)}
-          rowKey={(row) => row.id}
-          rowHref={(row) => `/projects/${row.id}` as Route}
-          loading={projects === undefined}
-          empty="No projects yet."
-          dense
-        />
-      </Section>
+        <Section
+          id="projects"
+          title="Projects"
+          description={projects?.length ? String(projects.length) : undefined}
+          actions={
+            <Link href={"/projects" as Route} className="link muted">
+              All projects
+            </Link>
+          }
+        >
+          <DataTable
+            label="Projects"
+            columns={projectColumns}
+            rows={[...(projects ?? [])].sort(byAttention).slice(0, PROJECT_ROWS)}
+            rowKey={(row) => row.id}
+            rowHref={(row) => `/projects/${row.id}` as Route}
+            loading={projects === undefined}
+            empty="No projects yet."
+            dense
+          />
+        </Section>
+      </div>
 
       <div className={styles.columns}>
         <Section id="deploys" title="Recent deploys" description={failedDeploys ? `${failedDeploys} failing` : undefined}>

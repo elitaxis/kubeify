@@ -60,7 +60,9 @@
 .number {
   font-size: var(--text-xl);
   font-variant-numeric: tabular-nums;
-  line-height: 1.2;
+  line-height: var(--leading-xl);
+  font-weight: var(--weight-semibold);
+  letter-spacing: var(--tracking-display);
 }
 
 .fixable {
@@ -80,6 +82,7 @@
   }
 
   .count:nth-child(5) {
+    grid-column: span 2;
     border-top: 1px solid var(--color-border);
   }
 }
@@ -100,7 +103,7 @@
 .imageTitle {
   margin: 0;
   font-size: var(--text-sm);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
 }
 
 .imageRef {

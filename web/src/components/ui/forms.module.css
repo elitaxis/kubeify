@@ -1,6 +1,9 @@
 .field {
   display: grid;
-  gap: 6px;
+  gap: var(--space-1);
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
   min-width: 0;
 }
 
@@ -18,7 +21,7 @@
   max-width: 60ch;
   color: var(--color-text-3);
   font-size: var(--text-xs);
-  line-height: 1.125rem;
+  line-height: var(--leading-xs);
 }
 
 .error {
@@ -32,11 +35,12 @@
 }
 
 .control,
+.codeEditor,
 .selectTrigger,
 .tokenEditor,
 .numberGroup {
   width: 100%;
-  min-height: var(--control-height);
+  min-height: var(--editor-height, var(--control-height));
   border: 1px solid var(--color-control-edge);
   border-radius: var(--radius-sm);
   background: var(--color-surface);
@@ -55,12 +59,24 @@
   height: 2.5rem;
 }
 
+/* Code and configuration fields share the form controls' edges, validation and focus.
+   Each feature sets the starting height for its content. */
+.codeEditor {
+  min-width: 0;
+  padding: var(--space-3);
+  line-height: var(--leading-sm);
+  tab-size: 2;
+  resize: vertical;
+}
+
+.codeEditor,
 .control[data-mono],
 .tokenEditor {
   font-family: var(--font-mono);
   font-size: var(--text-mono);
 }
 
+.codeEditor:hover,
 .control:hover,
 .selectTrigger:hover,
 .tokenEditor:hover,
@@ -68,6 +84,7 @@
   border-color: var(--color-text-2);
 }
 
+.codeEditor:focus-visible,
 .control:focus-visible,
 .selectTrigger:focus-visible,
 .tokenEditor:focus-visible,
@@ -77,6 +94,8 @@
   box-shadow: 0 0 0 1px var(--color-text);
 }
 
+.codeEditor[aria-invalid="true"],
+.field[data-invalid] .codeEditor,
 .field[data-invalid] .control,
 .field[data-invalid] .selectTrigger,
 .field[data-invalid] .tokenEditor,
@@ -84,11 +103,17 @@
   border-color: var(--color-bad);
 }
 
-.field[data-invalid] .control:focus-visible {
+.codeEditor[aria-invalid="true"]:focus-visible,
+.field[data-invalid] :is(.codeEditor, .control, .selectTrigger, .tokenEditor):focus-visible,
+.field[data-invalid] .numberGroup:focus-within {
   box-shadow: 0 0 0 1px var(--color-bad);
 }
 
+.codeEditor:disabled,
 .control:disabled,
+.selectTrigger[data-disabled],
+.tokenEditor[data-disabled],
+.numberGroup[data-disabled],
 .control[readonly] {
   border-color: var(--color-border-strong);
   background: var(--color-bg-sunken);
@@ -125,13 +150,14 @@
 
 .popup {
   z-index: 60;
-  min-width: var(--anchor-width);
+  min-width: min(var(--anchor-width), calc(100vw - 2rem));
+  max-width: calc(100vw - 2rem);
   max-height: min(20rem, var(--available-height));
   margin: 0;
   padding: var(--space-1);
   overflow-y: auto;
   border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   background: var(--color-surface);
   box-shadow: var(--shadow-float);
   overscroll-behavior: contain;
@@ -153,7 +179,8 @@
   justify-content: space-between;
   gap: var(--space-3);
   min-height: 2rem;
-  padding: 0 var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  overflow-wrap: anywhere;
   border-radius: var(--radius-sm);
   color: var(--color-text);
   cursor: pointer;
@@ -177,7 +204,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 2px var(--space-5);
+  gap: var(--space-1) var(--space-5);
 }
 
 .switchField .label {
@@ -193,6 +220,8 @@
 .switchField .switch {
   grid-row: 1 / span 2;
   grid-column: 2;
+  align-self: start;
+  margin-top: 2px;
 }
 
 .switch {
@@ -252,12 +281,14 @@
   align-self: start;
   isolation: isolate;
   display: inline-flex;
+  max-width: 100%;
+  flex-wrap: wrap;
   align-items: center;
   min-height: var(--control-height);
   gap: 2px;
   padding: 2px;
   border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--color-bg-sunken);
 }
 
@@ -286,7 +317,7 @@
 }
 
 .segment {
-  height: 1.625rem;
+  min-height: 1.625rem;
   padding: 0 var(--space-3);
   border: 0;
   border-radius: var(--radius-xs);
@@ -417,7 +448,7 @@
 }
 
 .iconInput .control {
-  padding-left: 2rem;
+  padding-left: 2.25rem;
 }
 
 .labelRow {
@@ -434,6 +465,8 @@
 .code {
   position: relative;
   justify-self: start;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .codeGroup {
@@ -445,6 +478,7 @@
   position: relative;
   display: grid;
   place-items: center;
+  min-width: 0;
   width: 2.5rem;
   height: 2.75rem;
   border: 1px solid var(--color-control-edge);
@@ -493,7 +527,8 @@
 
 .checkText {
   display: grid;
-  gap: 2px;
+  gap: var(--space-1);
+  overflow-wrap: anywhere;
   min-width: 0;
 }
 
@@ -591,11 +626,13 @@
   }
 
   .segment {
+    padding-inline: var(--space-2);
     min-width: var(--control-height);
   }
 
   /* The steppers and the value sit inside the group's 1px edge. */
   .numberGroup {
+    min-width: 9rem;
     min-height: calc(var(--control-height) + 2px);
   }
 
@@ -604,6 +641,14 @@
     display: inline-flex;
     align-items: center;
     min-height: var(--control-height);
+  }
+
+  .switchField .switch {
+    margin-top: calc((var(--control-height) - 1rem) / 2);
+  }
+
+  .switchField .description {
+    margin-top: calc(-1 * var(--space-2));
   }
 
   /* Checkboxes and radios likewise: their label toggles them, so the label is a 44 px row and the box sits
@@ -680,10 +725,10 @@
   display: flex;
   align-items: center;
   min-height: 1.5rem;
-  margin-top: var(--space-1);
-  padding: 0 var(--space-3);
+  margin-top: var(--ruled-spacing, var(--space-1));
+  padding: 0 var(--ruled-inset, var(--space-3));
   color: var(--color-text-2);
-  font-size: var(--text-xs);
+  font-size: var(--ruled-label-size, var(--text-xs));
   line-height: var(--leading-xs);
 }
 
@@ -707,12 +752,12 @@
 
 :global([data-controls="ruled"]) .field .control {
   height: 2.25rem;
-  padding: 0 var(--space-3) var(--space-1);
+  padding: 0 var(--ruled-inset, var(--space-3)) var(--ruled-spacing, var(--space-1));
   border: 0;
   border-radius: 0;
   background: transparent;
   box-shadow: none;
-  font-size: var(--text-md);
+  font-size: var(--ruled-value-size, var(--text-md));
 }
 
 :global([data-controls="ruled"]) .field .control[data-mono] {
@@ -731,7 +776,7 @@
 }
 
 :global([data-controls="ruled"]) .field > :is(.description, .error) {
-  padding: 0 var(--space-3) var(--space-2);
+  padding: 0 var(--ruled-inset, var(--space-3)) var(--space-2);
 }
 
 /* A one-time code: the digits are columns of the cell, split by hairlines. */

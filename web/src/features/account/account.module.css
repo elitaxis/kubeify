@@ -82,6 +82,8 @@
 
 .formActions {
   display: flex;
+  flex-wrap: wrap;
+  margin-top: var(--space-2);
   gap: var(--space-2);
 }
 
@@ -101,7 +103,9 @@
 
 .factorName {
   display: grid;
-  gap: 2px;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .factorLabel {

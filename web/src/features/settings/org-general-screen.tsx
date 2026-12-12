@@ -52,7 +52,7 @@ function OrgSettings({ org }: { org: Org }) {
 
   return (
           <div>
-            <Section id="org-details" title="Organization" description={canManage ? "Its name and the slug used in URLs and the API." : "Only org admins can change these."} layout="aside">
+            <Section id="org-details" title="Name and slug" description={canManage ? "The slug identifies this organization in URLs and the API." : "Only org admins can change these."} layout="aside">
               <form
                 className={styles.form}
                 onSubmit={async (event) => {

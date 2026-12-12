@@ -1,8 +1,8 @@
 .skeleton {
   display: block;
-  height: 0.875rem;
+  height: var(--text-sm);
   border-radius: var(--radius-xs);
-  background: var(--color-fill-hover);
+  background: var(--color-border);
   animation: breathe 1.6s ease-in-out infinite;
 }
 

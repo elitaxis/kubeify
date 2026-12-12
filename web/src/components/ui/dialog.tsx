@@ -22,7 +22,6 @@ import { useId, useState, type ReactNode } from "react"
 import { errorMessage } from "@/lib/api/messages"
 import { buttonClass, type ButtonVariant } from "./button"
 import { FormField, TextInput } from "./forms"
-import { StatusDot } from "./status"
 import styles from "./dialog.module.css"
 
 export interface DialogTriggerSpec {
@@ -216,10 +215,7 @@ export function DestructiveConfirm({
         </div>
         <ul className={styles.consequences}>
           {consequences.map((item) => (
-            <li key={item}>
-              <StatusDot tone="danger" className={styles.consequenceDot} />
-              <span>{item}</span>
-            </li>
+            <li key={item}>{item}</li>
           ))}
         </ul>
         <FormField

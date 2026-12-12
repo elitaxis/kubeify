@@ -2,6 +2,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: baseline;
+  column-gap: var(--space-3);
   row-gap: var(--space-2);
   min-width: 0;
 }
@@ -28,7 +29,7 @@
   grid-column: 1 / -1;
   height: 2px;
   overflow: hidden;
-  background: var(--color-border);
+  background: var(--color-border-strong);
 }
 
 .indicator {
@@ -70,10 +71,6 @@
 }
 
 .meter[data-variant="compact"] .strong {
-  font-weight: var(--weight-regular);
-}
-
-.meter[data-variant="compact"]:is([data-band="warn"], [data-band="danger"]) .strong {
   font-weight: var(--weight-medium);
 }
 

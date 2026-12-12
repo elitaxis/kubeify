@@ -69,6 +69,24 @@ export function policyWhat(policy: Pick<Policy, "source" | "volume" | "method">)
   return `${policy.method === "snapshot" ? "Snapshot" : "Archive"} of ${policy.volume ?? "volume"}`
 }
 
+function LastBackup({ policy, now }: { policy: Policy; now?: number }) {
+  const backup = policy.last_backup
+  if (!backup) return <span className={styles.faint}>Never</span>
+  const status = backupStatus({ status: backup.status, method: policy.method, copies: [], kubernetes: null, error: null, pruned_at: null })
+  const label = backup.status === "succeeded" ? "Stored" : backup.status === "partial" ? "Partly stored" : status.label
+  return <Status className={styles.scheduleStatus} tone={status.tone} label={label} detail={formatRelative(backup.created_at, now)} />
+}
+
+function ScheduleTime({ policy }: { policy: Policy }) {
+  const { schedule, enabled, next_run_at, timezone } = policy
+  return (
+    <StackedCell
+      primary={schedule ? describeCron(schedule) : "On demand only"}
+      secondary={schedule ? (enabled && next_run_at ? `Next ${formatDateTime(next_run_at)} · ${timezone}` : enabled ? timezone : "Paused") : undefined}
+    />
+  )
+}
+
 export interface SchedulesSectionProps {
   resource: Resource
   policies: readonly Policy[]
@@ -129,30 +147,41 @@ export function SchedulesSection({ resource, policies, loading, destinations, ku
         empty={canManage ? "No schedules. Add one to back this up automatically." : "No schedules."}
         onRowSelect={canManage ? (row) => setEditing(row) : undefined}
         columns={[
-          { key: "name", header: "Schedule", cell: (row) => <StackedCell primary={row.name} secondary={policyWhat(row)} /> },
+          {
+            key: "name",
+            header: "Schedule",
+            cell: (row) => (
+              <>
+                <StackedCell primary={row.name} secondary={policyWhat(row)} />
+                <span className={styles.scheduleTime}>
+                  <ScheduleTime policy={row} />
+                  <span>
+                    <span className="visually-hidden">Last backup </span>
+                    <LastBackup policy={row} now={now} />
+                  </span>
+                </span>
+              </>
+            ),
+          },
           {
             key: "when",
             header: "When",
-            cell: (row) => <StackedCell primary={row.schedule ? describeCron(row.schedule) : "On demand only"} secondary={row.schedule ? (row.enabled && row.next_run_at ? `Next ${formatDateTime(row.next_run_at)} · ${row.timezone}` : row.enabled ? row.timezone : "Paused") : undefined} />,
+            hideOnNarrow: true,
+            cell: (row) => <ScheduleTime policy={row} />,
           },
           { key: "keep", header: "Retention", cell: (row) => retentionWords(row.retention), muted: true, hideOnNarrow: true },
           { key: "where", header: "Destinations", cell: (row) => (row.method === "snapshot" ? "In the cluster" : names(row.destination_ids)), muted: true, hideOnNarrow: true },
           {
             key: "last",
             header: "Last backup",
-            cell: (row) => {
-              if (!row.last_backup) return <span className={styles.faint}>Never</span>
-              const status = backupStatus({ status: row.last_backup.status, method: row.method, copies: [], kubernetes: null, error: null, pruned_at: null })
-              const tone = status.tone
-              const label = row.last_backup.status === "succeeded" ? "Stored" : row.last_backup.status === "partial" ? "Partly stored" : status.label
-              return <Status tone={tone} label={label} detail={formatRelative(row.last_backup.created_at, now)} />
-            },
+            hideOnNarrow: true,
+            cell: (row) => <LastBackup policy={row} now={now} />,
           },
           {
             key: "enabled",
             header: "On",
             cell: (row) => (
-              <Switch className={formStyles.switch} checked={row.enabled} disabled={!canManage || !row.schedule} aria-label={`${row.name} on schedule`} onCheckedChange={(checked: boolean) => void setEnabled(row, checked)}>
+              <Switch className={[formStyles.switch, styles.scheduleSwitch].join(" ")} checked={row.enabled} disabled={!canManage || !row.schedule} aria-label={`${row.name} on schedule`} onCheckedChange={(checked: boolean) => void setEnabled(row, checked)}>
                 <SwitchThumb className={formStyles.thumb} />
               </Switch>
             ),

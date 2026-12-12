@@ -1,10 +1,11 @@
 .empty {
-  padding: var(--space-7) 0;
+  padding: var(--space-6) 0;
   border-top: 1px solid var(--color-border);
   border-bottom: 1px solid var(--color-border);
 }
 
 .title {
+  letter-spacing: var(--tracking-title);
   font-size: var(--text-md);
   font-weight: var(--weight-semibold);
   line-height: var(--leading-md);
@@ -12,7 +13,7 @@
 
 .body {
   max-width: 56ch;
-  margin-top: 2px;
+  margin-top: var(--space-1);
   color: var(--color-text-2);
 }
 

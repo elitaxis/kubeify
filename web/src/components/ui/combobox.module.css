@@ -5,10 +5,10 @@
   min-width: 0;
 }
 
-.input {
+.row .input {
   width: 100%;
   min-width: 0;
-  padding-right: 2.25rem;
+  padding-right: calc(var(--control-height) + var(--space-1));
 }
 
 .input[data-mono] {
@@ -19,11 +19,11 @@
 .trigger {
   position: absolute;
   top: 50%;
-  right: 2px;
+  right: 0;
   display: inline-grid;
   place-items: center;
-  width: 2rem;
-  height: calc(var(--control-height) - 4px);
+  width: var(--control-height);
+  height: var(--control-height);
   translate: 0 -50%;
   border: 0;
   border-radius: var(--radius-sm);
@@ -59,5 +59,7 @@
 
 .hint {
   color: var(--color-text-3);
+  line-height: var(--leading-xs);
+  margin-top: var(--space-1);
   font-size: var(--text-xs);
 }

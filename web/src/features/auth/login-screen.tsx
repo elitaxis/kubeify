@@ -150,11 +150,12 @@ export function LoginScreen() {
       ) : null}
       {passwordOn ? (
         <form onSubmit={submit}>
-          <div className={styles.fields}>
+          <div className={styles.credentials}>
             <FormField label="Email">
               <TextInput
                 type="email"
                 name="email"
+                placeholder="you@company.com"
                 autoComplete={passkeys ? "username webauthn" : "username"}
                 spellCheck={false}
                 autoCapitalize="off"
@@ -174,6 +175,7 @@ export function LoginScreen() {
             >
               <PasswordInput
                 name="password"
+                placeholder="Enter your password"
                 autoComplete="current-password"
                 required
                 value={password}
@@ -181,8 +183,8 @@ export function LoginScreen() {
               />
             </FormField>
           </div>
-          <Button variant="primary" type="submit" size="lg" block className={styles.submit} disabled={pending} aria-busy={pending || undefined}>
-            Sign in
+          <Button variant="primary" type="submit" size="lg" block className={styles.signIn} disabled={pending} aria-busy={pending || undefined}>
+            {pending ? "Signing in…" : "Sign in"}
             <BarTrail enter />
           </Button>
         </form>
