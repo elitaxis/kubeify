@@ -2214,11 +2214,14 @@ through.
 - **Data.** `customer_domain_settings` (one per resource: connection,
   zone, origin domain, setup status and problems), `custom_hostnames`
   (one per customer domain: Cloudflare ID, Kubeify state `pending` /
-  `active` / `failed` / `deleting`, Cloudflare's statuses, ownership and
-  certificate records, polling backoff, alert keys; `resource_id` set to
+  `active` / `failed` / `deleting` / `conflict`, Cloudflare's statuses,
+  ownership and certificate records, polling backoff, alert keys, the
+  lease, the create window, the conflict, the cleanup state, the
+  end-to-end check and the `ssl: full` exception; `resource_id` set to
   NULL when the resource is purged, so removal at Cloudflare still
   happens), `cloudflare_saas_zones` (the zone's fallback origin and whether
-  Kubeify set it / created its record). `api_tokens.resource_id` limits a
+  Kubeify set it), `custom_hostname_full_rules` (per zone and connection:
+  what Kubeify's `ssl: full` rules cover), `custom_hostname_probe_key`. `api_tokens.resource_id` limits a
   token to one resource (`TokenScopes::resource`).
 - **Routing.** `routing::document` loads the routed customer domains once
   (`custom_hostnames::routed`: accepted by Cloudflare, not being removed,
@@ -2234,44 +2237,88 @@ through.
   as proxied, and `routing::origin::client_auth_names` lists them with an
   origin that requires Cloudflare's client certificate (n78), so the
   router keeps its TLS options.
-- **Lifecycle** (`cloudflare::saas`). Create: row committed under the
-  hostname locks; `create_requested_at`/`create_origin` recorded
-  (`mark_create_requested`, first attempt kept), then `POST
-  custom_hostnames` in the request. Cloudflare's refusal removes the row;
-  a duplicate answer (409, or code 1406) is resolved by `find_ours` /
-  `created_by_kubeify` (adopt only Kubeify's, else `conflict`, nothing
-  kept); an unclear outcome (transient error, a database failure after
-  the answer) keeps the row (`202`) for the job, which resolves it the
-  same way. The answer's records and statuses are stored (`observe`,
-  which records `cf_id` even on a row being removed so its removal finds
-  it). Removal of a row without `cf_id` but with a recorded create looks
-  the name up by proof first and waits up to 15 minutes for a create
-  still in flight. The `cloudflare_saas` leader polls due rows (`next_delay`:
-  pending `poll_interval·2^n` ≤ 30 min, active 12 h, failed 6 h, final
-  never), alerts once per failed state, removes `deleting` rows at
-  Cloudflare (retry with backoff), disables settings of deleted resources,
-  re-checks setups (10 min while action is needed, daily when ready) and
-  cleans up zones nothing uses (this instance's `ssl: full` rules, then
-  `delete_fallback_origin` only while it names this instance's own record,
-  then the zone row; the managed DNS reconciler removes the record).
-  `sync_full_rules` keeps each zone's `kubeify_saas_full_<tag>_<n>` rules
-  (`full_rules`, chunked like n78's) on the zone's customer domains with
-  a Cloudflare ID.
-- **End-to-end check** (`saas::verify_tls`, part of every setup check
-  without blocking problems): `GET cloudflare.custom_hostnames_probe_url`
-  (`https://{host}/`) through `notify::net::guarded_request` for up to
-  three active customer domains; `Probe::classify`: no `cf-ray` → not
-  through Cloudflare yet, `526` → `want_full_rule` (zone
-  `ssl_full_rule`, notification + audit the first time, rule written,
-  asked again), other `52x`/`530` → reported, anything else → verified
-  (`customer_domain_settings.tls_verified_at`). The setup status is
-  `ready` only when verified, else `unverified`; a customer domain turning
-  active makes its setup due.
-- **Fallback origin** (`saas::ensure_fallback`). One of someone else's
-  (another name, or this instance's name over a record Kubeify did not
-  create: `own_fallback_records`) is used and never touched. Kubeify's own
-  is recorded as set before the `PUT` (an unclear answer keeps it so). The
-  zone row keeps the connection that set it up while it works. Without one, the zone row says so; n78's
+- **Lifecycle** (`cloudflare::saas`). Every operation on a customer
+  domain runs under the row's lease (`custom_hostnames::claim`, `op_token`
+  / `op_until`, 3 min; `OP_BUDGET` 150 s): the API's create holds it from
+  the insert, the job (`with_lease`) and "Check now" skip a held row.
+  Create (`create_step`): look the name up (`named`); something there →
+  `Step::Conflict` (`existing` on a first attempt: the API removes its row
+  and answers `409`; `unproven` after an earlier attempt unless
+  `created_by_kubeify` proves it); nothing there and the last attempt's
+  `Window` settled (or none) → `record_create_attempt` (pre-check moment,
+  latest answer = now + budget), `POST custom_hostnames` (60 s),
+  `record_create_answer`; a duplicate answer looks again with this
+  attempt's window. `Window::holds`: Cloudflare's `created_at` within
+  [pre-check − 5 s, answer + 60 s]; `created_by_kubeify` also needs the
+  custom origin, no custom SNI, the validation method, `dv` and
+  `min_tls_version` 1.2, every field present. Cloudflare's definitive
+  refusal removes the row only under the request's lease without an ID
+  (`delete_refused`); an unclear outcome keeps it (`202`) for the job.
+  Conflicts (`record_conflict` with `conflict_reason` / `conflict_cf_id`)
+  wait for the owner (`adopt_conflict` re-reads the shown ID at
+  Cloudflare; `forget_conflict`) or for "Check now" to find the name free
+  (`clear_conflict`). New attempts and policy need `eligible` (the org's
+  own connection, a delegated or single-org instance connection);
+  adoption, polling and removal do not. The answer's records and statuses
+  are stored (`observe`, which records `cf_id` even on a row being removed
+  so its removal finds it). Removal of a row without `cf_id` but with an
+  attempt looks the name up by proof first; another of the name means
+  Kubeify's create cannot have succeeded; nothing yet waits for the
+  window. Failed removals record `cleanup_failing_since` and, from the
+  refusal plus a read of the zone, `cleanup_blocked` (`auth`, `zone_gone`):
+  the API's `leftovers_of_connection` / `leftovers_of_org` call a row
+  `stuck` then (or after 24 h), the only case `leave_at_cloudflare` forgets
+  rows (`forget_rows`, listed in the audit entry). The `cloudflare_saas`
+  leader polls due rows (`next_delay`: pending `poll_interval·2^n` ≤ 30
+  min, active 12 h, failed 6 h, final never), alerts once per failed
+  state, removes `deleting` rows at Cloudflare (retry with backoff),
+  disables settings of deleted resources, re-checks setups (10 min while
+  action is needed, daily when ready), runs the end-to-end checks, syncs
+  the `ssl: full` rules and cleans up zones nothing uses
+  (`delete_fallback_origin` only when `fallback_set` and it names this
+  installation's record, read again; then the zone row; the managed DNS
+  reconciler removes the record).
+- **End-to-end check** (`saas::probe_pass`, up to 10 due customer
+  domains per pass, `probe_next_at`): `probe` makes a nonce, resolves the
+  name (`routing::dns::resolve`) and connects only when
+  `through_cloudflare` (every address in `cloudflare_ranges`) to that
+  address (`reqwest` `resolve`, no proxy, no redirects, 15 s) for
+  `https://<host>/.well-known/kubeify-origin-check/<nonce>` with `Accept:
+  application/json`; a non-default `cloudflare.custom_hostnames_probe_url`
+  (tests) goes through `notify::net::guarded_request` instead.
+  `Probe::classify`: no `cf-ray` → `not_through`; `200` with
+  `origin_check_answer(key, host, nonce)` → `reached`; Cloudflare's
+  structured error (`cloudflare_error`, `error_code`) `526` →
+  `cloudflare_526`, other codes and anything else → `edge_error`. The edge
+  side: `traefik::edge_routing` adds `d-<id>-origin-check` (and
+  `f-<tag>-origin-check` on relays) for routes with customer domains —
+  their names, `PathPrefix(ORIGIN_CHECK_PREFIX)`, `PRIORITY_ACME`, the
+  challenge route's upstreams (`kubeify-acme`, rate limited), and the
+  control-plane Traefik's `kubeify-origin-check-mesh`; the server answers
+  at `/.well-known/kubeify-origin-check/{nonce}`
+  (`respond_origin_check`, key in `custom_hostname_probe_key`). A
+  `cloudflare_526` starts a run (`strict_526_at`); one at least 10 minutes
+  later turns `ssl_exception` on (`turn_exception_on`: audit, notification)
+  unless `declined`; with the exception on it marks the rules stale. The
+  setup's `verify_tls` only summarizes (`probe_summary`).
+- **`ssl: full` rules** (`saas::sync_full_rules`, every pass): customer
+  domains with `ssl_exception = on` (`exceptions`) grouped by zone and the
+  connection of their settings; hosts of a no longer `eligible`
+  connection are kept only where already covered. `write_full_rules`
+  writes `kubeify_saas_full_<marker>_<last 8 hex of the connection>_<n>`
+  (`full_rules`, chunked like n78's), deletes its extra ones and moves
+  them after others' SSL-setting rules (`to_move_last`, ignoring every
+  Kubeify rule: `any_kubeify_rule`); `custom_hostname_full_rules` records
+  hosts and state; rewritten on change, every 30 minutes, at once when
+  stale, failures after 10 minutes; a group left empty is removed, then
+  its record.
+- **Fallback origin** (`saas::ensure_fallback`). Written only through the
+  connection holding the zone's setup (`cloudflare_saas_zones.connection_id`,
+  kept while it works; others only `read_fallback`). One of someone
+  else's is used and never touched: `fallback_set` is true only when
+  Kubeify recorded setting it (before the `PUT`, while none was set; an
+  unclear answer keeps it) and it still names this installation's record.
+  Without one, the zone row says so; n78's
   reconciler then keeps the proxied record `kubeify-saas-fallback-<marker>.<zone>`
   (a CNAME to the ingress host name only while that one is proxied, else proxied A/AAAA records of the forwarding servers' addresses; without route from any server, a CNAME to the origin domain) through the
   settings' connection, and the next setup check (made due by the

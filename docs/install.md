@@ -1195,25 +1195,36 @@ domains itself through the API.
    its other managed records, also through a connection that does not
    manage your other records; it goes once no app uses the zone). A
    fallback origin you (or another Kubeify instance) set is used and never
-   changed or removed. Anything left for you (Cloudflare for SaaS off, the
+   changed or removed — Kubeify removes only one it recorded setting while
+   the zone had none. A zone set up through one connection is only read
+   through the others (another organization's apps on the same zone). Anything left for you (Cloudflare for SaaS off, the
    origin record missing or grey, the SSL mode Off/Flexible) is listed
    with a link into Cloudflare's dashboard; *Check setup again* after
    fixing it. Turn on *Behind Cloudflare* (above) too, so your app sees
    visitors' addresses. The setup shows *Not verified yet* until an HTTPS
-   request to an active customer domain has gone through Cloudflare to the
-   app (Kubeify sends one as soon as the first customer domain is active,
-   then with each check), and *Ready* after.
+   request to an active customer domain has gone through Cloudflare to
+   Kubeify (Kubeify checks each active customer domain, only through
+   Cloudflare's addresses, and only Kubeify's own answer on the path
+   `/.well-known/kubeify-origin-check/` counts), and *Ready* after. If the
+   app's domain has an IP allowlist or a rate limit, switching on warns:
+   with customer domains on, its servers also accept Cloudflare's shared
+   origin-pull certificate, so those restrictions are only as strong as
+   Cloudflare's shared trust — protect private paths with basic auth or on
+   another domain.
 4. **Add customer domains** in the section (or from the app, below): each
    shows the records to send the customer — the CNAME, an optional TXT that
    validates the name before they switch, and with *TXT* certificate
    validation the certificate's TXT record. Status turns *Active* once
    Cloudflare validated the name and issued the certificate (minutes after
-   the CNAME is in place); you are notified if Cloudflare gives up. If
-   Cloudflare already has a custom hostname of that name that Kubeify did
-   not create (yours, or another Kubeify instance's), Kubeify refuses it
-   and leaves Cloudflare's alone; when Cloudflare's answer is unclear
-   (unreachable, an error after it may have created it) the domain stays
-   *Validating* while Kubeify finds out, adopting only the one it made.
+   the CNAME is in place); you are notified if Cloudflare gives up. Kubeify
+   looks the name up before asking: if Cloudflare already has a custom
+   hostname of that name (yours, or another Kubeify instance's), Kubeify
+   refuses it and leaves Cloudflare's alone. When Cloudflare's answer is
+   unclear (unreachable, an error after it may have created it) the domain
+   stays *Validating* while Kubeify finds out, adopting only one created
+   within a minute of its request with exactly its settings; anything else
+   shows as *Taken at Cloudflare* with *This is ours…* (adopt the one
+   shown) and *Not ours…* (forget it here; Cloudflare's stays).
 5. **From the app**: *Create a token for the app* (section menu) mints a
    token that can only manage this app's customer domains:
 
@@ -1236,26 +1247,33 @@ both that Full (strict) accepts a certificate for "the requested or target
 host name" and that a custom origin (how Kubeify sends customer domains to
 the app's own domain) cannot use Full (strict). Kubeify's per-name Full
 (strict) rules cover the app's own names, never customer domains, and the
-end-to-end check settles it for your zone: if Cloudflare answers **526**
-for an active customer domain, Kubeify adds its own configuration rule
-(`kubeify_saas_full_<installation marker>_<n>`, SSL *Full*, kept after
-the zone's other SSL rules) matching **only this
-instance's customer domains in that zone** — the zone's SSL mode, its other
-names and anyone else's rules stay as they are — notifies the
-organization (*Customer domains set to SSL Full*), and checks again. The
-rule follows the customer domains (names added and removed) and goes when
-no app uses customer domains in the zone any more. It needs *Zone → Config
-Rules → Edit*; without it the setup says so (or set the zone's mode to
-*Full* yourself). Full (not strict) still encrypts Cloudflare's connection
+end-to-end check settles it per customer domain: if Cloudflare answers
+**its own 526** (its structured error, not an app's) for an active
+customer domain on two checks at least 10 minutes apart, Kubeify adds its
+own configuration rule (`kubeify_saas_full_<installation marker>_<connection>_<n>`,
+SSL *Full*, kept after the zone's other SSL rules, written through the
+connection that serves that app's organization) matching **only the
+customer domains Cloudflare refused** — the zone's SSL mode, its other
+names, the other customer domains and anyone else's rules stay as they
+are — notifies the organization (*Customer domain … uses SSL Full*), and
+shows it on the customer domain. *Remove SSL Full exception…* on the
+customer domain takes it back (Kubeify then does not add it again by
+itself). The rule follows those customer domains and goes with them. It
+needs *Zone → Config Rules → Edit*; without it the setup says so. Full (not strict) still encrypts Cloudflare's connection
 to the app; Cloudflare then does not check the certificate's name.
 
 **Removal.** Switching customer domains off (or deleting the app) removes
 them at Cloudflare in the background. Until that is confirmed, their
-Cloudflare connection cannot be deleted (`customer_domains_remain`; not
-even with "disconnect anyway", because Cloudflare bills each custom
-hostname and Kubeify's records are the only list of them — if the token
-stopped working, update it) and the organization cannot be deleted
-(`cloudflare_cleanup`); Kubeify retries until Cloudflare answers. With Authenticated Origin Pulls on, Cloudflare presents its
+Cloudflare connection cannot be deleted (`customer_domains_remain`) and
+the organization cannot be deleted (`cloudflare_cleanup`), because
+Cloudflare bills each custom hostname and Kubeify's records are the only
+list of them; Kubeify retries until Cloudflare answers. If the token
+stopped working, update it. Only when the removal can no longer succeed —
+Cloudflare refuses the token, the zone left the account, or it has failed
+for more than a day — do *Disconnect anyway* and the organization's
+*Delete anyway* leave them at Cloudflare (typed name, listed in the audit
+log): remove them in Cloudflare's dashboard, which keeps billing them
+until then. With Authenticated Origin Pulls on, Cloudflare presents its
 client certificate for customer domains too and the servers require it
 for them like for the origin domain.
 
