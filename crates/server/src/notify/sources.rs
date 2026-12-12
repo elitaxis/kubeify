@@ -407,6 +407,234 @@ pub fn certificate_expiring(
     e
 }
 
+fn cloudflare_link(c: &kubeify_db::cloudflare::Connection) -> String {
+    match c.org_id {
+        Some(_) => "/settings/cloudflare".to_owned(),
+        None => "/settings/instance/cloudflare".to_owned(),
+    }
+}
+
+/// `cloudflare.zone_not_active`: names of `zone` wait for the zone to
+/// become active at Cloudflare.
+#[must_use]
+pub fn cloudflare_zone_not_active(
+    c: &kubeify_db::cloudflare::Connection,
+    zone: &str,
+    status: Option<&str>,
+    names: &[String],
+) -> Event {
+    let shown: Vec<&str> = names.iter().take(10).map(String::as_str).collect();
+    let more = if names.len() > 10 {
+        format!(" and {} more", names.len() - 10)
+    } else {
+        String::new()
+    };
+    let mut e = Event::new(
+        "cloudflare.zone_not_active",
+        format!("{zone} is not active at Cloudflare yet"),
+    )
+    .severity(Severity::Warning)
+    .detail(format!(
+        "Kubeify publishes {}{more} proxied only once Cloudflare proxies the zone (status: {}). Point the domain's nameservers at the ones Cloudflare shows for {zone}; Kubeify continues on its own once the zone is active.",
+        shown.join(", "),
+        status.unwrap_or("not active")
+    ))
+    .link(cloudflare_link(c))
+    .coalesce(format!("cloudflare.zone_not_active:{}:{zone}", c.id))
+    .meta(json!({"connection_id": c.id, "name": c.name, "zone": zone, "hostnames": names}));
+    if let Some(o) = c.org_id {
+        e = e.org(o.as_uuid());
+    }
+    e
+}
+
+/// `cloudflare.ssl_strict_blocked`: names of `zone` wait for Full
+/// (strict) that Kubeify cannot set up through `c`.
+#[must_use]
+pub fn cloudflare_strict_blocked(
+    c: &kubeify_db::cloudflare::Connection,
+    zone: &str,
+    mode: Option<&str>,
+    names: &[String],
+) -> Event {
+    let shown: Vec<&str> = names.iter().take(10).map(String::as_str).collect();
+    let more = if names.len() > 10 {
+        format!(" and {} more", names.len() - 10)
+    } else {
+        String::new()
+    };
+    let mut e = Event::new(
+        "cloudflare.ssl_strict_blocked",
+        format!("Names in {zone} are not published"),
+    )
+    .severity(Severity::Warning)
+    .detail(if mode == Some("strict") {
+        format!(
+            "Kubeify publishes {}{more} only once Cloudflare verifiably checks the origin's certificate (SSL Full (strict)). The zone is Full (strict), but the token of the connection {} cannot read its Configuration Rules, so Kubeify cannot verify that no rule overrides that for these names. Add \"Zone → Config Rules → Edit\" (or at least \"→ Read\") to the token (Cloudflare dashboard → My Profile → API Tokens).",
+            shown.join(", "),
+            c.name,
+        )
+    } else {
+        format!(
+            "Kubeify publishes {}{more} only once Cloudflare checks the origin's certificate (SSL Full (strict)). The token of the connection {} cannot write Configuration Rules and the zone's SSL mode is {}. Add \"Zone → Config Rules → Edit\" to the token (Cloudflare dashboard → My Profile → API Tokens). Setting the zone's SSL mode to Full (strict) from the connection's page (this changes it for every site in the zone) is enough only together with \"Zone → Config Rules → Read\", so Kubeify can verify no rule overrides it.",
+            shown.join(", "),
+            c.name,
+            mode.unwrap_or("unknown")
+        )
+    })
+    .link(cloudflare_link(c))
+    .coalesce(format!("cloudflare.ssl_strict_blocked:{}:{zone}", c.id))
+    .meta(json!({"connection_id": c.id, "name": c.name, "zone": zone, "hostnames": names}));
+    if let Some(o) = c.org_id {
+        e = e.org(o.as_uuid());
+    }
+    e
+}
+
+/// `cloudflare.policy_conflict`: a name Cloudflare proxies with Kubeify's
+/// SSL Full (strict) rule or origin-pull association has a conflict
+/// (records, names under its wildcard, or another origin-pull
+/// certificate). Kubeify keeps what it set up (removing it from a live
+/// name would break it) and says how to resolve it (Opus N-1, Sol H3, H4,
+/// H7).
+#[must_use]
+pub fn cloudflare_policy_conflict(
+    c: &kubeify_db::cloudflare::Connection,
+    host: &str,
+    why: &str,
+) -> Event {
+    let mut e = Event::new(
+        "cloudflare.policy_conflict",
+        format!("{host} needs a decision at Cloudflare"),
+    )
+    .severity(Severity::Warning)
+    .detail(why)
+    .link(cloudflare_link(c))
+    .coalesce(format!("cloudflare.policy_conflict:{}:{host}", c.id))
+    .meta(json!({"connection_id": c.id, "name": c.name, "hostname": host}));
+    if let Some(o) = c.org_id {
+        e = e.org(o.as_uuid());
+    }
+    e
+}
+
+/// `cloudflare.connection_failing`.
+#[must_use]
+pub fn cloudflare_connection_failing(c: &kubeify_db::cloudflare::Connection, why: &str) -> Event {
+    let mut e = Event::new(
+        "cloudflare.connection_failing",
+        format!("Cloudflare connection {} stopped working", c.name),
+    )
+    .severity(Severity::Error)
+    .detail(format!(
+        "{}. Create a new token in Cloudflare and replace it on the connection.",
+        capitalize(why.trim_end_matches('.'))
+    ))
+    .link(cloudflare_link(c))
+    .coalesce(format!("cloudflare.connection_failing:{}", c.id))
+    .meta(json!({"connection_id": c.id, "name": c.name}));
+    if let Some(o) = c.org_id {
+        e = e.org(o.as_uuid());
+    }
+    e
+}
+
+/// `cloudflare.custom_hostname_failed` (validation) or
+/// `cloudflare.custom_hostname_certificate` (`certificate`).
+#[must_use]
+pub fn custom_hostname_failed(
+    h: &kubeify_db::custom_hostnames::CustomHostname,
+    certificate: bool,
+) -> Event {
+    let (kind, title, what) = if certificate {
+        (
+            "cloudflare.custom_hostname_certificate",
+            format!("Customer domain {} has a certificate problem", h.hostname),
+            format!(
+                "Cloudflare reports the certificate as {}.",
+                h.ssl_status.as_deref().unwrap_or("failing")
+            ),
+        )
+    } else {
+        (
+            "cloudflare.custom_hostname_failed",
+            format!("Customer domain {} is not validated", h.hostname),
+            format!(
+                "Cloudflare reports it as {}: the customer's CNAME (or ownership record) was missing for too long, or Cloudflare blocked the name.",
+                h.cf_status.as_deref().unwrap_or("failed")
+            ),
+        )
+    };
+    let errors = if h.errors.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Cloudflare said: {}.",
+            h.errors.join("; ").trim_end_matches('.')
+        )
+    };
+    let mut e = Event::new(kind, title)
+        .severity(Severity::Error)
+        .detail(format!(
+            "{what}{errors} Check the records the customer must add (resource → Domains → Customer domains), then use \"Check now\"."
+        ))
+        .org(h.org_id.as_uuid())
+        .coalesce(format!("{kind}:{}", h.id))
+        .meta(json!({"custom_hostname_id": h.id, "hostname": h.hostname,
+                     "status": h.cf_status, "ssl_status": h.ssl_status}));
+    if let Some(r) = h.resource_id {
+        e = e
+            .resource(r.as_uuid())
+            .link(format!("/resources/{r}/domains"));
+    }
+    e
+}
+
+/// `cloudflare.custom_hostnames_ssl_full`: a customer domain got
+/// Cloudflare's own `526` under Full (strict) twice, so Kubeify set SSL Full
+/// for that customer domain only with its own configuration rule.
+#[must_use]
+pub fn custom_hostnames_ssl_full(s: &kubeify_db::custom_hostnames::Settings, host: &str) -> Event {
+    let kind = "cloudflare.custom_hostnames_ssl_full";
+    Event::new(kind, format!("Customer domain {host} uses SSL Full"))
+        .severity(Severity::Warning)
+        .detail(format!(
+            "Cloudflare answered its own 526 for {host} on two checks at least 10 minutes apart: its Full (strict) mode refuses this customer domain, which reaches Kubeify through a custom origin ({}). Kubeify added its own configuration rule setting SSL Full for {host} only; the zone's SSL mode, its other names and the other customer domains are unchanged. You can remove the exception on the customer domain (Domains tab).",
+            s.origin_hostname
+        ))
+        .org(s.org_id.as_uuid())
+        .resource(s.resource_id.as_uuid())
+        .link(format!("/resources/{}/domains", s.resource_id))
+        .coalesce(format!("{kind}:{}:{host}", s.zone_id))
+        .meta(json!({"zone": s.zone_name, "zone_id": s.zone_id, "hostname": host,
+                     "origin_hostname": s.origin_hostname}))
+}
+
+/// `cloudflare.token_expiring`.
+#[must_use]
+pub fn cloudflare_token_expiring(c: &kubeify_db::cloudflare::Connection, days_left: i64) -> Event {
+    let when = match days_left {
+        ..=0 => "today".to_owned(),
+        1 => "within a day".to_owned(),
+        n => format!("in {n} days"),
+    };
+    let mut e = Event::new(
+        "cloudflare.token_expiring",
+        format!("Cloudflare token of connection {} expires {when}", c.name),
+    )
+    .severity(Severity::Warning)
+    .detail(
+        "Create a new token in Cloudflare (or extend this one) and replace it on the connection.",
+    )
+    .link(cloudflare_link(c))
+    .coalesce(format!("cloudflare.token_expiring:{}", c.id))
+    .meta(json!({"connection_id": c.id, "name": c.name, "days_left": days_left}));
+    if let Some(o) = c.org_id {
+        e = e.org(o.as_uuid());
+    }
+    e
+}
+
 /// `certificate.expiring` for a public database whose certificate renewal
 /// or delivery keeps failing (the same event as other certificates, so the
 /// same subscriptions receive it).

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM custom_hostname_full_rules",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "3abba11532c20f338028e90f7801721fa9d7c14fc0e6073d01b8e03179aeec84"
+}

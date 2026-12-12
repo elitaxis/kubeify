@@ -540,6 +540,8 @@ pub struct RoutingSettings {
     pub route_from_any_server: bool,
     /// The host name app domains CNAME to (DNS hints and instructions).
     pub ingress_hostname: Option<String>,
+    /// The instance is behind Cloudflare (decision n77).
+    pub behind_cloudflare: bool,
 }
 
 /// The instance settings (the row always exists).
@@ -547,7 +549,8 @@ pub async fn settings<'e>(e: impl PgExecutor<'e>) -> Result<RoutingSettings, DbE
     Ok(sqlx::query_as!(
         RoutingSettings,
         r#"SELECT panel_domain, panel_domain_pending, bootstrap_disabled, preview_base_domain,
-                  sslip_enabled, sslip_suffix, route_from_any_server, ingress_hostname
+                  sslip_enabled, sslip_suffix, route_from_any_server, ingress_hostname,
+                  behind_cloudflare
            FROM routing_settings WHERE singleton"#,
     )
     .fetch_one(e)
@@ -564,7 +567,7 @@ pub async fn put_settings(
         r#"UPDATE routing_settings SET panel_domain = $1, bootstrap_disabled = $2,
                preview_base_domain = $3, sslip_enabled = $4, sslip_suffix = $5,
                updated_at = now(), updated_by = $6, panel_domain_pending = $7,
-               route_from_any_server = $8, ingress_hostname = $9
+               route_from_any_server = $8, ingress_hostname = $9, behind_cloudflare = $10
            WHERE singleton"#,
         s.panel_domain,
         s.bootstrap_disabled,
@@ -575,10 +578,41 @@ pub async fn put_settings(
         s.panel_domain_pending,
         s.route_from_any_server,
         s.ingress_hostname,
+        s.behind_cloudflare,
     )
     .execute(&mut *conn)
     .await?;
     crate::servers::notify(&mut *conn, CHANNEL_SETTINGS, "changed").await
+}
+
+/// A server's `cloudflare_only` setting (`auto`, `on`, `off`; decision
+/// n77). `None`: no such server.
+pub async fn server_cloudflare_only<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT cloudflare_only FROM servers WHERE id = $1",
+        server as ServerId,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Sets a server's `cloudflare_only` setting.
+pub async fn set_server_cloudflare_only(
+    conn: &mut PgConnection,
+    server: ServerId,
+    mode: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE servers SET cloudflare_only = $2 WHERE id = $1",
+        server as ServerId,
+        mode,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// An org's wildcard base override.
@@ -941,6 +975,44 @@ pub async fn record_applied<'e>(
     .execute(e)
     .await?;
     Ok(())
+}
+
+/// Records an edge status the agent reports between routing commands (the
+/// installer's Traefik took or released the HTTPS port, or the agent
+/// (re)connected): only while `revision` is still the applied one (a newer
+/// push records its own). Returns None when it was not recorded (an older
+/// revision), else whether the front door, warnings or published ports
+/// changed.
+pub async fn record_edge_report<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+    revision: i64,
+    front_door: bool,
+    warnings: &[String],
+    published: &[String],
+) -> Result<Option<bool>, DbError> {
+    let r = sqlx::query_scalar!(
+        r#"WITH prev AS (
+               SELECT server_id, front_door, warnings, published FROM server_routing
+                WHERE server_id = $1 AND applied_revision = $2
+                  FOR UPDATE
+           )
+           UPDATE server_routing r SET front_door = $3, warnings = $4, published = $5,
+                  applied_at = now(), updated_at = now()
+             FROM prev
+            WHERE r.server_id = prev.server_id
+        RETURNING (prev.front_door IS DISTINCT FROM $3
+                   OR prev.warnings IS DISTINCT FROM $4
+                   OR prev.published IS DISTINCT FROM $5) AS "changed!""#,
+        server as ServerId,
+        revision,
+        front_door,
+        warnings,
+        published,
+    )
+    .fetch_optional(e)
+    .await?;
+    Ok(r)
 }
 
 /// Records a failed push.

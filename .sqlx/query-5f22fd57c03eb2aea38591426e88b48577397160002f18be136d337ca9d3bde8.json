@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_dns_names SET aop_take_over = $2, updated_at = now()\n           WHERE hostname = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5f22fd57c03eb2aea38591426e88b48577397160002f18be136d337ca9d3bde8"
+}

@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT z.zone_id, z.zone_name, z.connection_id FROM cloudflare_saas_zones z\n           JOIN cloudflare_connections c ON c.id = z.connection_id\n           WHERE c.org_id = $1 ORDER BY z.zone_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "zone_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "zone_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "zone_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "zone_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "connection_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_saas_zones",
+            "name": "connection_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "882d36a8b46805cb4771e70c46cc1e6e75d5eb78a19064e67cbbb50924812941"
+}

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT manage_dns FROM cloudflare_connections WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "manage_dns",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "manage_dns"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ce236e5d92cb56c593b4dfaf31de5555ae857e6656a23df6714da153e3df14ee"
+}

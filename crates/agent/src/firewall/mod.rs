@@ -875,6 +875,20 @@ impl Manager {
             ),
             None => Default::default(),
         };
+        // Behind Cloudflare with a Cloudflare-only firewall (decision n77,
+        // from the routing document the control plane pushed): the edge's
+        // own web ports accept only Cloudflare's ranges. Re-planned on
+        // every routing apply, so new ranges or a change of the setting
+        // follow at once.
+        let edge_dir = self.paths.state_dir.join("edge");
+        let origin_only = crate::docker::edge::load_routing(&edge_dir)
+            .cloudflare
+            .filter(|c| c.firewall_only && c.validate().is_ok())
+            .map(|c| plan::OriginOnly {
+                tcp: crate::docker::edge::web_host_ports(&edge_dir),
+                v4: c.v4(),
+                v6: c.v6(),
+            });
         let policy = Policy {
             ssh_ports: self.ssh_ports().await,
             public_tcp,
@@ -887,6 +901,7 @@ impl Manager {
             cluster_bridges,
             cluster_mesh_ports,
             cluster_service_cidrs,
+            origin_only,
         }
         .normalized();
         let mut notes = Vec::new();
@@ -2732,6 +2747,78 @@ mod tests {
             plan.ruleset
                 .contains("ct original proto-dst { 80, 443, 8443, 30432 }")
                 || plan.ruleset.contains("30432"),
+            "{}",
+            plan.ruleset
+        );
+    }
+
+    /// Cloudflare only (n77): the firewall follows the routing document the
+    /// control plane pushed (and the edge's own web ports): restricted when
+    /// asked, open again when not, untouched by a document whose section is
+    /// invalid.
+    #[tokio::test]
+    async fn the_cloudflare_section_of_the_routing_document_restricts_the_web_ports() {
+        use kubeify_core::routing::origin::{CloudflareOrigin, document_ranges};
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        let edge = p.state_dir.join("edge");
+        std::fs::create_dir_all(&edge).unwrap();
+        std::fs::write(edge.join("web-ports.json"), b"[80,443]").unwrap();
+        let write = |cf: Option<CloudflareOrigin>| {
+            let doc = kubeify_core::routing::ServerRouting {
+                cloudflare: cf,
+                ..kubeify_core::routing::ServerRouting::default()
+            };
+            std::fs::write(edge.join("routing.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
+        };
+        let exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        let m = Manager::new(&p, exec, settings());
+        let ranges = document_ranges(&kubeify_core::routing::cloudflare_ips::builtin_ranges());
+        write(Some(CloudflareOrigin {
+            ranges: ranges.clone(),
+            firewall_only: true,
+            ..CloudflareOrigin::default()
+        }));
+        let plan = m.plan(&mesh()).await.unwrap();
+        let o = plan.policy.origin_only.clone().unwrap();
+        assert_eq!(o.tcp, BTreeSet::from([80, 443]));
+        assert!(o.v4.contains(&"173.245.48.0/20".to_owned()));
+        assert!(o.v6.contains(&"2400:cb00::/32".to_owned()));
+        assert!(
+            plan.ruleset.contains("tcp dport { 8443 } accept"),
+            "{}",
+            plan.ruleset
+        );
+        assert!(plan.ruleset.contains("ip saddr @cloudflare4 accept"));
+        // Trusted for headers, but the firewall not restricted.
+        write(Some(CloudflareOrigin {
+            ranges: ranges.clone(),
+            firewall_only: false,
+            ..CloudflareOrigin::default()
+        }));
+        assert!(m.plan(&mesh()).await.unwrap().policy.origin_only.is_none());
+        // A section that fails validation restricts nothing.
+        write(Some(CloudflareOrigin {
+            ranges: vec!["10.0.0.0/8".into()],
+            firewall_only: true,
+            ..CloudflareOrigin::default()
+        }));
+        assert!(m.plan(&mesh()).await.unwrap().policy.origin_only.is_none());
+        // On a front-door control-plane host the edge does not own 443:
+        // only 80 is restricted, the join endpoint on 443 stays public.
+        std::fs::write(edge.join("web-ports.json"), b"[80]").unwrap();
+        write(Some(CloudflareOrigin {
+            ranges,
+            firewall_only: true,
+            ..CloudflareOrigin::default()
+        }));
+        let plan = m.plan(&mesh()).await.unwrap();
+        assert_eq!(plan.policy.origin_only.unwrap().tcp, BTreeSet::from([80]));
+        assert!(
+            plan.ruleset.contains("tcp dport { 443, 8443 } accept"),
             "{}",
             plan.ruleset
         );

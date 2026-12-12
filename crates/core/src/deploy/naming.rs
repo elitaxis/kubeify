@@ -57,6 +57,9 @@ pub const ROLE_REGISTRY: &str = "registry";
 pub const ROLE_JOB: &str = "job";
 /// Role of a short-lived volume file-browser helper.
 pub const ROLE_FILES: &str = "files";
+/// Role of the vulnerability scanner's containers and its database
+/// volume (a cache: removed with the workloads on `uninstall --purge`).
+pub const ROLE_VULNSCAN: &str = "vulnscan";
 /// Scheduled job a run container belongs to.
 pub const LABEL_CRON_JOB: &str = "kubeify.cron-job";
 /// Run a job container executes.

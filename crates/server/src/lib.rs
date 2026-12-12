@@ -29,6 +29,9 @@
 //! - [`notify`]: notifications (Phase 9): the event outbox, channels
 //!   (email, Slack, Discord, Telegram, signed webhooks), routing rules,
 //!   personal settings and delivery with retries.
+//! - [`cloudflare`]: Cloudflare connections (n76): the API client, token
+//!   and permission checks, DNS-01 through a connection, Cloudflare's edge
+//!   address ranges.
 //! - [`k8s`]: Kubernetes mode: renderer, reconciler (server-side apply),
 //!   rollout strategies, override patches, pod operations.
 
@@ -50,6 +53,7 @@ pub mod backup;
 pub mod build_info;
 pub mod ca;
 pub mod certs;
+pub mod cloudflare;
 pub mod clusters;
 pub mod config;
 pub mod deploy;

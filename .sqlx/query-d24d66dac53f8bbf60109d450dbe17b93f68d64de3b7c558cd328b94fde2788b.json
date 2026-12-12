@@ -1,0 +1,105 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id, d.org_id AS \"org_id: OrgId\", r.server_id AS \"server_id!: ServerId\",\n                  d.hostname, d.www_redirect, d.kind, (r.kind = 'database') AS \"database!\",\n                  d.cloudflare_proxied\n           FROM domains d\n           JOIN resources r ON r.id = d.resource_id\n           JOIN environments en ON en.id = r.environment_id\n           JOIN projects p ON p.id = r.project_id\n           LEFT JOIN database_settings ds ON ds.resource_id = r.id\n           WHERE r.server_id IS NOT NULL AND r.deleted_at IS NULL AND en.deleted_at IS NULL\n             AND p.deleted_at IS NULL\n             AND (r.kind <> 'database' OR COALESCE(ds.public, FALSE))\n           ORDER BY d.hostname, d.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "server_id!: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "www_redirect",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "www_redirect"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "database!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "cloudflare_proxied",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "cloudflare_proxied"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      null,
+      true
+    ]
+  },
+  "hash": "d24d66dac53f8bbf60109d450dbe17b93f68d64de3b7c558cd328b94fde2788b"
+}

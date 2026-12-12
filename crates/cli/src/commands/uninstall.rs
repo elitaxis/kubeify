@@ -48,12 +48,30 @@ pub async fn run(cli: &Cli, args: &UninstallArgs) -> Result<ExitCode> {
         Err(e) => return Err(e),
     };
     // Apps, databases, jobs and helpers the agent ran here.
-    purge_workloads(engine.client(), args).await?;
+    let images = purge_workloads(engine.client(), args).await?;
     let st = state::load(&layout).ok().flatten();
     let prefix = st
         .as_ref()
         .map_or_else(|| DEFAULT_PREFIX.to_owned(), |s| s.prefix.clone());
     let result = uninstall(&engine, &layout, &prefix, args, fw_note).await;
+    // The images of Kubeify's own containers (the edge's Traefik, ...),
+    // after the stack: the installer's Traefik may share one.
+    if result.is_ok() && !images.is_empty() {
+        match workloads::purge_images(engine.client(), &images).await {
+            Ok(r) => {
+                for i in &r.removed {
+                    ui::detail(&format!("removed image {i}"));
+                }
+                if !r.in_use.is_empty() {
+                    ui::out(&format!(
+                        "Images still used by other containers were kept: {}.",
+                        r.in_use.join(", ")
+                    ));
+                }
+            }
+            Err(e) => ui::out(&format!("Kubeify's images were not all removed: {e}")),
+        }
+    }
     if result.is_ok()
         && let Some(st) = &st
     {
@@ -74,13 +92,26 @@ pub async fn run(cli: &Cli, args: &UninstallArgs) -> Result<ExitCode> {
 }
 
 /// Kubeify-managed workloads (`kubeify.managed=true`): listed; with
-/// `--purge` removed after asking (containers and networks), volumes only
-/// after a separate confirmation `--yes` never gives (or
-/// `--delete-workload-volumes`). Without `--purge` they are kept.
-async fn purge_workloads(d: &dyn workloads::WorkloadDocker, args: &UninstallArgs) -> Result<()> {
+/// `--purge` removed after asking (containers, networks and Kubeify's
+/// cache volumes), volumes only after a separate confirmation `--yes`
+/// never gives (or `--delete-workload-volumes`). Without `--purge` they are
+/// kept. With `--purge` (and the workloads removed, or none left),
+/// returns Kubeify's own images: those its containers ran and its pinned
+/// system images (the caller removes them after the stack, keeping any a
+/// container still uses).
+async fn purge_workloads(
+    d: &dyn workloads::WorkloadDocker,
+    args: &UninstallArgs,
+) -> Result<Vec<String>> {
     let inv = workloads::inventory(d, &[]).await?;
     if inv.is_empty() {
-        return Ok(());
+        // Nothing left to ask about; Kubeify's pinned images may still be
+        // there (their containers are gone).
+        return Ok(if args.purge {
+            workloads::purge_image_list(&[])
+        } else {
+            Vec::new()
+        });
     }
     if !args.purge {
         ui::out(&format!(
@@ -91,7 +122,7 @@ async fn purge_workloads(d: &dyn workloads::WorkloadDocker, args: &UninstallArgs
             inv.networks.len(),
             inv.volumes.len()
         ));
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut summary = String::from(
         "Kubeify-managed workloads on this server (apps, databases, scheduled jobs, the edge \
@@ -118,7 +149,7 @@ async fn purge_workloads(d: &dyn workloads::WorkloadDocker, args: &UninstallArgs
     };
     if !prompt::confirm(answer, "Remove these workload containers and networks?")? {
         ui::out("Keeping the workloads.");
-        return Ok(());
+        return Ok(Vec::new());
     }
     let volumes = !inv.volumes.is_empty()
         && (args.delete_workload_volumes
@@ -144,7 +175,7 @@ async fn purge_workloads(d: &dyn workloads::WorkloadDocker, args: &UninstallArgs
             inv.volumes.join(", ")
         ));
     }
-    Ok(())
+    Ok(workloads::purge_image_list(&inv.system_images()))
 }
 
 /// Removes the agent if present (asking first unless `--yes`). Returns
@@ -411,6 +442,55 @@ mod tests {
         assert_eq!(vols, vec!["my-data", "impostor-data"]);
     }
 
+    /// Live test (2026-12-12): `uninstall --purge` left the vulnerability
+    /// database volume (`kubeify-vulndb`, a cache) and the edge's Traefik
+    /// image. The cache goes with the containers (no data confirmation
+    /// needed); the images of Kubeify's own containers are returned for
+    /// removal after the stack, application images are not.
+    #[tokio::test]
+    async fn purge_removes_the_scanner_cache_and_system_images() {
+        let f = crate::workloads::tests::fake_host();
+        let purge = UninstallArgs {
+            yes: true,
+            purge: true,
+            delete_workload_volumes: false,
+        };
+        let images = purge_workloads(&f, &purge).await.unwrap();
+        assert!(
+            !f.volumes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|v| v.0 == "kubeify-vulndb"),
+            "the cache volume is removed"
+        );
+        assert!(
+            f.volumes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|v| v.0 == "kubeify-r1-data"),
+            "data needs its own confirmation"
+        );
+        assert_eq!(images[0], "sha256:traefik");
+        let r = crate::workloads::purge_images(&f, &images).await.unwrap();
+        assert_eq!(r.removed, vec!["sha256:traefik".to_owned()]);
+        assert_eq!(*f.images.lock().unwrap(), vec!["sha256:app".to_owned()]);
+        // Without --purge nothing is removed.
+        let f = crate::workloads::tests::fake_host();
+        f.images
+            .lock()
+            .unwrap()
+            .push(pinned(kubeify_core::vulnscan::TRIVY_IMAGE));
+        let keep = UninstallArgs {
+            yes: true,
+            purge: false,
+            delete_workload_volumes: false,
+        };
+        assert!(purge_workloads(&f, &keep).await.unwrap().is_empty());
+        assert_eq!(f.volumes.lock().unwrap().len(), 4);
+    }
+
     #[tokio::test]
     async fn yes_without_purge_keeps_data() {
         let dir = tempfile::tempdir().unwrap();
@@ -457,5 +537,63 @@ mod tests {
             .unwrap();
         assert!(d.volume("kubeify-postgres-data").await.unwrap().is_none());
         assert!(!layout.base.exists());
+    }
+
+    fn pinned(r: &str) -> String {
+        kubeify_core::deploy::system_images::by_digest(r)
+    }
+
+    /// Live test (2026-12-12, second run): after `uninstall --purge` the
+    /// edge's Traefik, Trivy and BuildKit images stayed: only images of
+    /// containers still there were removed, and scans and idle BuildKit
+    /// daemons were gone already. Kubeify's pinned system images go by
+    /// their known references; an application's image never does, and a
+    /// pinned image a container still uses is kept.
+    #[tokio::test]
+    async fn purge_removes_pinned_system_images_whose_containers_are_gone() {
+        use kubeify_core::deploy::system_images as sys;
+        let f = crate::workloads::tests::fake_host();
+        f.images.lock().unwrap().extend([
+            pinned(sys::DEFAULT_EDGE_IMAGE),
+            pinned(kubeify_core::vulnscan::TRIVY_IMAGE),
+            pinned(sys::DEFAULT_BUILDKIT_IMAGE),
+            pinned(sys::DEFAULT_PROBE_IMAGE),
+            "mirror.gcr.io/library/nginx@sha256:app".to_owned(),
+        ]);
+        // A user's own container runs the busybox Kubeify also pins.
+        f.containers.lock().unwrap().push((
+            "my-busybox".to_owned(),
+            std::collections::HashMap::from([(
+                "test.image".to_owned(),
+                pinned(sys::DEFAULT_PROBE_IMAGE),
+            )]),
+        ));
+        let purge = UninstallArgs {
+            yes: true,
+            purge: true,
+            delete_workload_volumes: false,
+        };
+        let images = purge_workloads(&f, &purge).await.unwrap();
+        let r = crate::workloads::purge_images(&f, &images).await.unwrap();
+        for gone in [
+            pinned(sys::DEFAULT_EDGE_IMAGE),
+            pinned(kubeify_core::vulnscan::TRIVY_IMAGE),
+            pinned(sys::DEFAULT_BUILDKIT_IMAGE),
+        ] {
+            assert!(r.removed.contains(&gone), "{gone}: {r:?}");
+        }
+        assert_eq!(r.in_use, vec![pinned(sys::DEFAULT_PROBE_IMAGE)]);
+        let left = f.images.lock().unwrap().clone();
+        assert!(left.contains(&"sha256:app".to_owned()), "{left:?}");
+        assert!(left.contains(&"mirror.gcr.io/library/nginx@sha256:app".to_owned()));
+        assert!(left.contains(&pinned(sys::DEFAULT_PROBE_IMAGE)));
+        // Nothing managed left: a second purge still removes pinned images.
+        f.images
+            .lock()
+            .unwrap()
+            .push(pinned(sys::DEFAULT_REGISTRY_IMAGE));
+        let images = purge_workloads(&f, &purge).await.unwrap();
+        let r = crate::workloads::purge_images(&f, &images).await.unwrap();
+        assert_eq!(r.removed, vec![pinned(sys::DEFAULT_REGISTRY_IMAGE)]);
     }
 }

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT marker FROM cloudflare_instance WHERE singleton",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "marker",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_instance",
+            "name": "marker"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "84d9a72b7e6f2839271c14b19fa4f12722b248a3d36cf088e5c9034bafb3f981"
+}

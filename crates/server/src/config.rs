@@ -888,8 +888,80 @@ pub const KEYS: &[Key] = &[
     key(
         "certs.cloudflare_api_url",
         Kind::Str,
-        "https://api.cloudflare.com/client/v4",
-        "Cloudflare API base URL (tests only).",
+        "",
+        "Deprecated alias of `cloudflare.api_url` (used when that is not set).",
+    ),
+    key(
+        "cloudflare.api_url",
+        Kind::Str,
+        DEFAULT_CLOUDFLARE_API_URL,
+        "Cloudflare API base URL (tests point it at a mock).",
+    ),
+    key(
+        "cloudflare.check_interval",
+        Kind::Duration,
+        "24h",
+        "How often each Cloudflare connection's token, zones and permissions are checked again (also on demand from the dashboard).",
+    ),
+    key(
+        "cloudflare.ips_refresh_interval",
+        Kind::Duration,
+        "24h",
+        "How often Cloudflare's edge address ranges are fetched from its `/ips` API (the built-in list applies until the first fetch succeeds).",
+    ),
+    key(
+        "cloudflare.max_retries",
+        Kind::Int,
+        "4",
+        "How often a Cloudflare API call refused with 429 (rate limit) or a temporary error is retried, with backoff.",
+    ),
+    key(
+        "cloudflare.dns_interval",
+        Kind::Duration,
+        "60s",
+        "How often managed DNS records at Cloudflare are reconciled at the latest (changes wake it at once; drift is looked for every 30 minutes).",
+    ),
+    key(
+        "cloudflare.authenticated_origin_pulls",
+        Kind::Bool,
+        "true",
+        "Turn on Cloudflare's Authenticated Origin Pulls on zones with proxied names Kubeify manages, and make the edges require Cloudflare's client certificate for those names.",
+    ),
+    key(
+        "cloudflare.origin_pull_ca_file",
+        Kind::Path,
+        "",
+        "PEM file with the CA of Cloudflare's origin-pull client certificate (default: the built-in copy of Cloudflare's origin_pull_ca, valid until 2029-11-01).",
+    ),
+    key(
+        "cloudflare.origin_ca_validity_days",
+        Kind::Int,
+        "5475",
+        "Validity of Cloudflare Origin CA certificates Kubeify requests: 7, 30, 90, 365, 730, 1095 or 5475 days.",
+    ),
+    key(
+        "cloudflare.custom_hostnames_poll_interval",
+        Kind::Duration,
+        "60s",
+        "First wait before Kubeify asks Cloudflare again about a customer domain still being validated (doubles up to 30 minutes; active ones are checked twice a day).",
+    ),
+    key(
+        "cloudflare.custom_hostnames_per_resource",
+        Kind::Int,
+        "100",
+        "Most customer domains (Cloudflare for SaaS) one app may have (Cloudflare includes 100 per zone, then bills each).",
+    ),
+    key(
+        "cloudflare.custom_hostnames_per_org",
+        Kind::Int,
+        "1000",
+        "Most customer domains (Cloudflare for SaaS) one organization may have across its apps.",
+    ),
+    key(
+        "cloudflare.custom_hostnames_probe_url",
+        Kind::Str,
+        "https://{host}/",
+        "The HTTPS request Kubeify sends to an active customer domain to check it end to end through Cloudflare (`{host}`: the customer's name). Change it only for tests.",
     ),
     key(
         "certs.route53_endpoint",
@@ -1311,18 +1383,13 @@ fn build_job_classes(r: &mut Reader<'_>) -> Vec<kubeify_db::queue::ClassSpec> {
     classes
 }
 
-/// Docker edge router. Keep in sync with the release's Traefik pin.
-pub const DEFAULT_EDGE_IMAGE: &str = "mirror.gcr.io/library/traefik:v3.8.0@sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17";
+// Defaults of Kubeify's own images (also what `kubeify uninstall --purge`
+// removes).
+pub use kubeify_core::deploy::system_images::{
+    DEFAULT_BUILDKIT_IMAGE, DEFAULT_EDGE_IMAGE, DEFAULT_PROBE_IMAGE, DEFAULT_REGISTRY_IMAGE,
+};
 /// Cluster ingress tracks the bundled v3.5 CRDs independently.
 const DEFAULT_CLUSTER_TRAEFIK_IMAGE: &str = "mirror.gcr.io/library/traefik:v3.5@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2";
-/// Default probe helper image (busybox 1.37, multi-arch index digest).
-pub const DEFAULT_PROBE_IMAGE: &str = "mirror.gcr.io/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
-
-/// Default BuildKit image (v0.23.2, multi-arch index digest).
-pub const DEFAULT_BUILDKIT_IMAGE: &str = "mirror.gcr.io/moby/buildkit:v0.23.2@sha256:ddd1ca44b21eda906e81ab14a3d467fa6c39cd73b9a39df1196210edcb8db59e";
-/// Default managed registry image (distribution 3.0.0, multi-arch index
-/// digest).
-pub const DEFAULT_REGISTRY_IMAGE: &str = "mirror.gcr.io/library/registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e";
 
 /// Docker deployments.
 #[derive(Debug, Clone)]
@@ -1361,6 +1428,39 @@ pub struct DeployConfig {
     pub auto_image_scans: bool,
 }
 
+/// Default Cloudflare API base URL.
+pub const DEFAULT_CLOUDFLARE_API_URL: &str = "https://api.cloudflare.com/client/v4";
+
+/// Cloudflare connections and Cloudflare's address ranges (n76).
+#[derive(Debug, Clone)]
+pub struct CloudflareConfig {
+    /// API base URL.
+    pub api_url: String,
+    /// How often connections are re-checked.
+    pub check_interval: Duration,
+    /// How often the edge ranges are fetched.
+    pub ips_refresh_interval: Duration,
+    /// Retries of rate-limited or temporarily failing calls.
+    pub max_retries: u32,
+    /// Backstop period of the managed DNS reconciler (n78).
+    pub dns_interval: Duration,
+    /// Authenticated Origin Pulls for proxied names (n78).
+    pub authenticated_origin_pulls: bool,
+    /// The origin-pull CA (None: the built-in one).
+    pub origin_pull_ca_file: Option<PathBuf>,
+    /// Validity of Origin CA certificates (days).
+    pub origin_ca_validity_days: u32,
+    /// First poll interval of a pending customer domain (doubles up to 30
+    /// minutes).
+    pub custom_hostnames_poll_interval: Duration,
+    /// Most customer domains per resource.
+    pub custom_hostnames_per_resource: u32,
+    /// Most customer domains per organization.
+    pub custom_hostnames_per_org: u32,
+    /// The end-to-end check's request (`{host}`: the customer's name).
+    pub custom_hostnames_probe_url: String,
+}
+
 /// Default ACME directory (Let's Encrypt production).
 pub const DEFAULT_ACME_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
 
@@ -1377,8 +1477,6 @@ pub struct CertsConfig {
     pub propagation_timeout: Duration,
     /// Reconciler period.
     pub reconcile_interval: Duration,
-    /// Cloudflare API base URL.
-    pub cloudflare_api_url: String,
     /// Route 53 endpoint override.
     pub route53_endpoint: Option<String>,
     /// New orders per organization per hour (token refill).
@@ -1782,6 +1880,8 @@ pub struct Config {
     pub deploy: DeployConfig,
     /// Public TLS certificates.
     pub certs: CertsConfig,
+    /// Cloudflare connections.
+    pub cloudflare: CloudflareConfig,
     /// Kubernetes clusters (Phase 6).
     pub clusters: ClustersConfig,
     /// Kubeify self-update (Phase 8).
@@ -2258,6 +2358,7 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
         );
     }
     let certs = build_certs(r);
+    let cloudflare = build_cloudflare(r, warnings);
     let clusters = build_clusters(r);
     let updates = build_updates(r);
     let notifications = build_notifications(r);
@@ -2273,10 +2374,103 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
         agent,
         deploy,
         certs,
+        cloudflare,
         clusters,
         updates,
         notifications,
     })
+}
+
+fn build_cloudflare(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> CloudflareConfig {
+    let read = |r: &mut Reader<'_>, key: &str| {
+        let v = r
+            .string(key)
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())?;
+        if v.starts_with("https://") || v.starts_with("http://") {
+            Some(v)
+        } else {
+            r.err(key, format_args!("expected an http(s) URL, got '{v}'"));
+            None
+        }
+    };
+    let api_url = if r.is_set("cloudflare.api_url") {
+        read(r, "cloudflare.api_url")
+    } else if r.is_set("certs.cloudflare_api_url") {
+        warnings.push(
+            "certs.cloudflare_api_url is deprecated; set cloudflare.api_url instead".to_owned(),
+        );
+        read(r, "certs.cloudflare_api_url")
+    } else {
+        None
+    }
+    .unwrap_or_else(|| DEFAULT_CLOUDFLARE_API_URL.to_owned());
+    CloudflareConfig {
+        api_url,
+        check_interval: r.duration(
+            "cloudflare.check_interval",
+            Duration::from_secs(24 * 3600),
+            Duration::from_secs(60),
+        ),
+        ips_refresh_interval: r.duration(
+            "cloudflare.ips_refresh_interval",
+            Duration::from_secs(24 * 3600),
+            Duration::from_secs(60),
+        ),
+        max_retries: r.int("cloudflare.max_retries", 4, 0, 10),
+        dns_interval: r.duration(
+            "cloudflare.dns_interval",
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        ),
+        authenticated_origin_pulls: r.bool("cloudflare.authenticated_origin_pulls", true),
+        origin_pull_ca_file: r
+            .text("cloudflare.origin_pull_ca_file", Kind::Path)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        origin_ca_validity_days: {
+            let d = r.int("cloudflare.origin_ca_validity_days", 5475, 7, 5475);
+            if crate::cloudflare::client::ORIGIN_CA_VALIDITY_DAYS.contains(&d) {
+                d
+            } else {
+                r.err(
+                    "cloudflare.origin_ca_validity_days",
+                    format_args!("must be one of 7, 30, 90, 365, 730, 1095, 5475; got {d}"),
+                );
+                5475
+            }
+        },
+        custom_hostnames_poll_interval: r.duration(
+            "cloudflare.custom_hostnames_poll_interval",
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        ),
+        custom_hostnames_per_resource: r.int(
+            "cloudflare.custom_hostnames_per_resource",
+            100,
+            1,
+            5_000,
+        ),
+        custom_hostnames_per_org: r.int("cloudflare.custom_hostnames_per_org", 1_000, 1, 50_000),
+        custom_hostnames_probe_url: {
+            let key = "cloudflare.custom_hostnames_probe_url";
+            let default = "https://{host}/".to_owned();
+            match r.string(key) {
+                None => default,
+                Some(u)
+                    if u.contains("{host}")
+                        && (u.starts_with("https://") || u.starts_with("http://")) =>
+                {
+                    u
+                }
+                Some(_) => {
+                    r.err(key, "must be an http(s) URL containing {host}");
+                    default
+                }
+            }
+        },
+    }
 }
 
 fn build_notifications(r: &mut Reader<'_>) -> NotificationsConfig {
@@ -2442,12 +2636,6 @@ fn build_certs(r: &mut Reader<'_>) -> CertsConfig {
     };
     let acme_directory_url = url(r, "certs.acme_directory_url", DEFAULT_ACME_DIRECTORY)
         .unwrap_or_else(|| DEFAULT_ACME_DIRECTORY.to_owned());
-    let cloudflare_api_url = url(
-        r,
-        "certs.cloudflare_api_url",
-        "https://api.cloudflare.com/client/v4",
-    )
-    .unwrap_or_else(|| "https://api.cloudflare.com/client/v4".to_owned());
     let route53_endpoint = url(r, "certs.route53_endpoint", "");
     let mut dns_resolvers = Vec::new();
     for item in r.list("certs.dns_resolvers").unwrap_or_default() {
@@ -2486,7 +2674,6 @@ fn build_certs(r: &mut Reader<'_>) -> CertsConfig {
             Duration::from_secs(60),
             Duration::from_millis(200),
         ),
-        cloudflare_api_url,
         route53_endpoint,
         org_orders_per_hour: r.int("certs.org_orders_per_hour", 20, 1, 10_000),
         org_orders_burst: r.int("certs.org_orders_burst", 30, 1, 10_000),
@@ -3675,6 +3862,34 @@ mod tests {
     }
 
     const DB: (&str, &str) = ("KUBEIFY_DATABASE_URL", "postgres://u:hunter2@db/k");
+
+    /// n76: `cloudflare.api_url`, with the old `certs.cloudflare_api_url`
+    /// still read (and a warning) when the new key is not set.
+    #[test]
+    fn cloudflare_api_url_and_its_old_name() {
+        let l = load_from(None, &env(&[DB])).unwrap();
+        assert_eq!(l.config.cloudflare.api_url, DEFAULT_CLOUDFLARE_API_URL);
+        assert_eq!(
+            l.config.cloudflare.check_interval,
+            Duration::from_secs(86_400)
+        );
+        let old = ("KUBEIFY_CERTS_CLOUDFLARE_API_URL", "http://127.0.0.1:9/");
+        let l = load_from(None, &env(&[DB, old])).unwrap();
+        assert_eq!(l.config.cloudflare.api_url, "http://127.0.0.1:9");
+        assert!(
+            l.warnings.iter().any(|w| w.contains("deprecated")),
+            "{:?}",
+            l.warnings
+        );
+        let new = ("KUBEIFY_CLOUDFLARE_API_URL", "http://127.0.0.1:10");
+        let l = load_from(None, &env(&[DB, old, new])).unwrap();
+        assert_eq!(l.config.cloudflare.api_url, "http://127.0.0.1:10");
+        let e = errors(load_from(
+            None,
+            &env(&[DB, ("KUBEIFY_CLOUDFLARE_API_URL", "ftp://x")]),
+        ));
+        assert!(e.iter().any(|e| e.contains("cloudflare.api_url")), "{e:?}");
+    }
 
     /// Council R4 (DS 7–8 N15): `agent.write_hold` covers the agent's
     /// never-interrupt window unless a test overrides the check.

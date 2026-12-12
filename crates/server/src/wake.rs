@@ -43,10 +43,18 @@ pub enum Scheduler {
     HostMaint,
     /// Generated and preview domains (`routing`).
     Routing,
+    /// Managed DNS records at Cloudflare (`cloudflare::dns`, n78).
+    CloudflareDns,
 }
 
 impl Scheduler {
-    const ALL: [Self; 4] = [Self::Cron, Self::Backups, Self::HostMaint, Self::Routing];
+    const ALL: [Self; 5] = [
+        Self::Cron,
+        Self::Backups,
+        Self::HostMaint,
+        Self::Routing,
+        Self::CloudflareDns,
+    ];
 
     /// Name in the payload.
     #[must_use]
@@ -56,6 +64,7 @@ impl Scheduler {
             Self::Backups => "backups",
             Self::HostMaint => "hostmaint",
             Self::Routing => "routing",
+            Self::CloudflareDns => "cloudflare_dns",
         }
     }
 
@@ -70,6 +79,7 @@ impl Scheduler {
             Self::Backups => crate::backup::schedule::wake_scheduler(),
             Self::HostMaint => crate::hostmaint::scheduler::wake(),
             Self::Routing => crate::routing::wake_generated(),
+            Self::CloudflareDns => crate::cloudflare::dns::wake(),
         }
     }
 }

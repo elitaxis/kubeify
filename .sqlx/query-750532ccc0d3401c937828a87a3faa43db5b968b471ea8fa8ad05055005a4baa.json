@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames\n           SET probe_result = $2, probe_detail = $3, probe_at = now(), strict_526_at = $4,\n               probe_next_at = $5,\n               tls_verified_at = CASE WHEN $2 = 'reached' THEN now() ELSE tls_verified_at END\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "750532ccc0d3401c937828a87a3faa43db5b968b471ea8fa8ad05055005a4baa"
+}

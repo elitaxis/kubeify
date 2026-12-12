@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO cloudflare_name_prefs (kind, proxied) VALUES ($1, $2)\n               ON CONFLICT (kind) DO UPDATE SET proxied = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c67b7affee161d0d62d6712c86b4d65e4e2d9a168ded6b3feda19416c9967db9"
+}

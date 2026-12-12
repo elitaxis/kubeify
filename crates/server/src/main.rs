@@ -281,6 +281,17 @@ enum AdminCommand {
     /// Transit). Prints JSON. Audited as `system`.
     #[command(subcommand)]
     MasterKey(MasterKeyCommand),
+    /// For a database cloned from another installation (a staging copy of
+    /// production): give this installation a new Cloudflare marker and
+    /// forget every Cloudflare object ID it stored, so it never changes
+    /// or deletes the original's records, rules, certificates or customer
+    /// domains. Not for a restore of the same installation. Prints JSON.
+    /// Audited as `system`.
+    ResetCloudflareOwnership {
+        /// Confirm (required).
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -579,6 +590,35 @@ async fn admin(config: &Config, cmd: AdminCommand) -> ExitCode {
             }
         },
         AdminCommand::MasterKey(cmd) => master_key_cmd(&pool, config, cmd).await,
+        AdminCommand::ResetCloudflareOwnership { yes } => {
+            if yes {
+                match kubeify_server::cloudflare::dns::reset_ownership(&pool).await {
+                    Ok(Some(r)) => out(&format!(
+                        "{}\n",
+                        kubeify_server::cloudflare::dns::ownership_reset_json(&r)
+                    )),
+                    Ok(None) => {
+                        eprintln!(
+                            "kubeify-server admin reset-cloudflare-ownership: a Cloudflare pass or a customer domain operation is talking to Cloudflare; nothing changed, try again in {} seconds",
+                            kubeify_db::cloudflare_dns::OPERATION_LEASE_SECS
+                        );
+                        ExitCode::FAILURE
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "kubeify-server admin reset-cloudflare-ownership: {}",
+                            e.public_message()
+                        );
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                eprintln!(
+                    "kubeify-server admin reset-cloudflare-ownership: this forgets every Cloudflare object Kubeify created (only for a database cloned from another installation); add --yes"
+                );
+                ExitCode::FAILURE
+            }
+        }
         AdminCommand::ListAdmins { json } => match recovery::list_admins(&pool).await {
             Ok(admins) if json => out(&format!(
                 "{}\n",

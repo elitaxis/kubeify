@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM custom_hostnames WHERE state = 'deleting'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "0f6fe8668ecadcf823c51295cfcaa5b6babda36b6e84f42292d8a3c5d30c0951"
+}

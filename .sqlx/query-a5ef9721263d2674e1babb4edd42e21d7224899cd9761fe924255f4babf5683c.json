@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT hostname FROM custom_hostnames\n           WHERE length(hostname) > length($1) + 1\n             AND right(hostname, length($1) + 1) = '.' || $1\n             AND strpos(left(hostname, length(hostname) - length($1) - 1), '.') = 0\n           ORDER BY hostname LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "hostname"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a5ef9721263d2674e1babb4edd42e21d7224899cd9761fe924255f4babf5683c"
+}

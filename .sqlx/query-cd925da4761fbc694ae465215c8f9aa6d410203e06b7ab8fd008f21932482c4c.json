@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostname_full_rules SET updated_at = now() - interval '1 day'\n           WHERE zone_id = $1 AND connection_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cd925da4761fbc694ae465215c8f9aa6d410203e06b7ab8fd008f21932482c4c"
+}

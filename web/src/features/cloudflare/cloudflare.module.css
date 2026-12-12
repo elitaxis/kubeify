@@ -1,0 +1,165 @@
+.page {
+  display: grid;
+  gap: var(--space-7);
+  min-width: 0;
+}
+
+.connection {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.steps {
+  display: grid;
+  gap: var(--space-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.step {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.stepTitle {
+  margin: 0;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.note {
+  margin: 0;
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  overflow-wrap: anywhere;
+}
+
+.permissions {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}
+
+.permission {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  color: var(--color-text-2);
+}
+
+.manual {
+  color: var(--color-text);
+  font-weight: 500;
+}
+
+.grants {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.grant {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+/* A text link that opens more of the form: sized to its words, not stretched across the dialog's grid. */
+.linkButton {
+  justify-self: start;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-text-2);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: start;
+  cursor: pointer;
+}
+
+.linkButton:hover {
+  color: var(--color-text);
+}
+
+/* Statuses in table cells and narrow columns wrap instead of ending in "…" (see wrapping-status.tsx); the element
+   selector outranks the kit's single-class rule whatever order the stylesheets load in. */
+span.wrapStatus {
+  align-items: flex-start;
+  white-space: normal;
+}
+
+.wrapStatus > [data-status-dot] {
+  margin-top: calc((1lh - 6px) / 2);
+}
+
+.wrapStatus > :last-child {
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+
+.statusWithReason {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* Lines up with the label after the dot. */
+.reason {
+  padding-left: calc(6px + var(--space-2));
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  overflow-wrap: anywhere;
+}
+
+.records {
+  display: grid;
+  gap: 2px;
+  overflow-wrap: break-word;
+}
+
+/* A refused disconnect: the resources whose customer domains use the connection, linked. */
+.inUse {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.inUseLead {
+  margin: 0;
+  color: var(--color-bad-text);
+  overflow-wrap: anywhere;
+}
+
+.inUseList {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding-inline-start: var(--space-5);
+  overflow-wrap: anywhere;
+}

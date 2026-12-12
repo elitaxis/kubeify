@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM dns_providers WHERE id = $1 AND kind = 'cloudflare'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "118e2d3278b333b0806291cc4aa20cfa3b77ae5a01cced5fb7e9aba7d2f26c69"
+}

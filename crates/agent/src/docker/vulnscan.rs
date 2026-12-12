@@ -44,7 +44,7 @@ use super::{Report, Runtime, RuntimeError};
 /// The vulnerability database volume (Trivy's cache directory).
 pub const DB_VOLUME: &str = "kubeify-vulndb";
 /// Label role of scanner containers and the database volume.
-pub const ROLE_VULNSCAN: &str = "vulnscan";
+pub const ROLE_VULNSCAN: &str = naming::ROLE_VULNSCAN;
 /// Images per command.
 pub const MAX_IMAGES: usize = 16;
 /// Free space needed on Docker's data root before a database download.

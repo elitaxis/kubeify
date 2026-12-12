@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT kind, proxied FROM cloudflare_name_prefs",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_name_prefs",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "proxied",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_name_prefs",
+            "name": "proxied"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "6e6c02f856095e5df4911932d08cbbee9cdbe14e525edec2ee93ce3f53ac14cf"
+}

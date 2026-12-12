@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames SET op_token = NULL, op_until = NULL WHERE id = $1 AND op_token = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fa55706e69ab3275b379573e4aa5e9b4889b113499bd3a083b81e187ecbb0636"
+}

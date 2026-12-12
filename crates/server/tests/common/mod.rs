@@ -8,6 +8,7 @@
 )]
 
 pub mod auth;
+pub mod cloudflare;
 pub mod docker;
 pub mod ports;
 pub mod smtp;
@@ -74,6 +75,11 @@ pub async fn start_with_key(
         // Trivy and download its ~2 GB database (and leave the
         // `kubeify-vulndb` volume). Scans asked for through the API still run.
         ("KUBEIFY_DEPLOY_AUTO_IMAGE_SCANS", "false"),
+        // Never Cloudflare's real API from tests (the `/ips` refresh and
+        // connection checks): a closed local port unless a test points it
+        // at a mock.
+        ("KUBEIFY_CLOUDFLARE_API_URL", "http://127.0.0.1:9"),
+        ("KUBEIFY_CLOUDFLARE_MAX_RETRIES", "0"),
         // Never a real CA from tests: certificate orders fail fast against a
         // closed local port unless a test points them at Pebble.
         (

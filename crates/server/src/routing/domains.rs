@@ -45,6 +45,12 @@ pub struct DomainRequest {
     /// omit to keep it). See `PUT /domains/{id}/middlewares`.
     #[serde(default)]
     pub middlewares: Option<Vec<Uuid>>,
+    /// Cloudflare's proxy for the name when Kubeify manages its record
+    /// through a Cloudflare connection (decision n78): `auto` (default),
+    /// `on` or `off`. Omit to keep it. Database domains are always DNS
+    /// only.
+    #[serde(default)]
+    pub cloudflare_proxy: Option<crate::cloudflare::dns::ProxyChoice>,
 }
 
 /// A named middleware attached to a domain.
@@ -113,6 +119,12 @@ pub struct DomainView {
     /// The URL (`https://host/prefix`, `http://` without the redirect when
     /// only plain HTTP is guaranteed).
     pub url: String,
+    /// Cloudflare's proxy setting (decision n78; applies when a Cloudflare
+    /// connection manages the name's record).
+    pub cloudflare_proxy: crate::cloudflare::dns::ProxyChoice,
+    /// The records Kubeify manages at Cloudflare for the name and its www
+    /// alias (empty: no connection holds its zone, or not synced yet).
+    pub cloudflare: Vec<crate::cloudflare::dns::NameView>,
     /// Created.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: time::OffsetDateTime,
@@ -161,6 +173,8 @@ impl From<&db::Domain> for DomainView {
             upstream_scheme: kubeify_core::routing::UpstreamScheme::parse(&d.upstream_scheme),
             upstream_insecure_skip_verify: d.upstream_insecure,
             middlewares: Vec::new(),
+            cloudflare_proxy: crate::cloudflare::dns::ProxyChoice::Auto,
+            cloudflare: Vec::new(),
             url: format!(
                 "{scheme}://{}{path}",
                 d.hostname.replace("*.", "<subdomain>.")
@@ -435,6 +449,47 @@ pub async fn with_middlewares<'e>(
                 kind: a.kind,
             });
         }
+    }
+    Ok(())
+}
+
+/// Fills the Cloudflare part of domain views (n78): the proxy setting and
+/// the managed records of each name.
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn with_cloudflare(
+    conn: &mut PgConnection,
+    views: &mut [DomainView],
+) -> Result<(), kubeify_db::DbError> {
+    use kubeify_db::cloudflare_dns as cf;
+    let ids: Vec<Uuid> = views.iter().map(|v| v.id).collect();
+    let prefs = cf::domains_proxied(&mut *conn, &ids).await?;
+    let names = cf::names_for_domains(&mut *conn, &ids).await?;
+    let (zones, origins) = if names.is_empty() {
+        (Vec::new(), std::collections::BTreeSet::new())
+    } else {
+        (
+            cf::list_zone_states(&mut *conn).await?,
+            kubeify_db::custom_hostnames::origin_hostnames(&mut *conn)
+                .await?
+                .into_iter()
+                .collect(),
+        )
+    };
+    for v in views.iter_mut() {
+        v.cloudflare_proxy = crate::cloudflare::dns::ProxyChoice::from_pref(
+            prefs
+                .iter()
+                .find(|(id, _)| *id == v.id)
+                .and_then(|(_, p)| *p),
+        );
+        v.cloudflare = names
+            .iter()
+            .filter(|n| n.domain_id == Some(v.id))
+            .map(|n| crate::cloudflare::dns::name_view(n, &zones, origins.contains(&n.hostname)))
+            .collect();
     }
     Ok(())
 }
@@ -778,6 +833,16 @@ async fn ownership(
                 "'{name}' would cover '{other}', which another organization uses"
             ));
         }
+        // A customer domain (n79) is routed by exact name, which outranks
+        // a wildcard: another org's wildcard over it would silently not
+        // apply there, so it is refused like another org's domain.
+        if let Some(other) =
+            kubeify_db::custom_hostnames::other_org_under(&mut *conn, base, org).await?
+        {
+            return conflict(format!(
+                "'{name}' would cover '{other}', a customer domain of another organization's app"
+            ));
+        }
         return Ok(());
     }
     if reserved.contains(&name) {
@@ -901,6 +966,16 @@ pub async fn check_instance_name(conn: &mut PgConnection, name: &str) -> Result<
             "'{name}' is already routed to an app; remove that domain first"
         ));
     }
+    // A customer domain (n79) of an org's app has that exact name (Sol
+    // L5): it would keep being routed to the app.
+    if kubeify_db::custom_hostnames::by_hostname(&mut *conn, name)
+        .await?
+        .is_some()
+    {
+        return conflict(format!(
+            "'{name}' is a customer domain of an organization's app; remove it there first"
+        ));
+    }
     if let Some(w) = &wildcard {
         if !db::by_hostname(&mut *conn, w).await?.is_empty() {
             return conflict(format!(
@@ -957,7 +1032,20 @@ pub async fn check_instance_base(
     if db::any_org_with_base(&mut *conn, base).await? {
         return conflict(format!("'{base}' is an organization's wildcard base"));
     }
-    let taken = db::names_under(&mut *conn, base, 21).await?;
+    if kubeify_db::custom_hostnames::by_hostname(&mut *conn, base)
+        .await?
+        .is_some()
+    {
+        return conflict(format!(
+            "'{base}' is a customer domain of an organization's app; pick a base no organization uses"
+        ));
+    }
+    let mut taken = db::names_under(&mut *conn, base, 21).await?;
+    // Customer domains (n79) one label under the base are exact names too
+    // (Sol L5): they keep working; generated names avoid them.
+    if let Some(c) = kubeify_db::custom_hostnames::any_org_under(&mut *conn, base).await? {
+        taken.push(c);
+    }
     if taken.is_empty() {
         return Ok(Vec::new());
     }
@@ -967,6 +1055,46 @@ pub async fn check_instance_base(
         "Organizations already use names under {base}: {}{more}. They keep working (exact names come first); generated names avoid them.",
         shown.join(", ")
     )])
+}
+
+/// Refuses removing (or renaming, or moving off `/`) a domain that
+/// customer domains use as their origin (decision n79): Cloudflare sends
+/// them to it. `after`: the domain's new host name and path, None when it
+/// is deleted.
+pub async fn check_origin_kept(
+    conn: &mut PgConnection,
+    d: &db::Domain,
+    after: Option<(&str, &str)>,
+) -> Result<(), CoreError> {
+    if after.is_some_and(|(h, p)| h == d.hostname && p == d.path_prefix) || d.path_prefix != "/" {
+        return Ok(());
+    }
+    if kubeify_db::custom_hostnames::origin_users(&mut *conn, d.resource_id, &d.hostname).await? {
+        return Err(CoreError::Conflict(format!(
+            "'{}' is the origin of this resource's customer domains; switch customer domains off or move them to another domain first",
+            d.hostname
+        )));
+    }
+    Ok(())
+}
+
+/// Customer domains (n79) need their origin proxied by Cloudflare: its
+/// proxy cannot be switched off (`cloudflare_proxy: off`) while they use it.
+pub async fn check_origin_proxy(
+    conn: &mut PgConnection,
+    d: &db::Domain,
+    proxy: Option<crate::cloudflare::dns::ProxyChoice>,
+) -> Result<(), CoreError> {
+    if proxy == Some(crate::cloudflare::dns::ProxyChoice::Off)
+        && kubeify_db::custom_hostnames::origin_users(&mut *conn, d.resource_id, &d.hostname)
+            .await?
+    {
+        return Err(CoreError::Conflict(format!(
+            "'{}' is the origin of this resource's customer domains, and Cloudflare only sends them to a proxied origin; switch customer domains off or move them to another domain before turning its proxy off",
+            d.hostname
+        )));
+    }
+    Ok(())
 }
 
 /// Instance-wide conflicts of `w` for domain `id` of `org` (locks the names
@@ -1014,6 +1142,15 @@ pub async fn check_conflicts(
         .collect();
     for n in &new_names {
         check_ownership(conn, org, n, &settings, public_host).await?;
+        // A customer domain (n79) is never also a domain.
+        if kubeify_db::custom_hostnames::by_hostname(&mut *conn, n)
+            .await?
+            .is_some()
+        {
+            return Err(CoreError::Conflict(format!(
+                "'{n}' is a customer domain of an app (Cloudflare for SaaS); a name is either a domain or a customer domain"
+            )));
+        }
     }
     if names.iter().any(|n| {
         settings.panel_domain.as_deref() == Some(*n)

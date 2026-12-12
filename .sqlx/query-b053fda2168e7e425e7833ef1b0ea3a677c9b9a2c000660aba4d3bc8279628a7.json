@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_ip_ranges SET last_attempt_at = now(), last_error = $1 WHERE id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b053fda2168e7e425e7833ef1b0ea3a677c9b9a2c000660aba4d3bc8279628a7"
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames SET cf_id = $2, cleanup_blocked = NULL,\n               cleanup_failing_since = NULL, conflict_cf_id = NULL, conflict_candidate = NULL,\n               last_error = NULL, checks = 0, next_check_at = now(), updated_at = now()\n           WHERE id = $1 AND state = 'deleting' AND cf_id IS NULL\n             AND cleanup_blocked = 'unproven' AND conflict_cf_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "71b35ca61636b090d9f763ffaab50b7525cd7ed1aef7f46a9635352286bc24d3"
+}

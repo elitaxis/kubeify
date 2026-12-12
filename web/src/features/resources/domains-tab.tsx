@@ -16,6 +16,18 @@ import { Status, type Tone } from "@/components/ui/status"
 import { CertStatusView } from "@/components/certs/cert-status"
 import { notify } from "@/components/ui/toast"
 import type { HostCertStatus } from "@/features/certs/types"
+import {
+  ManagedNameStatus,
+  OriginPullTakeOverButton,
+  ProxyAdoptedButton,
+  TakeOverButton,
+  WildcardRuleButton,
+  recordsText,
+  unapprovedOverlap,
+} from "@/features/cloudflare/managed-dns"
+import { dnsAdvice, zoneOf } from "@/features/cloudflare/text"
+import { PROXY_OPTIONS, type ProxyChoice } from "@/features/cloudflare/types"
+import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
 import { LoadError } from "@/features/shared/load-error"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
@@ -26,6 +38,7 @@ import { middlewaresPath } from "@/features/certs/middlewares"
 import { invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import { domainsKey, exposure, exposureLabel, privateAddress, refreshDomains, routed, servicesPhrase, useGenerateDomain } from "./address"
+import { CustomerDomains } from "./customer-domains"
 import { useResourceLinks } from "./links"
 import { serverName, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
@@ -90,7 +103,21 @@ function domainErrors(caught: unknown): Record<string, string> {
 }
 
 function DnsResult({ check }: { check: DnsCheck }) {
-  return <Status tone={dnsTone[check.status] ?? "idle"} label={dnsLabel[check.status] ?? check.status} detail={check.message} />
+  return <WrappingStatus tone={dnsTone[check.status] ?? "idle"} label={dnsLabel[check.status] ?? check.status} detail={check.message} />
+}
+
+function NarrowCert({ status }: { status: HostCertStatus | undefined }) {
+  return status ? <CertStatusView status={status} compact /> : null
+}
+
+// A row's DNS state: the managed record at Cloudflare (n78, no lookup needed), else a lookup's answer. `brief`: the
+// state alone, for the line under the name on a phone.
+function DnsState({ domain, check, brief = false }: { domain: Domain; check: DnsCheck | "checking" | undefined; brief?: boolean }) {
+  const managed = domain.cloudflare.find((n) => n.hostname === domain.hostname)
+  if (managed) return <ManagedNameStatus name={managed} brief={brief} />
+  if (check === "checking") return <Status tone="progress" label="Checking…" live />
+  if (check) return brief ? <WrappingStatus tone={dnsTone[check.status] ?? "idle"} label={dnsLabel[check.status] ?? check.status} /> : <DnsResult check={check} />
+  return null
 }
 
 export function DomainsTab() {
@@ -154,7 +181,16 @@ function DomainsPanel() {
               </a>
             )
           }
-          secondary={row.kind === "custom" ? summary(row) : `${row.kind === "preview" ? "Preview name" : "Generated name"} · ${summary(row)}`}
+          secondary={
+            <>
+              {row.kind === "custom" ? summary(row) : `${row.kind === "preview" ? "Preview name" : "Generated name"} · ${summary(row)}`}
+              {/* Phones drop the Certificate and DNS columns: their states move under the name. */}
+              <span className={styles.narrowStates}>
+                <NarrowCert status={certFor(row.hostname)} />
+                <DnsState domain={row} check={dns[row.id]} brief />
+              </span>
+            </>
+          }
         />
       ),
     },
@@ -171,7 +207,14 @@ function DomainsPanel() {
       hideOnNarrow: true,
       cell: (row) => {
         const status = certFor(row.hostname)
-        return status ? <CertStatusView status={status} compact /> : <span className={styles.muted}>{certs.error ? "Unavailable" : "—"}</span>
+        // Never shortened to "Issuin…": the column is as wide as its state.
+        return status ? (
+          <span className={styles.certCell}>
+            <CertStatusView status={status} compact />
+          </span>
+        ) : (
+          <span className={styles.muted}>{certs.error ? "Unavailable" : "—"}</span>
+        )
       },
     },
     {
@@ -179,9 +222,8 @@ function DomainsPanel() {
       header: "DNS",
       hideOnNarrow: true,
       cell: (row) => {
-        const state = dns[row.id]
-        if (state === "checking") return <Status tone="progress" label="Checking…" live />
-        if (state) return <DnsResult check={state} />
+        const state = <DnsState domain={row} check={dns[row.id]} />
+        if (row.cloudflare.some((n) => n.hostname === row.hostname) || dns[row.id]) return state
         return (
           <Button variant="ghost" size="sm" onClick={() => void checkDns(row)}>
             Check
@@ -260,6 +302,7 @@ function DomainsPanel() {
           <p className={styles.tableNote}>Changes apply within seconds, without a deploy. Certificates are issued once a name resolves to the server.</p>
         ) : null}
       </Section>
+      {resource.kind === "app" || resource.kind === "service" ? <CustomerDomains /> : null}
       {editing ? (
         <DomainDialog
           key={editing === "new" ? "new" : editing.id}
@@ -268,6 +311,7 @@ function DomainsPanel() {
           compose={list.data?.compose ?? false}
           ingress={list.data?.ingress_hostname ?? null}
           anyServer={list.data?.route_from_any_server ?? false}
+          managedZones={[...new Set((list.data?.domains ?? []).flatMap((d) => d.cloudflare.map((n) => n.zone)))]}
           onClose={() => setEditing(null)}
           onSaved={refresh}
         />
@@ -496,6 +540,7 @@ function DomainDialog({
   compose,
   ingress,
   anyServer,
+  managedZones,
   onClose,
   onSaved,
 }: {
@@ -504,6 +549,8 @@ function DomainDialog({
   compose: boolean
   ingress: string | null
   anyServer: boolean
+  // Zones a Cloudflare connection keeps this org's records in (from the names it manages already).
+  managedZones: readonly string[]
   onClose: () => void
   onSaved: () => Promise<void>
 }) {
@@ -529,6 +576,7 @@ function DomainDialog({
   const [users, setUsers] = useState<UserDraft[]>((domain?.basic_auth_users ?? []).map((username) => ({ username, password: "", stored: true })))
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [dns, setDns] = useState<DnsCheck | "checking" | null>(null)
+  const [proxy, setProxy] = useState<ProxyChoice>(domain?.cloudflare_proxy ?? "auto")
 
   const host = hostname.trim().toLowerCase()
   const apex = host.startsWith("www.") ? host.slice(4) : host
@@ -554,7 +602,7 @@ function DomainDialog({
       onOpenChange={(open) => (open ? undefined : onClose())}
       size="lg"
       title={domain ? `Edit ${domain.hostname}` : "Add domain"}
-      description={dnsInstruction(ingress, anyServer)}
+      description={dnsAdvice(domain?.cloudflare[0]?.zone ?? zoneOf(host, managedZones), dnsInstruction(ingress, anyServer))}
       submitLabel={domain ? "Save domain" : "Add domain"}
       submitDisabled={!host || port === null}
       onSubmit={async () => {
@@ -579,7 +627,7 @@ function DomainDialog({
             .map((user) => ({ username: user.username.trim(), ...(user.password ? { password: user.password } : {}) })),
           upstream_scheme: scheme,
           upstream_insecure_skip_verify: scheme === "https" && insecure,
-          ...(isDatabase ? {} : { middlewares: chain.map((m) => m.id) }),
+          ...(isDatabase ? {} : { middlewares: chain.map((m) => m.id), cloudflare_proxy: proxy }),
         }
         try {
           if (domain) await api.put(`/domains/${domain.id}`, body)
@@ -643,6 +691,55 @@ function DomainDialog({
         <SwitchField label="Remove the prefix" description={`The app sees /x instead of ${pathPrefix.trim()}/x.`} checked={strip} onCheckedChange={(checked: boolean) => setStrip(checked)} />
       ) : null}
       <p className={styles.dialogDivider}>TLS and backend</p>
+      {isDatabase ? null : (
+        <FormField
+          label="Cloudflare proxy"
+          error={errors.cloudflare_proxy}
+          description={
+            domain?.cloudflare.length
+              ? "Kubeify manages this name’s record at Cloudflare. Proxied names get a Cloudflare origin certificate and SSL Full (strict) for this name only; DNS only uses Let’s Encrypt."
+              : "Applies when a Cloudflare connection manages this name’s zone (Settings → Cloudflare). Automatic proxies names Cloudflare’s free certificate covers."
+          }
+        >
+          <SelectInput aria-label="Cloudflare proxy" options={PROXY_OPTIONS} value={proxy} onValueChange={(next) => setProxy((next as ProxyChoice | null) ?? "auto")} />
+        </FormField>
+      )}
+      {(domain?.cloudflare ?? []).map((n) =>
+        n.state === "conflict" ? (
+          <Notice key={n.hostname} tone="warning" title={`${n.hostname} has records Kubeify didn’t create`}>
+            <p>
+              {recordsText(n.conflicts)}. Kubeify leaves them alone until you take them over; then it points them at your servers{n.proxied ? " through Cloudflare" : ""}.
+              {n.ssl_strict_rule && n.proxied_live ? " Kubeify keeps its SSL Full (strict) rule for this live name meanwhile." : ""}
+            </p>
+            <TakeOverButton name={n} onDone={onSaved} />
+          </Notice>
+        ) : unapprovedOverlap(n).length > 0 ? (
+          <Notice
+            key={n.hostname}
+            tone="warning"
+            title={n.ssl_strict_rule ? `${n.hostname}’s SSL rule also covers names Kubeify doesn’t manage` : `${n.hostname}’s SSL rule would cover names Kubeify doesn’t manage`}
+          >
+            <p>
+              {n.ssl_strict_rule
+                ? `Kubeify keeps the rule (the site is live): ${unapprovedOverlap(n).join(", ")} get SSL Full (strict) too. Accept them, or move them out from under ${n.hostname.slice(2)}.`
+                : n.detail}
+            </p>
+            <WildcardRuleButton name={n} onDone={onSaved} />
+          </Notice>
+        ) : n.trust_conflict ? (
+          <Notice key={n.hostname} tone="warning" title={`${n.hostname} uses another origin-pull certificate`}>
+            <p>{n.trust_conflict}</p>
+            <OriginPullTakeOverButton name={n} onDone={onSaved} />
+          </Notice>
+        ) : n.adopted_dns_only ? (
+          <Notice key={n.hostname} tone="idle" title={`${n.hostname} stays DNS only (adopted)`}>
+            <p>Its record already pointed at your servers, so Kubeify adopted it as it was. Switch it to proxied to hide your servers behind Cloudflare.</p>
+            <ProxyAdoptedButton name={n} onDone={onSaved} />
+          </Notice>
+        ) : n.state !== "ok" || n.warning ? (
+          <ManagedNameStatus key={n.hostname} name={n} />
+        ) : null,
+      )}
       <SwitchField
         label="Redirect HTTP to HTTPS"
         description="Off serves plain HTTP too. Certificate challenges always work over HTTP."

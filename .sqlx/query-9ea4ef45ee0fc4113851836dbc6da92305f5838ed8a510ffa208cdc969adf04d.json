@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_connections SET token = $3, token_format = 'token'\n           WHERE id = $1 AND token = $2 AND token_format = 'dns_provider'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9ea4ef45ee0fc4113851836dbc6da92305f5838ed8a510ffa208cdc969adf04d"
+}

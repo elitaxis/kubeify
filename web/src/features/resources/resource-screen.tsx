@@ -26,7 +26,7 @@ import { errorMessage } from "@/lib/api/messages"
 import type { ResourceKind, DatabaseView, Deployment, DeploymentList, DeployPreview, DomainList, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, type Permissions } from "@/lib/workspace"
-import { domainsKey, exposure, exposureLabel, isWildcard, needsDomainsForExposure, routed, useGenerateDomain } from "./address"
+import { domainsKey, exposure, exposureLabel, isWildcard, needsDomainsForExposure, routed, shownDomain, useGenerateDomain } from "./address"
 import { ConfigDiff, countChanges } from "./config-diff"
 import { canRollBackTo, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
 import styles from "./resources.module.css"
@@ -571,7 +571,9 @@ function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
   // The domain list is only needed for "Generate domain" (whether a name can be made) and, from an older control
   // plane, to resolve the exposure here.
   const fallback = needsDomainsForExposure(resource)
-  const list = useApi<DomainList>(placed && (fallback || (canManage && resource.exposure?.kind === "private")) ? domainsKey(resource.id) : null)
+  // A custom name also needs the list: one whose Cloudflare record isn't Kubeify's (yet) isn't shown as the address.
+  const ownName = resource.exposure?.kind === "public-domain" && resource.exposure.domain?.kind === "custom"
+  const list = useApi<DomainList>(placed && (fallback || ownName || (canManage && resource.exposure?.kind === "private")) ? domainsKey(resource.id) : null)
   const { generate, generating } = useGenerateDomain(resource)
   if (!routed(resource) || (placed && fallback && !list.data)) return null
   const reach = exposure(resource, list.data)
@@ -590,7 +592,17 @@ function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
       </span>
     )
   }
-  const domain = reach.domain
+  const { domain, answers } = shownDomain(reach.domain, list.data)
+  if (!answers) {
+    return (
+      <span className={styles.address}>
+        <span className="mono" translate="no">
+          {domain.hostname}
+        </span>{" "}
+        · not live yet
+      </span>
+    )
+  }
   if (isWildcard(domain)) {
     return (
       <span className={styles.address}>

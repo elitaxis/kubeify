@@ -11,8 +11,8 @@ use std::net::IpAddr;
 
 use kubeify_core::authz::{BuiltinRole, Scope};
 use kubeify_core::{
-    ApiTokenId, AuthProviderId, IdentityId, MembershipId, OrgId, PasskeyId, RoleId, SessionId,
-    UserId,
+    ApiTokenId, AuthProviderId, IdentityId, MembershipId, OrgId, PasskeyId, ResourceId, RoleId,
+    SessionId, UserId,
 };
 use sqlx::{PgConnection, PgExecutor};
 use time::OffsetDateTime;
@@ -1518,6 +1518,8 @@ pub struct ApiTokenRow {
     pub last_used_ip: Option<String>,
     /// Revoked.
     pub revoked_at: Option<OffsetDateTime>,
+    /// Only this resource (None: everything the permissions allow).
+    pub resource_id: Option<ResourceId>,
 }
 
 /// Input of [`insert_api_token`].
@@ -1537,6 +1539,8 @@ pub struct NewApiToken<'a> {
     pub instance_permissions: &'a [String],
     /// Expiry.
     pub expires_at: OffsetDateTime,
+    /// Only this resource.
+    pub resource_id: Option<ResourceId>,
 }
 
 /// Stores a token.
@@ -1547,11 +1551,12 @@ pub async fn insert_api_token<'e>(
     Ok(sqlx::query_as!(
         ApiTokenRow,
         r#"INSERT INTO api_tokens (id, user_id, name, prefix, token_hash, permissions,
-                                   instance_permissions, expires_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                                   instance_permissions, expires_at, resource_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
            RETURNING id AS "id: ApiTokenId", user_id AS "user_id: UserId", name, prefix,
                      permissions, instance_permissions, expires_at, created_at, last_used_at,
-                     host(last_used_ip) AS last_used_ip, revoked_at"#,
+                     host(last_used_ip) AS last_used_ip, revoked_at,
+                     resource_id AS "resource_id: ResourceId""#,
         ApiTokenId::generate() as ApiTokenId,
         t.user_id as UserId,
         t.name,
@@ -1560,6 +1565,7 @@ pub async fn insert_api_token<'e>(
         t.permissions,
         t.instance_permissions,
         t.expires_at,
+        t.resource_id as Option<ResourceId>,
     )
     .fetch_one(e)
     .await?)
@@ -1574,7 +1580,8 @@ pub async fn list_api_tokens<'e>(
         ApiTokenRow,
         r#"SELECT id AS "id: ApiTokenId", user_id AS "user_id: UserId", name, prefix, permissions,
                   instance_permissions, expires_at, created_at, last_used_at,
-                  host(last_used_ip) AS last_used_ip, revoked_at
+                  host(last_used_ip) AS last_used_ip, revoked_at,
+                  resource_id AS "resource_id: ResourceId"
            FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC, id DESC"#,
         user as UserId,
     )
@@ -1591,7 +1598,8 @@ pub async fn lookup_api_token<'e>(
         ApiTokenRow,
         r#"SELECT t.id AS "id: ApiTokenId", t.user_id AS "user_id: UserId", t.name, t.prefix,
                   t.permissions, t.instance_permissions, t.expires_at, t.created_at,
-                  t.last_used_at, host(t.last_used_ip) AS last_used_ip, t.revoked_at
+                  t.last_used_at, host(t.last_used_ip) AS last_used_ip, t.revoked_at,
+                  t.resource_id AS "resource_id: ResourceId"
            FROM api_tokens t JOIN users u ON u.id = t.user_id
            WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND t.expires_at > now()
              AND u.status = 'active' AND u.deleted_at IS NULL"#,

@@ -36,6 +36,7 @@ pub mod ports;
 pub mod railpack;
 pub mod spec;
 pub mod state;
+pub mod system_images;
 pub mod vars;
 
 pub use origin::{DeployOrigin, OriginKind};

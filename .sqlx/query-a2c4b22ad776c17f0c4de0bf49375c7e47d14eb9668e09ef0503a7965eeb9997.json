@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO cloudflare_zone_settings_set (zone_id, setting, connection_id, zone_name, previous)\n           VALUES ($1, $2, $3, $4, $5) ON CONFLICT (zone_id, setting) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a2c4b22ad776c17f0c4de0bf49375c7e47d14eb9668e09ef0503a7965eeb9997"
+}

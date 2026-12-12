@@ -2,6 +2,8 @@
 
 import { Plus, Upload } from "lucide-react"
 import type { Route } from "next"
+import Link from "next/link"
+import { useRouter } from "next/navigation"
 import { useState } from "react"
 import { certStateLabel, certStateTone } from "@/components/certs/cert-status"
 import { ActionMenu } from "@/components/ui/action-menu"
@@ -31,6 +33,7 @@ import { OrgMiddlewares } from "./middlewares"
 import { OrgGeneratedBase } from "./org-generated-base"
 import {
   certificatesPath,
+  certSourceLabel,
   providersPath,
   type AcmeSettings,
   type CertScope,
@@ -86,7 +89,7 @@ export function CertificateTable({ items, label = "Certificates" }: { items: rea
           hideOnNarrow: true,
           cell: (row) => (
             <span className={styles.tags}>
-              {row.source === "custom" ? "Uploaded" : row.challenge === "dns-01" ? "ACME, DNS-01" : "ACME, HTTP-01"}
+              {certSourceLabel(row)}
               {row.auto ? <Tag>Automatic</Tag> : null}
             </span>
           ),
@@ -319,6 +322,10 @@ function providerTestLabel(p: DnsProvider): { tone: "success" | "danger" | "idle
   return { tone: "idle", label: "Not tested" }
 }
 
+function cloudflareSettingsHref(scope: CertScope): Route {
+  return (scope.kind === "org" ? "/settings/cloudflare" : "/settings/instance/cloudflare") as Route
+}
+
 function ProviderDialog({
   scope,
   kinds,
@@ -333,7 +340,9 @@ function ProviderDialog({
   onOpenChange: (open: boolean) => void
 }) {
   const editing = provider !== null
-  const [kind, setKind] = useState<string>(provider?.kind ?? "cloudflare")
+  // Cloudflare is a Cloudflare connection now (Settings → Cloudflare); the kind stays in the API for old clients.
+  const offered = kinds.filter((k) => k.kind !== "cloudflare")
+  const [kind, setKind] = useState<string>(provider?.kind ?? offered[0]?.kind ?? "route53")
   const [name, setName] = useState(provider?.name ?? "")
   const [zones, setZones] = useState(provider?.zones.join(", ") ?? "")
   const [values, setValues] = useState<Record<string, string>>(() => {
@@ -382,8 +391,17 @@ function ProviderDialog({
     >
       {!editing ? (
         <FormField label="Provider" error={errors.kind}>
-          <SelectInput aria-label="Provider" value={kind} onValueChange={(value) => setKind(value ?? "cloudflare")} options={kinds.map((k) => ({ value: k.kind, label: k.label }))} />
+          <SelectInput aria-label="Provider" value={kind} onValueChange={(value) => setKind(value ?? "route53")} options={offered.map((k) => ({ value: k.kind, label: k.label }))} />
         </FormField>
+      ) : null}
+      {!editing ? (
+        <p className={styles.note}>
+          Using Cloudflare?{" "}
+          <Link className="link" href={cloudflareSettingsHref(scope)}>
+            Connect it in Cloudflare settings
+          </Link>{" "}
+          instead: one token, checked right away, with its zones found for you.
+        </p>
       ) : null}
       <FormField label="Name" error={errors.name}>
         <TextInput value={name} onValueChange={(value: string) => setName(value)} placeholder="Cloudflare (example.com)" />
@@ -417,6 +435,7 @@ function ProvidersBlock({ scope, canManage, list, onAdd }: { scope: CertScope; c
   const [editing, setEditing] = useState<DnsProvider | null>(null)
   const [deleting, setDeleting] = useState<DnsProvider | null>(null)
   const [testing, setTesting] = useState<string | null>(null)
+  const router = useRouter()
   const items = list.data?.items ?? []
   const test = async (p: DnsProvider) => {
     setTesting(p.id)
@@ -439,7 +458,7 @@ function ProvidersBlock({ scope, canManage, list, onAdd }: { scope: CertScope; c
         <SkeletonLines lines={2} label="Loading DNS providers…" />
       ) : items.length === 0 ? (
         <EmptyState id={`dns-empty-${scope.kind}`} title="No DNS providers" action={canManage ? { label: "Add DNS provider", onAction: onAdd } : { label: "Add DNS provider", unavailableReason: "Ask an owner or admin to add one." }}>
-          Wildcard certificates need one. Cloudflare, Route 53 and RFC 2136 servers are supported.
+          Wildcard certificates need one: a Cloudflare connection, Route 53 or an RFC 2136 server.
         </EmptyState>
       ) : (
         <DataTable<DnsProvider>
@@ -448,7 +467,13 @@ function ProvidersBlock({ scope, canManage, list, onAdd }: { scope: CertScope; c
           rowKey={(row) => row.id}
           columns={[
             { key: "name", header: "Provider", cell: (row) => <StackedCell primary={row.name} secondary={row.zones.join(", ") || "Any zone"} /> },
-            { key: "kind", header: "Type", hideOnNarrow: true, muted: true, cell: (row) => kinds.data?.items.find((k) => k.kind === row.kind)?.label ?? row.kind },
+            {
+              key: "kind",
+              header: "Type",
+              hideOnNarrow: true,
+              muted: true,
+              cell: (row) => (row.cloudflare_connection_id ? "Cloudflare connection" : (kinds.data?.items.find((k) => k.kind === row.kind)?.label ?? row.kind)),
+            },
             {
               key: "test",
               header: "Status",
@@ -462,7 +487,15 @@ function ProvidersBlock({ scope, canManage, list, onAdd }: { scope: CertScope; c
               header: "",
               align: "end",
               cell: (row) =>
-                canManage ? (
+                canManage && row.cloudflare_connection_id ? (
+                  <ActionMenu
+                    label={`Actions for ${row.name}`}
+                    items={[
+                      { id: "test", label: "Test connection", onSelect: () => void test(row) },
+                      { id: "open", label: "Manage in Cloudflare settings", onSelect: () => router.push(cloudflareSettingsHref(scope)) },
+                    ]}
+                  />
+                ) : canManage ? (
                   <ActionMenu
                     label={`Actions for ${row.name}`}
                     items={[

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_dns_names\n           SET adopted_grey = FALSE, state = 'pending', updated_at = now()\n           WHERE connection_id = $1 AND hostname = ANY ($2) AND adopted_grey\n             AND state <> 'released'\n           RETURNING hostname",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "hostname"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "78c19232f461bda321bf0069987f95cd5fe2fd5692822bc6086cb0a906a5d05e"
+}

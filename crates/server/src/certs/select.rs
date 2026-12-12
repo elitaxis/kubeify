@@ -9,9 +9,13 @@
 //! - custom certificates cover the names they are **assigned** to
 //!   (`domains`, each checked against the SANs at upload).
 //!
+//! - Cloudflare Origin CA certificates (decision n78) cover their SANs,
+//!   but only for names Cloudflare proxies ([`Proxy`]): browsers do not
+//!   trust them.
+//!
 //! Among candidates, custom certificates win (an explicit choice), then
-//! one naming the host exactly over a wildcard, then the one valid the
-//! longest.
+//! (for a name proxied now) an Origin CA certificate, then one naming the
+//! host exactly over a wildcard, then the one valid the longest.
 
 use kubeify_core::OrgId;
 use kubeify_db::certs::Certificate;
@@ -60,7 +64,33 @@ pub fn same_owner(c: &Certificate, org: Option<OrgId>) -> bool {
     c.org_id.is_none() || c.org_id == org
 }
 
-/// The best usable certificate for `host` among `certs`.
+/// How a name relates to Cloudflare's proxy, for the choice of its
+/// certificate (decision n78). A Cloudflare Origin CA certificate is
+/// trusted by Cloudflare only, never by browsers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Proxy {
+    /// An Origin CA certificate may serve the name (its record is proxied
+    /// now, or is about to be).
+    pub allow_origin: bool,
+    /// An Origin CA certificate is preferred (the record is proxied now and
+    /// meant to stay so).
+    pub prefer_origin: bool,
+}
+
+impl Proxy {
+    /// From the managed record: proxied at Cloudflare now (`live`) and
+    /// meant to be (`wanted`).
+    #[must_use]
+    pub const fn new(live: bool, wanted: bool) -> Self {
+        Self {
+            allow_origin: live || wanted,
+            prefer_origin: live && wanted,
+        }
+    }
+}
+
+/// The best usable certificate for `host` among `certs`, for a name that
+/// Cloudflare does not proxy (Origin CA certificates never serve it).
 #[must_use]
 pub fn best_for<'a>(
     host: &str,
@@ -68,18 +98,59 @@ pub fn best_for<'a>(
     certs: &'a [Certificate],
     now: OffsetDateTime,
 ) -> Option<&'a Certificate> {
+    best_for_with(host, org, certs, now, Proxy::default())
+}
+
+/// The best usable certificate for `host` among `certs`: custom first,
+/// then (for a name proxied now) an Origin CA certificate — for any other
+/// name an Origin CA certificate comes last —, then one naming the host
+/// exactly over a wildcard, then the one valid the longest.
+#[must_use]
+pub fn best_for_with<'a>(
+    host: &str,
+    org: Option<OrgId>,
+    certs: &'a [Certificate],
+    now: OffsetDateTime,
+    proxy: Proxy,
+) -> Option<&'a Certificate> {
     certs
         .iter()
         .filter(|c| {
-            usable(c, now) && same_owner(c, org) && served_names(c).iter().any(|p| covers(p, host))
+            usable(c, now)
+                && same_owner(c, org)
+                && (c.source != ORIGIN_CA || proxy.allow_origin)
+                && served_names(c).iter().any(|p| covers(p, host))
         })
         .max_by_key(|c| {
             let exact = served_names(c).iter().any(|p| {
                 p.trim_end_matches('.')
                     .eq_ignore_ascii_case(host.trim_end_matches('.'))
             });
-            (c.source == "custom", exact, c.not_after, c.id)
+            // Origin CA first for a name proxied now, last otherwise (it
+            // only stands in until a publicly trusted one exists).
+            let origin = c.source == ORIGIN_CA;
+            (
+                c.source == "custom",
+                if proxy.prefer_origin { origin } else { !origin },
+                exact,
+                c.not_after,
+                c.id,
+            )
         })
+}
+
+/// Source of Cloudflare Origin CA certificates.
+pub const ORIGIN_CA: &str = "origin_ca";
+
+/// Origin CA certificates meant for `host`, usable or not.
+pub fn origin_for<'a>(
+    host: &'a str,
+    org: Option<OrgId>,
+    certs: &'a [Certificate],
+) -> impl Iterator<Item = &'a Certificate> + 'a {
+    certs.iter().filter(move |c| {
+        c.source == ORIGIN_CA && same_owner(c, org) && c.domains.iter().any(|d| covers(d, host))
+    })
 }
 
 /// ACME certificates meant for `host` (its order names include a name
@@ -115,6 +186,40 @@ mod tests {
         let mut c = tests_support::cert(source, sans, days);
         c.domains = domains.iter().map(|s| (*s).to_owned()).collect();
         c
+    }
+
+    #[test]
+    fn origin_certificates_serve_proxied_names_only() {
+        let now = OffsetDateTime::now_utc();
+        let acme = cert("acme", &["a.example.com"], &["a.example.com"], 30);
+        let origin = cert(ORIGIN_CA, &["a.example.com"], &["a.example.com"], 5000);
+        let all = vec![acme.clone(), origin.clone()];
+        let pick = |p: Proxy| best_for_with("a.example.com", None, &all, now, p).map(|c| c.id);
+        // Grey cloud: never the Origin CA certificate.
+        assert_eq!(pick(Proxy::new(false, false)), Some(acme.id));
+        assert_eq!(
+            best_for("a.example.com", None, std::slice::from_ref(&origin), now),
+            None
+        );
+        // Proxied and staying so: the Origin CA certificate.
+        assert_eq!(pick(Proxy::new(true, true)), Some(origin.id));
+        // Leaving the proxy: the publicly trusted one while both exist,
+        // the Origin CA one only while nothing else serves.
+        assert_eq!(pick(Proxy::new(true, false)), Some(acme.id));
+        assert_eq!(
+            best_for_with(
+                "a.example.com",
+                None,
+                std::slice::from_ref(&origin),
+                now,
+                Proxy::new(true, false)
+            )
+            .map(|c| c.id),
+            Some(origin.id)
+        );
+        // About to be proxied: allowed, not preferred.
+        assert_eq!(pick(Proxy::new(false, true)), Some(acme.id));
+        assert_eq!(origin_for("a.example.com", None, &all).count(), 1);
     }
 
     #[test]
@@ -204,6 +309,7 @@ pub(crate) mod tests_support {
             renew_after: None,
             acme_account_id: None,
             acme_order_url: None,
+            cloudflare_cert_id: None,
             created_by: None,
             created_at: now,
             updated_at: now,

@@ -1,0 +1,71 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT hostname, probe_result, probe_detail, ssl_exception,\n                  tls_verified_at IS NOT NULL AS \"verified!\"\n           FROM custom_hostnames\n           WHERE resource_id = $1 AND state = 'active' AND cf_id IS NOT NULL\n           ORDER BY hostname",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "probe_result",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "probe_result"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "probe_detail",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "probe_detail"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "ssl_exception",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "ssl_exception"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "verified!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "351f4fa3469230abbc2656ff1cd7c2eeb0bc69d840277ea60da8c53e11690e5e"
+}

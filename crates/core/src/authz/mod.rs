@@ -347,6 +347,21 @@ pub struct TokenScopes {
     /// Instance permissions the token may use (only effective if the user
     /// is an instance admin).
     pub instance: InstanceScopes,
+    /// Only this resource (decision n79: an app's own token for its
+    /// customer domains): every other target gets no permission at all.
+    pub resource: Option<ResourceId>,
+}
+
+impl TokenScopes {
+    /// Whether the token may act on `target` at all.
+    #[must_use]
+    pub fn allows(&self, target: &Target) -> bool {
+        match (self.resource, target) {
+            (None, _) => true,
+            (Some(r), Target::Resource { resource_id, .. }) => r == *resource_id,
+            (Some(_), _) => false,
+        }
+    }
 }
 
 /// A set of [`InstancePermission`]s (bitset).
@@ -510,7 +525,15 @@ impl Actor {
     /// exists).
     #[must_use]
     pub fn is_member_of(&self, org_id: OrgId) -> bool {
-        matches!(self.principal, Principal::System) || self.grants_in(org_id).next().is_some()
+        match &self.principal {
+            Principal::System => true,
+            // A token limited to one resource (n79) knows that resource
+            // only, not its org.
+            Principal::Identity(Identity::ApiToken { scopes, .. }) if scopes.resource.is_some() => {
+                false
+            }
+            Principal::Identity(_) => self.grants_in(org_id).next().is_some(),
+        }
     }
 
     /// Effective org permissions at `target`: the union of all grants
@@ -527,7 +550,10 @@ impl Actor {
                     .fold(PermissionSet::EMPTY, |s, g| s.union(g.permissions));
                 match identity {
                     Identity::User { .. } => held,
-                    Identity::ApiToken { scopes, .. } => held.intersection(scopes.permissions),
+                    Identity::ApiToken { scopes, .. } if scopes.allows(target) => {
+                        held.intersection(scopes.permissions)
+                    }
+                    Identity::ApiToken { .. } => PermissionSet::EMPTY,
                 }
             }
         }
@@ -559,6 +585,9 @@ impl Actor {
             Principal::System => InstanceScopes::all(),
             Principal::Identity(_) if !self.instance_admin => InstanceScopes::NONE,
             Principal::Identity(Identity::User { .. }) => InstanceScopes::all(),
+            Principal::Identity(Identity::ApiToken { scopes, .. }) if scopes.resource.is_some() => {
+                InstanceScopes::NONE
+            }
             Principal::Identity(Identity::ApiToken { scopes, .. }) => scopes.instance,
         }
     }
@@ -630,10 +659,15 @@ pub fn visible(actor: &Actor, target: &Target) -> bool {
     match &actor.principal {
         Principal::System => true,
         Principal::Identity(identity) => {
-            if let Identity::ApiToken { scopes, .. } = identity
-                && !scopes.permissions.contains(Permission::ProjectRead)
-            {
-                return false;
+            if let Identity::ApiToken { scopes, .. } = identity {
+                // A token limited to one resource sees that resource when
+                // it may do something there, and nothing else.
+                if scopes.resource.is_some() {
+                    return scopes.allows(target) && !actor.permissions_at(target).is_empty();
+                }
+                if !scopes.permissions.contains(Permission::ProjectRead) {
+                    return false;
+                }
             }
             actor.grants.iter().any(|g| {
                 g.permissions.contains(Permission::ProjectRead)

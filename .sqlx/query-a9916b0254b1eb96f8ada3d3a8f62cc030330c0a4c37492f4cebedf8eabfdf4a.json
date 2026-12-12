@@ -1,0 +1,257 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_connections SET zones = $2\n           WHERE id = $1 AND zones = '[]'::jsonb\n           RETURNING id, org_id AS \"org_id: OrgId\", name, token, token_format, token_id,\n                     token_kind, token_status, token_expires_at, accounts, zones, status,\n                     last_check_at, last_check_error, last_ok_at, alerted, manage_dns,\n                     created_by AS \"created_by: UserId\", created_at, updated_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "token",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "token"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "token_format",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "token_format"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "token_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "token_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "token_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "token_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "token_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "token_status"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "token_expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "token_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "accounts",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "accounts"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "zones",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "zones"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "last_check_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "last_check_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "last_check_error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "last_check_error"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "last_ok_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "last_ok_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "alerted",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "alerted"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "manage_dns",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "manage_dns"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "created_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_connections",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "a9916b0254b1eb96f8ada3d3a8f62cc030330c0a4c37492f4cebedf8eabfdf4a"
+}

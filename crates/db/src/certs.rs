@@ -1,5 +1,6 @@
 //! Public TLS certificates (Phase 5, D12): ACME settings and accounts, DNS
-//! providers, certificates (private keys arrive here already encrypted),
+//! providers (Route 53, RFC 2136; Cloudflare rows left by a previous
+//! release are ignored, they are [`crate::cloudflare`] connections now), certificates (private keys arrive here already encrypted),
 //! HTTP-01 challenge tokens, the names each Traefik routes over TLS, the
 //! distribution state per Traefik, and raised expiry alerts.
 
@@ -270,7 +271,7 @@ pub async fn get_dns_provider<'e>(
         r#"SELECT id, org_id AS "org_id: OrgId", name, kind, zones, config, credentials,
                   last_test_at, last_test_ok, last_test_error,
                   created_by AS "created_by: UserId", created_at, updated_at
-           FROM dns_providers WHERE id = $1"#,
+           FROM dns_providers WHERE id = $1 AND kind <> 'cloudflare'"#,
         id
     )
     .fetch_optional(exec)
@@ -287,7 +288,7 @@ pub async fn list_dns_providers<'e>(
         r#"SELECT id, org_id AS "org_id: OrgId", name, kind, zones, config, credentials,
                   last_test_at, last_test_ok, last_test_error,
                   created_by AS "created_by: UserId", created_at, updated_at
-           FROM dns_providers WHERE org_id IS NOT DISTINCT FROM $1
+           FROM dns_providers WHERE org_id IS NOT DISTINCT FROM $1 AND kind <> 'cloudflare'
            ORDER BY lower(name), id"#,
         org_id as Option<OrgId>
     )
@@ -344,8 +345,14 @@ pub async fn set_dns_provider_test<'e>(
     Ok(())
 }
 
-/// Deletes a provider.
+/// Deletes a provider and clears certificates that named it.
 pub async fn delete_dns_provider(conn: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
+    sqlx::query!(
+        "UPDATE certificates SET dns_provider_id = NULL WHERE dns_provider_id = $1",
+        id
+    )
+    .execute(&mut *conn)
+    .await?;
     Ok(sqlx::query!("DELETE FROM dns_providers WHERE id = $1", id)
         .execute(conn)
         .await?
@@ -362,7 +369,7 @@ pub struct Certificate {
     pub id: Uuid,
     /// Org (None: instance-owned).
     pub org_id: Option<OrgId>,
-    /// `acme` or `custom`.
+    /// `acme`, `custom` or `origin_ca` (Cloudflare Origin CA, n78).
     pub source: String,
     /// Display name.
     pub name: String,
@@ -410,6 +417,8 @@ pub struct Certificate {
     pub acme_account_id: Option<Uuid>,
     /// Last order URL.
     pub acme_order_url: Option<String>,
+    /// Cloudflare's ID of an Origin CA certificate (`origin_ca`).
+    pub cloudflare_cert_id: Option<String>,
     /// Creator.
     pub created_by: Option<UserId>,
     /// Created.
@@ -425,7 +434,7 @@ pub struct NewCertificate<'a> {
     pub id: Uuid,
     /// Org.
     pub org_id: Option<OrgId>,
-    /// `acme` / `custom`.
+    /// `acme`, `custom` or `origin_ca`.
     pub source: &'a str,
     /// Name.
     pub name: &'a str,
@@ -481,7 +490,7 @@ pub async fn get_certificate<'e>(
                   dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,
                   fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,
                   last_error, last_error_at, failures, next_attempt_at, renew_after,
-                  acme_account_id, acme_order_url, created_by AS "created_by: UserId",
+                  acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS "created_by: UserId",
                   created_at, updated_at
            FROM certificates WHERE id = $1"#,
         id
@@ -501,7 +510,7 @@ pub async fn list_certificates<'e>(
                   dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,
                   fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,
                   last_error, last_error_at, failures, next_attempt_at, renew_after,
-                  acme_account_id, acme_order_url, created_by AS "created_by: UserId",
+                  acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS "created_by: UserId",
                   created_at, updated_at
            FROM certificates WHERE org_id IS NOT DISTINCT FROM $1
            ORDER BY lower(name), id"#,
@@ -521,7 +530,7 @@ pub async fn list_all_certificates<'e>(
                   dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,
                   fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,
                   last_error, last_error_at, failures, next_attempt_at, renew_after,
-                  acme_account_id, acme_order_url, created_by AS "created_by: UserId",
+                  acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS "created_by: UserId",
                   created_at, updated_at
            FROM certificates ORDER BY created_at, id"#
     )
@@ -541,7 +550,7 @@ pub async fn certificates_for_org<'e>(
                   dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,
                   fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,
                   last_error, last_error_at, failures, next_attempt_at, renew_after,
-                  acme_account_id, acme_order_url, created_by AS "created_by: UserId",
+                  acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS "created_by: UserId",
                   created_at, updated_at
            FROM certificates WHERE org_id IS NULL OR org_id IS NOT DISTINCT FROM $1
            ORDER BY created_at, id"#,
@@ -563,7 +572,7 @@ pub async fn claim_issuance<'e>(
     Ok(sqlx::query!(
         r#"UPDATE certificates
            SET issue_state = 'issuing', issue_started_at = now(), updated_at = now()
-           WHERE id = $1 AND source = 'acme'
+           WHERE id = $1 AND source IN ('acme', 'origin_ca')
              AND (issue_state <> 'issuing'
                   OR issue_started_at < now() - make_interval(secs => $2::bigint::double precision))
              AND ($3 OR next_attempt_at IS NULL OR next_attempt_at <= now())"#,
@@ -634,6 +643,126 @@ pub async fn store_material(
     .await?
     .rows_affected()
         > 0)
+}
+
+/// An automatic first order made before its managed DNS record was
+/// known can no longer use HTTP-01 while publication waits for TLS.
+/// Leave manual orders and any order in flight alone.
+pub async fn use_dns_challenge<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE certificates SET challenge = 'dns-01', next_attempt_at = NULL,
+                  last_error = NULL, last_error_at = NULL, updated_at = now()
+           WHERE id = $1 AND auto AND source = 'acme' AND challenge = 'http-01'
+             AND chain_pem IS NULL AND issue_state <> 'issuing'"#,
+        id
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Switches an automatic ACME order without material from DNS-01 back to
+/// HTTP-01 (its names are published DNS only again), retried at once with
+/// the old challenge's error cleared. False when the row no longer
+/// qualifies.
+pub async fn use_http_challenge<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE certificates SET challenge = 'http-01', next_attempt_at = NULL,
+                  last_error = NULL, last_error_at = NULL, updated_at = now()
+           WHERE id = $1 AND auto AND source = 'acme' AND challenge = 'dns-01'
+             AND chain_pem IS NULL AND issue_state <> 'issuing'
+             AND NOT EXISTS (SELECT 1 FROM unnest(domains) d WHERE d LIKE '*.%')"#,
+        id
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Remember the current serial before replacing or deleting the row.
+/// Run in the same transaction with the certificate row locked.
+pub async fn queue_origin_revocation(
+    conn: &mut PgConnection,
+    id: Uuid,
+    replacement: Option<&str>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO cloudflare_origin_revocations (cloudflare_id, connection_id, org_id, name)
+           SELECT cloudflare_cert_id, dns_provider_id, org_id, name FROM certificates
+           WHERE id = $1 AND source = 'origin_ca' AND dns_provider_id IS NOT NULL
+             AND cloudflare_cert_id IS NOT NULL AND cloudflare_cert_id IS DISTINCT FROM $2
+           ON CONFLICT DO NOTHING"#,
+        id,
+        replacement
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Serial numbers still in a desired set or a previous set that the
+/// corresponding agent has yet to confirm it replaced. Intermediate
+/// revisions can be skipped, so keep every such serial until then.
+pub async fn serving_origin_ids<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"WITH pruned AS (
+               DELETE FROM cloudflare_origin_deliveries o USING cert_distributions d, servers s
+               WHERE (o.server_id, o.target) = (d.server_id, d.target) AND s.id = o.server_id
+                 AND (d.applied_revision > o.last_revision OR s.removed_at IS NOT NULL)
+           )
+           SELECT DISTINCT o.cloudflare_id FROM cloudflare_origin_deliveries o
+           JOIN cert_distributions d USING (server_id, target)
+           JOIN servers s ON s.id = o.server_id
+           WHERE d.applied_revision <= o.last_revision AND s.removed_at IS NULL"#
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Origin CA serials pending revocation and their issuing connections.
+pub async fn origin_revocations<'e>(
+    exec: impl PgExecutor<'e>,
+) -> Result<Vec<(String, Uuid)>, DbError> {
+    Ok(
+        sqlx::query!("SELECT cloudflare_id, connection_id FROM cloudflare_origin_revocations")
+            .fetch_all(exec)
+            .await?
+            .into_iter()
+            .map(|r| (r.cloudflare_id, r.connection_id))
+            .collect(),
+    )
+}
+
+/// Cloudflare confirmed this serial was revoked.
+pub async fn finish_origin_revocation<'e>(
+    exec: impl PgExecutor<'e>,
+    id: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM cloudflare_origin_revocations WHERE cloudflare_id = $1",
+        id
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Notes Cloudflare's ID of an Origin CA certificate (decision n78).
+pub async fn set_cloudflare_cert_id<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    cloudflare_id: Option<&str>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE certificates SET cloudflare_cert_id = $2 WHERE id = $1",
+        id,
+        cloudflare_id
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
 }
 
 /// Records a failed issuance attempt (`failed`, with the next attempt).
@@ -1057,9 +1186,11 @@ pub async fn set_desired(
     target: &str,
     digest: &str,
     certificate_ids: &[Uuid],
+    origin_ids: &[String],
 ) -> Result<Distribution, DbError> {
     sqlx::query!(
-        r#"INSERT INTO cert_distributions (server_id, target, desired_revision, desired_set,
+        r#"WITH changed AS (
+           INSERT INTO cert_distributions (server_id, target, desired_revision, desired_set,
                                            certificate_ids)
            VALUES ($1, $2, 1, $3, $4)
            ON CONFLICT (server_id, target) DO UPDATE
@@ -1067,11 +1198,18 @@ pub async fn set_desired(
                    desired_set = EXCLUDED.desired_set,
                    certificate_ids = EXCLUDED.certificate_ids,
                    updated_at = now()
-               WHERE cert_distributions.desired_set <> EXCLUDED.desired_set"#,
+               WHERE cert_distributions.desired_set <> EXCLUDED.desired_set
+           RETURNING server_id, target, desired_revision
+           )
+           INSERT INTO cloudflare_origin_deliveries (server_id, target, cloudflare_id, last_revision)
+           SELECT server_id, target, unnest($5::text[]), desired_revision FROM changed
+           ON CONFLICT (server_id, target, cloudflare_id)
+           DO UPDATE SET last_revision = EXCLUDED.last_revision"#,
         server_id as ServerId,
         target,
         digest,
-        certificate_ids
+        certificate_ids,
+        origin_ids
     )
     .execute(&mut *conn)
     .await?;

@@ -45,7 +45,7 @@ use crate::actor::{Caller, RequestMeta};
 use crate::audit::{self, AuditEntry, AuditTarget};
 use crate::error::ApiError;
 use crate::http::origin;
-use crate::http::rate_limit::client_ip;
+use crate::http::rate_limit::client_ip_behind;
 use crate::mail::Template;
 use crate::state::AppState;
 
@@ -100,10 +100,11 @@ fn peer_ip(req: &Request, state: &AppState) -> Option<IpAddr> {
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip())?;
-    let ip = client_ip(
+    let ip = client_ip_behind(
         peer,
         req.headers(),
         &state.config.server.rate_limit.trusted_proxies,
+        &state.cloudflare_trust,
     );
     (ip != IpAddr::V4(Ipv4Addr::UNSPECIFIED)).then_some(ip)
 }
@@ -135,6 +136,7 @@ pub fn token_scopes(permissions: &[String], instance: &[String]) -> TokenScopes 
     TokenScopes {
         permissions,
         instance,
+        resource: None,
     }
 }
 
@@ -194,7 +196,10 @@ pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) 
         req.extensions_mut().insert(Identity::ApiToken {
             token_id: row.id,
             user_id: row.user_id,
-            scopes: token_scopes(&row.permissions, &row.instance_permissions),
+            scopes: TokenScopes {
+                resource: row.resource_id,
+                ..token_scopes(&row.permissions, &row.instance_permissions)
+            },
         });
         return next.run(req).await;
     }

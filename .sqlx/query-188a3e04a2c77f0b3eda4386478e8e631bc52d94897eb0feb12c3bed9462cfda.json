@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames SET\n               state = 'pending', errors = '{}', conflict_reason = NULL, conflict_cf_id = NULL,\n               conflict_candidate = NULL, next_check_at = now(), checks = 0, updated_at = now()\n           WHERE id = $1 AND state = 'conflict' AND cf_id IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "188a3e04a2c77f0b3eda4386478e8e631bc52d94897eb0feb12c3bed9462cfda"
+}

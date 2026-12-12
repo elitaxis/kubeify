@@ -1,0 +1,521 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE custom_hostnames SET\n               cf_id = $2, state = 'pending', errors = '{}', conflict_reason = NULL,\n               conflict_cf_id = NULL, conflict_candidate = NULL, next_check_at = now(), checks = 0,\n               updated_at = now()\n           WHERE id = $1 AND state = 'conflict' AND cf_id IS NULL AND conflict_cf_id = $2\n           RETURNING id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                     connection_id, zone_id, hostname, cf_id, state, cf_status, ssl_status,\n                     ssl_method, ownership, ssl_records, errors, ssl_expires_at, checks,\n                     next_check_at, last_checked_at, last_error, alerted,\n                     created_by AS \"created_by: UserId\", created_at, updated_at, activated_at,\n                     create_requested_at, create_origin, op_token, op_until, create_answer_at,\n                     conflict_reason, conflict_cf_id, cleanup_failing_since, cleanup_blocked,\n                     probe_next_at, probe_result, probe_at, probe_detail, tls_verified_at,\n                     strict_526_at, ssl_exception, ssl_exception_at, conflict_candidate",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "connection_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "connection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "zone_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "zone_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "cf_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "cf_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "cf_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "cf_status"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "ssl_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "ssl_status"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "ssl_method",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "ssl_method"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "ownership",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "ownership"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "ssl_records",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "ssl_records"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "errors",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "errors"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "ssl_expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "ssl_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "checks",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "checks"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "next_check_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "next_check_at"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "last_checked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "last_checked_at"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "last_error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "last_error"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "alerted",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "alerted"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "created_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "activated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "activated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "create_requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "create_requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "create_origin",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "create_origin"
+          }
+        }
+      },
+      {
+        "ordinal": 26,
+        "name": "op_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "op_token"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
+        "name": "op_until",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "op_until"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "create_answer_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "create_answer_at"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "conflict_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "conflict_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "conflict_cf_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "conflict_cf_id"
+          }
+        }
+      },
+      {
+        "ordinal": 31,
+        "name": "cleanup_failing_since",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "cleanup_failing_since"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "cleanup_blocked",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "cleanup_blocked"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
+        "name": "probe_next_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "probe_next_at"
+          }
+        }
+      },
+      {
+        "ordinal": 34,
+        "name": "probe_result",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "probe_result"
+          }
+        }
+      },
+      {
+        "ordinal": 35,
+        "name": "probe_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "probe_at"
+          }
+        }
+      },
+      {
+        "ordinal": 36,
+        "name": "probe_detail",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "probe_detail"
+          }
+        }
+      },
+      {
+        "ordinal": 37,
+        "name": "tls_verified_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "tls_verified_at"
+          }
+        }
+      },
+      {
+        "ordinal": 38,
+        "name": "strict_526_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "strict_526_at"
+          }
+        }
+      },
+      {
+        "ordinal": 39,
+        "name": "ssl_exception",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "ssl_exception"
+          }
+        }
+      },
+      {
+        "ordinal": 40,
+        "name": "ssl_exception_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "ssl_exception_at"
+          }
+        }
+      },
+      {
+        "ordinal": 41,
+        "name": "conflict_candidate",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "custom_hostnames",
+            "name": "conflict_candidate"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "421c8b6456189cd090b858ab9729e07c7a96a872faeeeb48e2b80b4f9a4a7a57"
+}

@@ -374,7 +374,90 @@ async fn restore(state: &AppState, a: &db::AcmeAccount) -> Result<(Account, Uuid
 
 // ------------------------------------------------------------ DNS-01 setup
 
-/// The DNS provider (and its decrypted spec) for a DNS-01 identifier.
+/// What answers DNS-01 for a name: a DNS provider (Route 53, RFC 2136) or
+/// a Cloudflare connection (n76). Both share one ID space (migrated
+/// connections kept their provider's ID), so a certificate's
+/// `dns_provider_id` and a DNS-01 record's `provider_id` name either.
+#[derive(Debug, Clone)]
+pub enum Dns01Source {
+    /// A DNS provider.
+    Provider(DnsRow),
+    /// A Cloudflare connection.
+    Connection(kubeify_db::cloudflare::Connection),
+}
+
+impl Dns01Source {
+    /// Its ID.
+    #[must_use]
+    pub const fn id(&self) -> Uuid {
+        match self {
+            Self::Provider(p) => p.id,
+            Self::Connection(c) => c.id,
+        }
+    }
+
+    /// Owning org (None: instance).
+    #[must_use]
+    pub const fn org_id(&self) -> Option<OrgId> {
+        match self {
+            Self::Provider(p) => p.org_id,
+            Self::Connection(c) => c.org_id,
+        }
+    }
+
+    /// The zones it answers for (empty: ask the provider).
+    #[must_use]
+    pub fn zones(&self) -> Vec<String> {
+        match self {
+            Self::Provider(p) => p.zones.clone(),
+            Self::Connection(c) => crate::cloudflare::connections::zone_names(c),
+        }
+    }
+
+    /// Name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Provider(p) => &p.name,
+            Self::Connection(c) => &c.name,
+        }
+    }
+}
+
+/// The DNS-01 sources of an org (`Some`) or the instance (`None`):
+/// DNS providers, then Cloudflare connections.
+pub async fn sources(
+    state: &AppState,
+    org: Option<OrgId>,
+) -> Result<Vec<Dns01Source>, kubeify_db::DbError> {
+    let mut out: Vec<Dns01Source> = db::list_dns_providers(&state.pool, org)
+        .await?
+        .into_iter()
+        .map(Dns01Source::Provider)
+        .collect();
+    out.extend(
+        kubeify_db::cloudflare::list_connections(&state.pool, org)
+            .await?
+            .into_iter()
+            .map(Dns01Source::Connection),
+    );
+    Ok(out)
+}
+
+/// A DNS provider or Cloudflare connection by ID.
+pub async fn source_by_id(
+    state: &AppState,
+    id: Uuid,
+) -> Result<Option<Dns01Source>, kubeify_db::DbError> {
+    if let Some(p) = db::get_dns_provider(&state.pool, id).await? {
+        return Ok(Some(Dns01Source::Provider(p)));
+    }
+    Ok(kubeify_db::cloudflare::get_connection(&state.pool, id)
+        .await?
+        .map(Dns01Source::Connection))
+}
+
+/// The DNS provider for a DNS-01 identifier.
 pub async fn provider_for(
     state: &AppState,
     cert: &Certificate,
@@ -384,12 +467,13 @@ pub async fn provider_for(
     build_provider(state, &row).await
 }
 
-/// The stored DNS provider that answers for a DNS-01 identifier.
+/// The stored DNS provider or Cloudflare connection that answers for a
+/// DNS-01 identifier.
 pub async fn provider_row_for(
     state: &AppState,
     cert: &Certificate,
     identifier: &str,
-) -> Result<DnsRow, IssueError> {
+) -> Result<Dns01Source, IssueError> {
     let fqdn = dns::challenge_name(identifier);
     // Instance providers answer for instance certificates, and for org
     // certificates only under the instance's wildcard base (generated and
@@ -401,29 +485,58 @@ pub async fn provider_row_for(
             .await?
             .preview_base_domain
             .is_some_and(|b| under_base(identifier, &b));
-    let row = match cert.dns_provider_id {
-        Some(id) => db::get_dns_provider(&state.pool, id)
-            .await?
-            .filter(|p| {
-                (p.org_id.is_none() && instance_ok)
-                    || (p.org_id.is_some() && p.org_id == cert.org_id)
-            })
-            .ok_or_else(|| {
-                IssueError::Config("the certificate's DNS provider was deleted".into())
-            })?,
-        None => {
-            let mut all = db::list_dns_providers(&state.pool, cert.org_id).await?;
-            if cert.org_id.is_some() && instance_ok {
-                all.extend(db::list_dns_providers(&state.pool, None).await?);
-            }
-            pick_provider(&fqdn, &all).cloned().ok_or_else(|| {
-                IssueError::Config(format!(
-                    "no DNS provider for {identifier}: add one (Settings, DNS providers) with its zone"
-                ))
-            })?
-        }
+    // While the instance has a single org, the instance's Cloudflare
+    // connections also answer for that org's names (n78, like n63); its own
+    // sources come first. A second org ends that: its names then need the
+    // org's own token.
+    let single_org = cert.org_id.is_some()
+        && !instance_ok
+        && crate::cloudflare::dns::single_org(&state.pool).await?;
+    let instance_connection =
+        |s: &Dns01Source| s.org_id().is_none() && matches!(s, Dns01Source::Connection(_));
+    let allowed = |s: &Dns01Source| {
+        (s.org_id().is_none() && (instance_ok || (single_org && instance_connection(s))))
+            || (s.org_id().is_some() && s.org_id() == cert.org_id)
     };
-    Ok(row)
+    // The certificate's chosen provider, while it exists and may answer;
+    // otherwise the choice by zone (a deleted provider's ID may linger:
+    // the reference has no foreign key since n76; an instance connection
+    // chosen while the instance had a single org is chosen again by zone).
+    if let Some(id) = cert.dns_provider_id
+        && let Some(s) = source_by_id(state, id).await?
+    {
+        if allowed(&s) {
+            return Ok(s);
+        }
+        if !(cert.org_id.is_some() && instance_connection(&s)) {
+            return Err(IssueError::Config(
+                "the certificate's DNS provider may not validate this name".into(),
+            ));
+        }
+    }
+    let mut all = sources(state, cert.org_id).await?;
+    if cert.org_id.is_some() && instance_ok {
+        all.extend(sources(state, None).await?);
+    }
+    let picked = match pick_provider(&fqdn, &all) {
+        Some(p) => Some(p.clone()),
+        None if single_org => {
+            // Only a connection whose checked zones hold the name (never
+            // the "only source without a zone list" fallback).
+            let instance: Vec<Dns01Source> = sources(state, None)
+                .await?
+                .into_iter()
+                .filter(|s| instance_connection(s) && !s.zones().is_empty())
+                .collect();
+            pick_provider(&fqdn, &instance).cloned()
+        }
+        None => None,
+    };
+    picked.ok_or_else(|| {
+        IssueError::Config(format!(
+            "no DNS provider for {identifier}: connect Cloudflare (Settings, Cloudflare) or add a DNS provider (Settings, Domains and certificates) holding its zone"
+        ))
+    })
 }
 
 /// Whether `identifier` (`name` or `*.name`) is the wildcard base `base`
@@ -434,26 +547,43 @@ pub fn under_base(identifier: &str, base: &str) -> bool {
     id == base || id.ends_with(&format!(".{base}"))
 }
 
-/// The provider whose zones hold `fqdn` (longest match), else the only one
+/// The source whose zones hold `fqdn` (longest match), else the only one
 /// without zones.
 #[must_use]
-pub fn pick_provider<'a>(fqdn: &str, all: &'a [DnsRow]) -> Option<&'a DnsRow> {
+pub fn pick_provider<'a>(fqdn: &str, all: &'a [Dns01Source]) -> Option<&'a Dns01Source> {
     let matched = all
         .iter()
-        .filter_map(|p| dns::configured_zone(fqdn, &p.zones).map(|z| (z.len(), p)))
+        .filter_map(|p| dns::configured_zone(fqdn, &p.zones()).map(|z| (z.len(), p)))
         .max_by_key(|(len, _)| *len)
         .map(|(_, p)| p);
     matched.or_else(|| {
-        let open: Vec<&DnsRow> = all.iter().filter(|p| p.zones.is_empty()).collect();
+        let open: Vec<&Dns01Source> = all.iter().filter(|p| p.zones().is_empty()).collect();
         (open.len() == 1).then(|| open[0])
     })
 }
 
-/// Decrypts a provider's credentials and builds it.
+/// Decrypts a provider's credentials (or a connection's token) and builds
+/// it.
 pub async fn build_provider(
     state: &AppState,
-    row: &DnsRow,
+    source: &Dns01Source,
 ) -> Result<Arc<dyn DnsProvider>, IssueError> {
+    let row = match source {
+        Dns01Source::Provider(p) => p,
+        Dns01Source::Connection(c) => {
+            let client = crate::cloudflare::connections::client_for(state, c)
+                .await
+                .map_err(|e| IssueError::Internal(e.to_string()))?;
+            let zones = crate::cloudflare::check::parse_zones(&c.zones)
+                .into_iter()
+                .map(|z| (z.name, z.id))
+                .collect();
+            let marker = kubeify_db::cloudflare_dns::instance_marker(&state.pool).await?;
+            return Ok(Arc::new(crate::cloudflare::dns01::CloudflareDns::new(
+                state, c, client, zones, marker,
+            )));
+        }
+    };
     let plain = state
         .keyring
         .decrypt(&provider_context(row.org_id, row.id), &row.credentials)
@@ -574,7 +704,7 @@ pub async fn sweep_dns_records_within(
             db::delete_dns_record(&state.pool, row.id).await?;
             continue;
         };
-        let provider = match db::get_dns_provider(&state.pool, row.provider_id).await? {
+        let provider = match source_by_id(state, row.provider_id).await? {
             Some(p) => build_provider(state, &p).await,
             None => {
                 db::delete_dns_record(&state.pool, row.id).await?;
@@ -736,7 +866,7 @@ async fn run_order(
                 // Remembered before anything else can fail (sweep).
                 let stored = serde_json::to_value(&rec).unwrap_or_default();
                 if let Err(e) =
-                    db::insert_dns_record(&state.pool, id, cert.id, row.id, &stored).await
+                    db::insert_dns_record(&state.pool, id, cert.id, row.id(), &stored).await
                 {
                     tracing::warn!(error = %e, fqdn = %rec.fqdn, "cannot remember a DNS-01 record");
                 }

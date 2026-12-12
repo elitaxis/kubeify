@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_dns_names SET state = $2, detail = $3 WHERE hostname = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "63fe62899b372d62f1a78af1e5fc3ea47e8b9028fb556e28846ab25b7bac01f1"
+}

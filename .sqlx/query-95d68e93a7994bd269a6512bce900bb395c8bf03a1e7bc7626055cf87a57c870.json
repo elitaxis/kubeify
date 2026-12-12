@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE customer_domain_settings SET checked_at = NULL WHERE resource_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "95d68e93a7994bd269a6512bce900bb395c8bf03a1e7bc7626055cf87a57c870"
+}

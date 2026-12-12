@@ -2424,6 +2424,28 @@ struct IssuedToken {
     token: String,
 }
 
+/// The installer temporarily withdraws the mesh endpoint. A reconnect
+/// timeout can just mean the agent is backing off on its old address.
+/// Restart once to reset that backoff. Only a confirmed decommission
+/// (the conflict returned by wait_connected) permits a new enrollment.
+fn reconnect_local_agent(
+    mut wait: impl FnMut(Duration) -> Result<agent::AgentStatus>,
+    restart: impl FnOnce() -> Result<()>,
+) -> Result<Option<agent::AgentStatus>> {
+    let connected = match wait(Duration::from_secs(30)) {
+        Err(Error::Unhealthy { .. }) => {
+            restart()?;
+            wait(Duration::from_secs(90))
+        }
+        other => other,
+    };
+    match connected {
+        Ok(status) => Ok(Some(status)),
+        Err(Error::Conflict(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Step 9: enroll this host's own agent (control-plane host). Returns its
 /// server ID, or `None` when skipped (no systemd, not root).
 async fn local_agent(
@@ -2453,24 +2475,23 @@ async fn local_agent(
         if c.settings.mesh.provider == Mesh::Tailscale && agent::left_tailnet(&layout) {
             rejoin_tailnet(docker, c, &layout).await;
         }
-        // Reconnect with the existing identity; if it no longer works (the
-        // server was removed, or the database was replaced), enroll again.
         agent::deploy(writer, &layout, &binary)?;
         let l = layout.clone();
-        let ok = tokio::task::spawn_blocking(move || {
-            agent::wait_connected(&l, std::time::Duration::from_secs(30))
+        let connected = tokio::task::spawn_blocking(move || {
+            reconnect_local_agent(
+                |timeout| agent::wait_connected(&l, timeout),
+                || agent::systemctl(&["restart", "kubeify-agent.service"]),
+            )
         })
         .await
-        .map_err(|e| Error::Invalid(format!("wait task failed: {e}")))?;
-        match ok {
-            Ok(st) => {
+        .map_err(|e| Error::Invalid(format!("wait task failed: {e}")))??;
+        match connected {
+            Some(st) => {
                 ui::detail(&format!("agent connected (server {})", st.server_id));
                 return Ok(Some(st.server_id));
             }
-            Err(e) => {
-                ui::warn(&format!(
-                    "this host's agent identity does not work any more ({e}); enrolling again"
-                ));
+            None => {
+                ui::warn("the control plane removed this server, enrolling again");
                 let _ = agent::systemctl(&["stop", "kubeify-agent.service"]);
                 let _ = std::fs::remove_dir_all(layout.config_dir.join("identity"));
                 let _ = std::fs::remove_file(layout.state_dir.join("status.json"));
@@ -2711,6 +2732,44 @@ fn print_summary(st: &InstallState, log: &Path, token: Option<&SetupToken>) {
 mod tests {
     use super::*;
     use crate::manifest::tests::sample;
+
+    #[test]
+    fn install_preserves_the_existing_agent_on_a_mesh_timeout() {
+        let timeout = || Error::Unhealthy {
+            name: "kubeify-agent".into(),
+            detail: "mesh entrypoint not published yet".into(),
+        };
+        let restarted = std::cell::Cell::new(false);
+        let connected = reconnect_local_agent(
+            |_| {
+                if !restarted.get() {
+                    return Err(timeout());
+                }
+                Ok(agent::AgentStatus {
+                    state: "connected".into(),
+                    server_id: "original".into(),
+                    endpoint: "127.0.0.1:8443".into(),
+                    instance_id: "cp".into(),
+                    last_error: None,
+                })
+            },
+            || {
+                restarted.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(connected.map(|s| s.server_id).as_deref(), Some("original"));
+        assert!(reconnect_local_agent(|_| Err(timeout()), || Ok(())).is_err());
+        assert!(
+            reconnect_local_agent(
+                |_| Err(Error::Conflict("removed".into())),
+                || unreachable!()
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Step {

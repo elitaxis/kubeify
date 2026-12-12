@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_zone_state SET aop = 'off', aop_detail = NULL WHERE zone_id = $1 AND aop = 'on'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dfc5149474c1baa13cc029ba8c9e2ef55dad449fa3278a2b69734b458d4c9f41"
+}

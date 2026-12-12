@@ -20,7 +20,7 @@ test("create an API token: shown once, then listed and revocable", async ({ page
   await settledPage(page)
   await page.getByRole("button", { name: /Create token/ }).first().click()
   const dialog = page.getByRole("dialog")
-  await dialog.getByLabel("Name").fill(name)
+  await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(name)
   await dialog.getByRole("button", { name: "Create token" }).click()
   await expect(dialog.getByRole("alert")).toHaveText("Pick at least one scope.")
   await dialog.getByLabel("project:read").check()

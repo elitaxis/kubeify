@@ -1,9 +1,10 @@
 "use client"
 
 import type { Route } from "next"
+import Link from "next/link"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
-import { DestructiveConfirm } from "@/components/ui/dialog"
+import { ConfirmDialog, DestructiveConfirm } from "@/components/ui/dialog"
 import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
 import { DetailList } from "@/components/ui/detail-list"
 import { Notice } from "@/components/ui/notice"
@@ -11,14 +12,16 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
+import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
 import { notify } from "@/components/ui/toast"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
+import { OriginFindings } from "@/features/shared/origin-findings"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
-import type { PanelCheck, RoutingSettings } from "@/lib/api/types"
+import type { InstanceOrigin, PanelCheck, RoutingSettings } from "@/lib/api/types"
 import { invalidate, setCached, useApi } from "@/lib/data"
 import styles from "@/features/shared/screens.module.css"
 
@@ -54,6 +57,7 @@ function RoutingSettingsPanel() {
         onPending={() => settings.reload()}
       />
       <Ingress key={`ingress-${settings.data.ingress_hostname ?? ""}-${settings.data.route_from_any_server}`} data={settings.data} />
+      <Cloudflare key={`cloudflare-${settings.data.behind_cloudflare}`} data={settings.data} />
       <GeneratedNames key={`names-${settings.data.preview_base_domain ?? ""}-${settings.data.sslip_enabled}`} data={settings.data} />
     </div>
   )
@@ -290,9 +294,118 @@ function Ingress({ data }: { data: RoutingSettings }) {
   )
 }
 
+// Origin protection behind Cloudflare (decision n77): with the instance behind Cloudflare (automatically once a record
+// Kubeify manages is proxied, n78; the switch is the override for DNS kept at Cloudflare by hand), edges and the panel read
+// visitors from Cloudflare's headers, and servers set to Auto let only Cloudflare reach ports 80 and 443 once every
+// name they answer is proxied. The exposure list says what still reveals an address.
+const ORIGIN_KEY = "/instance/origin"
+
+function Cloudflare({ data }: { data: RoutingSettings }) {
+  const [behind, setBehind] = useState(data.behind_cloudflare)
+  const origin = useApi<InstanceOrigin>(ORIGIN_KEY)
+  return (
+    <Section
+      id="cloudflare"
+      title="Cloudflare"
+      layout="aside"
+      description={
+        <>
+          Hide your servers’ addresses behind Cloudflare’s proxy (orange cloud), and let only Cloudflare reach ports 80 and 443. API tokens for your zones are under{" "}
+          <Link className="link" href={"/settings/instance/cloudflare" as Route}>
+            Cloudflare
+          </Link>
+          .
+        </>
+      }
+    >
+      <form
+        className={styles.form}
+        onSubmit={async (event) => {
+          event.preventDefault()
+          try {
+            await save({ behind_cloudflare: behind })
+            notify.success(behind ? "Behind Cloudflare" : "Not behind Cloudflare", { description: "Every server’s edge router restarts once, within seconds." })
+            await invalidate(KEY)
+            await invalidate(ORIGIN_KEY)
+          } catch (caught) {
+            notify.error("Couldn’t save", { description: errorMessage(caught) })
+          }
+        }}
+      >
+        {origin.data?.managed_proxied ? (
+          <Status tone="success" label="Behind Cloudflare" detail="Names whose records Kubeify manages at Cloudflare are proxied: this turned on by itself." />
+        ) : null}
+        <SwitchField
+          label={origin.data?.managed_proxied ? "Also treat names Kubeify doesn’t manage as proxied" : "Behind Cloudflare"}
+          description="Turns on by itself once a record Kubeify manages through a Cloudflare connection is proxied. Turn it on yourself when you keep your names’ DNS at Cloudflare by hand: every name but sslip.io-style ones then counts as proxied. Servers believe Cloudflare’s X-Forwarded-For, so IP allowlists, rate limits and your apps see the visitor (anyone else still can’t claim an address), and the panel reads CF-Connecting-IP. Servers whose Cloudflare-only firewall is Auto let only Cloudflare reach ports 80 and 443 once every name they answer is proxied."
+          checked={behind}
+          onCheckedChange={(checked: boolean) => setBehind(checked)}
+        />
+        <div className={styles.formActions}>
+          <Button type="submit" variant="primary" disabled={behind === data.behind_cloudflare}>
+            Save
+          </Button>
+        </div>
+      </form>
+      {origin.error ? (
+        <LoadError error={origin.error} onRetry={() => origin.reload()} what="origin exposure" />
+      ) : origin.data ? (
+        <div className={styles.subBlock}>
+          <DetailList
+            label="Cloudflare-only firewall per server"
+            items={origin.data.servers.map((s) => ({
+              term: s.server_name,
+              value: (
+                <WrappingStatus
+                  tone={s.cloudflare_only_active ? "success" : "idle"}
+                  label={s.cloudflare_only_active ? "Only Cloudflare on 80/443" : "Open to everyone"}
+                  detail={s.cloudflare_only_active ? undefined : s.blockers[0]?.message}
+                />
+              ),
+            }))}
+          />
+          {origin.data.exposures.length ? (
+            <OriginFindings findings={origin.data.exposures} label="What reveals the instance" actions={{ ingress_unproxied: <ProxyIngressButton /> }} />
+          ) : null}
+        </div>
+      ) : (
+        <SkeletonLines lines={3} label="Loading origin exposure…" />
+      )}
+    </Section>
+  )
+}
+
 // Setting a base or turning on sslip.io names also names, within seconds, every app already waiting for one
 // (environments that publish every app, pull request previews), in every org. The API counts them (`would_publish`):
 // the copy says how many, and saving asks first when it isn't none.
+// The ingress host name is DNS only by default (names outside Cloudflare may point at it) and so lists the servers'
+// addresses: one click proxies it (its `cloudflare_proxy`), when Kubeify manages its record.
+function ProxyIngressButton() {
+  const dns = useApi<{ ingress: string; names: { kind: string }[] }>("/instance/cloudflare/dns")
+  const [open, setOpen] = useState(false)
+  if (!dns.data || !dns.data.names.some((n) => n.kind === "ingress") || dns.data.ingress === "on") return null
+  return (
+    <>
+      <Button size="sm" onClick={() => setOpen(true)}>
+        Proxy it
+      </Button>
+      <ConfirmDialog
+        open={open}
+        onOpenChange={setOpen}
+        title="Proxy the ingress host name?"
+        description="Cloudflare then hides the servers’ addresses behind it, and Kubeify’s proxied names point through it. Names outside your Cloudflare account that CNAME to it stop working (Cloudflare refuses a proxied target in another account)."
+        confirmLabel="Proxy it"
+        onConfirm={async () => {
+          await api.put("/instance/cloudflare/dns", { ingress: "on" })
+          await invalidate("/instance/cloudflare/dns")
+          await invalidate("/instance/origin")
+          notify.success("The ingress host name will be proxied", { description: "Its record turns proxied once its certificate is in place." })
+        }}
+      />
+    </>
+  )
+}
+
 function GeneratedNames({ data }: { data: RoutingSettings }) {
   const [base, setBase] = useState(data.preview_base_domain ?? "")
   const [sslip, setSslip] = useState(data.sslip_enabled)

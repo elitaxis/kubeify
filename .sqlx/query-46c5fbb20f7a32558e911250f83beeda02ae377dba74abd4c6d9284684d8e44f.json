@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE customer_domain_settings\n           SET tls_probe = $2,\n               tls_verified_at = CASE WHEN $3 THEN now() ELSE tls_verified_at END\n           WHERE resource_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "46c5fbb20f7a32558e911250f83beeda02ae377dba74abd4c6d9284684d8e44f"
+}

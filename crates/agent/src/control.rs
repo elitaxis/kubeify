@@ -171,6 +171,16 @@ pub async fn run(
         stop.clone(),
     ));
     // The page unknown host names get from the edge (decision n65).
+    // The installer's Traefik may take or release the HTTPS port between
+    // routing commands (`kubeify install --join-port`): the edge follows.
+    {
+        let executor = executor.clone();
+        tokio::spawn(crate::docker::edge::watch_front_door(
+            rt.clone(),
+            move |s| executor.report_edge_status(s),
+            stop.clone(),
+        ));
+    }
     tokio::spawn(crate::not_found::run(rt, stop.clone()));
     // Container logs go to the control plane whenever a stream is up.
     executor.start_log_shipper(paths.state_dir.clone(), stop.clone());
@@ -501,6 +511,7 @@ async fn session(
     status.set(State::Connected, endpoint, &welcome.instance_id, None);
     crate::selfupdate::confirm(paths);
     executor.attach(tx.clone());
+    executor.report_current_edge();
 
     let started = Instant::now();
     let mut last_heard = Instant::now();
@@ -624,6 +635,9 @@ fn capabilities(mesh: &dyn MeshAgent) -> Vec<String> {
         // Mesh entrypoints, forwarding, named middlewares and backend
         // options in routing documents.
         kubeify_core::routing::model::MESH_INGRESS_CAPABILITY.to_owned(),
+        // The Cloudflare section of routing documents: router variants for
+        // Cloudflare's ranges and the Cloudflare-only firewall (n77).
+        kubeify_core::routing::model::CLOUDFLARE_ORIGIN_CAPABILITY.to_owned(),
         // `ImageScan` (vulnerability scans of local images), reporting
         // the platform image scanned.
         kubeify_core::vulnscan::CAPABILITY.to_owned(),

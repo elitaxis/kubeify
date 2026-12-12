@@ -1833,3 +1833,194 @@ async fn mesh_prunes_configure_the_store_first() {
     beat.abort();
     s.shutdown().await;
 }
+
+/// Live test (2026-12-12): after `kubeify install --join-port 0` the
+/// installer's Traefik released 443 and the agent's edge took it over on
+/// its own, but the server kept reporting `front_door: true` until the
+/// next routing revision. The agent now reports the edge's new status
+/// unsolicited (`edge_status`); the server records it for the revision it
+/// applied, never for an older one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsolicited_edge_status_updates_the_front_door() {
+    use kubeify_proto::agent::v1 as pb;
+    use pb::envelope::Payload;
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let endpoint = format!("127.0.0.1:{}", ports.control);
+    let s = server(&db, &common::master_key(), &ports, &endpoint).await;
+    let api = Api::new(&s, Some(&owner));
+    let dir = tempfile::tempdir().unwrap();
+    let RawAgent {
+        server_id,
+        tx,
+        beat,
+        ..
+    } = raw_agent(&s, &api, &endpoint, dir.path(), "cp").await;
+    sqlx::query(
+        "INSERT INTO server_routing (server_id, applied_revision, applied_at, front_door, published)
+         VALUES ($1, 5, now(), TRUE, '{80/tcp}')
+         ON CONFLICT (server_id) DO UPDATE SET applied_revision = 5, applied_at = now(),
+             front_door = TRUE, published = '{80/tcp}'",
+    )
+    .bind(server_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let row = || async {
+        sqlx::query_as::<_, (bool, Vec<String>)>(
+            "SELECT front_door, published FROM server_routing WHERE server_id = $1",
+        )
+        .bind(server_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let report = |revision: u64, front_door: bool, published: &[&str]| {
+        kubeify_agent::commands::envelope(
+            "",
+            Payload::EdgeStatus(pb::EdgeRoutingStatus {
+                applied_revision: revision,
+                front_door,
+                warnings: Vec::new(),
+                published: published.iter().map(|p| (*p).to_owned()).collect(),
+            }),
+        )
+    };
+    // An older revision's status is ignored.
+    tx.send(report(4, false, &["80/tcp", "443/tcp"]))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(row().await, (true, vec!["80/tcp".to_owned()]));
+    // The applied revision's is recorded.
+    tx.send(report(5, false, &["80/tcp", "443/tcp"]))
+        .await
+        .unwrap();
+    wait_for(
+        "the front door recorded",
+        Duration::from_secs(10),
+        || async { !row().await.0 },
+    )
+    .await;
+    assert_eq!(
+        row().await.1,
+        vec!["80/tcp".to_owned(), "443/tcp".to_owned()]
+    );
+    let api_view = expect(
+        &api.get(&format!("/api/v1/servers/{server_id}/routing"))
+            .await,
+        200,
+    );
+    assert_eq!(api_view["front_door"], false, "{api_view}");
+    beat.abort();
+    s.shutdown().await;
+}
+
+/// Live test (2026-12-12, second run): re-running `kubeify install
+/// --join-port 0` restarts the control plane, the agent's front-door watch
+/// moves the edge onto 443 and queues its new status, and then the
+/// installer restarts the agent: the queued status is lost, the new agent
+/// sees nothing changed, and the server keeps `front_door: true`,
+/// `published: 80/tcp`. The agent now sends the last status its edge
+/// reached on every (re)connect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_resends_the_edge_status_on_every_connect() {
+    use kubeify_proto::agent::v1 as pb;
+    use prost::Message as _;
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let endpoint = format!("127.0.0.1:{}", ports.control);
+    let s = server(&db, &common::master_key(), &ports, &endpoint).await;
+    let api = Api::new(&s, Some(&owner));
+    let token = create_token(&api, json!({"server_name": "cp"})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    let enrolled = kubeify_agent::enroll::enroll(
+        &p,
+        &token,
+        Some(&format!("127.0.0.1:{}", ports.enroll)),
+        &NoMesh,
+        false,
+    )
+    .await
+    .unwrap();
+    let server_id: ServerId = enrolled.server_id.parse().unwrap();
+    // No Docker for this agent: the routing the server pushes on connect
+    // fails (recorded as an error) and never records a status of its own,
+    // so only the resent one can change the row.
+    let toml = std::fs::read_to_string(p.config_file()).unwrap();
+    let kept: String = toml
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("docker_socket"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(
+        p.config_file(),
+        format!("docker_socket = \"/nonexistent/kubeify-test-docker.sock\"\n{kept}"),
+    )
+    .unwrap();
+    let stale = || async {
+        sqlx::query(
+            "INSERT INTO server_routing (server_id, applied_revision, applied_at, front_door, published)
+             VALUES ($1, 5, now(), TRUE, '{80/tcp}')
+             ON CONFLICT (server_id) DO UPDATE SET applied_revision = 5, applied_at = now(),
+                 front_door = TRUE, published = '{80/tcp}'",
+        )
+        .bind(server_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    };
+    let row = || async {
+        sqlx::query_as::<_, (bool, Vec<String>)>(
+            "SELECT front_door, published FROM server_routing WHERE server_id = $1",
+        )
+        .bind(server_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    stale().await;
+    // What the edge reached before the agent was restarted (the report of
+    // it was lost with the old process).
+    let edge_dir = p.state_dir.join("edge");
+    std::fs::create_dir_all(&edge_dir).unwrap();
+    std::fs::write(
+        edge_dir.join("edge-status.pb"),
+        pb::EdgeRoutingStatus {
+            applied_revision: 5,
+            front_door: false,
+            warnings: Vec::new(),
+            published: vec!["80/tcp".into(), "443/tcp".into()],
+        }
+        .encode_to_vec(),
+    )
+    .unwrap();
+    let (stop, task) = spawn_agent(&p);
+    wait_for(
+        "the edge status after connecting",
+        Duration::from_secs(30),
+        || async { !row().await.0 },
+    )
+    .await;
+    assert_eq!(
+        row().await.1,
+        vec!["80/tcp".to_owned(), "443/tcp".to_owned()]
+    );
+    // Reconnecting (here: the agent restarted) sends it again.
+    stop.cancel();
+    let _ = task.await;
+    stale().await;
+    let (stop, task) = spawn_agent(&p);
+    wait_for(
+        "the edge status after reconnecting",
+        Duration::from_secs(30),
+        || async { !row().await.0 },
+    )
+    .await;
+    stop.cancel();
+    let _ = task.await;
+    s.shutdown().await;
+}

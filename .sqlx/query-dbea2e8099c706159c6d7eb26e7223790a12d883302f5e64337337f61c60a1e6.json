@@ -1,0 +1,328 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT hostname, kind, org_id AS \"org_id: OrgId\", domain_id, connection_id, zone_id,\n                  zone_name, proxied, desired, state, detail, records, proxied_live, conflicts,\n                  take_over_ids, keep_proxied, cert_mode, synced_at, created_at, updated_at,\n                  authority, adopted_grey, proxied_off_at, wildcard_overlap, wildcard_approved,\n                  aop_take_over\n           FROM cloudflare_dns_names WHERE hostname = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "domain_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "domain_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "connection_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "connection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "zone_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "zone_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "zone_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "zone_name"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "proxied",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "proxied"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "desired",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "desired"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "detail",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "detail"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "records",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "records"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "proxied_live",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "proxied_live"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "conflicts",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "conflicts"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "take_over_ids",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "take_over_ids"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "keep_proxied",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "keep_proxied"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "cert_mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "cert_mode"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "synced_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "synced_at"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "authority",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "authority"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "adopted_grey",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "adopted_grey"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "proxied_off_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "proxied_off_at"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "wildcard_overlap",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "wildcard_overlap"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "wildcard_approved",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "wildcard_approved"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "aop_take_over",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_dns_names",
+            "name": "aop_take_over"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "dbea2e8099c706159c6d7eb26e7223790a12d883302f5e64337337f61c60a1e6"
+}

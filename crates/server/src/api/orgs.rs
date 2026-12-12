@@ -368,6 +368,18 @@ pub struct DeleteOrgRequest {
     /// (needs `instance:orgs`). Refused (`422`) for any other org.
     #[serde(default)]
     pub new_default_org_id: Option<Uuid>,
+    /// Delete although Kubeify still keeps objects at Cloudflare for the
+    /// org: DNS records, SSL rules, client and Origin CA certificates for
+    /// its names, its connections' zones' customer domains setup and SSL
+    /// Full rules, and customer domains whose removal is stuck (the token
+    /// is refused, the zone is no longer in the account, or it has failed
+    /// for more than a day; Cloudflare keeps billing them). They stay at
+    /// Cloudflare as they are, listed in the `409` before and in the audit
+    /// entry with their Cloudflare IDs, and Kubeify forgets them. Refused
+    /// while a customer domain is still being removed normally (`reason:
+    /// customer_domains_remain`).
+    #[serde(default)]
+    pub leave_at_cloudflare: bool,
 }
 
 /// Deletes an organization and everything in it (`org:delete`, owners
@@ -376,8 +388,17 @@ pub struct DeleteOrgRequest {
 /// are dedicated to it (`reason: dedicated_targets_remain`: an instance
 /// admin releases them first, which runs the release checks and asks for
 /// the host-access acknowledgement), for the last remaining org
-/// (`reason: only_org`), and for the default org unless
-/// `new_default_org_id` names its successor (`reason: default_org`).
+/// (`reason: only_org`), for the default org unless
+/// `new_default_org_id` names its successor (`reason: default_org`), and
+/// while Kubeify still keeps objects at Cloudflare for it, all listed in
+/// the detail and in `left_at_cloudflare` — DNS records, SSL rules and
+/// certificates for its names, customer domains of its deleted projects,
+/// its connections' zones' setup and SSL Full rules: `reason:
+/// customer_domains_remain` while customer domains are still being
+/// removed (never left then), `cloudflare_cleanup_stuck` when customer
+/// domains whose removal cannot succeed are among them,
+/// `cloudflare_cleanup` otherwise; for the last two `leave_at_cloudflare`
+/// deletes anyway and leaves all of it there.
 #[utoipa::path(
     delete, path = "/api/v1/orgs/{org_id}", tag = "orgs", operation_id = "deleteOrg",
     params(("org_id" = Uuid, Path, description = "Org ID")),
@@ -385,7 +406,7 @@ pub struct DeleteOrgRequest {
     responses(
         (status = 204, description = "Deleted."),
         (status = 403, description = "Not an owner.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify still keeps objects at Cloudflare for it, all listed in the detail and in `left_at_cloudflare`: customer domains still being removed (`reason: customer_domains_remain`; never left), stuck customer domains among them (`reason: cloudflare_cleanup_stuck`), or DNS records, SSL rules, certificates, zones' customer domains setup or SSL Full rules (`reason: cloudflare_cleanup`); for the last two `leave_at_cloudflare` deletes anyway, it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match, or `new_default_org_id` given for an org that is not the default.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -499,6 +520,36 @@ pub async fn delete_org(
             "dedicated_targets_remain",
         ));
     }
+    // Kubeify's objects at Cloudflare for the org (Opus L2): the records,
+    // SSL rules, client and Origin CA certificates for its names, and the
+    // customer domains (n79) of its deleted projects with the zones set up
+    // through its connections. They are removed in the background with
+    // the org's connections' tokens, which go with the org, and the rows
+    // are the only record of what to remove: wait until the reconcilers
+    // (woken now) removed them.
+    let left = crate::api::cloudflare::Leftovers::of_org(m.conn(), org.id).await?;
+    let marker = if !left.worth_listing() {
+        String::new()
+    } else {
+        kubeify_db::cloudflare_dns::instance_marker(&mut *m.conn()).await?
+    };
+    if !left.is_empty() {
+        if !req.leave_at_cloudflare || !left.removing().is_empty() {
+            crate::cloudflare::dns::changed(&state);
+            crate::cloudflare::saas::wake();
+            return Err(left.refusal(
+                "for this organization",
+                &marker,
+                "customer_domains_remain",
+                "cloudflare_cleanup_stuck",
+                "cloudflare_cleanup",
+            ));
+        }
+        // Left at Cloudflare (explicit, listed in the audit entry):
+        // Kubeify forgets them.
+        left.forget_saas(m.conn()).await?;
+        kubeify_db::cloudflare_dns::forget_org_objects(m.conn(), org.id).await?;
+    }
     // Its secrets leave the agent command queue with it: pending commands
     // are cancelled, running ones lose their payload and are asked to
     // stop (finished ones keep no payload at all).
@@ -511,13 +562,15 @@ pub async fn delete_org(
     // Recorded in the instance log: the org's own log is no longer
     // reachable through the API once the org is gone (its rows stay in the
     // table until retention removes them).
-    entries.push(
-        AuditEntry::new(
-            "org.delete",
-            AuditTarget::instance("org", Some(org.id.to_string()), &org.slug),
-        )
-        .diff::<_, ()>(Some(&before), None),
-    );
+    let mut entry = AuditEntry::new(
+        "org.delete",
+        AuditTarget::instance("org", Some(org.id.to_string()), &org.slug),
+    )
+    .diff::<_, ()>(Some(&before), None);
+    if left.worth_listing() {
+        entry = entry.metadata(serde_json::json!({ "left_at_cloudflare": left.audit(&marker) }));
+    }
+    entries.push(entry);
     m.commit_many(entries).await?;
     for id in stopping {
         let _ = crate::agents::commands::request_cancel(

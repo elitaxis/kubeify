@@ -315,6 +315,29 @@ async fn instance_dns_providers_serve_org_names_only_under_the_instance_base() {
             .await
             .is_ok()
     );
+    // While the instance has a single org, an instance Cloudflare
+    // connection whose zones hold the org's name answers for it (n78);
+    // with a second org it no longer does.
+    sqlx::query("UPDATE cloudflare_connections SET zones = $1 WHERE org_id IS NULL")
+        .bind(json!([{"id": "zone-customer", "name": "customer.net"}]))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let c = row(Some(org_id), "shop.customer.net").await;
+    assert!(
+        acme::provider_for(state, &c, "shop.customer.net")
+            .await
+            .is_ok()
+    );
+    expect(
+        &api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    );
+    let e = acme::provider_for(state, &c, "shop.customer.net")
+        .await
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("no DNS provider"), "{e}");
     assert!(acme::under_base("*.gen.t3.net", "gen.t3.net"));
     assert!(!acme::under_base("evilgen.t3.net", "gen.t3.net"));
     s.shutdown().await;
@@ -485,6 +508,7 @@ async fn a_stale_routing_document_never_gets_a_newer_revision() {
         },
         edge_hosts: Vec::new(),
         control_plane_hosts: Vec::new(),
+        origin: Default::default(),
     };
     // Instance B: snapshot revision 0, builds the newer document, stores it.
     let newer = doc(true);

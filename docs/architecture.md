@@ -121,8 +121,9 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `ca` | **Phase 2**: the internal CA: root and intermediate (keys encrypted by the keyring, in Postgres), node certificates from CSRs, per-instance listener certificates |
 | `deploy` | **Phase 3**: deployment snapshots, the `deploy.run` / `resource.teardown` jobs, placement and host ports, runtime policy entry point, container status loop, housekeeping; **Phase 4**: `ops::start` (the deploy entry point of every trigger) and `controls` (freeze windows, allowed sources, quotas, deployment requests and approvals) |
 | `clusters`, `kube_access` | **Phase 6**: Kubernetes clusters (provisioned k3s, imports, nodes, upgrades, Kubeify's cluster installs, the `clusters` health leader) and the one way to a `kube::Client` (see [Kubernetes clusters](#kubernetes-clusters-phase-6-clusters-half)) |
-| `certs` | **Phase 5**: public TLS certificates (D12): ACME client and orders (HTTP-01 responder, DNS-01 providers Cloudflare/Route 53/RFC 2136 with propagation checks), uploads and PEM validation, the `certs` leader (automatic orders, renewals, expiry alerts, desired sets per Traefik) and the `cert.issue` / `cert.distribute` jobs, status per host name; the routing contract (`set_routed_hosts`) |
+| `certs` | **Phase 5**: public TLS certificates (D12): ACME client and orders (HTTP-01 responder, DNS-01 providers Route 53/RFC 2136 and Cloudflare connections, with propagation checks), uploads and PEM validation, the `certs` leader (automatic orders, renewals, expiry alerts, desired sets per Traefik) and the `cert.issue` / `cert.distribute` jobs, status per host name; the routing contract (`set_routed_hosts`) |
 | `ops` | **Phase 3 operations**: container log ingest/scrubbing/store/retention and live-tail fan-out, terminal channels (local or relayed across instances) and sessions/recordings, one-click database helpers, the cron scheduler and `cron.run` job (`scheduler` leader role) |
+| `cloudflare` | **n76**: Cloudflare connections (one API token per org or instance): the API client (`client`: token verification, accounts, zones, DNS records, Origin CA, rulesets, zone settings, custom hostnames, `/ips`), the per-zone capability check (`check`), sealing, daily re-checks and alerts (`connections`, `cloudflare` leader), DNS-01 through a connection (`dns01`), Cloudflare's address ranges (`ranges`), the "create token" links (`setup`); **n78**: managed DNS records, per-host SSL rules and Authenticated Origin Pulls (`plan` pure, `dns` leader `cloudflare_dns`), the proxied-names view routing and certificates read (`proxied`), Origin CA certificates (`origin_ca`). See [Cloudflare connections](#cloudflare-connections-n76) and [Managed DNS records](#managed-dns-records-n78) |
 | `routing` | **Phase 5**: domains, redirects, middlewares, generated and preview names, the per-server routing documents for each edge |
 | `github` | **Phase 4**: GitHub Apps (manifest flow), installations, webhooks, auto-deploys, pull request previews, commit statuses |
 | `k8s` | **Phase 6**: the Kubernetes renderer, server-side apply, override patches, the reconciler |
@@ -1515,7 +1516,19 @@ panel domain, public base URL host) through to the installer Traefik's
 TCP router `kubeify-control-plane-tls`; with PROXY v2 when that entrypoint
 trusts it (installs from this release: `proxyProtocol.trustedIPs` = the
 edge network's container addresses, gateway excluded). The panel check
-tests `https://<panel>` on `deploy.edge_websecure_port` (443).
+tests `https://<panel>` on `deploy.edge_websecure_port` (443). Which of
+the two owns 443 can change between routing revisions (re-running
+`kubeify install --join-port …`): the agent's front-door watch
+(`edge::watch_front_door`, every 10 s, only while the installer's Traefik
+runs, a change seen twice) recreates the edge with the edge settings of
+the last routing command (`edge-settings.pb`) and reports the new status
+unsolicited (`edge_status`, envelope tag 43); the server records
+`front_door`/`published` for the applied revision and re-syncs the
+server. The agent also keeps the last status its edge reached
+(`edge-status.pb`, written by routing commands and front-door moves) and
+sends it after every `Welcome`, so a status lost with a stream or an
+agent restart (the installer restarts both) is sent again; the server
+re-syncs only when it changes what was recorded.
 
 **Panel domain** (D8). An instance setting; when set, every control-plane
 host routes it on 443 (`/api` → `kubeify-server`, the rest → the dashboard, which the server serves too,
@@ -1644,6 +1657,36 @@ basic auth → named middlewares → strip prefix → headers. A route's
 **Firewall.** The agent adds the edge's published host ports (raw ports and
 `web`/`websecure` once routed) to the public TCP/UDP set, like Phase 3
 published ports; installs already list 80/443.
+
+**Behind Cloudflare** (n77, `kubeify_core::routing::origin`,
+`routing::origin`, `api::origin`).
+
+```text
+ routing_settings.behind_cloudflare ─┐   routing::origin::cloudflare_ranges (state.cloudflare_ranges:
+   or a managed record proxied (n78) │       the n76 list; NOTIFY kubeify_cloudflare_ips → ranges_changed → kick_all)
+ servers.cloudflare_only ────────────┤
+ the document's names (own, forwarded,│
+   panel), proxied? (name_proxied:   │
+   managed record's state, n78)    ──┴─▶ origin::plan ─▶ ServerRouting.cloudflare
+                                                         { ranges, firewall_only,
+                                                           client_auth, origin_pull_ca (n78) }
+ agent: edge static args  --entrypoints.{web,websecure,meshsecure}.forwardedheaders.trustedips
+        edge routers      d-<id>-tls / -web (… && !ClientIP(cf), strip CF-Connecting-IP …)
+                          d-<id>-tls-cf / -web-cf (… && ClientIP(cf), sanitize X-Forwarded-*,
+                          allowlists/rate limits: ipStrategy.excludedIPs = cf)
+                          f-…-web(-cf), f-…-relay(-cf) the same before the mesh hop
+        firewall plan     reads edge/routing.json + edge/web-ports.json on every refresh
+                          (each EdgeApplyRouting refreshes it): OriginOnly{tcp, v4, v6}
+ server: CloudflareTrust (every instance, 30 s + on save) ─▶ client_ip_behind:
+         CF-Connecting-IP when the trusted proxies' address is Cloudflare's
+```
+
+`document()` builds the section last, from the finished document
+(`origin::served_names`), so a name forwarded from another server counts for
+`auto`; `GET /servers/{id}/origin` and `GET /instance/origin` rebuild the
+documents to report blockers and exposures. The section is omitted when
+unset (`skip_serializing_if`), so documents of instances not behind
+Cloudflare keep their hashes; agents announce `routing_cloudflare_origin`.
 
 **Extension points.** `kubeify_core::routing::traefik` for new middlewares
 (one function, snapshot tests), `ServerRouting` for new per-server sections,
@@ -1871,9 +1914,11 @@ token from the org's budget (`acme_order_budget`, a token bucket of
 under an advisory lock; scheduled renewals of issued certificates never
 take one). Then:
 new order → per pending authorization: HTTP-01 stores the token in
-Postgres and marks the challenge ready; DNS-01 picks the DNS provider (the
-certificate's, else the owner's — then the instance's — provider whose
-zones hold `_acme-challenge.<name>`, longest match), adds the TXT record
+Postgres and marks the challenge ready; DNS-01 picks the DNS provider or
+Cloudflare connection (the certificate's, else the owner's — then the
+instance's — provider or connection whose zones hold
+`_acme-challenge.<name>`, longest match; a connection's zones are the
+zones its token sees), adds the TXT record
 (remembered in `acme_dns_records` until it is removed, so a record a
 crashed process left behind is removed by the leader after 30 minutes),
 waits until every authoritative name server of the zone answers it
@@ -1938,8 +1983,9 @@ default certificate for the bootstrap port.
 ACME settings), `certs.acme_ca_file`, `certs.dns_resolvers`,
 `certs.propagation_timeout`, `certs.reconcile_interval`,
 `certs.org_orders_per_hour` and `certs.org_orders_burst` (the per-org order
-budget), `certs.cloudflare_api_url` and `certs.route53_endpoint` (tests and
-other partitions).
+budget), `certs.route53_endpoint` (tests and other partitions); the
+Cloudflare API URL is `cloudflare.api_url` (n76; `certs.cloudflare_api_url`
+is read as an alias).
 
 **Tests.** Unit: CSR and key generation, PEM validation (mismatched key,
 expired, not yet valid, uncovered names, broken and reordered chains,
@@ -1951,12 +1997,445 @@ Postgres): uploads, write-only secrets, permissions, ACME settings, routed
 names → orders → failure reasons → backoff, desired sets, the responder.
 End to end (`tests/certs_e2e.rs`): Pebble and `pebble-challtestsrv`, a real
 Traefik, the in-process agent: HTTP-01 through Traefik to the responder,
-DNS-01 wildcard through a Cloudflare provider pointed at a mock API that
-writes into challtestsrv, distribution, TLS handshakes verified against
+DNS-01 wildcard through a Cloudflare connection (created through the DNS
+provider API) pointed at a mock API that writes into challtestsrv, distribution, TLS handshakes verified against
 Pebble's root, renewal with redistribution, removal on unroute; and RFC
 2136 against a real BIND (TSIG-signed add and remove of one value among
 several, the propagation check, a wrong key refused, the provider's Test
 action).
+
+## Cloudflare connections (n76)
+
+```text
+ Settings → Cloudflare                       Cloudflare API v4
+   paste token ──▶ verify (user, else account token) ──▶ /user/tokens/verify,
+                   accounts, zones                        /accounts/{id}/tokens/verify,
+                   probe capabilities per zone            /accounts, /zones, probes
+                        │
+                        ▼
+   cloudflare_connections (token sealed, accounts, zones with
+   capability results, status, last check, alerts sent)
+        │                    │                         │
+        ▼                    ▼                         ▼
+   DNS-01 (certs::acme   leader `cloudflare`:       managed DNS records, Origin
+   Dns01Source)          daily re-check, alerts,    CA, per-host SSL rules, AOP
+                         /ips → cloudflare_ip_ranges (n78, below); custom hostnames
+```
+
+**Data** (`20280201120000_cloudflare_connections.sql`):
+`cloudflare_connections` (org or instance, name unique per owner; `token`
+sealed with the owner's data key and `token_format` — `token`, or
+`dns_provider` for a token migrated as the provider's credentials JSON;
+what the last check found: token ID, kind, status, expiry, `accounts`,
+`zones` with a capability verdict per zone; `status` `unchecked` / `ok` /
+`limited` / `failed` / `error`; `alerted`: notifications sent for the
+current state) and `cloudflare_ip_ranges` (one row: the last good `/ips`
+list, its etag, when it was fetched and changed, the last attempt's error).
+
+**Migration.** The expand migration copies every Cloudflare DNS provider
+into a connection with the same ID, owner, name, sealed credentials and
+zones, and drops the foreign keys from `certificates.dns_provider_id` and
+`acme_dns_records.provider_id` to `dns_providers` (they now name either; a
+delete clears certificates' references in the same transaction, the sweep
+forgets records whose provider is gone, and a dangling reference falls back
+to the choice by zone). This release ignores Cloudflare rows left in
+`dns_providers`, so a previous release still running during an update keeps
+using them. The contract migration (`…120001`) copies any provider a
+previous release created meanwhile (renaming on a clash), deletes the
+Cloudflare provider rows and narrows the kinds to Route 53 and RFC 2136.
+The first successful check of a migrated connection reseals its token in
+the connection's own format.
+
+**Client** (`cloudflare::client`). One `reqwest` client without redirects
+(30 s timeout); every answer is read with `outbound::read_capped` (8 MiB);
+page-numbered lists stop at `total_pages` and refuse more than 20 000
+items; `429` (always) and `5xx`/network errors (GET, PUT, DELETE) are
+retried `cloudflare.max_retries` times with exponential backoff and jitter,
+honouring `Retry-After` up to 60 s; errors map to `Auth` (401 or a token
+code), `Forbidden`, `NotFound`, `Conflict`, `Invalid`, `RateLimited`,
+`Server`, `Network`, `TooLarge`, `Decode`, carrying Cloudflare's codes and
+messages, never the token. Kubeify-owned objects are marked per
+installation (`cloudflare_instance.marker`, 10 characters): DNS records by
+the comment `Managed by Kubeify <marker> (…)` (`client::owned_comment`,
+`DnsRecord::owner`: ours, another installation's, legacy, none; tags need a
+paid plan; comments fit 100 characters on Free), SSL rules by the `ref`
+`kubeify_ssl_<marker>_<connection>_<n>`.
+
+**Capability check** (`cloudflare::check`). Per zone (first 50, four zones
+at a time) one deliberately invalid edit request per capability — DNS
+records, Origin CA certificates, configuration rules, zone settings,
+custom hostnames (plus a read for custom hostnames, to tell "Cloudflare for
+SaaS off" apart) — classified `granted` (validation error), `denied` (403,
+or Origin CA's zone-access error 1010), `unavailable`, `unknown`. The
+connection is `ok` when every capability but custom hostnames is granted on
+every zone, else `limited`. A check from the dashboard stops probing after
+15 s and lets a background check finish.
+
+**Leader `cloudflare`** (every 5 min): refreshes the ranges when
+`cloudflare.ips_refresh_interval` passed (an hour after a failure), and
+re-checks up to 10 connections not checked within
+`cloudflare.check_interval`. Notifications (once per state, cleared when it
+passes): `cloudflare.connection_failing` (token refused, disabled or
+expired) and `cloudflare.token_expiring` (within 14 days), with a system
+audit entry each.
+
+**Ranges** (`cloudflare::ranges`). `current(pool)` returns the stored list
+or the built-in one (`kubeify_core::routing::cloudflare_ips`); routing's
+DNS hint classifies proxied names with it. Every instance keeps it in
+memory (`state.cloudflare_ranges`, a `ranges::Cache`): loaded before the
+background tasks start and by `ranges::listen` on each
+`NOTIFY kubeify_cloudflare_ips` (and after a lost listener connection, when
+one may have been missed). When the addresses changed, the listener calls
+`routing::origin::ranges_changed`: every server's document is re-synced (the
+`cloudflare` section's ranges change its hash, so edges and Cloudflare-only
+firewalls are re-planned) and the panel's `CloudflareTrust` is refreshed.
+Origin protection (n77) reads only this copy (`origin::cloudflare_ranges`).
+Fetched lists and documents pass one check,
+`cloudflare_ips::range_problem` (no range wider than /8 or /16, none in
+private or special-use space).
+
+**Tests.** Unit: error mapping, comments and rules, probe verdicts,
+capability summaries and status, alerts, token-template URLs, range
+validation, config alias. Integration (`tests/cloudflare.rs`, with the
+stateful mock in `tests/common/cloudflare.rs`, real Postgres): every
+client call later phases use (pagination over 121 zones, 429 retries and
+give-up, size cap, error variants), connecting user and account tokens,
+refused and duplicate tokens, per-zone capabilities (and that probes
+change nothing), write-only and sealed tokens, permissions, audit, failing
+and expiring alerts (once each), the DNS provider API bridge, DNS-01
+through a connection, both migration halves and resealing, the ranges
+refresh.
+
+## Managed DNS records (n78)
+
+```text
+ domains (+ www aliases, public databases), panel domain, ingress host name,
+ generated names' wildcard ─▶ cloudflare::dns::wanted ─▶ plan::pick_zone (owner's connections,
+   │                                                     manage_dns on, longest zone)
+   │ routing::kick / kick_all ─▶ wake (CloudflareDns)    plan::proxied (auto: Universal SSL covers it,
+   │                                                       or an adopted proxied record)
+   ▼                                                     plan::records (CNAME to a proxied ingress name, or A/AAAA)
+ leader `cloudflare_dns` pass (cloudflare.dns_interval, on wake), then evidence::refresh
+   upsert cloudflare_dns_names (wanted: proxied, records, cert_mode)
+   names gone ─▶ delete Kubeify's records (zone still listed) / forget (handed off)
+                 / keep (connection failing: unknown, retried)
+   names still routed but not writable ─▶ released (observed: records or lookup;
+                 failed observation = unknown, kept) / untouched (connection failing)
+   pass holds db::WriterFence (shared advisory lock; a cancelled acquisition closes
+   its connection instead of pooling it; the ownership reset takes it exclusively)
+   from before it reads the marker until it ends (so do the API's customer-domain
+   writers, saas::fenced)
+   per (zone, connection): zone status + paused (re-read every 5 min while names are
+             or should be proxied; zone_active = fresh active & unpaused) ─▶ explicit
+             wildcards' overlap (name.endswith, by remote ownership per connection:
+             its stored IDs / marker not held by another connection)
+             ─▶ settings (tls_client_auth on only while a live proxied name relies on
+             the shared CA: Proxied::zones_relying_on_shared; recorded in
+             cloudflare_zone_settings_set before the write, audited; refreshed_at)
+             ─▶ policy hosts: kept while live (plan::keeps_policy), added only with a
+             fresh listing (fresh_authority; plan::has_policy; wildcards on a fresh
+             approved scan) ─▶ SSL rules (own refs, kept last; rules_verified_at,
+             ssl_overrides + overrides_checked_at, read_overrides with Read access)
+             ─▶ aop::sync (read before write, per host; foreign → no client auth +
+             trust conflict, approved take-over; refused / unverified retried only on
+             fresh authority; without Edit read-only: unreadable → unverified, no
+             client auth; certs dropped only after delete)
+             ─▶ strict_blocked / zone_not_active (paused) (notify once)
+             ─▶ per name, through its connection: GET dns_records?name.exact
+                ─▶ plan::classify (ours / adopted / approved take-over IDs / conflicts)
+                ─▶ conflict on a covered live name: policy kept, policy_conflict notified
+                ─▶ paused zone: blocked (records untouched, proxied_live false)
+                ─▶ ordering gates (fresh active zone; fresh verified Full (strict) and
+                   certificate delivered: else blocked / waiting, not published,
+                   and records already there stay exactly as they are — a server's
+                   address is never written DNS only for a name meant to be proxied;
+                   leaving: trusted certificate delivered, client_auth dropped;
+                   one orange record = proxied, never turned grey otherwise)
+                ─▶ plan::changes (in place, never without a record; an orange record
+                   is the survivor of a type change; a proxied create/update waits
+                   without a fresh active zone; a fallback record with may_create off
+                   is never created)
+                ─▶ record_sync (records, proxied_live, authority, adopted_grey,
+                   proxied_off_at) ─▶ audit
+   zones whose tls_client_auth Kubeify turned on and no live name needs any more
+             ─▶ set back to the value before (audited; forgotten when someone
+             else changed it) (restore_zone_settings)
+   proxied_live or AOP changed ─▶ routing::kick_all (origin plan, client_auth) + certs NOTIFY
+ certs leader: Proxied::origin_target ─▶ origin_ca certificate rows ─▶ cert.issue
+   (cloudflare::origin_ca::issue: local key, CSR → POST /certificates) ─▶ selection
+   (select::Proxy: Origin CA only for proxied names) ─▶ cert.distribute
+```
+
+**Data** (`20280210120000_cloudflare_managed_dns.sql`): `domains.cloudflare_proxied`
+(NULL auto), `cloudflare_connections.manage_dns` (off for migrated ones),
+`cloudflare_name_prefs` (panel, ingress, base), `cloudflare_dns_names` (one
+row per managed name: kind, owner, domain, connection, zone, wanted proxy
+and records, state and detail, Kubeify's records with their IDs,
+`proxied_live`, conflicts, `take_over_ids`, `keep_proxied`, `cert_mode`;
+state `released` for names Kubeify only observes), `cloudflare_zone_state`
+(per zone and connection: AOP, the zone's SSL mode, Kubeify's rules and the
+names they cover, `refreshed_at`, its own origin-pull CA, client
+certificates and per-host associations), `cloudflare_instance` (the
+installation's marker), `cloudflare_name_evidence` (lookups of names
+Kubeify does not manage), `certificates.cloudflare_cert_id` and the source
+`origin_ca` (widened `NOT VALID`, validated by `…120001`). Review fixes:
+`20280220120000` (with the previous release's provider mirror trigger,
+dropped by the contract `…120001`); round 2 `20280228120000`
+(`cloudflare_dns_names.authority`, `adopted_grey`, `proxied_off_at`,
+`wildcard_overlap`, `wildcard_approved`, state `blocked`;
+`cloudflare_zone_state.rules_verified_at`, `ssl_overrides`,
+`zone_status`, `zone_status_at`, `strict_blocked`;
+`cloudflare_name_evidence.failed_at`; `manage_dns` default off); round 3
+`20280305120000` (`cloudflare_zone_state.overrides_checked_at`,
+`cloudflare_dns_names.aop_take_over`, `custom_hostnames.conflict_candidate`,
+`cloudflare_saas_zones.fallback_created_at` / `fallback_updated_at`; the
+zones cache's `paused` lives in the connection's `zones` JSON, left out
+when not read yet, which then counts as no observation); round 4
+`20280308120000` (`cloudflare_saas_zones.fallback_attempt` /
+`fallback_attempt_at`: a fallback origin `PUT` under way or whose answer
+was lost, kept apart from `fallback_set`).
+
+**Origin CA retirement.** Migration `20280315120000` adds
+`cloudflare_origin_deliveries` and `cloudflare_origin_revocations`.
+A renewal keeps the local UUID. The desired-set write records each
+Cloudflare serial with the last revision that could deliver it, per
+server and Traefik target. Before sending a queued revision, the worker
+checks that the material it loaded still matches that revision's digest.
+A serial can be retired when each such target has confirmed a higher
+revision or its server was removed. This works when an
+agent skips revisions or is offline across several renewals. Renewal and
+explicit deletion queue the previous serial transactionally. The
+certificate leader retries revocation until Cloudflare confirms it.
+A reset clears both tables and waits for revocations in progress.
+
+**Readers.** `cloudflare::proxied::Proxied` (names, zones' AOP and the
+evidence) answers "managed?", "proxied now?" (`counts_proxied`: live in a
+zone read as active and unpaused within 30 minutes, or
+meant to be and seen unpublished with authority, or fresh evidence),
+"which client-certificate CAs?"
+(`client_auth_cas`) and "which Origin CA certificate?" for
+`routing::origin` (n77's hooks `behind_cloudflare`, `name_proxied`,
+`client_auth_names`), `certs::reconcile` and `certs::status`.
+`kubeify_core::routing::traefik::client_auth_options` turns the section's
+`client_auth` and `client_auth_groups` into Traefik TLS options by router
+rule host names.
+
+**Connections and owners.** `plan::pick_zone` chooses among connections
+that manage DNS (`ZoneView.manage_dns`): an org's names by its own, the
+instance's by the instance's, and an org's names by the instance's too
+under the instance's wildcard base or while the instance has a single org
+(`dns::single_org`, `Want.instance_ok`). A want may name its connection
+(`Want.connection`: a fallback origin, through the connection customer
+domains use, managing DNS or not). Names no longer wanted lose their
+records only when their connection still manages DNS and lists the zone.
+Names still routed whose connection may no longer write them (stopped
+managing, disconnected, a second org) are released while Cloudflare
+proxies them, forgotten otherwise; a connection that fails its check or
+does not list the zone right now leaves its rows untouched (unknown). Each name is synced with the client of its own
+connection; zone state, rules and origin-pull certificates are per
+connection.
+`dns::org_names_notices` lists the org names in that position for the
+connection lists (`org_names_unmanaged`).
+
+**Cloudflare for SaaS (n79).** `wanted` adds `NameKind::Fallback`
+(`kubeify-saas-fallback-<marker>.<zone>`, `saas::fallback_name` with the
+installation marker `cloudflare_dns::instance_marker` that every object
+Kubeify creates at Cloudflare carries; always proxied: a CNAME to the ingress host name only while that one is proxied, else proxied A/AAAA records of the forwarding servers' addresses; without route from any server, a CNAME to the origin domain; no SSL rule, no
+certificate, no ordering) for each `cloudflare_saas_zones` row that has no
+fallback origin of someone else's (`custom_hostnames::fallback_zones`),
+and forces `auto` to proxied for domains that are customer domains'
+origins. A sync that changes a name in such a zone makes the zone's setups
+due (`custom_hostnames::setups_due_in_zone`) and wakes the `cloudflare_saas`
+job.
+
+**Tests.** Unit: zone choice by owner, Universal SSL coverage and the
+proxy default, records (CNAME vs addresses), classification of foreign
+records, in-place changes and delete-before-create, SSL rule chunks, the
+proxied view, certificate selection with Origin CA, client-auth rendering
+and validation, the bundled CA's fingerprint. Integration
+(`tests/cloudflare_dns.rs`, mock Cloudflare with a signing Origin CA, real
+Postgres and leader loops): record, SSL rule (another rule kept), AOP,
+Origin CA certificate, ordering of the proxy, `client_auth` in the
+document, behind-Cloudflare and the DNS hint, conflict and take-over,
+a DNS-only token, leaving the proxy (Let's Encrypt ordered, waits),
+removal and revocation, `manage_dns`, deep names, instance names through
+the instance connection only, a zone listing that comes back empty, an
+org's names through the instance connection while it is the only org and
+forgotten (records kept, notice listed) once a second org exists.
+Against the pinned edge Traefik (`tests/cloudflare_aop.rs`, Docker): a
+proxied name answers only with a client certificate from the origin-pull CA
+(inline in the TLS options), a grey name and unknown names on the same edge
+answer everyone, and through a second edge passing the name through over
+the mesh (n60) the owner checks the certificate end to end; a customer
+domain riding on the proxied name's router (SNI the origin, `Host` the
+customer's) needs the certificate the same way, directly and passed
+through.
+
+## Customer domains: Cloudflare for SaaS (n79)
+
+```text
+ customer DNS: store.alice.test CNAME shop.example.com (proxied, SaaS zone)
+        │
+ Cloudflare edge: custom hostname store.alice.test
+        │  custom_origin_server = shop.example.com  →  SNI shop.example.com
+        │                                              Host store.alice.test
+        ▼
+ any edge :443 ── TCP HostSNI(shop.example.com) passthrough (n60) ──▶ owner meshsecure
+                                                                       └─ HTTPS router
+                                                (Host(shop) || Host(store.alice.test)),
+                                                 the app's certificate, its middlewares
+```
+
+- **Data.** `customer_domain_settings` (one per resource: connection,
+  zone, origin domain, setup status and problems), `custom_hostnames`
+  (one per customer domain: Cloudflare ID, Kubeify state `pending` /
+  `active` / `failed` / `deleting` / `conflict`, Cloudflare's statuses,
+  ownership and certificate records, polling backoff, alert keys, the
+  lease, the create window, the conflict, the cleanup state, the
+  end-to-end check and the `ssl: full` exception; `resource_id` set to
+  NULL when the resource is purged, so removal at Cloudflare still
+  happens), `cloudflare_saas_zones` (the zone's fallback origin and whether
+  Kubeify set it), `custom_hostname_full_rules` (per zone and connection:
+  what Kubeify's `ssl: full` rules cover), `custom_hostname_probe_key`. `api_tokens.resource_id` limits a
+  token to one resource (`TokenScopes::resource`).
+- **Routing.** `routing::document` loads the routed customer domains once
+  (`custom_hostnames::routed`: accepted by Cloudflare, not being removed,
+  settings present) and `served_routes` puts them on every route of their
+  resource whose host name is the origin (`HttpRoute.customer_hosts`);
+  `forward::plan` copies them onto the route's port 80 forwards and relays
+  (`HttpForward.customer_hosts`), never onto TLS forwards (the SNI is the
+  origin's). `traefik::route_rule` ORs them into the route's `Host` matcher
+  for every router of the route (local, `-cf`, `meshweb`, forwards,
+  relays). Both fields are skipped in JSON when empty. Changes kick the
+  resource's server and `peers_changed` (every server's forwarding may
+  carry them). The origin protection planner (n77) counts customer names
+  as proxied, and `routing::origin::client_auth_names` lists them with an
+  origin that requires Cloudflare's client certificate (n78), so the
+  router keeps its TLS options.
+- **Lifecycle** (`cloudflare::saas`). Every operation on a customer
+  domain runs under the row's lease (`custom_hostnames::claim`, `op_token`
+  / `op_until`, 3 min; `OP_BUDGET` 150 s): the API's create holds it from
+  the insert, the job (`with_lease`) and "Check now" skip a held row.
+  Create (`create_step`): look the name up (`named`); something there →
+  `Step::Conflict` (`existing` on a first attempt: the API removes its row
+  and answers `409`; `unproven` after an earlier attempt unless
+  `created_by_kubeify` proves it); nothing there and the last attempt's
+  `Window` settled (or none) → `record_create_attempt` (pre-check moment,
+  latest answer = now + budget), `POST custom_hostnames` (60 s),
+  `record_create_answer`; a duplicate answer looks again with this
+  attempt's window. `Window::holds`: Cloudflare's `created_at` within
+  [pre-check − 5 s, answer + 60 s]; `created_by_kubeify` also needs the
+  custom origin, no custom SNI, the validation method, `dv` and
+  `min_tls_version` 1.2, every field present. Cloudflare's definitive
+  refusal removes the row only under the request's lease without an ID
+  (`delete_refused`); an unclear outcome keeps it (`202`) for the job.
+  Conflicts (`record_conflict` with `conflict_reason` / `conflict_cf_id`)
+  wait for the owner (`adopt_conflict` re-reads the shown ID at
+  Cloudflare; `forget_conflict`) or for "Check now" to find the name free
+  (`clear_conflict`). New attempts and policy need `eligible` (the org's
+  own connection, a delegated or single-org instance connection);
+  adoption, polling and removal do not. The answer's records and statuses
+  are stored (`observe`, which records `cf_id` even on a row being removed
+  so its removal finds it). Removal of a row without `cf_id` but with an
+  attempt looks the name up by proof first; another of the name means
+  Kubeify's create cannot have succeeded; nothing yet waits for the
+  window. Failed removals record `cleanup_failing_since` and, from the
+  refusal plus a read of the zone, `cleanup_blocked` (`auth`, `zone_gone`):
+  the API's `leftovers_of_connection` / `leftovers_of_org` call a row
+  `stuck` then (or after 24 h), the only case `leave_at_cloudflare` forgets
+  rows (`forget_rows`). Connection and org deletion build one
+  `api::cloudflare::Leftovers` (n78's `ConnectionObjects` with Cloudflare
+  IDs, these rows, zones' setup, `ssl: full` rule records): one `409`
+  listing all of it (`left_at_cloudflare` in the problem), one
+  confirmation, one audit entry. `reset_ownership` (cloned database)
+  takes the writers' fence exclusively (`lock_timeout` 20 s; the DNS and
+  SaaS passes hold it shared), locks every row, refuses while a lease is
+  live, and turns rows with a
+  Cloudflare ID or a create attempt into conflicts (the old ID as
+  `conflict_cf_id`), drops `deleting` rows, clears fallback ownership and
+  `custom_hostname_full_rules`. The `cloudflare_saas`
+  leader polls due rows (`next_delay`: pending `poll_interval·2^n` ≤ 30
+  min, active 12 h, failed 6 h, final never), alerts once per failed
+  state, removes `deleting` rows at Cloudflare (retry with backoff),
+  disables settings of deleted resources, re-checks setups (10 min while
+  action is needed, daily when ready), runs the end-to-end checks, syncs
+  the `ssl: full` rules and cleans up zones nothing uses
+  (`delete_fallback_origin` only when `fallback_identity` is `Same`: the
+  origin and creation time Cloudflare returned to Kubeify's `PUT`, read
+  again; an unknown identity naming Kubeify's record is kept for review,
+  re-read hourly; then the zone row; the managed DNS reconciler removes
+  the record). Ownership of custom hostnames: only `Step::Created` from
+  Kubeify's own create answer; a name found after an unclear create or a
+  duplicate is `Step::Conflict("unproven")` with `candidate_of(h)`
+  stored in `conflict_candidate`; a removal without an ID that finds one
+  records `cleanup_blocked = unproven` (`record_unproven_removal`), answered
+  through the conflict endpoint (`confirm_unproven_removal` /
+  `forget_unproven_removal`).
+- **End-to-end check** (`saas::probe_pass`, up to 10 due customer
+  domains per pass, `probe_next_at`): `probe` makes a nonce, resolves the
+  name (`routing::dns::resolve`) and connects only when
+  `through_cloudflare` (every address in `cloudflare_ranges`) to that
+  address (`reqwest` `resolve`, no proxy, no redirects, 15 s) for
+  `https://<host>/.well-known/kubeify-origin-check/<nonce>` with `Accept:
+  application/json`; a non-default `cloudflare.custom_hostnames_probe_url`
+  (tests) goes through `notify::net::guarded_request` instead.
+  `Probe::classify`: no `cf-ray` → `not_through`; `200` with
+  `origin_check_answer(key, host, nonce)` → `reached`; Cloudflare's
+  structured error (`cloudflare_error`, `error_code`) `526` →
+  `cloudflare_526`, other codes and anything else → `edge_error`. The edge
+  side: `traefik::edge_routing` adds `d-<id>-origin-check` (and
+  `f-<tag>-origin-check` on relays) for routes with customer domains —
+  their names, `PathPrefix(ORIGIN_CHECK_PREFIX)`, `PRIORITY_ACME`, the
+  challenge route's upstreams (`kubeify-acme`, rate limited), and the
+  control-plane Traefik's `kubeify-origin-check-mesh`; the server answers
+  at `/.well-known/kubeify-origin-check/{nonce}`
+  (`respond_origin_check`, key in `custom_hostname_probe_key`). A
+  `cloudflare_526` starts a run (`strict_526_at`); one at least 10 minutes
+  later turns `ssl_exception` on (`turn_exception_on`: audit, notification)
+  unless `declined`; with the exception on it marks the rules stale. The
+  setup's `verify_tls` only summarizes (`probe_summary`).
+- **`ssl: full` rules** (`saas::sync_full_rules`, every pass): customer
+  domains with `ssl_exception = on` (`exceptions`) grouped by zone and the
+  connection of their settings; hosts of a no longer `eligible`
+  connection are kept only where already covered. `write_full_rules`
+  writes `kubeify_saas_full_<marker>_<last 8 hex of the connection>_<n>`
+  (`full_rules`, chunked like n78's), deletes its extra ones and moves
+  them after others' SSL-setting rules (`to_move_last`, ignoring every
+  Kubeify rule: `any_kubeify_rule`); `custom_hostname_full_rules` records
+  hosts and state; rewritten on change, every 30 minutes, at once when
+  stale, failures after 10 minutes; a group left empty is removed, then
+  its record.
+- **Fallback origin** (`saas::ensure_fallback`). Written only through the
+  connection holding the zone's setup (`cloudflare_saas_zones.connection_id`,
+  kept while it works; others only `read_fallback`). `check_setup` asks
+  `eligible` first and passes `may_write`: an ineligible connection
+  creates no zone row, takes over no holder and sets nothing (reads
+  only); `dns::wanted` adds a new fallback record only while
+  `saas::may_provision`. One of someone else's is used and never touched:
+  `fallback_set` is true only after Cloudflare answered Kubeify's `PUT`
+  (preceded by a fresh `GET /zones/{id}`: active and not paused), with
+  the returned timestamps (`fallback_identity`); the attempt is stored
+  first (`fallback_attempt`, cleared by the next read, never turned into
+  ownership — a same-label setting may be an operator's; while
+  unresolved, `cleanup_zones` reads before it drops anything and
+  `dns::wanted` keeps the record); one naming this installation's record
+  without that is `fallback_unconfirmed`, and once unused it is listed by
+  `saas::fallback_reviews` for the owner's choice
+  (`api::cloudflare_dns::resolve_fallback_review`: `ours` →
+  `saas::remove_reviewed_fallback`, fenced; `not_ours` → `release_name` +
+  zone row deleted under `db::fence_exclusive`). `dns::wanted` keeps an
+  existing fallback record whatever the eligibility but marks it
+  `may_create` only while `saas::may_provision` (`sync_name` drops every
+  planned create otherwise, also of a partly missing set: `blocked` with
+  `dns::NOT_CREATED_AGAIN`, setup problem `fallback_record_missing`).
+  Without one, the zone row says so; n78's
+  reconciler then keeps the proxied record `kubeify-saas-fallback-<marker>.<zone>`
+  (a CNAME to the ingress host name only while that one is proxied, else proxied A/AAAA records of the forwarding servers' addresses; without route from any server, a CNAME to the origin domain) through the
+  settings' connection, and the next setup check (made due by the
+  reconciler) sets it once the record is proxied.
+- **Origin domain.** When Kubeify manages its record (state ok, waiting,
+  pending), the setup check reads that state (`origin_pending` while the
+  proxy is being turned on); otherwise Cloudflare's records.
 
 ## Kubernetes access contract (Phase 6, shared)
 

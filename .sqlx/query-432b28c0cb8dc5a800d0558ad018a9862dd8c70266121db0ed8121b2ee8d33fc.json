@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM cloudflare_saas_zones WHERE zone_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "432b28c0cb8dc5a800d0558ad018a9862dd8c70266121db0ed8121b2ee8d33fc"
+}

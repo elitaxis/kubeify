@@ -212,6 +212,9 @@ pub struct Layout {
     /// Mesh entrypoints `meshweb`/`meshsecure` (route from any server,
     /// decision n60), published on this mesh address only.
     pub mesh: Option<MeshLayout>,
+    /// Cloudflare's ranges (decision n77): `web`, `websecure` and
+    /// `meshsecure` trust `X-Forwarded-*` from these. Empty: from nobody.
+    pub cloudflare: Vec<String>,
 }
 
 /// The edge's mesh entrypoints.
@@ -253,8 +256,27 @@ impl Layout {
                     m.trusted.join(",")
                 ));
             }
+            // Only behind Cloudflare (no recreation otherwise); a digest
+            // keeps the label short.
+            if !self.cloudflare.is_empty() {
+                use sha2::Digest as _;
+                let d = sha2::Sha256::digest(self.cloudflare.join(",").as_bytes());
+                let tag: String = d.iter().take(8).map(|b| format!("{b:02x}")).collect();
+                l.push_str(&format!(";cf={tag}"));
+            }
         }
         l
+    }
+
+    /// Host ports of the edge's own `web`/`websecure` entrypoints (what a
+    /// Cloudflare-only firewall restricts). Not 443 on a control-plane host
+    /// whose installer Traefik owns it (the join endpoint shares it).
+    #[must_use]
+    pub fn web_ports(&self) -> BTreeSet<u16> {
+        if !self.http {
+            return BTreeSet::new();
+        }
+        std::iter::once(self.web).chain(self.websecure).collect()
     }
 
     /// The mesh entrypoints when HTTP is served.
@@ -309,6 +331,19 @@ pub fn traefik_args(layout: &Layout) -> Vec<String> {
                 "--entrypoints.websecure.proxyprotocol.trustedips={cidr}"
             ));
         }
+        // Behind Cloudflare (n77): its `X-Forwarded-For` is kept, nobody
+        // else's (the routers split requests by source, see
+        // `kubeify_core::routing::traefik`). On a front-door host the
+        // installer's Traefik passes the original address on with PROXY
+        // protocol, so Traefik checks Cloudflare's address there too.
+        if !layout.cloudflare.is_empty() {
+            let cf = layout.cloudflare.join(",");
+            for ep in ["web", "websecure"] {
+                args.push(format!(
+                    "--entrypoints.{ep}.forwardedheaders.trustedips={cf}"
+                ));
+            }
+        }
     }
     if let Some(m) = layout.mesh() {
         // Peers' edges only (the host ports bind to the mesh address):
@@ -337,6 +372,16 @@ pub fn traefik_args(layout: &Layout) -> Vec<String> {
             args.push(format!(
                 "--entrypoints.{}.proxyprotocol.trustedips={trusted}",
                 render::MESH_WEBSECURE
+            ));
+        }
+        // `meshsecure` sees the original client through PROXY protocol: a
+        // TLS name passed through from a peer was perhaps sent by
+        // Cloudflare (n77).
+        if !layout.cloudflare.is_empty() {
+            args.push(format!(
+                "--entrypoints.{}.forwardedheaders.trustedips={}",
+                render::MESH_WEBSECURE,
+                layout.cloudflare.join(",")
             ));
         }
     }
@@ -489,6 +534,26 @@ fn save_published(edge_dir: &Path, ports: &BTreeSet<(u16, String)>) {
     if let Ok(b) = serde_json::to_vec(&list) {
         let _ = write_atomic(&edge_dir.join("published.json"), &b, 0o600);
     }
+}
+
+fn save_web_ports(edge_dir: &Path, ports: &BTreeSet<u16>) {
+    if let Ok(b) = serde_json::to_vec(ports) {
+        let _ = write_atomic(&edge_dir.join(WEB_PORTS_FILE), &b, 0o600);
+    }
+}
+
+/// State file of [`web_host_ports`].
+const WEB_PORTS_FILE: &str = "web-ports.json";
+
+/// Host ports of the running edge's own `web`/`websecure` entrypoints, as
+/// last applied ([`Layout::web_ports`]): a Cloudflare-only firewall
+/// restricts these, never a port the installer's Traefik publishes.
+#[must_use]
+pub fn web_host_ports(edge_dir: &Path) -> BTreeSet<u16> {
+    std::fs::read(edge_dir.join(WEB_PORTS_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 /// Host ports the edge publishes (raw ports from the routes, plus `web`
@@ -853,6 +918,8 @@ pub struct CpTraefik {
     pub websecure_port: u16,
     /// `websecure` accepts PROXY protocol from the edge network.
     pub proxy_trusted: bool,
+    /// The container is running (the installer may be recreating it).
+    pub running: bool,
 }
 
 /// The installer Traefik's `websecure` container port and whether it trusts
@@ -982,6 +1049,7 @@ pub async fn control_plane_traefik(docker: &Docker) -> Option<CpTraefik> {
         || format!("{prefix}-traefik"),
         |n| n.trim_start_matches('/').to_owned(),
     );
+    let running = info.state.as_ref().and_then(|s| s.running) == Some(true);
     Some(CpTraefik {
         config_dir,
         network,
@@ -991,6 +1059,7 @@ pub async fn control_plane_traefik(docker: &Docker) -> Option<CpTraefik> {
         name,
         websecure_port,
         proxy_trusted,
+        running,
     })
 }
 
@@ -1145,6 +1214,11 @@ impl Desired {
                 address: m.address,
                 trusted: m.trusted.clone(),
             }),
+            cloudflare: routing
+                .cloudflare
+                .as_ref()
+                .map(|c| c.ranges.clone())
+                .unwrap_or_default(),
         };
         let local_acme = cp
             .as_ref()
@@ -1738,6 +1812,7 @@ async fn converge(
         if !d.layout.needed() {
             super::stop_and_remove(docker, naming::EDGE_CONTAINER, 5).await?;
             save_published(edge_dir, &BTreeSet::new());
+            save_web_ports(edge_dir, &BTreeSet::new());
             return Ok(d);
         }
         // Ports the running edge does not hold yet must be free on the
@@ -1766,6 +1841,7 @@ async fn converge(
         confirm_all(docker, &d, &Change::Routing, &d.files(None)).await?;
     }
     save_published(edge_dir, &d.layout.host_ports());
+    save_web_ports(edge_dir, &d.layout.web_ports());
     save_internal(edge_dir, &d);
     Ok(d)
 }
@@ -2010,7 +2086,7 @@ pub async fn apply_routing(
     let settings = cmd.edge.clone().unwrap_or_default();
     let _guard = LOCK.lock().await;
     let previous = load_routing(edge_dir);
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
     if spec.revision < previous.revision {
         // Report what is applied (the newer revision), not defaults: the
         // server keeps the highest revision's status.
@@ -2048,6 +2124,18 @@ pub async fn apply_routing(
     // one removed) the revision is not applied. The edge already serves the
     // new routing; the server retries the whole (idempotent) command.
     apply_control_plane(d.cp.as_ref(), &spec, d.front_door())?;
+    save_settings(edge_dir, &settings);
+    let status = routing_status(&d, &spec, warnings);
+    save_status(edge_dir, &status);
+    Ok(status)
+}
+
+/// What the edge reports for the routing `spec` it serves as `d`.
+fn routing_status(
+    d: &Desired,
+    spec: &ServerRouting,
+    mut warnings: Vec<String>,
+) -> pb::EdgeRoutingStatus {
     warnings.extend(d.mesh_warning.clone());
     for r in &spec.routes {
         if d.missing_networks.contains(&r.network) {
@@ -2057,7 +2145,7 @@ pub async fn apply_routing(
             ));
         }
     }
-    Ok(pb::EdgeRoutingStatus {
+    pb::EdgeRoutingStatus {
         applied_revision: spec.revision,
         front_door: d.front_door(),
         warnings,
@@ -2067,7 +2155,211 @@ pub async fn apply_routing(
             .iter()
             .map(|(p, t)| format!("{p}/{t}"))
             .collect(),
-    })
+    }
+}
+
+// --------------------------------------------------- front door watch
+
+/// The edge settings of the last routing command (the watch below needs
+/// them to recreate the edge between commands).
+const SETTINGS_FILE: &str = "edge-settings.pb";
+
+fn save_settings(edge_dir: &Path, settings: &pb::EdgeSettings) {
+    use prost::Message as _;
+    if let Err(e) = write_atomic(
+        &edge_dir.join(SETTINGS_FILE),
+        &settings.encode_to_vec(),
+        0o600,
+    ) {
+        tracing::warn!(error = %e.message, "cannot remember the edge settings");
+    }
+}
+
+fn load_settings(edge_dir: &Path) -> Option<pb::EdgeSettings> {
+    use prost::Message as _;
+    let bytes = std::fs::read(edge_dir.join(SETTINGS_FILE)).ok()?;
+    pb::EdgeSettings::decode(bytes.as_slice()).ok()
+}
+
+/// How often the installer Traefik's ports are compared with the edge's.
+pub const FRONT_DOOR_POLL: Duration = Duration::from_secs(10);
+
+/// Whether the running edge's `websecure` placement differs from what the
+/// installer's Traefik needs now: it owns the HTTPS port (front door, the
+/// edge must not publish it) or released it (`kubeify install
+/// --join-port 0`: the edge must publish it, else nothing serves HTTPS).
+/// Only judged while the installer's Traefik is running (`cp_running`):
+/// while the installer recreates it, its ports say nothing.
+#[must_use]
+pub fn front_door_drift(
+    current_label: &str,
+    edge_running: bool,
+    cp_running: bool,
+    desired: &Layout,
+) -> bool {
+    if !edge_running || !cp_running || !desired.http {
+        return false;
+    }
+    let edge_front = current_label.split(';').any(|kv| kv == "websecure=front");
+    edge_front != (desired.websecure.is_none())
+}
+
+fn needs_front_door_update(
+    edge_dir: &Path,
+    revision: u64,
+    current: Option<&(String, bool, String)>,
+    cp_running: bool,
+    desired: &Layout,
+) -> bool {
+    // An installer restart can interrupt recreate between stopping the
+    // old edge and saving the new status. The last applied layout then
+    // identifies the unfinished change even without a running container.
+    if !cp_running || !desired.http || revision == 0 {
+        return false;
+    }
+    current
+        .is_some_and(|(label, running, _)| front_door_drift(label, *running, cp_running, desired))
+        || stored_status(edge_dir).is_some_and(|status| {
+            status.applied_revision == revision && status.front_door != desired.websecure.is_none()
+        })
+}
+
+/// Re-converges the edge when the installer's Traefik took or released the
+/// HTTPS port since the last routing command (the edge's layout otherwise
+/// changes only with a new routing revision). Returns the new status to
+/// report, `None` when nothing changed.
+pub async fn front_door_check(
+    docker: &Docker,
+    edge_dir: &Path,
+    report: &dyn super::Report,
+) -> Option<Result<pb::EdgeRoutingStatus, RuntimeError>> {
+    let spec = load_routing(edge_dir);
+    if spec.revision == 0 {
+        return None;
+    }
+    let settings = load_settings(edge_dir)?;
+    let _guard = LOCK.lock().await;
+    // A routing command may have run meanwhile: judge what is stored now.
+    let spec = load_routing(edge_dir);
+    let d = Desired::load(docker, edge_dir, &settings).await;
+    let current = current_edge(docker).await;
+    let cp_running = d.cp.as_ref().is_some_and(|c| c.running);
+    if !needs_front_door_update(
+        edge_dir,
+        spec.revision,
+        current.as_ref(),
+        cp_running,
+        &d.layout,
+    ) {
+        return None;
+    }
+    tracing::info!(
+        front_door = d.front_door(),
+        "the installer's Traefik changed its HTTPS port: recreating the edge"
+    );
+    let result = async {
+        // A replacement started just before a restart can still hold the
+        // desired ports under its temporary name. Release them before
+        // converge checks the bindings, under the same edge lock.
+        if current.is_none() {
+            super::stop_and_remove(docker, NEXT_CONTAINER, 0).await?;
+        }
+        let d = converge(docker, edge_dir, &settings, &Change::Routing, report).await?;
+        apply_control_plane(d.cp.as_ref(), &spec, d.front_door())?;
+        let status = routing_status(&d, &spec, Vec::new());
+        save_status(edge_dir, &status);
+        Ok(status)
+    }
+    .await;
+    Some(result)
+}
+
+/// The last status the edge reached (a routing command or the front-door
+/// watch), sent to the control plane again on every (re)connect (live test
+/// 2026-12-12, second run: the status the watch reported while the control
+/// plane restarted was lost when the installer then restarted the agent,
+/// and the new agent saw nothing to report — the server kept
+/// `front_door: true` and `published: 80/tcp`).
+const STATUS_FILE: &str = "edge-status.pb";
+
+fn save_status(edge_dir: &Path, status: &pb::EdgeRoutingStatus) {
+    use prost::Message as _;
+    if let Err(e) = write_atomic(&edge_dir.join(STATUS_FILE), &status.encode_to_vec(), 0o600) {
+        tracing::warn!(error = %e.message, "cannot remember the edge status");
+    }
+}
+
+/// The last status the edge reached (None: no routing applied yet).
+#[must_use]
+pub fn stored_status(edge_dir: &Path) -> Option<pb::EdgeRoutingStatus> {
+    use prost::Message as _;
+    let bytes = std::fs::read(edge_dir.join(STATUS_FILE)).ok()?;
+    pb::EdgeRoutingStatus::decode(bytes.as_slice())
+        .ok()
+        .filter(|s| s.applied_revision > 0)
+}
+
+/// Watches the installer Traefik's HTTPS port on a control-plane host and
+/// re-converges the edge when it moved (see [`front_door_check`]); every
+/// new status goes to `report_status` (sent to the control plane so the
+/// server's view of the front door is right too). A change must be seen
+/// twice in a row (the installer may be mid-way through recreating its
+/// Traefik).
+pub async fn watch_front_door(
+    rt: super::Runtime,
+    report_status: impl Fn(pb::EdgeRoutingStatus) + Send + 'static,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    let edge_dir = rt.edge_dir();
+    let mut seen = false;
+    // Start checking immediately on agent restart. Confirm a change
+    // promptly instead of leaving HTTPS unavailable for two full polls.
+    let mut delay = Duration::ZERO;
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        delay = FRONT_DOOR_POLL;
+        let Ok(docker) = rt.client() else { continue };
+        if !front_door_drifted(&docker, &edge_dir).await {
+            seen = false;
+            continue;
+        }
+        if !seen {
+            seen = true;
+            delay = Duration::from_secs(1);
+            continue;
+        }
+        seen = false;
+        match front_door_check(&docker, &edge_dir, &super::ops::Quiet).await {
+            Some(Ok(status)) => report_status(status),
+            Some(Err(e)) => {
+                tracing::warn!(error = %e.message, "cannot move the edge's HTTPS port");
+            }
+            None => {}
+        }
+    }
+}
+
+/// A cheap look (no lock, no change): does the edge's front door differ
+/// from what the installer's Traefik needs now?
+async fn front_door_drifted(docker: &Docker, edge_dir: &Path) -> bool {
+    if load_routing(edge_dir).revision == 0 {
+        return false;
+    }
+    let Some(settings) = load_settings(edge_dir) else {
+        return false;
+    };
+    let current = current_edge(docker).await;
+    let d = Desired::load(docker, edge_dir, &settings).await;
+    needs_front_door_update(
+        edge_dir,
+        d.routing.revision,
+        current.as_ref(),
+        d.cp.as_ref().is_some_and(|c| c.running),
+        &d.layout,
+    )
 }
 
 #[cfg(test)]
@@ -2185,6 +2477,77 @@ mod tests {
         };
         assert!(off.mesh().is_none());
         assert!(!traefik_args(&off).iter().any(|a| a.contains("mesh")));
+    }
+
+    /// Behind Cloudflare (n77): `web`, `websecure` and `meshsecure` trust
+    /// forwarded headers from Cloudflare's ranges only (`meshweb` keeps
+    /// trusting the peers only); the label changes (the edge is recreated
+    /// once) only when the ranges do; the restricted web ports are the
+    /// edge's own, never the installer Traefik's 443.
+    #[test]
+    fn cloudflare_ranges_are_trusted_on_the_public_entrypoints() {
+        let cf: Vec<String> = kubeify_core::routing::origin::document_ranges(
+            &kubeify_core::routing::cloudflare_ips::builtin_ranges(),
+        );
+        let base = Layout {
+            http: true,
+            web: 80,
+            websecure: Some(443),
+            mesh: Some(MeshLayout {
+                address: "10.213.128.5".parse().unwrap(),
+                trusted: vec!["10.213.128.1/32".into()],
+            }),
+            ..Layout::default()
+        };
+        let behind = Layout {
+            cloudflare: cf.clone(),
+            ..base.clone()
+        };
+        let args = traefik_args(&behind);
+        let joined = cf.join(",");
+        for ep in ["web", "websecure", "meshsecure"] {
+            let want = format!("--entrypoints.{ep}.forwardedheaders.trustedips={joined}");
+            assert!(args.contains(&want), "{want}: {args:?}");
+        }
+        assert!(args.contains(
+            &"--entrypoints.meshweb.forwardedheaders.trustedips=10.213.128.1/32".to_owned()
+        ));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.starts_with("--entrypoints.meshweb.forwardedheaders")
+                    && a.contains("173.245.48.0"))
+        );
+        assert!(
+            !traefik_args(&base)
+                .iter()
+                .any(|a| a.contains("173.245.48.0"))
+        );
+        assert!(behind.label().starts_with(&base.label()));
+        assert!(behind.label().contains(";cf="));
+        let fewer = Layout {
+            cloudflare: cf[1..].to_vec(),
+            ..base.clone()
+        };
+        assert_ne!(fewer.label(), behind.label());
+        assert_eq!(behind.web_ports(), BTreeSet::from([80, 443]));
+        let front = Layout {
+            websecure: None,
+            ..behind
+        };
+        assert_eq!(front.web_ports(), BTreeSet::from([80]));
+        assert!(
+            Layout {
+                http: false,
+                ..front
+            }
+            .web_ports()
+            .is_empty()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert!(web_host_ports(dir.path()).is_empty());
+        save_web_ports(dir.path(), &BTreeSet::from([80, 443]));
+        assert_eq!(web_host_ports(dir.path()), BTreeSet::from([80, 443]));
     }
 
     #[test]
@@ -2452,6 +2815,7 @@ mod tests {
             rate_limit: None,
             middlewares: Vec::new(),
             upstream: Upstream::default(),
+            customer_hosts: Vec::new(),
         }
     }
 
@@ -2659,7 +3023,97 @@ mod tests {
             name: "kubeify-traefik".into(),
             websecure_port: CP_WEBSECURE_PORT,
             proxy_trusted: true,
+            running: true,
         }
+    }
+
+    /// Live test (2026-12-12): re-running `kubeify install --join-port 0`
+    /// made the installer's Traefik release 443 while the edge kept its
+    /// front-door layout (no `websecure` host port) until the next routing
+    /// revision — nothing served HTTPS for minutes. The drift is detected
+    /// (both ways), but never while the installer's Traefik is down (it
+    /// may be mid-way through being recreated) or the edge is not running.
+    #[test]
+    fn front_door_drift_follows_the_installer_traefik() {
+        let front = Layout {
+            http: true,
+            web: 80,
+            websecure: None,
+            trusted_proxy: Some("10.213.39.0/24".into()),
+            ..Layout::default()
+        };
+        let own = Layout {
+            http: true,
+            web: 80,
+            websecure: Some(443),
+            ..Layout::default()
+        };
+        let front_label = front.label();
+        let own_label = own.label();
+        assert!(front_label.contains("websecure=front"));
+        // The installer released 443: the edge must publish it.
+        assert!(front_door_drift(&front_label, true, true, &own));
+        // The installer took 443 back: the edge must let go of it.
+        assert!(front_door_drift(&own_label, true, true, &front));
+        // No change.
+        assert!(!front_door_drift(&front_label, true, true, &front));
+        assert!(!front_door_drift(&own_label, true, true, &own));
+        // Not judged while the installer's Traefik or the edge is down,
+        // nor without HTTP.
+        assert!(!front_door_drift(&front_label, true, false, &own));
+        assert!(!front_door_drift(&front_label, false, true, &own));
+        let no_http = Layout {
+            http: false,
+            ..own.clone()
+        };
+        assert!(!front_door_drift(&front_label, true, true, &no_http));
+    }
+
+    #[test]
+    fn interrupted_front_door_swap_resumes_at_the_same_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let own = Layout {
+            http: true,
+            web: 80,
+            websecure: Some(443),
+            ..Layout::default()
+        };
+        let stopped = (";web=80;websecure=front".into(), false, "edge".into());
+        let started = (own.label(), true, "edge".into());
+        let needs = |edge| needs_front_door_update(path, 5, edge, true, &own);
+        assert!(!needs(Some(&stopped)));
+        let mut previous = pb::EdgeRoutingStatus {
+            applied_revision: 5,
+            front_door: true,
+            ..Default::default()
+        };
+        save_status(path, &previous);
+        // The installer can restart the agent after stop, after removal,
+        // or after rename but before the new status was saved.
+        assert!(needs(Some(&stopped)));
+        assert!(needs(None));
+        assert!(needs(Some(&started)));
+        assert!(!needs_front_door_update(path, 5, None, false, &own));
+        assert!(!needs_front_door_update(path, 6, None, true, &own));
+        previous.front_door = false;
+        save_status(path, &previous);
+        assert!(!needs(Some(&started)));
+        assert!(!needs(None));
+    }
+
+    #[test]
+    fn edge_settings_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_settings(dir.path()).is_none());
+        let s = pb::EdgeSettings {
+            image: "traefik:v3".into(),
+            probe_image: "busybox".into(),
+            web_port: 8080,
+            websecure_port: 8443,
+        };
+        save_settings(dir.path(), &s);
+        assert_eq!(load_settings(dir.path()), Some(s));
     }
 
     fn panel_routing() -> ServerRouting {
@@ -2768,6 +3222,7 @@ mod tests {
                     address: "10.213.128.1".parse().unwrap(),
                     trusted: vec!["10.213.128.1/32".into(), "10.213.128.2/32".into()],
                 }),
+                cloudflare: Vec::new(),
             },
             local_acme: None,
             missing_networks: BTreeSet::new(),

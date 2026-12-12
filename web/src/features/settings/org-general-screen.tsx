@@ -12,11 +12,12 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import type { Org } from "@/lib/api/types"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { errorMessage, fieldErrors, isReason } from "@/lib/api/messages"
 import { invalidate } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
 import styles from "@/features/shared/screens.module.css"
+import { LeaveAtCloudflareConfirm, leftBehindFrom, type LeftBehind } from "@/features/cloudflare/leave-confirm"
 import { SettingsBody } from "./settings-body"
 
 export function OrgGeneralScreen() {
@@ -35,6 +36,14 @@ function OrgSettings({ org }: { org: Org }) {
   const [name, setName] = useState(org.name)
   const [slug, setSlug] = useState(org.slug)
   const [errors, setErrors] = useState<Record<string, string>>({})
+  // What Kubeify still keeps at Cloudflare for the org (one list: DNS records, rules, certificates, customer domains
+  // whose removal can no longer succeed): deleting anyway leaves it there. `billed`: stuck customer domains among it.
+  const [leftBehind, setLeftBehind] = useState<LeftBehind | null>(null)
+  const deleted = async () => {
+    notify.success(`Deleted ${org.name}`)
+    await invalidate("/orgs")
+    router.replace(HOME_ROUTE)
+  }
 
   const canManage = permissions.can("org:manage")
   const canDelete = permissions.can("org:delete")
@@ -94,12 +103,37 @@ function OrgSettings({ org }: { org: Org }) {
                     disabledReason={deleteBlocked}
                     consequences={["Every member loses access to it right away.", "Its roles, invites and settings are deleted.", "This can’t be restored."]}
                     onConfirm={async () => {
-                      await api.delete(`/orgs/${org.id}`, { confirm: org.slug })
-                      notify.success(`Deleted ${org.name}`)
-                      await invalidate("/orgs")
-                      router.replace(HOME_ROUTE)
+                      try {
+                        await api.delete(`/orgs/${org.id}`, { confirm: org.slug })
+                      } catch (caught) {
+                        // Customer domains still being removed (`customer_domains_remain`) are never left: shown as is.
+                        if (!isReason(caught, "cloudflare_cleanup", "cloudflare_cleanup_stuck")) throw caught
+                        setLeftBehind(leftBehindFrom(caught, "cloudflare_cleanup_stuck"))
+                        return
+                      }
+                      await deleted()
                     }}
                   />
+                  {leftBehind ? (
+                    <LeaveAtCloudflareConfirm
+                      left={leftBehind}
+                      title={
+                        <>
+                          Delete <span translate="no">{org.name}</span> anyway?
+                        </>
+                      }
+                      description="Kubeify still keeps these at Cloudflare for this organization. Its connections and their tokens go with it, so nothing can clean them up later:"
+                      resourceName={org.slug}
+                      resourceKind="organization"
+                      actionLabel="Delete anyway"
+                      onClose={() => setLeftBehind(null)}
+                      onConfirm={async () => {
+                        await api.delete(`/orgs/${org.id}`, { confirm: org.slug, leave_at_cloudflare: true })
+                        setLeftBehind(null)
+                        await deleted()
+                      }}
+                    />
+                  ) : null}
                 </div>
               </Section>
             ) : null}

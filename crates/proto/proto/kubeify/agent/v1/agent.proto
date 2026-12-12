@@ -191,6 +191,12 @@ message Envelope {
     LogBatch log_batch = 41;
     // control plane -> agent: a `log_batch` was stored.
     LogBatchAck log_batch_ack = 42;
+    // agent -> control plane: the edge changed outside a routing command
+    // (unsolicited; `request_id` empty): on a control-plane host the
+    // installer's Traefik took or released the HTTPS port (`kubeify install
+    // --join-port`), so the edge moved its own `websecure` and now serves
+    // `applied_revision` with this front door and these published ports.
+    EdgeRoutingStatus edge_status = 43;
   }
 }
 

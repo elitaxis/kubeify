@@ -9,6 +9,7 @@
 //! | Router | Priority |
 //! |---|---|
 //! | `kubeify-acme-http01` (`/.well-known/acme-challenge/`, port 80) | [`PRIORITY_ACME`] |
+//! | a customer domain's `/.well-known/kubeify-origin-check/` (HTTPS) | [`PRIORITY_ACME`] |
 //! | panel domain on port 80 (redirect to HTTPS) | [`PRIORITY_PANEL`] |
 //! | exact host (+ path prefix length) | [`PRIORITY_EXACT`] + len |
 //! | wildcard host `*.base` (+ path prefix length) | [`PRIORITY_WILDCARD`] + len |
@@ -27,6 +28,23 @@
 //! IP allowlist → rate limit → basic auth → strip prefix → headers. Denied
 //! clients are refused before they can spend rate-limit budget or guess
 //! passwords; headers apply to what reaches the app.
+//!
+//! # Behind Cloudflare (decision n77)
+//!
+//! With [`ServerRouting::cloudflare`], the public entrypoints (and
+//! `meshsecure`) trust `X-Forwarded-For` from Cloudflare's ranges (static
+//! configuration, `kubeify_agent::docker::edge::traefik_args`). Each
+//! local route then has two routers per entrypoint with the same priority
+//! and disjoint rules: `… && !ClientIP(<Cloudflare>)` with
+//! [`STRIP_CDN_HEADERS`] first (a direct client cannot claim a visitor
+//! address in `CF-Connecting-IP`), and `… && ClientIP(<Cloudflare>)` (`-cf`)
+//! with [`CLOUDFLARE_SANITIZE`] first and the address-based middlewares
+//! reading the right-most `X-Forwarded-For` entry that is not a Cloudflare
+//! address. Traefik's `ipStrategy` reads only `X-Forwarded-For` (an empty
+//! one for a direct client, which it does not fill in), so one chain cannot
+//! serve both. Port 80 forwards and relays (n60) are split the same way
+//! before the request crosses the mesh; on `meshweb` the excluded sources
+//! are the peers and Cloudflare.
 //!
 //! # Go templates
 //!
@@ -58,6 +76,11 @@ pub const PRIORITY_WILDCARD: u64 = 100_000;
 pub const ACME_PREFIX: &str = "/.well-known/acme-challenge/";
 /// Router name of the challenge route (shared contract with certificates).
 pub const ACME_ROUTER: &str = "kubeify-acme-http01";
+/// The path of the end-to-end check of customer domains (decision n79,
+/// review round 2): on a customer domain's HTTPS routers the edge sends
+/// it to the control plane (the challenge route's upstreams), which
+/// answers a proof only Kubeify's route can carry.
+pub const ORIGIN_CHECK_PREFIX: &str = "/.well-known/kubeify-origin-check/";
 /// Path of the managed registry's token endpoint (k3s nodes exchange their
 /// cluster's node credential for short-lived pull tokens). Routed only on
 /// the control-plane Traefik's `mesh` entrypoint.
@@ -237,10 +260,26 @@ pub fn host_rule(host: &str) -> String {
 }
 
 fn rule(host: &str, path: &str) -> String {
-    if path == "/" {
+    route_rule(host, &[], path)
+}
+
+/// Rule of a route's own name plus its customer domains (decision n79:
+/// Cloudflare connects with the route's name as SNI, so the certificate and
+/// the TLS options are the route's, and Traefik's domain-fronting check
+/// passes: every name of one router shares its TLS options) under `path`.
+fn route_rule(host: &str, customers: &[String], path: &str) -> String {
+    let hosts = if customers.is_empty() {
         host_rule(host)
     } else {
-        format!("{} && PathPrefix(`{path}`)", host_rule(host))
+        let all: Vec<String> = std::iter::once(host_rule(host))
+            .chain(customers.iter().map(|c| format!("Host(`{c}`)")))
+            .collect();
+        format!("({})", all.join(" || "))
+    };
+    if path == "/" {
+        hosts
+    } else {
+        format!("{hosts} && PathPrefix(`{path}`)")
     }
 }
 
@@ -255,10 +294,24 @@ pub fn priority(host: &str, path: &str) -> u64 {
     base + path.len() as u64
 }
 
-/// The middleware chains of a route: for the public and `meshsecure`
-/// entrypoints (the client address is the connection's, or PROXY
-/// protocol's), and for `meshweb` (`mesh`: the mesh's trusted ranges; the
-/// client address comes from `X-Forwarded-For`).
+/// The middleware chains of one route, by where the client address comes
+/// from.
+#[derive(Debug, Default)]
+struct Chains {
+    /// Public and `meshsecure` entrypoints: the connection's address (or
+    /// PROXY protocol's).
+    direct: Vec<String>,
+    /// `meshweb`: the client is in `X-Forwarded-For` (set by a peer edge).
+    mesh: Vec<String>,
+    /// Requests from Cloudflare's ranges (decision n77): the visitor is in
+    /// `X-Forwarded-For`.
+    cloudflare: Vec<String>,
+}
+
+/// The middleware chains of a route. `mesh`: the sources excluded when
+/// reading the client from `X-Forwarded-For` on `meshweb` (the peers, plus
+/// Cloudflare's ranges behind Cloudflare); `cf`: Cloudflare's ranges, for
+/// the variant serving requests from Cloudflare.
 ///
 /// Order: the domain's IP allowlist → rate limit → basic auth, then its
 /// named middlewares in their order (decision n61; a forward-auth sees the
@@ -267,55 +320,61 @@ fn middlewares(
     r: &HttpRoute,
     named: &std::collections::BTreeMap<String, MiddlewareConfig>,
     mesh: Option<&[String]>,
+    cf: Option<&[String]>,
     mw: &mut Map<String, Value>,
-) -> (Vec<String>, Vec<String>) {
+) -> Chains {
     let id = compact(&r.id);
-    let mut chain = Vec::new();
-    let mut mesh_chain = Vec::new();
-    // `v`, and the mesh variant when it differs.
+    let mut c = Chains::default();
+    // `v`, and the mesh / Cloudflare variants when they differ.
     let add = |mw: &mut Map<String, Value>,
                suffix: &str,
                v: Value,
                mv: Option<Value>,
-               chain: &mut Vec<String>,
-               mc: &mut Vec<String>| {
+               cv: Option<Value>,
+               c: &mut Chains| {
         let name = format!("d-{id}-{suffix}");
         mw.insert(name.clone(), v);
-        chain.push(name.clone());
+        c.direct.push(name.clone());
         match mv {
             Some(m) if mesh.is_some() => {
                 let mname = format!("{name}-mesh");
                 mw.insert(mname.clone(), m);
-                mc.push(mname);
+                c.mesh.push(mname);
             }
-            _ => mc.push(name),
+            _ => c.mesh.push(name.clone()),
+        }
+        match cv {
+            Some(v) if cf.is_some() => {
+                let cname = format!("{name}-cf");
+                mw.insert(cname.clone(), v);
+                c.cloudflare.push(cname);
+            }
+            _ => c.cloudflare.push(name),
         }
     };
     if !r.ip_allowlist.is_empty() {
-        let mv = mesh.map(|t| {
-            json!({"ipAllowList": {"sourceRange": r.ip_allowlist, "ipStrategy": mesh_ip_strategy(t)}})
-        });
+        let variant = |t: &[String]| json!({"ipAllowList": {"sourceRange": r.ip_allowlist, "ipStrategy": mesh_ip_strategy(t)}});
         add(
             mw,
             "allow",
             json!({"ipAllowList": {"sourceRange": r.ip_allowlist}}),
-            mv,
-            &mut chain,
-            &mut mesh_chain,
+            mesh.map(variant),
+            cf.map(variant),
+            &mut c,
         );
     }
     if let Some(rl) = r.rate_limit {
-        let mv = mesh.map(|t| {
+        let variant = |t: &[String]| {
             json!({"rateLimit": {"average": rl.average, "burst": rl.burst, "period": "1s",
                                  "sourceCriterion": {"ipStrategy": mesh_ip_strategy(t)}}})
-        });
+        };
         add(
             mw,
             "rl",
             json!({"rateLimit": {"average": rl.average, "burst": rl.burst, "period": "1s"}}),
-            mv,
-            &mut chain,
-            &mut mesh_chain,
+            mesh.map(variant),
+            cf.map(variant),
+            &mut c,
         );
     }
     if !r.basic_auth.is_empty() {
@@ -325,22 +384,30 @@ fn middlewares(
             json!({"basicAuth": {"users": r.basic_auth, "removeHeader": true,
                                  "realm": r.hostname}}),
             None,
-            &mut chain,
-            &mut mesh_chain,
+            None,
+            &mut c,
         );
     }
     for key in &r.middlewares {
         let Some(cfg) = named.get(key) else { continue };
         let name = named_middleware_name(key, false);
         mw.insert(name.clone(), render_named(cfg, None));
-        chain.push(name.clone());
+        c.direct.push(name.clone());
         match mesh {
             Some(t) if cfg.uses_client_ip() => {
                 let mname = named_middleware_name(key, true);
                 mw.insert(mname.clone(), render_named(cfg, Some(t)));
-                mesh_chain.push(mname);
+                c.mesh.push(mname);
             }
-            _ => mesh_chain.push(name),
+            _ => c.mesh.push(name.clone()),
+        }
+        match cf {
+            Some(t) if cfg.uses_client_ip() => {
+                let cname = named_cloudflare_middleware_name(key);
+                mw.insert(cname.clone(), render_named(cfg, Some(t)));
+                c.cloudflare.push(cname);
+            }
+            _ => c.cloudflare.push(name),
         }
     }
     if r.strip_prefix && r.path_prefix != "/" {
@@ -349,8 +416,8 @@ fn middlewares(
             "strip",
             json!({"stripPrefix": {"prefixes": [r.path_prefix]}}),
             None,
-            &mut chain,
-            &mut mesh_chain,
+            None,
+            &mut c,
         );
     }
     if !r.request_headers.is_empty() || !r.response_headers.is_empty() {
@@ -361,16 +428,59 @@ fn middlewares(
         if !r.response_headers.is_empty() {
             h.insert("customResponseHeaders".into(), json!(r.response_headers));
         }
-        add(
-            mw,
-            "hdr",
-            json!({"headers": h}),
-            None,
-            &mut chain,
-            &mut mesh_chain,
-        );
+        add(mw, "hdr", json!({"headers": h}), None, None, &mut c);
     }
-    (chain, mesh_chain)
+    c
+}
+
+/// Middleware removing, from requests that do not come from Cloudflare,
+/// the headers in which Cloudflare names the visitor (decision n77): an app
+/// behind Cloudflare may then trust `CF-Connecting-IP`.
+pub const STRIP_CDN_HEADERS: &str = "kubeify-strip-cdn-headers";
+/// Middleware removing, from requests that come from Cloudflare, the
+/// forwarded headers a visitor could have passed through Cloudflare (the
+/// edge trusts Cloudflare's `X-Forwarded-For` and `X-Forwarded-Proto`,
+/// which Cloudflare sets itself; a forward-auth would believe a forged
+/// `X-Forwarded-Host` or `X-Forwarded-Uri`).
+pub const CLOUDFLARE_SANITIZE: &str = "kubeify-cloudflare-sanitize";
+/// Headers [`STRIP_CDN_HEADERS`] removes.
+pub const CDN_CLIENT_HEADERS: &[&str] = &[
+    "Cf-Connecting-Ip",
+    "Cf-Connecting-Ipv6",
+    "Cf-Pseudo-Ipv4",
+    "True-Client-Ip",
+];
+/// Headers [`CLOUDFLARE_SANITIZE`] removes.
+pub const UNTRUSTED_FORWARDED_HEADERS: &[&str] = &[
+    "X-Forwarded-Host",
+    "X-Forwarded-Port",
+    "X-Forwarded-Server",
+    "X-Forwarded-Uri",
+    "X-Forwarded-Method",
+    "X-Forwarded-Prefix",
+    "X-Forwarded-Tls-Client-Cert",
+    "X-Forwarded-Tls-Client-Cert-Info",
+];
+
+/// A headers middleware removing `names` from requests.
+fn remove_request_headers(names: &[&str]) -> Value {
+    let h: Map<String, Value> = names.iter().map(|n| ((*n).to_owned(), json!(""))).collect();
+    json!({"headers": {"customRequestHeaders": h}})
+}
+
+/// Name of the variant of a named middleware for requests from Cloudflare.
+#[must_use]
+pub fn named_cloudflare_middleware_name(key: &str) -> String {
+    format!("m-{}-cf", compact(key))
+}
+
+/// `base` with more conditions (`(base) && a && b`); `base` alone without
+/// any.
+fn and_rule(base: &str, extra: &[String]) -> String {
+    if extra.is_empty() {
+        return base.to_owned();
+    }
+    format!("({base}) && {}", extra.join(" && "))
 }
 
 fn redirect_to(target: &str, https: bool) -> Value {
@@ -436,7 +546,33 @@ pub fn edge_routing_guarded(
         json!({"redirectScheme": {"scheme": "https", "permanent": true}}),
     );
     let internal_match = client_ip_matcher(internal);
-    let mesh = spec.mesh.as_ref().map(|m| m.trusted.as_slice());
+    // Behind Cloudflare (decision n77): requests from its ranges get their
+    // own router variants; everyone else's lose the CDN's client headers.
+    let cf = spec
+        .cloudflare
+        .as_ref()
+        .map(|c| c.ranges.as_slice())
+        .filter(|r| !r.is_empty());
+    let cf_match = cf.and_then(client_ip_matcher);
+    let cf = cf.filter(|_| cf_match.is_some());
+    if cf.is_some() {
+        mw.insert(
+            STRIP_CDN_HEADERS.into(),
+            remove_request_headers(CDN_CLIENT_HEADERS),
+        );
+        mw.insert(
+            CLOUDFLARE_SANITIZE.into(),
+            remove_request_headers(UNTRUSTED_FORWARDED_HEADERS),
+        );
+    }
+    // On `meshweb` the client is the right-most `X-Forwarded-For` entry
+    // that is neither a peer edge nor (behind Cloudflare) Cloudflare.
+    let mesh_excluded: Option<Vec<String>> = spec.mesh.as_ref().map(|m| {
+        let mut v = m.trusted.clone();
+        v.extend(cf.unwrap_or_default().iter().cloned());
+        v
+    });
+    let mesh = mesh_excluded.as_deref();
     // Local routers listen on the public entrypoints and, with a mesh
     // address, on the mesh ones (what peers forward); forwarding routers
     // only ever on the public ones (no loops, decision n60).
@@ -445,22 +581,52 @@ pub fn edge_routing_guarded(
     } else {
         vec!["websecure"]
     };
+    let acme_urls: Vec<String> = match &spec.acme {
+        AcmeTarget::None => Vec::new(),
+        AcmeTarget::Local => local_acme.map(str::to_owned).into_iter().collect(),
+        AcmeTarget::Mesh { urls } => urls.clone(),
+    };
+    // The end-to-end check of customer domains (n79): their HTTPS routers'
+    // names (so the same TLS options) under the check's path, to the
+    // challenge route's upstreams, before anything of the app's.
+    let origin_check = |hostname: &str, customers: &[String]| {
+        json!({"entryPoints": ["websecure", MESH_WEBSECURE],
+               "rule": format!("{} && PathPrefix(`{ORIGIN_CHECK_PREFIX}`)",
+                               route_rule(hostname, customers, "/")),
+               "priority": PRIORITY_ACME, "middlewares": ["kubeify-acme-rl"],
+               "service": "kubeify-acme", "tls": {}})
+    };
     let mut insecure = false;
     for r in &spec.routes {
         let id = compact(&r.id);
-        let (chain, mesh_chain) = middlewares(r, &spec.middlewares, mesh, &mut mw);
+        let chains = middlewares(r, &spec.middlewares, mesh, cf, &mut mw);
         let svc = upstream_service_name(&r.key, r.target_port, r.upstream);
         insecure |= r.upstream.insecure_skip_verify;
-        let plain = rule(&r.hostname, &r.path_prefix);
+        let plain = route_rule(&r.hostname, &r.customer_hosts, &r.path_prefix);
         let prio = priority(&r.hostname, &r.path_prefix);
+        if !r.customer_hosts.is_empty() && !acme_urls.is_empty() {
+            let mut check = origin_check(&r.hostname, &r.customer_hosts);
+            check["entryPoints"] = json!(tls_eps);
+            routers.insert(format!("d-{id}-origin-check"), check);
+        }
         // Allowlisted: this server's own containers never pass.
         let guard = internal_match
             .as_deref()
             .filter(|_| !r.ip_allowlist.is_empty());
-        let rl = match guard {
-            Some(m) => format!("({plain}) && !{m}"),
-            None => plain.clone(),
-        };
+        let mut direct_conds: Vec<String> = guard.iter().map(|m| format!("!{m}")).collect();
+        let mut direct_chain = chains.direct.clone();
+        if let Some(m) = &cf_match {
+            direct_conds.push(format!("!{m}"));
+            direct_chain.insert(0, STRIP_CDN_HEADERS.to_owned());
+        }
+        let rl = and_rule(&plain, &direct_conds);
+        // Requests from Cloudflare (disjoint from the guard's sources:
+        // Cloudflare's ranges are global addresses only).
+        let cf_router = cf_match.as_ref().map(|m| {
+            let mut chain = vec![CLOUDFLARE_SANITIZE.to_owned()];
+            chain.extend(chains.cloudflare.iter().cloned());
+            (format!("({plain}) && {m}"), chain)
+        });
         if let Some(m) = guard {
             mw.insert(
                 DENY_ALL.into(),
@@ -483,24 +649,39 @@ pub fn edge_routing_guarded(
         routers.insert(
             format!("d-{id}-tls"),
             json!({"entryPoints": tls_eps, "rule": rl, "priority": prio,
-                   "middlewares": chain, "service": svc, "tls": {}}),
+                   "middlewares": direct_chain, "service": svc, "tls": {}}),
         );
+        if let Some((crule, cchain)) = &cf_router {
+            routers.insert(
+                format!("d-{id}-tls-cf"),
+                json!({"entryPoints": tls_eps, "rule": crule, "priority": prio,
+                       "middlewares": cchain, "service": svc, "tls": {}}),
+            );
+        }
         let web = if r.https_redirect {
             json!({"entryPoints": ["web"], "rule": plain, "priority": prio,
                    "middlewares": [HTTPS_REDIRECT], "service": "noop@internal"})
         } else {
+            if let Some((crule, cchain)) = &cf_router {
+                routers.insert(
+                    format!("d-{id}-web-cf"),
+                    json!({"entryPoints": ["web"], "rule": crule, "priority": prio,
+                           "middlewares": cchain, "service": svc}),
+                );
+            }
             json!({"entryPoints": ["web"], "rule": rl, "priority": prio,
-                   "middlewares": chain, "service": svc})
+                   "middlewares": direct_chain, "service": svc})
         };
         routers.insert(format!("d-{id}-web"), web);
         if mesh.is_some() {
             // What a peer edge forwards as HTTP: its port 80 traffic (the
             // peer answered the HTTPS redirect itself) or HTTPS it
             // terminated for a host split across servers. Never redirects.
+            // The peer already removed what the client may not send.
             routers.insert(
                 format!("d-{id}-mesh"),
                 json!({"entryPoints": [MESH_WEB], "rule": plain, "priority": prio,
-                       "middlewares": mesh_chain, "service": svc}),
+                       "middlewares": chains.mesh, "service": svc}),
             );
         }
         if let Some(alias) = www_alias(&r.hostname, r.www_redirect) {
@@ -529,11 +710,6 @@ pub fn edge_routing_guarded(
             );
         }
     }
-    let acme_urls: Vec<String> = match &spec.acme {
-        AcmeTarget::None => Vec::new(),
-        AcmeTarget::Local => local_acme.map(str::to_owned).into_iter().collect(),
-        AcmeTarget::Mesh { urls } => urls.clone(),
-    };
     if !acme_urls.is_empty() {
         mw.insert(
             "kubeify-acme-rl".into(),
@@ -550,6 +726,21 @@ pub fn edge_routing_guarded(
             "kubeify-acme".into(),
             json!({"loadBalancer": {"passHostHeader": true, "servers": servers}}),
         );
+        // A customer domain this edge relays (TLS ends here): the check
+        // is answered here too (this edge routes the name for Kubeify).
+        if mesh.is_some() {
+            for h in spec
+                .forwarding
+                .relay
+                .iter()
+                .filter(|h| !h.customer_hosts.is_empty())
+            {
+                routers.insert(
+                    format!("f-{}-origin-check", tag(&[&h.hostname, &h.path_prefix])),
+                    origin_check(&h.hostname, &h.customer_hosts),
+                );
+            }
+        }
     }
     let mut panel_names: Vec<&str> = Vec::new();
     if let Some(cp) = spec.control_plane.as_ref() {
@@ -584,11 +775,15 @@ pub fn edge_routing_guarded(
         forwarding_routers(
             spec,
             internal_match.as_deref(),
+            cf_match.as_deref(),
             &mut routers,
             &mut services,
             &mut tcp,
         );
     }
+    // Authenticated Origin Pulls (decision n78): names Cloudflare proxies
+    // accept only Cloudflare's client certificate.
+    let tls_options = client_auth_options(spec, &mut routers);
     let mut http = Map::new();
     http.insert("routers".into(), Value::Object(routers));
     http.insert("middlewares".into(), Value::Object(mw));
@@ -618,7 +813,107 @@ pub fn edge_routing_guarded(
     if !tcp.is_empty() {
         out["tcp"] = Value::Object(tcp);
     }
+    if !tls_options.is_empty() {
+        out["tls"] = json!({ "options": Value::Object(tls_options) });
+    }
     out
+}
+
+/// TLS options of the names whose requests must carry Cloudflare's client
+/// certificate (Authenticated Origin Pulls, decision n78).
+pub const CLOUDFLARE_CLIENT_AUTH: &str = "kubeify-cloudflare-aop";
+
+/// The exact host names a router rule matches (`Host(`…`)`; wildcard
+/// `HostRegexp` rules name none).
+fn rule_hosts(rule: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = rule;
+    while let Some(i) = rest.find("Host(`") {
+        let after = &rest[i + "Host(`".len()..];
+        let Some(end) = after.find("`)") else { break };
+        // `HostSNI(` / `HostRegexp(` never match `Host(` + backtick.
+        out.push(&after[..end]);
+        rest = &after[end..];
+    }
+    out
+}
+
+/// TLS options requiring a client certificate signed by `ca`.
+fn client_auth_option(ca: &str) -> Value {
+    json!({
+        "minVersion": "VersionTLS12",
+        "sniStrict": false,
+        "clientAuth": {
+            "caFiles": [ca],
+            "clientAuthType": "RequireAndVerifyClientCert",
+        },
+    })
+}
+
+/// Points every TLS-terminating router whose host names all need a
+/// Cloudflare client certificate at the TLS options of their CA:
+/// [`CLOUDFLARE_CLIENT_AUTH`] for Cloudflare's shared one (`client_auth`),
+/// `kubeify-cloudflare-aop-<tag>` per group of `client_auth_groups`
+/// (Kubeify's own CA), and returns those options (empty: nothing to
+/// require). Traefik picks TLS options by SNI, so every router of such a
+/// name (direct, `-cf`, `-local`, mesh, relay, alias) carries them; a
+/// router that mixes names of different lists, or such a name with
+/// others, keeps the default options (Traefik then serves those names
+/// without the requirement rather than refusing the others).
+fn client_auth_options(
+    spec: &ServerRouting,
+    routers: &mut Map<String, Value>,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(cf) = spec.cloudflare.as_ref() else {
+        return out;
+    };
+    let mut lists: Vec<(String, &str, &[String])> = Vec::new();
+    if let Some(ca) = cf.origin_pull_ca.as_deref()
+        && !cf.client_auth.is_empty()
+    {
+        lists.push((CLOUDFLARE_CLIENT_AUTH.to_owned(), ca, &cf.client_auth));
+    }
+    for g in &cf.client_auth_groups {
+        lists.push((
+            format!("{CLOUDFLARE_CLIENT_AUTH}-{}", tag(&[&g.ca])),
+            &g.ca,
+            &g.hosts,
+        ));
+    }
+    for (name, ca, hosts) in &lists {
+        if client_auth_routers(routers, name, hosts).is_some() {
+            out.insert(name.clone(), client_auth_option(ca));
+        }
+    }
+    out
+}
+
+/// Points the TLS-terminating routers whose host names are all in `list`
+/// at the TLS options `name`; `Some` when one was.
+fn client_auth_routers(
+    routers: &mut Map<String, Value>,
+    name: &str,
+    list: &[String],
+) -> Option<()> {
+    let mut used = false;
+    for r in routers.values_mut() {
+        let Some(tls) = r.get("tls").and_then(Value::as_object) else {
+            continue;
+        };
+        if tls
+            .get("passthrough")
+            .is_some_and(|p| p == &Value::Bool(true))
+        {
+            continue;
+        }
+        let hosts = rule_hosts(r["rule"].as_str().unwrap_or_default());
+        if !hosts.is_empty() && hosts.iter().all(|h| list.iter().any(|c| c == h)) {
+            r["tls"] = json!({ "options": name });
+            used = true;
+        }
+    }
+    used.then_some(())
 }
 
 /// `host` with brackets for IPv6.
@@ -651,6 +946,7 @@ fn tag(parts: &[&str]) -> String {
 fn forwarding_routers(
     spec: &ServerRouting,
     internal: Option<&str>,
+    cf: Option<&str>,
     routers: &mut Map<String, Value>,
     services: &mut Map<String, Value>,
     tcp: &mut Map<String, Value>,
@@ -723,12 +1019,29 @@ fn forwarding_routers(
                    "service": svc, "tls": {"passthrough": true}}),
         );
     }
+    // Behind Cloudflare (n77): requests from Cloudflare lose the forwarded
+    // headers a visitor may have passed through it, everyone else's the
+    // CDN's client headers, before they cross the mesh (the owner's
+    // `meshweb` trusts what a peer sends).
     let fwd_rule = |h: &HttpForward| {
-        let plain = rule(&h.hostname, &h.path_prefix);
-        match guard(h.restricted) {
-            Some(m) => format!("({plain}) && !{m}"),
-            None => plain,
+        let plain = route_rule(&h.hostname, &h.customer_hosts, &h.path_prefix);
+        let mut conds: Vec<String> = guard(h.restricted)
+            .into_iter()
+            .map(|m| format!("!{m}"))
+            .collect();
+        if let Some(m) = cf {
+            conds.push(format!("!{m}"));
         }
+        and_rule(&plain, &conds)
+    };
+    let direct_mw: Vec<&str> = cf.map(|_| STRIP_CDN_HEADERS).into_iter().collect();
+    let cf_rule = |h: &HttpForward| {
+        cf.map(|m| {
+            format!(
+                "({}) && {m}",
+                route_rule(&h.hostname, &h.customer_hosts, &h.path_prefix)
+            )
+        })
     };
     for h in &f.http {
         let prio = priority(&h.hostname, &h.path_prefix);
@@ -736,7 +1049,8 @@ fn forwarding_routers(
         if h.https_redirect {
             routers.insert(
                 name,
-                json!({"entryPoints": ["web"], "rule": rule(&h.hostname, &h.path_prefix),
+                json!({"entryPoints": ["web"],
+                       "rule": route_rule(&h.hostname, &h.customer_hosts, &h.path_prefix),
                        "priority": prio, "middlewares": [HTTPS_REDIRECT],
                        "service": "noop@internal"}),
             );
@@ -745,22 +1059,40 @@ fn forwarding_routers(
         let Some(svc) = need_web(&h.peer, services) else {
             continue;
         };
-        routers.insert(
-            name,
-            json!({"entryPoints": ["web"], "rule": fwd_rule(h), "priority": prio,
-                   "service": svc}),
-        );
+        if let Some(crule) = cf_rule(h) {
+            routers.insert(
+                format!("{name}-cf"),
+                json!({"entryPoints": ["web"], "rule": crule, "priority": prio,
+                       "middlewares": [CLOUDFLARE_SANITIZE], "service": svc}),
+            );
+        }
+        let mut r = json!({"entryPoints": ["web"], "rule": fwd_rule(h), "priority": prio,
+                           "service": svc});
+        if !direct_mw.is_empty() {
+            r["middlewares"] = json!(direct_mw);
+        }
+        routers.insert(name, r);
     }
     for h in &f.relay {
         let Some(svc) = need_web(&h.peer, services) else {
             continue;
         };
-        routers.insert(
-            format!("f-{}-relay", tag(&[&h.hostname, &h.path_prefix])),
-            json!({"entryPoints": ["websecure", MESH_WEBSECURE], "rule": fwd_rule(h),
-                   "priority": priority(&h.hostname, &h.path_prefix),
-                   "service": svc, "tls": {}}),
-        );
+        let name = format!("f-{}-relay", tag(&[&h.hostname, &h.path_prefix]));
+        let prio = priority(&h.hostname, &h.path_prefix);
+        if let Some(crule) = cf_rule(h) {
+            routers.insert(
+                format!("{name}-cf"),
+                json!({"entryPoints": ["websecure", MESH_WEBSECURE], "rule": crule,
+                       "priority": prio, "middlewares": [CLOUDFLARE_SANITIZE],
+                       "service": svc, "tls": {}}),
+            );
+        }
+        let mut r = json!({"entryPoints": ["websecure", MESH_WEBSECURE], "rule": fwd_rule(h),
+                           "priority": prio, "service": svc, "tls": {}});
+        if !direct_mw.is_empty() {
+            r["middlewares"] = json!(direct_mw);
+        }
+        routers.insert(name, r);
     }
     if let Some(p) = &f.panel {
         let servers: Vec<Value> = p
@@ -968,6 +1300,14 @@ pub fn control_plane(cp: &ControlPlaneRouting, edge: Option<&str>) -> Value {
                "priority": PRIORITY_ACME, "middlewares": ["kubeify-acme-rl"],
                "service": "kubeify-server"}),
     );
+    // The end-to-end check of customer domains (n79) from other servers'
+    // edges over the mesh, like the challenges.
+    routers.insert(
+        "kubeify-origin-check-mesh".into(),
+        json!({"entryPoints": ["mesh"], "rule": format!("PathPrefix(`{ORIGIN_CHECK_PREFIX}`)"),
+               "priority": PRIORITY_ACME, "middlewares": ["kubeify-acme-rl"],
+               "service": "kubeify-server"}),
+    );
     // The registry token endpoint for k3s nodes: mesh only (no public
     // entrypoint routes the path to the server), rate limited here and
     // per credential in the server.
@@ -1113,6 +1453,7 @@ mod tests {
             rate_limit: None,
             middlewares: Vec::new(),
             upstream: Upstream::default(),
+            customer_hosts: Vec::new(),
         }
     }
 
@@ -1361,6 +1702,10 @@ mod tests {
             c["http"]["routers"]["kubeify-acme-mesh"]["entryPoints"],
             json!(["mesh"])
         );
+        assert_eq!(
+            c["http"]["routers"]["kubeify-origin-check-mesh"]["rule"],
+            "PathPrefix(`/.well-known/kubeify-origin-check/`)"
+        );
         // The registry token endpoint: only on the mesh entrypoint, exact
         // path, rate limited; no router on a public entrypoint matches it.
         let tok = &c["http"]["routers"]["kubeify-registry-token-mesh"];
@@ -1583,6 +1928,7 @@ mod tests {
                 https_redirect: true,
                 peer: "srv-a".into(),
                 restricted: false,
+                customer_hosts: Vec::new(),
             },
             HttpForward {
                 hostname: "plain.example.com".into(),
@@ -1590,6 +1936,7 @@ mod tests {
                 https_redirect: false,
                 peer: "srv-a".into(),
                 restricted: false,
+                customer_hosts: Vec::new(),
             },
         ];
         let c = edge_routing_guarded(&spec, None, &["172.18.0.0/16".to_owned()]);
@@ -1658,6 +2005,7 @@ mod tests {
             https_redirect: false,
             peer: "srv-a".into(),
             restricted: false,
+            customer_hosts: Vec::new(),
         };
         spec.forwarding.http = vec![fwd.clone()];
         spec.forwarding.panel = Some(PanelForward {
@@ -1955,5 +2303,495 @@ mod tests {
         for (_, router) in cp["http"]["routers"].as_object().unwrap() {
             assert!(router["priority"].as_u64().unwrap() > PRIORITY_NOT_FOUND);
         }
+    }
+
+    fn cloudflare() -> crate::routing::origin::CloudflareOrigin {
+        crate::routing::origin::CloudflareOrigin {
+            ranges: crate::routing::origin::document_ranges(
+                &crate::routing::cloudflare_ips::builtin_ranges(),
+            ),
+            firewall_only: false,
+            client_auth: Vec::new(),
+            origin_pull_ca: None,
+            client_auth_groups: Vec::new(),
+        }
+    }
+
+    /// Opus M5: names whose zone presents Kubeify's own client certificate
+    /// get TLS options with that CA only; shared-CA names keep theirs; a
+    /// router mixing both lists keeps the default options.
+    #[test]
+    fn own_ca_groups_get_their_own_tls_options() {
+        let a = route("a", "app.example.com", "/");
+        let b = route("b", "shared.example.com", "/");
+        let mut spec = mesh_spec(vec![a, b]);
+        let own = "-----BEGIN CERTIFICATE-----\nOWN\n-----END CERTIFICATE-----\n".to_owned();
+        let mut c = cloudflare();
+        c.client_auth = vec!["shared.example.com".into()];
+        c.origin_pull_ca = Some(crate::routing::origin::CLOUDFLARE_ORIGIN_PULL_CA.into());
+        c.client_auth_groups = vec![crate::routing::origin::ClientAuthGroup {
+            ca: own.clone(),
+            hosts: vec!["app.example.com".into()],
+        }];
+        assert!(c.validate().is_ok());
+        spec.cloudflare = Some(c.clone());
+        let out = edge_routing(&spec, None);
+        let routers = out["http"]["routers"].as_object().unwrap();
+        let own_opt = routers["d-a-tls"]["tls"]["options"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(own_opt.starts_with(CLOUDFLARE_CLIENT_AUTH) && own_opt != CLOUDFLARE_CLIENT_AUTH);
+        assert_eq!(
+            out["tls"]["options"][&own_opt]["clientAuth"]["caFiles"][0],
+            own
+        );
+        assert_eq!(routers["d-b-tls"]["tls"]["options"], CLOUDFLARE_CLIENT_AUTH);
+        // A name in two lists is refused.
+        let mut twice = c;
+        twice.client_auth_groups[0]
+            .hosts
+            .push("shared.example.com".into());
+        assert!(twice.validate().is_err());
+    }
+
+    /// Authenticated Origin Pulls (n78): every TLS router of a proxied name
+    /// (direct, Cloudflare, mesh, alias) requires Cloudflare's client
+    /// certificate; other names, passthrough and the catch-all keep the
+    /// default options, so direct visitors of grey-cloud names on the same
+    /// edge are unaffected.
+    #[test]
+    fn proxied_names_require_cloudflare_client_certificates() {
+        let mut a = route("a", "app.example.com", "/");
+        a.www_redirect = WwwRedirect::ApexToWww;
+        let b = route("b", "grey.example.com", "/");
+        let mut spec = mesh_spec(vec![a, b]);
+        spec.forwarding.tls = vec![crate::routing::model::TlsForward {
+            hostname: "other.example.com".into(),
+            peer: "srv-a".into(),
+            restricted: false,
+        }];
+        let mut c = cloudflare();
+        c.client_auth = vec![
+            "app.example.com".into(),
+            "www.app.example.com".into(),
+            "other.example.com".into(),
+        ];
+        // Without the CA nothing is required.
+        spec.cloudflare = Some(c.clone());
+        let none = edge_routing(&spec, None);
+        assert!(none.get("tls").is_none());
+        c.origin_pull_ca = Some(crate::routing::origin::CLOUDFLARE_ORIGIN_PULL_CA.into());
+        assert!(c.validate().is_ok());
+        spec.cloudflare = Some(c);
+        let out = edge_routing(&spec, None);
+        let opts = &out["tls"]["options"][CLOUDFLARE_CLIENT_AUTH];
+        assert_eq!(
+            opts["clientAuth"]["clientAuthType"],
+            "RequireAndVerifyClientCert"
+        );
+        assert!(
+            opts["clientAuth"]["caFiles"][0]
+                .as_str()
+                .unwrap()
+                .contains("BEGIN CERTIFICATE")
+        );
+        let routers = out["http"]["routers"].as_object().unwrap();
+        let mut required = 0;
+        for (name, r) in routers {
+            let Some(tls) = r.get("tls") else { continue };
+            let rule = r["rule"].as_str().unwrap();
+            if rule.contains("Host(`app.example.com`)")
+                || rule.contains("Host(`www.app.example.com`)")
+            {
+                assert_eq!(tls["options"], CLOUDFLARE_CLIENT_AUTH, "{name}");
+                required += 1;
+            } else {
+                assert!(tls.get("options").is_none(), "{name}: {tls}");
+            }
+        }
+        // The route and its alias (one router each, on the public and mesh
+        // entrypoints).
+        assert_eq!(required, 2, "{required}");
+        assert_eq!(routers["d-a-tls"]["tls"]["options"], CLOUDFLARE_CLIENT_AUTH);
+        assert!(routers["d-b-tls"]["tls"].get("options").is_none());
+        // Passthrough of another server's proxied name: untouched (the
+        // owner's edge asks for the certificate end to end).
+        let tcp = out["tcp"]["routers"].as_object().unwrap();
+        assert!(tcp.values().all(|r| r["tls"].get("options").is_none()));
+        assert_eq!(
+            rule_hosts(
+                "(Host(`a.b`) && PathPrefix(`/x`)) && !ClientIP(`1.2.3.4`) || HostRegexp(`x`)"
+            ),
+            vec!["a.b"]
+        );
+    }
+
+    #[test]
+    fn client_auth_sections_are_validated() {
+        let mut c = cloudflare();
+        c.client_auth = vec!["app.example.com".into()];
+        assert!(c.validate().is_err(), "needs the CA");
+        c.origin_pull_ca =
+            Some("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".into());
+        assert!(c.validate().is_ok());
+        c.origin_pull_ca =
+            Some("-----BEGIN CERTIFICATE-----\n{{ x }}\n-----END CERTIFICATE-----".into());
+        assert!(c.validate().is_err());
+        c.origin_pull_ca = Some(crate::routing::origin::CLOUDFLARE_ORIGIN_PULL_CA.into());
+        c.client_auth = vec!["*.example.com".into()];
+        assert!(c.validate().is_err(), "exact names only");
+        // Unset fields keep earlier documents' serialization (and hash).
+        let plain = serde_json::to_value(cloudflare()).unwrap();
+        assert!(plain.get("client_auth").is_none() && plain.get("origin_pull_ca").is_none());
+        assert!(plain.get("client_auth_groups").is_none());
+    }
+
+    /// Behind Cloudflare (n77): requests from Cloudflare's ranges get their
+    /// own routers, whose address-based middlewares read the visitor from
+    /// `X-Forwarded-For` (right-most entry that is not Cloudflare) and which
+    /// first drop the forwarded headers a visitor could pass through
+    /// Cloudflare; every other client keeps the connection's address and
+    /// loses the CDN's client headers. `meshweb` excludes the peers and
+    /// Cloudflare.
+    #[test]
+    fn requests_from_cloudflare_get_their_own_routers() {
+        let mut r = route("d", "app.example.com", "/");
+        r.https_redirect = false;
+        r.ip_allowlist = vec!["203.0.113.0/24".into()];
+        r.rate_limit = Some(RateLimit {
+            average: 5,
+            burst: 10,
+        });
+        r.middlewares = vec!["mw-auth".into(), "mw-allow".into()];
+        let mut spec = mesh_spec(vec![r, route("e", "other.example.com", "/")]);
+        spec.middlewares = BTreeMap::from([
+            (
+                "mw-auth".to_owned(),
+                MiddlewareConfig::ForwardAuth {
+                    address: "https://auth.example.com/api/auth/traefik".into(),
+                    trust_forward_header: true,
+                    auth_response_headers: Vec::new(),
+                    auth_request_headers: Vec::new(),
+                },
+            ),
+            (
+                "mw-allow".to_owned(),
+                MiddlewareConfig::IpAllowList {
+                    source_range: vec!["198.51.100.0/24".into()],
+                },
+            ),
+        ]);
+        spec.cloudflare = Some(cloudflare());
+        assert_eq!(spec.validate(), Ok(()));
+        let cf = cloudflare().ranges;
+        let internal = vec!["172.18.0.0/16".to_owned()];
+        let c = edge_routing_guarded(&spec, None, &internal);
+        let routers = &c["http"]["routers"];
+        let mws = &c["http"]["middlewares"];
+        let cf_match = client_ip_matcher(&cf).unwrap();
+        assert!(cf_match.contains("ClientIP(`173.245.48.0/20`)"));
+        assert!(cf_match.contains("ClientIP(`2400:cb00::/32`)"));
+        // Everyone else: the connection's address, CDN headers removed, the
+        // own-containers guard kept.
+        let direct = &routers["d-d-tls"];
+        assert_eq!(
+            direct["rule"],
+            format!("(Host(`app.example.com`)) && !(ClientIP(`172.18.0.0/16`)) && !{cf_match}")
+        );
+        assert_eq!(
+            direct["middlewares"],
+            json!([
+                STRIP_CDN_HEADERS,
+                "d-d-allow",
+                "d-d-rl",
+                "m-mwauth",
+                "m-mwallow"
+            ])
+        );
+        assert_eq!(direct["entryPoints"], json!(["websecure", MESH_WEBSECURE]));
+        // Cloudflare: same priority, disjoint rule, sanitized first, the
+        // visitor read from X-Forwarded-For.
+        for (name, eps) in [
+            ("d-d-tls-cf", json!(["websecure", MESH_WEBSECURE])),
+            ("d-d-web-cf", json!(["web"])),
+        ] {
+            let v = &routers[name];
+            assert_eq!(
+                v["rule"],
+                format!("(Host(`app.example.com`)) && {cf_match}")
+            );
+            assert_eq!(v["priority"], direct["priority"]);
+            assert_eq!(v["entryPoints"], eps);
+            assert_eq!(
+                v["middlewares"],
+                json!([
+                    CLOUDFLARE_SANITIZE,
+                    "d-d-allow-cf",
+                    "d-d-rl-cf",
+                    "m-mwauth",
+                    "m-mwallow-cf"
+                ]),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            mws["d-d-allow-cf"]["ipAllowList"]["ipStrategy"]["excludedIPs"],
+            json!(cf)
+        );
+        assert_eq!(
+            mws["d-d-rl-cf"]["rateLimit"]["sourceCriterion"]["ipStrategy"]["excludedIPs"],
+            json!(cf)
+        );
+        assert_eq!(
+            mws["m-mwallow-cf"]["ipAllowList"]["ipStrategy"]["excludedIPs"],
+            json!(cf)
+        );
+        // The forward-auth itself needs no variant: it reads the headers the
+        // sanitizer left (Host, URI and method from the request itself).
+        assert!(mws.get("m-mwauth-cf").is_none());
+        // meshweb: peers and Cloudflare are skipped in X-Forwarded-For.
+        let mut excluded = vec!["10.213.128.0/17".to_owned()];
+        excluded.extend(cf.iter().cloned());
+        assert_eq!(
+            mws["d-d-allow-mesh"]["ipAllowList"]["ipStrategy"]["excludedIPs"],
+            json!(excluded)
+        );
+        assert_eq!(
+            routers["d-d-mesh"]["middlewares"],
+            json!([
+                "d-d-allow-mesh",
+                "d-d-rl-mesh",
+                "m-mwauth",
+                "m-mwallow-mesh"
+            ])
+        );
+        // The sanitizer keeps X-Forwarded-For and -Proto (Cloudflare sets
+        // them) and removes the rest; the CDN headers go for everyone else.
+        let sanitize = &mws[CLOUDFLARE_SANITIZE]["headers"]["customRequestHeaders"];
+        for h in UNTRUSTED_FORWARDED_HEADERS {
+            assert_eq!(sanitize[*h], "", "{h}");
+        }
+        assert!(sanitize.get("X-Forwarded-For").is_none());
+        assert!(sanitize.get("X-Forwarded-Proto").is_none());
+        let strip = &mws[STRIP_CDN_HEADERS]["headers"]["customRequestHeaders"];
+        assert_eq!(strip["Cf-Connecting-Ip"], "");
+        assert_eq!(strip["True-Client-Ip"], "");
+        // A route without address-based middlewares is split too (the
+        // headers differ); its HTTPS redirect is not.
+        assert_eq!(
+            routers["d-e-tls-cf"]["middlewares"],
+            json!([CLOUDFLARE_SANITIZE])
+        );
+        assert_eq!(
+            routers["d-e-tls"]["middlewares"],
+            json!([STRIP_CDN_HEADERS])
+        );
+        assert_eq!(routers["d-e-web"]["middlewares"], json!([HTTPS_REDIRECT]));
+        assert!(routers.get("d-e-web-cf").is_none());
+        // Not behind Cloudflare: nothing of this.
+        spec.cloudflare = None;
+        let plain = edge_routing_guarded(&spec, None, &internal).to_string();
+        for s in [
+            "-cf\"",
+            STRIP_CDN_HEADERS,
+            CLOUDFLARE_SANITIZE,
+            "173.245.48.0",
+        ] {
+            assert!(!plain.contains(s), "{s}");
+        }
+    }
+
+    /// Forwarded names (n60) behind Cloudflare: the receiving edge cleans
+    /// the headers before the request crosses the mesh (the owner's
+    /// `meshweb` believes its peers). TLS passthrough stays TCP: the owner
+    /// sees Cloudflare's address through PROXY protocol and splits there.
+    #[test]
+    fn forwarded_requests_are_cleaned_before_the_mesh() {
+        use crate::routing::model::{HttpForward, TlsForward};
+        let mut spec = mesh_spec(Vec::new());
+        spec.forwarding.http = vec![
+            HttpForward {
+                hostname: "a.example.com".into(),
+                path_prefix: "/".into(),
+                https_redirect: false,
+                peer: "srv-a".into(),
+                restricted: true,
+                customer_hosts: Vec::new(),
+            },
+            HttpForward {
+                hostname: "b.example.com".into(),
+                path_prefix: "/".into(),
+                https_redirect: true,
+                peer: "srv-a".into(),
+                restricted: false,
+                customer_hosts: Vec::new(),
+            },
+        ];
+        spec.forwarding.relay = vec![HttpForward {
+            hostname: "c.example.com".into(),
+            path_prefix: "/api".into(),
+            https_redirect: false,
+            peer: "srv-c".into(),
+            restricted: false,
+            customer_hosts: Vec::new(),
+        }];
+        spec.forwarding.tls = vec![TlsForward {
+            hostname: "a.example.com".into(),
+            peer: "srv-a".into(),
+            restricted: true,
+        }];
+        spec.cloudflare = Some(cloudflare());
+        assert_eq!(spec.validate(), Ok(()));
+        let cf_match = client_ip_matcher(&cloudflare().ranges).unwrap();
+        let c = edge_routing_guarded(&spec, None, &["127.0.0.0/8".to_owned()]);
+        let routers = c["http"]["routers"].as_object().unwrap();
+        let web = |suffix: &str| {
+            routers
+                .iter()
+                .find(|(k, v)| {
+                    k.ends_with(suffix) && v["rule"].as_str().unwrap().contains("a.example.com")
+                })
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        let direct = web("-web");
+        assert_eq!(
+            direct["rule"],
+            format!("(Host(`a.example.com`)) && !(ClientIP(`127.0.0.0/8`)) && !{cf_match}")
+        );
+        assert_eq!(direct["middlewares"], json!([STRIP_CDN_HEADERS]));
+        let from_cf = web("-web-cf");
+        assert_eq!(
+            from_cf["rule"],
+            format!("(Host(`a.example.com`)) && {cf_match}")
+        );
+        assert_eq!(from_cf["middlewares"], json!([CLOUDFLARE_SANITIZE]));
+        assert_eq!(from_cf["service"], direct["service"]);
+        let relay_cf = routers
+            .iter()
+            .find(|(k, _)| k.ends_with("-relay-cf"))
+            .unwrap()
+            .1;
+        assert_eq!(relay_cf["middlewares"], json!([CLOUDFLARE_SANITIZE]));
+        assert_eq!(relay_cf["tls"], json!({}));
+        // The HTTPS redirect of a forwarded name is answered here, once.
+        assert_eq!(
+            routers
+                .iter()
+                .filter(|(_, v)| v["rule"].as_str().unwrap().contains("b.example.com"))
+                .count(),
+            1
+        );
+        // TLS passthrough is unchanged (no HTTP-level split possible).
+        let tcp = c["tcp"]["routers"].to_string();
+        assert!(!tcp.contains("173.245.48.0"), "{tcp}");
+    }
+
+    /// Customer domains (decision n79) join the route's HTTP routers (one
+    /// router per entrypoint, so they share its TLS options and Traefik's
+    /// domain-fronting check passes) and its port 80 forwards, never its
+    /// TLS names.
+    #[test]
+    fn customer_domains_match_the_routes_http_routers() {
+        use crate::routing::model::HttpForward;
+        let mut r = route("a-1", "shop.example.com", "/");
+        r.customer_hosts = vec!["store.alice.test".into(), "shop.bob.test".into()];
+        r.validate().unwrap();
+        let mut spec = mesh_spec(vec![r.clone()]);
+        spec.forwarding.http = vec![HttpForward {
+            hostname: "api.example.com".into(),
+            path_prefix: "/v1".into(),
+            https_redirect: false,
+            peer: "srv-a".into(),
+            restricted: false,
+            customer_hosts: vec!["api.carol.test".into()],
+        }];
+        let c = edge_routing(&spec, None);
+        let routers = &c["http"]["routers"];
+        let both =
+            "(Host(`shop.example.com`) || Host(`store.alice.test`) || Host(`shop.bob.test`))";
+        assert_eq!(routers["d-a1-tls"]["rule"], both);
+        assert_eq!(routers["d-a1-web"]["rule"], both);
+        assert_eq!(routers["d-a1-mesh"]["rule"], both);
+        let fwd = routers
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|v| v["service"] == peer_web_service("srv-a"))
+            .unwrap();
+        assert_eq!(
+            fwd["rule"],
+            "(Host(`api.example.com`) || Host(`api.carol.test`)) && PathPrefix(`/v1`)"
+        );
+        // No TLS name of their own.
+        assert_eq!(spec.tls_names(), ["shop.example.com"]);
+        // Validation: exact names only, never on a wildcard route.
+        let mut bad = r.clone();
+        bad.customer_hosts = vec!["*.alice.test".into()];
+        assert!(bad.validate().is_err());
+        let mut bad = r.clone();
+        bad.customer_hosts = vec!["shop.example.com".into()];
+        assert!(bad.validate().is_err());
+        let mut wild = route("w", "*.example.com", "/");
+        wild.customer_hosts = vec!["store.alice.test".into()];
+        assert!(wild.validate().is_err());
+        // An empty list stays out of the JSON (hashes of documents
+        // without customer domains do not change).
+        let plain = serde_json::to_value(route("p", "p.example.com", "/")).unwrap();
+        assert!(plain.get("customer_hosts").is_none());
+    }
+
+    /// Review round 2 (Opus M-a, Sol R2-10): a customer domain's HTTPS
+    /// routers send the end-to-end check's path to the control plane
+    /// (the challenge route's upstreams), on the local route and on a
+    /// relay, with the route's names (so the same TLS options); nothing
+    /// without customer domains or without a challenge upstream.
+    #[test]
+    fn customer_domains_answer_the_origin_check() {
+        use crate::routing::model::HttpForward;
+        let mut r = route("a-1", "shop.example.com", "/");
+        r.customer_hosts = vec!["store.alice.test".into()];
+        let mut spec = mesh_spec(vec![r.clone(), route("b-2", "plain.example.com", "/")]);
+        spec.acme = AcmeTarget::Mesh {
+            urls: vec!["http://10.0.0.1:8445".into()],
+        };
+        spec.forwarding.relay = vec![HttpForward {
+            hostname: "api.example.com".into(),
+            path_prefix: "/".into(),
+            https_redirect: false,
+            peer: "srv-a".into(),
+            restricted: false,
+            customer_hosts: vec!["api.carol.test".into()],
+        }];
+        let c = edge_routing(&spec, None);
+        let routers = c["http"]["routers"].as_object().unwrap();
+        let local = &routers["d-a1-origin-check"];
+        assert_eq!(
+            local["rule"],
+            "(Host(`shop.example.com`) || Host(`store.alice.test`)) && PathPrefix(`/.well-known/kubeify-origin-check/`)"
+        );
+        assert_eq!(local["service"], "kubeify-acme");
+        assert_eq!(local["priority"], PRIORITY_ACME);
+        assert_eq!(local["entryPoints"], json!(["websecure", MESH_WEBSECURE]));
+        assert!(local.get("tls").is_some());
+        let relay = routers
+            .iter()
+            .find(|(k, _)| k.starts_with("f-") && k.ends_with("-origin-check"))
+            .unwrap()
+            .1;
+        assert!(relay["rule"].as_str().unwrap().contains("api.carol.test"));
+        assert_eq!(relay["service"], "kubeify-acme");
+        assert!(!routers.contains_key("d-b2-origin-check"));
+        // No challenge upstream: no check route either.
+        spec.acme = AcmeTarget::None;
+        let c = edge_routing(&spec, None);
+        assert!(
+            !c["http"]["routers"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|k| k.ends_with("-origin-check"))
+        );
     }
 }

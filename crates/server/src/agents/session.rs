@@ -834,6 +834,37 @@ async fn superseded_event(
     }
 }
 
+/// The agent reports its edge's status on its own: it moved the HTTPS port
+/// (the installer's Traefik took or released it), or it (re)connected.
+/// Record the front door it reported; when it changed, re-sync the server
+/// (its origin plan depends on who holds 443).
+async fn on_edge_status(hub: &AgentHub, server: ServerId, s: &pb::EdgeRoutingStatus) {
+    let Ok(revision) = i64::try_from(s.applied_revision) else {
+        return;
+    };
+    match kubeify_db::routing::record_edge_report(
+        hub.pool(),
+        server,
+        revision,
+        s.front_door,
+        &s.warnings,
+        &s.published,
+    )
+    .await
+    {
+        Ok(Some(true)) => {
+            tracing::info!(server = %server, front_door = s.front_door, "the edge's front door changed");
+            hub.routing_changed(super::RoutingEvent::Connected(server));
+        }
+        // The status every (re)connect sends: nothing new.
+        Ok(Some(false)) => {}
+        Ok(None) => {
+            tracing::debug!(server = %server, "ignoring an edge status of an older revision")
+        }
+        Err(e) => tracing::warn!(server = %server, error = %e, "cannot record the edge status"),
+    }
+}
+
 /// The agent says it stored the certificate with SHA-256 `fp` (after a
 /// renewal on this stream).
 async fn on_certificate_ack(hub: &AgentHub, server: ServerId, fp: &[u8]) {
@@ -1122,6 +1153,9 @@ async fn run(
                         Some(Payload::LogBatch(b)) => logs.submit(b),
                         Some(Payload::CertificateAck(a)) => {
                             on_certificate_ack(&hub, handle.server_id, &a.fingerprint_sha256).await;
+                        }
+                        Some(Payload::EdgeStatus(s)) => {
+                            on_edge_status(&hub, handle.server_id, &s).await;
                         }
                         Some(Payload::Hello(_)) => tracing::debug!("ignoring a repeated hello"),
                         _ => tracing::debug!("ignoring an unexpected frame from the agent"),

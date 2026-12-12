@@ -104,6 +104,7 @@ pub fn router(state: AppState) -> Router {
             cfg.rate_limit.trusted_proxies.clone(),
             state.metrics.clone(),
         )
+        .with_cloudflare(state.cloudflare_trust.clone())
     });
 
     let mut root = Router::new()
@@ -114,6 +115,13 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/.well-known/acme-challenge/{token}",
             get(crate::certs::http01::respond),
+        )
+        // The end-to-end check of customer domains (n79, review round 2):
+        // public by design, edges route the path of customer domains here;
+        // the answer proves the request reached Kubeify's route.
+        .route(
+            "/.well-known/kubeify-origin-check/{nonce}",
+            get(crate::cloudflare::saas::respond_origin_check),
         )
         // The managed registry's token endpoint for k3s nodes (Phase 6):
         // only the control-plane Traefik's mesh entrypoint routes it here;

@@ -431,10 +431,7 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
                 &format!("127.0.0.1:{chall_dns}"),
             ),
             ("KUBEIFY_CERTS_PROPAGATION_TIMEOUT", "30s"),
-            (
-                "KUBEIFY_CERTS_CLOUDFLARE_API_URL",
-                &format!("http://{cf_addr}"),
-            ),
+            ("KUBEIFY_CLOUDFLARE_API_URL", &format!("http://{cf_addr}")),
         ],
     )
     .await;

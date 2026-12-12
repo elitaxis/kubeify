@@ -32,7 +32,7 @@ use crate::certs::{acme, issue, select};
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, Problem};
 use crate::state::AppState;
 
-fn not_found(kind: &'static str, id: impl ToString) -> ApiError {
+pub(crate) fn not_found(kind: &'static str, id: impl ToString) -> ApiError {
     CoreError::NotFound {
         kind,
         id: id.to_string(),
@@ -40,7 +40,7 @@ fn not_found(kind: &'static str, id: impl ToString) -> ApiError {
     .into()
 }
 
-fn rfc3339(t: OffsetDateTime) -> String {
+pub(crate) fn rfc3339(t: OffsetDateTime) -> String {
     t.format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
 }
@@ -51,13 +51,15 @@ fn org_target(org: OrgId) -> Target {
 
 /// Who owns an object: an org or the instance.
 #[derive(Debug, Clone, Copy)]
-enum Owner {
+pub(crate) enum Owner {
+    /// An org.
     Org(OrgId),
+    /// The instance.
     Instance,
 }
 
 impl Owner {
-    fn org(self) -> Option<OrgId> {
+    pub(crate) const fn org(self) -> Option<OrgId> {
         match self {
             Self::Org(o) => Some(o),
             Self::Instance => None,
@@ -80,27 +82,27 @@ fn authorize_certs(caller: &Caller, owner: Owner) -> Result<(), ApiError> {
     }
 }
 
-fn authorize_providers(caller: &Caller, owner: Owner) -> Result<(), ApiError> {
+pub(crate) fn authorize_providers(caller: &Caller, owner: Owner) -> Result<(), ApiError> {
     match owner {
         Owner::Org(o) => caller.authorize(Permission::ProviderManage, &org_target(o)),
         Owner::Instance => caller.authorize_instance(InstancePermission::Settings),
     }
 }
 
-fn audit_target(owner: Owner, kind: &'static str, id: Uuid, label: &str) -> AuditTarget {
+pub(crate) fn audit_target(owner: Owner, kind: &'static str, id: Uuid, label: &str) -> AuditTarget {
     match owner {
         Owner::Org(o) => AuditTarget::org(o, kind, id, label.to_owned()),
         Owner::Instance => AuditTarget::instance(kind, Some(id.to_string()), label.to_owned()),
     }
 }
 
-fn owner_of(org: Option<OrgId>) -> Owner {
+pub(crate) fn owner_of(org: Option<OrgId>) -> Owner {
     org.map_or(Owner::Instance, Owner::Org)
 }
 
 /// Resolves the owner of an object the caller asks about by ID: members
 /// see their org's objects; instance objects need instance settings.
-fn visible(caller: &Caller, org: Option<OrgId>) -> bool {
+pub(crate) fn visible(caller: &Caller, org: Option<OrgId>) -> bool {
     match org {
         Some(o) => caller.actor.is_member_of(o),
         None => caller
@@ -118,7 +120,8 @@ pub struct CertificateView {
     pub id: Uuid,
     /// Owning org (null: instance-owned, serves every org).
     pub org_id: Option<Uuid>,
-    /// `acme` or `custom`.
+    /// `acme`, `custom` or `origin_ca` (a Cloudflare Origin CA certificate
+    /// for names Cloudflare proxies, issued and renewed automatically).
     pub source: String,
     /// Name.
     pub name: String,
@@ -257,10 +260,37 @@ pub struct DnsProviderView {
     pub last_test_ok: Option<bool>,
     /// Its message.
     pub last_test_error: Option<String>,
+    /// Set for `cloudflare` entries: they are Cloudflare connections (n76),
+    /// managed under `/cloudflare-connections`; this is the connection's ID
+    /// (the same as `id`).
+    pub cloudflare_connection_id: Option<Uuid>,
     /// Created.
     pub created_at: String,
     /// Updated.
     pub updated_at: String,
+}
+
+/// A Cloudflare connection presented as a DNS provider (kind
+/// `cloudflare`; zones are the zones its token sees).
+fn connection_as_provider(c: &kubeify_db::cloudflare::Connection) -> DnsProviderView {
+    DnsProviderView {
+        id: c.id,
+        org_id: c.org_id.map(|o| o.as_uuid()),
+        name: c.name.clone(),
+        kind: "cloudflare".to_owned(),
+        zones: crate::cloudflare::connections::zone_names(c),
+        config: json!({}),
+        credentials_set: vec!["api_token".to_owned()],
+        last_test_at: c.last_check_at.map(rfc3339),
+        last_test_ok: match c.status.as_str() {
+            "unchecked" => None,
+            s => Some(matches!(s, "ok" | "limited")),
+        },
+        last_test_error: c.last_check_error.clone(),
+        cloudflare_connection_id: Some(c.id),
+        created_at: rfc3339(c.created_at),
+        updated_at: rfc3339(c.updated_at),
+    }
 }
 
 fn provider_view(p: &DnsProvider, credentials_set: Vec<String>) -> DnsProviderView {
@@ -275,6 +305,7 @@ fn provider_view(p: &DnsProvider, credentials_set: Vec<String>) -> DnsProviderVi
         last_test_at: p.last_test_at.map(rfc3339),
         last_test_ok: p.last_test_ok,
         last_test_error: p.last_test_error.clone(),
+        cloudflare_connection_id: None,
         created_at: rfc3339(p.created_at),
         updated_at: rfc3339(p.updated_at),
     }
@@ -362,7 +393,7 @@ pub fn provider_kinds() -> Vec<ProviderKindView> {
                 "API token",
                 "credentials",
                 true,
-                "A token with Zone, DNS, Edit on the zones (Zone, Zone, Read to find them).",
+                "Stored as a Cloudflare connection (Settings, Cloudflare), which checks the token and lists its zones.",
             )],
         },
         ProviderKindView {
@@ -711,7 +742,7 @@ fn pem_error(e: &PemError) -> ApiError {
     ApiError::invalid_field(field, code, e.to_string())
 }
 
-fn clean_name(name: &str) -> Result<String, ApiError> {
+pub(crate) fn clean_name(name: &str) -> Result<String, ApiError> {
     let n = name.trim();
     if n.is_empty() || n.chars().count() > 100 || n.chars().any(char::is_control) {
         return Err(ApiError::invalid_field(
@@ -1078,13 +1109,14 @@ async fn create_acme(
         }
     };
     if let Some(pid) = req.dns_provider_id {
-        let p = db::get_dns_provider(&state.pool, pid)
+        // A DNS provider or a Cloudflare connection (one ID space, n76).
+        let p = acme::source_by_id(state, pid)
             .await?
-            .filter(|p| p.org_id.is_none() || p.org_id == owner.org())
+            .filter(|p| p.org_id().is_none() || p.org_id() == owner.org())
             .ok_or_else(|| {
                 ApiError::invalid_field("dns_provider_id", "not_found", "no such DNS provider")
             })?;
-        if p.org_id.is_none() && owner.org().is_some() {
+        if p.org_id().is_none() && owner.org().is_some() {
             // Instance providers serve org certificates only through the
             // automatic choice by zone, not by explicit reference.
             return Err(ApiError::invalid_field(
@@ -1430,6 +1462,7 @@ pub async fn update_certificate(
     responses(
         (status = 204, description = "Deleted."),
         (status = 404, description = "No such certificate (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "An Origin CA order is running.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -1444,6 +1477,21 @@ pub async fn delete_certificate(
     authorize_certs(&caller, owner)?;
     check_confirm(&req.confirm, &c.name)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if c.source == crate::certs::select::ORIGIN_CA {
+        db::lock_certificate(m.conn(), id).await?;
+        if let Some(current) = db::get_certificate(&mut *m.conn(), id).await?
+            && current.issue_state == "issuing"
+            && current.issue_started_at.is_some_and(|t| {
+                t > OffsetDateTime::now_utc()
+                    - time::Duration::seconds(crate::certs::issue::STALE_CLAIM_SECS)
+            })
+        {
+            return Err(
+                CoreError::Conflict("an order for this certificate is running".into()).into(),
+            );
+        }
+        db::queue_origin_revocation(m.conn(), id, None).await?;
+    }
     db::delete_certificate(&mut *m.conn(), id).await?;
     db::notify_changed(m.conn()).await?;
     m.commit(
@@ -1479,7 +1527,7 @@ pub async fn renew_certificate(
     let c = load_cert(&state, &caller, id).await?;
     let owner = owner_of(c.org_id);
     authorize_certs(&caller, owner)?;
-    if c.source != "acme" {
+    if c.source != "acme" && c.source != crate::certs::select::ORIGIN_CA {
         return Err(CoreError::Conflict(
             "uploaded certificates are renewed by uploading a new one".into(),
         )
@@ -1611,6 +1659,9 @@ async fn list_providers(state: &AppState, owner: Owner) -> Result<DnsProviderLis
     for p in &rows {
         items.push(provider_view(p, credential_names(state, p).await));
     }
+    for c in kubeify_db::cloudflare::list_connections(&state.pool, owner.org()).await? {
+        items.push(connection_as_provider(&c));
+    }
     Ok(DnsProviderList { items })
 }
 
@@ -1662,6 +1713,31 @@ async fn create_provider(
     authorize_providers(caller, owner)?;
     let name = clean_name(&req.name)?;
     let zones = clean_zones(&req.zones)?;
+    if req.kind == Kind::Cloudflare {
+        // A Cloudflare connection now (n76): verified, its zones come from
+        // Cloudflare; the `zones` given stand in only while Cloudflare has
+        // not listed any (it could not be reached).
+        ProviderSpec {
+            kind: Kind::Cloudflare,
+            config: object_or_empty(req.config.clone()),
+            credentials: req.credentials.clone(),
+        }
+        .validate()
+        .map_err(|(f, m)| ApiError::invalid_field(f, "provider_invalid", m))?;
+        let token = req.credentials["api_token"].as_str().unwrap_or_default();
+        let mut c =
+            super::cloudflare::create(state, caller, owner, Some(&name), token, None, false)
+                .await?;
+        if !zones.is_empty() && crate::cloudflare::connections::zone_names(&c).is_empty() {
+            let seeded: Vec<Value> = zones.iter().map(|z| json!({"name": z})).collect();
+            if let Some(u) =
+                kubeify_db::cloudflare::seed_zones(&state.pool, c.id, &Value::Array(seeded)).await?
+            {
+                c = u;
+            }
+        }
+        return Ok((StatusCode::CREATED, Json(connection_as_provider(&c))));
+    }
     let spec = ProviderSpec {
         kind: req.kind,
         config: object_or_empty(req.config),
@@ -1787,6 +1863,9 @@ pub async fn get_provider(
     caller: Caller,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<DnsProviderView>, ApiError> {
+    if let Some(c) = super::cloudflare::load(&state, &caller, id).await? {
+        return Ok(Json(connection_as_provider(&c)));
+    }
     let p = load_provider(&state, &caller, id).await?;
     let names = credential_names(&state, &p).await;
     Ok(Json(provider_view(&p, names)))
@@ -1809,6 +1888,34 @@ pub async fn update_provider(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<UpdateDnsProvider>,
 ) -> Result<Json<DnsProviderView>, ApiError> {
+    if let Some(c) = super::cloudflare::load(&state, &caller, id).await? {
+        // A Cloudflare connection: name and token only.
+        let token = match &req.credentials {
+            Some(cr) => {
+                ProviderSpec {
+                    kind: Kind::Cloudflare,
+                    config: json!({}),
+                    credentials: cr.clone(),
+                }
+                .validate()
+                .map_err(|(f, m)| ApiError::invalid_field(f, "provider_invalid", m))?;
+                cr["api_token"].as_str().map(str::to_owned)
+            }
+            None => None,
+        };
+        let name = req.name.as_deref().map(clean_name).transpose()?;
+        let updated = super::cloudflare::update(
+            &state,
+            &caller,
+            &c,
+            name.as_deref(),
+            token.as_deref(),
+            None,
+            None,
+        )
+        .await?;
+        return Ok(Json(connection_as_provider(&updated)));
+    }
     let p = load_provider(&state, &caller, id).await?;
     let owner = owner_of(p.org_id);
     let kind = Kind::parse(&p.kind)
@@ -1903,6 +2010,10 @@ pub async fn delete_provider(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<ConfirmRequest>,
 ) -> Result<StatusCode, ApiError> {
+    if let Some(c) = super::cloudflare::load(&state, &caller, id).await? {
+        super::cloudflare::delete(&state, &caller, &c, &req.confirm, false).await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let p = load_provider(&state, &caller, id).await?;
     check_confirm(&req.confirm, &p.name)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
@@ -1930,8 +2041,20 @@ pub async fn test_provider(
     caller: Caller,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<ProviderTestResult>, ApiError> {
+    if let Some(c) = super::cloudflare::load(&state, &caller, id).await? {
+        let u = super::cloudflare::check_connection(&state, &caller, &c).await?;
+        let ok = matches!(u.status.as_str(), "ok" | "limited");
+        let names = crate::cloudflare::connections::zone_names(&u);
+        let message = match (&u.last_check_error, ok) {
+            (Some(e), _) => e.clone(),
+            (None, true) if names.is_empty() => "token valid; it can see no zones".to_owned(),
+            (None, true) => format!("token valid; zones: {}", names.join(", ")),
+            (None, false) => u.status.clone(),
+        };
+        return Ok(Json(ProviderTestResult { ok, message }));
+    }
     let p = load_provider(&state, &caller, id).await?;
-    let provider = acme::build_provider(&state, &p)
+    let provider = acme::build_provider(&state, &acme::Dns01Source::Provider(p.clone()))
         .await
         .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(45), provider.test()).await;

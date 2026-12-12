@@ -361,7 +361,8 @@ impl JobHandler for IssueHandler {
         else {
             return Ok(());
         };
-        if cert.source != "acme" {
+        let origin = cert.source == super::select::ORIGIN_CA;
+        if cert.source != "acme" && !origin {
             return Ok(());
         }
         if !db::claim_issuance(&state.pool, cert.id, STALE_CLAIM_SECS, job.force)
@@ -389,33 +390,47 @@ impl JobHandler for IssueHandler {
             return Ok(());
         }
         let renewal = cert.chain_pem.is_some();
-        if let Some(reason) = preflight(state, &cert, renewal, job.force)
-            .await
-            .map_err(|e| JobError::retryable(e.to_string()))?
-        {
-            let (message, wait) = reason;
-            let next = OffsetDateTime::now_utc()
-                + time::Duration::try_from(wait).unwrap_or(time::Duration::HOUR);
-            db::defer_issuance(&state.pool, cert.id, &message, next)
+        // Cloudflare Origin CA certificates (decision n78) need no
+        // challenge and no ACME order budget.
+        let outcome = if origin {
+            crate::cloudflare::origin_ca::issue(state, &cert)
                 .await
-                .map_err(db_err)?;
-            tracing::info!(certificate = %cert.id, reason = %message, "certificate order deferred");
-            return Ok(());
-        }
-        match acme::order(state, &cert, Some(&ctx)).await {
-            Ok(issued) => {
+                .map(|o| (o.chain, o.key_pem, None, None, Some(o.cloudflare_id)))
+        } else {
+            if let Some(reason) = preflight(state, &cert, renewal, job.force)
+                .await
+                .map_err(|e| JobError::retryable(e.to_string()))?
+            {
+                let (message, wait) = reason;
+                let next = OffsetDateTime::now_utc()
+                    + time::Duration::try_from(wait).unwrap_or(time::Duration::HOUR);
+                db::defer_issuance(&state.pool, cert.id, &message, next)
+                    .await
+                    .map_err(db_err)?;
+                tracing::info!(certificate = %cert.id, reason = %message, "certificate order deferred");
+                return Ok(());
+            }
+            acme::order(state, &cert, Some(&ctx)).await.map(|i| {
+                (
+                    i.chain,
+                    i.key_pem,
+                    Some(i.account_id),
+                    Some(i.order_url),
+                    None,
+                )
+            })
+        };
+        match outcome {
+            Ok((chain, key_pem, account_id, order_url, cloudflare_id)) => {
                 let key_ct = state
                     .keyring
-                    .encrypt(
-                        &acme::key_context(cert.org_id, cert.id),
-                        issued.key_pem.as_bytes(),
-                    )
+                    .encrypt(&acme::key_context(cert.org_id, cert.id), key_pem.as_bytes())
                     .await
                     .map_err(|e| JobError::retryable(e.to_string()))?;
                 let eff = acme::effective(state)
                     .await
                     .map_err(|e| JobError::retryable(e.to_string()))?;
-                let c = &issued.chain;
+                let c = &chain;
                 let renew = renew_at(cert.id, c.not_before, c.not_after, eff.renew_before_days);
                 let mut tx = state
                     .pool
@@ -436,11 +451,21 @@ impl JobHandler for IssueHandler {
                         not_after: c.not_after,
                         renew_after: Some(renew),
                     },
-                    Some(issued.account_id),
-                    Some(&issued.order_url),
+                    account_id,
+                    order_url.as_deref(),
                 )
                 .await
                 .map_err(db_err)?;
+                if origin {
+                    // store_material locked the row. Save the actual old
+                    // serial in this transaction before overwriting it.
+                    db::queue_origin_revocation(&mut tx, cert.id, cloudflare_id.as_deref())
+                        .await
+                        .map_err(db_err)?;
+                    db::set_cloudflare_cert_id(&mut *tx, cert.id, cloudflare_id.as_deref())
+                        .await
+                        .map_err(db_err)?;
+                }
                 record_system(
                     &mut tx,
                     AuditEntry::new(
@@ -453,6 +478,7 @@ impl JobHandler for IssueHandler {
                     )
                     .metadata(json!({
                         "domains": cert.domains,
+                        "source": cert.source,
                         "issuer": c.issuer,
                         "not_after": c.not_after.unix_timestamp(),
                         "fingerprint_sha256": c.fingerprint_sha256,

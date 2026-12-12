@@ -1507,6 +1507,16 @@
               }
             }
           },
+          "409": {
+            "description": "An Origin CA order is running.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Confirmation does not match.",
             "content": {
@@ -1637,6 +1647,564 @@
               "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare-connections/{id}": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "A Cloudflare connection (no token).",
+        "operationId": "getCloudflareConnection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The connection.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Disconnects Cloudflare (type the connection's name to confirm).\nCertificates that named it fall back to the choice by zone.",
+        "operationId": "deleteCloudflareConnection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteConnectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Customer domains use it (`reason: customer_domains_in_use`, the resources named in the detail and listed in `resources` as `{id, name}`), or Kubeify still keeps objects at Cloudflare through it, all listed in the detail and in `left_at_cloudflare`: custom hostnames still being removed (`reason: customer_domains_remain`; never left), stuck custom hostnames among them (`reason: customer_domains_stuck`), or DNS records, SSL rules, certificates, a zone's customer domains setup or SSL Full rules (`reason: cloudflare_objects`); for the last two `leave_at_cloudflare` disconnects anyway.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Renames a connection or replaces its token (a new token is verified and\nchecked before it is stored).",
+        "operationId": "updateCloudflareConnection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateCloudflareConnection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name in use, or the token is already connected.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input, or Cloudflare refused the token.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare-connections/{id}/check": {
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Checks a connection now: the token, its accounts and zones, and what it\nmay do on each zone (nothing is changed at Cloudflare).",
+        "operationId": "checkCloudflareConnection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The connection with the new results.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare-connections/{id}/conflicts": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "The names in conflict in a connection's zones (what \"Take over all\"\nwould take over; the connection's managers).",
+        "operationId": "listCloudflareConflicts",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Names in conflict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareZoneConflicts"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare-connections/{id}/proxy-adopted": {
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Lets the automatic proxy setting apply to names whose DNS-only records\nKubeify adopted (they stay DNS only until switched; audited). The\nconnection's managers.",
+        "operationId": "proxyAdoptedCloudflareNames",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareProxyAdopted"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Switched; records follow within seconds (each name is proxied once Cloudflare checks its origin strictly and its certificate is in place).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareZoneConflicts"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare-connections/{id}/take-over": {
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Takes over the records Kubeify did not create at the listed names of\none zone (each name's records as listed then, once; audited per name\nand for the zone). The connection's managers (`provider:manage`, or\ninstance admins for an instance connection).",
+        "operationId": "takeOverCloudflareZone",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareZoneTakeOver"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Taken over; records follow within seconds. The names still in conflict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareZoneConflicts"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A listed name is not in conflict any more, or its records changed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare-connections/{id}/zones/{zone_id}/fallback-origin": {
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Resolves a fallback origin kept for review (Sol r5): Kubeify cannot tell\nwhether it made the setting, so it never removes it by itself. \"This is\nours — remove it\" removes it at Cloudflare and then Kubeify's record;\n\"Not ours — forget it\" leaves the setting and the record at Cloudflare\nand forgets both. The connection's managers; audited.",
+        "operationId": "resolveCloudflareFallbackReview",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Cloudflare zone ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareFallbackReviewChoice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Resolved."
+          },
+          "404": {
+            "description": "No such connection (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not kept for review (any more), the fallback origin changed since it was shown, Cloudflare refused or cannot be read (`ours`), or a Cloudflare pass is running (`reason: operation_running`, `not_ours`; try again).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid decision.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare-connections/{id}/zones/{zone_id}/ssl-strict": {
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Sets a zone's own SSL mode to Full (strict): the fix for names that\nwait because the token cannot write Configuration Rules (Sol R2-8). It\naffects every site in the zone, so the zone's name must be typed;\naudited. Needs the token's Zone Settings permission. The connection's\nmanagers.",
+        "operationId": "setCloudflareZoneStrict",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Cloudflare zone ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareZoneStrict"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Set; waiting names follow within seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareZoneStrictResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such connection or zone (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The token lacks Zone Settings Edit on the zone, or Cloudflare refused the change.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloudflare/token-template": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "How to create a token for Kubeify: pre-filled links to Cloudflare's\n\"create API token\" form and the permissions it needs (any signed-in\nuser).",
+        "operationId": "cloudflareTokenTemplate",
+        "responses": {
+          "200": {
+            "description": "Links and permissions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareTokenTemplate"
                 }
               }
             }
@@ -3384,6 +3952,336 @@
         }
       }
     },
+    "/api/v1/custom-hostnames/{id}": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "One customer domain.",
+        "operationId": "getCustomHostname",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Customer domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The customer domain.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such customer domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Removes a customer domain: it stops routing at once and is removed at\nCloudflare in the background.",
+        "operationId": "deleteCustomHostname",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Customer domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "403": {
+            "description": "Missing custom_hostname:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such customer domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/custom-hostnames/{id}/check": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Asks Cloudflare about a customer domain now (after the customer changed\ntheir DNS) and restarts the polling backoff.",
+        "operationId": "checkCustomHostname",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Customer domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Checked (or queued, when Cloudflare is slow).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing custom_hostname:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such customer domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/custom-hostnames/{id}/conflict": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Resolves a conflict (review round 2, decision M): Cloudflare has a\ncustom hostname of the name Kubeify did not create or cannot prove it\ncreated. \"This is ours\" needs `domain:manage` (Kubeify may later remove\nthe adopted custom hostname); \"Not ours\" needs `custom_hostname:manage`.\nBoth are audited.",
+        "operationId": "resolveCustomHostnameConflict",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Customer domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveConflictRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Adopted (`ours`; for a customer domain being removed: removed at Cloudflare next).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "Forgotten (`not_ours`)."
+          },
+          "403": {
+            "description": "Missing permission.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such customer domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not a conflict, or Cloudflare's custom hostname changed since it was shown (check again).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid decision, or `cloudflare_id` missing.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/custom-hostnames/{id}/ssl-exception": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Allows Kubeify's `ssl: full` exception for one customer domain again\n(after it was removed): Kubeify sets SSL Full for it only. Needs\n`domain:manage` (it relaxes how Cloudflare checks the origin).",
+        "operationId": "allowCustomHostnameSslException",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Customer domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "On (the rule follows within seconds).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such customer domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Removes Kubeify's `ssl: full` exception of one customer domain (review\nround 2, decision O): Cloudflare validates its origin certificate under\nFull (strict) again, and the exception is not added again by itself\n(a Cloudflare 526 is then reported as failing).",
+        "operationId": "removeCustomHostnameSslException",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Customer domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Removed (the rule follows within seconds).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing custom_hostname:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such customer domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/databases/catalogue": {
       "get": {
         "tags": [
@@ -4582,7 +5480,7 @@
             }
           },
           "409": {
-            "description": "The name (and path) is already in use.",
+            "description": "The name (and path) is already in use, or `cloudflare_proxy: off` on the origin of the resource's customer domains.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4636,6 +5534,225 @@
           },
           "404": {
             "description": "No such domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/domains/{domain_id}/cloudflare/origin-pull-take-over": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Lets Kubeify take over a name's per-hostname origin-pull association\nthat uses someone else's client certificate (Sol H4): Kubeify then\nassociates its own, and its servers require it again. Whoever relied\non the other certificate for this name loses it there. Explicit and\naudited; one-shot (an association changed since it was shown is left\nalone and needs approval again).",
+        "operationId": "takeOverDomainCloudflareOriginPull",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareOriginPullTakeOver"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Approved; Kubeify replaces the association within seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain or managed name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name has no such association any more (`reason: records_changed`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/domains/{domain_id}/cloudflare/take-over": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Lets Kubeify manage a domain's name (or its www alias) whose records it\ndid not create: they are rewritten to point at Kubeify (audited).",
+        "operationId": "takeOverDomainCloudflareRecords",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareTakeOver"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Taken over; records follow within seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain or managed name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is not in conflict, or its records changed since they were listed (`reason: records_changed`: review them again).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/domains/{domain_id}/cloudflare/wildcard-rule": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Applies an explicit wildcard route's SSL Full (strict) rule although\nnames under its base that Kubeify does not manage would get it too\n(Cloudflare's wildcard operator matches every depth; audited, listing\nthem). Names found there later need approval again.",
+        "operationId": "approveDomainCloudflareWildcardRule",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareWildcardRule"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Accepted; the rule follows within seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain or managed wildcard.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The names under the base changed since they were listed (`reason: records_changed`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8625,6 +9742,319 @@
         }
       }
     },
+    "/api/v1/instance/cloudflare-connections": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Instance-owned Cloudflare connections (instance admins).",
+        "operationId": "listInstanceCloudflareConnections",
+        "responses": {
+          "200": {
+            "description": "Connections (no tokens).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Connects Cloudflare to the instance (instance admins): for the panel\ndomain, the instance's wildcard base and other instance-owned names.",
+        "operationId": "createInstanceCloudflareConnection",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCloudflareConnection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Connected (check results included).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name in use, or the token is already connected.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input, or Cloudflare refused the token (`token_refused`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/cloudflare/dns": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "The instance's own names at Cloudflare (instance admins).",
+        "operationId": "getInstanceCloudflareDns",
+        "responses": {
+          "200": {
+            "description": "Proxy settings, managed names and zones.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceCloudflareDns"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Changes the proxy settings of the panel domain, the ingress host name\nand the generated names' wildcard (audited).",
+        "operationId": "updateInstanceCloudflareDns",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateInstanceCloudflareDns"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved; records follow within seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceCloudflareDns"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/cloudflare/dns/take-over": {
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Lets Kubeify manage an instance name whose records it did not create\n(they are rewritten to point at Kubeify; audited).",
+        "operationId": "takeOverInstanceCloudflareName",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareTakeOver"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Taken over; records follow within seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceCloudflareDns"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such managed instance name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is not in conflict, or its records changed since they were listed (`reason: records_changed`: review them again).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/cloudflare/ip-ranges": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Cloudflare's edge address ranges in force (instance admins): fetched\ndaily from Cloudflare, else the built-in list.",
+        "operationId": "cloudflareIpRanges",
+        "responses": {
+          "200": {
+            "description": "The ranges.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareIpRanges"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/cloudflare/reset-ownership": {
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Gives this installation a new marker and forgets every Cloudflare\nobject ID it stored (Opus L-e): for a database cloned from another\ninstallation (a staging copy of production), so it never changes or\ndeletes the original's records, rules, certificates or custom\nhostnames. A restore of the same installation does not need it.\nInstance admins; audited.",
+        "operationId": "resetCloudflareOwnership",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudflareOwnershipResetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Reset; Kubeify starts over and treats what it finds at Cloudflare as someone else's.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareOwnershipReset"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A Cloudflare pass or a customer domain operation is talking to Cloudflare right now (`reason: operation_running`; the reset waits up to 20 s for passes); nothing changed, try again in a few minutes.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instance/default-org": {
       "put": {
         "tags": [
@@ -9120,6 +10550,36 @@
           },
           "403": {
             "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/origin": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "getInstanceOrigin",
+        "responses": {
+          "200": {
+            "description": "Origin exposure of the instance and of every server.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceOriginView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Instance admins only (settings and servers).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -13251,7 +14711,7 @@
         "tags": [
           "orgs"
         ],
-        "summary": "Deletes an organization and everything in it (`org:delete`, owners\nonly). Requires typing the org's slug. Refused while it still has live\nprojects (`409`, `reason: projects_remain`), while servers or clusters\nare dedicated to it (`reason: dedicated_targets_remain`: an instance\nadmin releases them first, which runs the release checks and asks for\nthe host-access acknowledgement), for the last remaining org\n(`reason: only_org`), and for the default org unless\n`new_default_org_id` names its successor (`reason: default_org`).",
+        "summary": "Deletes an organization and everything in it (`org:delete`, owners\nonly). Requires typing the org's slug. Refused while it still has live\nprojects (`409`, `reason: projects_remain`), while servers or clusters\nare dedicated to it (`reason: dedicated_targets_remain`: an instance\nadmin releases them first, which runs the release checks and asks for\nthe host-access acknowledgement), for the last remaining org\n(`reason: only_org`), for the default org unless\n`new_default_org_id` names its successor (`reason: default_org`), and\nwhile Kubeify still keeps objects at Cloudflare for it, all listed in\nthe detail and in `left_at_cloudflare` — DNS records, SSL rules and\ncertificates for its names, customer domains of its deleted projects,\nits connections' zones' setup and SSL Full rules: `reason:\ncustomer_domains_remain` while customer domains are still being\nremoved (never left then), `cloudflare_cleanup_stuck` when customer\ndomains whose removal cannot succeed are among them,\n`cloudflare_cleanup` otherwise; for the last two `leave_at_cloudflare`\ndeletes anyway and leaves all of it there.",
         "operationId": "deleteOrg",
         "parameters": [
           {
@@ -13290,7 +14750,7 @@
             }
           },
           "409": {
-            "description": "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).",
+            "description": "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), Kubeify still keeps objects at Cloudflare for it, all listed in the detail and in `left_at_cloudflare`: customer domains still being removed (`reason: customer_domains_remain`; never left), stuck customer domains among them (`reason: cloudflare_cleanup_stuck`), or DNS records, SSL rules, certificates, zones' customer domains setup or SSL Full rules (`reason: cloudflare_cleanup`); for the last two `leave_at_cloudflare` deletes anyway, it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -14299,6 +15759,163 @@
           },
           "404": {
             "description": "Unknown or inaccessible chat.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/cloudflare-connections": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "An org's Cloudflare connections (`provider:manage`).",
+        "operationId": "listOrgCloudflareConnections",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Connections (no tokens).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "Connects Cloudflare to an org (`provider:manage`): the token is\nverified, its zones and permissions checked, then stored encrypted.",
+        "operationId": "createOrgCloudflareConnection",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCloudflareConnection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Connected (check results included).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudflareConnectionView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name in use, or the token is already connected.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input, or Cloudflare refused the token (`token_refused`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/cloudflare/dns": {
+      "get": {
+        "tags": [
+          "cloudflare"
+        ],
+        "summary": "An organization's names at Cloudflare (`provider:manage`).",
+        "operationId": "getOrgCloudflareDns",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Managed names and zones.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgCloudflareDns"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -17783,6 +19400,361 @@
           },
           "422": {
             "description": "Invalid schedule, time zone, command, ...",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/custom-hostnames": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "A resource's customer domains with Cloudflare's statuses and the\nrecords each customer adds.",
+        "operationId": "listCustomHostnames",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Customer domains.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Adds a customer domain: Kubeify creates the custom hostname at\nCloudflare (custom origin = the resource's origin domain) and answers\nwith the records the customer adds. It routes once Cloudflare accepted\nit; Cloudflare sends traffic once the customer's CNAME is in place and\nthe certificate is issued.",
+        "operationId": "createCustomHostname",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCustomHostname"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created at Cloudflare.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Cloudflare's answer was unclear (unreachable, a server error) or Kubeify failed after it: kept as `pending` with `last_error`; Kubeify finds out in the background (adopting only a custom hostname it created).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing custom_hostname:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Customer domains are off; the name is taken (another customer domain, a domain, the panel, an instance base, another org's wildcard); a cap is reached; Cloudflare refused it, or already has a custom hostname of that name Kubeify did not create (left alone).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid host name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/custom-hostnames/settings": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Customer domains of a resource: on or off, and what is missing.",
+        "operationId": "getCustomHostnameSettings",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameSettingsView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Switches customer domains on (or moves them to another of the\nresource's domains in the same zone) and checks the zone: Kubeify sets\na fallback origin where none exists and reports what only the owner can\ndo in Cloudflare (enable Cloudflare for SaaS, proxy the origin record).",
+        "operationId": "setCustomHostnameSettings",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CustomHostnameSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "On; `status`/`problems` say what is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Customer domains exist in another zone, the resource cannot have them (database, Kubernetes), or the origin domain's Cloudflare proxy is switched off.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input (unknown connection, domain not the resource's or not in the zone).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Switches customer domains off: every customer domain is removed at\nCloudflare (in the background) and stops routing at once.",
+        "operationId": "disableCustomHostnames",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Off."
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access), or not on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/custom-hostnames/settings/check": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Checks the zone's setup again now (after fixing something in\nCloudflare).",
+        "operationId": "checkCustomHostnameSettings",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Checked.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomHostnameSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access), or not on.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -23138,6 +25110,128 @@
         }
       }
     },
+    "/api/v1/servers/{server_id}/origin": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "getServerOrigin",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The server's Cloudflare-only firewall and what reveals its address.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerOriginView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:servers.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "updateServerOrigin",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerOriginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved; the server's edge and firewall follow in the background.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerOriginView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:servers.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`on` cannot be set on this server (`reason`: `join_endpoint` — a control-plane host whose join endpoint and mesh relay share port 443; `edge_unknown`; `kubernetes_node`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/servers/{server_id}/ping": {
       "post": {
         "tags": [
@@ -25443,6 +27537,14 @@
             "type": "string",
             "description": "Non-secret prefix (`kbt_` + 8 characters) to recognize it."
           },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The only resource the token may act on (None: every target its\npermissions allow)."
+          },
           "status": {
             "type": "string",
             "description": "`active`, `expired` or `revoked`."
@@ -26821,7 +28923,7 @@
           },
           "source": {
             "type": "string",
-            "description": "`acme` or `custom`."
+            "description": "`acme`, `custom` or `origin_ca` (Cloudflare Origin CA)."
           }
         }
       },
@@ -27014,7 +29116,7 @@
           },
           "source": {
             "type": "string",
-            "description": "`acme` or `custom`."
+            "description": "`acme`, `custom` or `origin_ca` (a Cloudflare Origin CA certificate\nfor names Cloudflare proxies, issued and renewed automatically)."
           },
           "state": {
             "type": "string",
@@ -27321,6 +29423,1054 @@
               "null"
             ],
             "description": "Display-name claim (default `name`, then `preferred_username`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CloudflareAccount": {
+        "type": "object",
+        "description": "An account a connection's token sees.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Account ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Account name."
+          }
+        }
+      },
+      "CloudflareCapability": {
+        "type": "string",
+        "description": "Something a connection can be used for.",
+        "enum": [
+          "dns_records",
+          "ssl_certificates",
+          "config_rules",
+          "zone_settings",
+          "custom_hostnames"
+        ]
+      },
+      "CloudflareCapabilityResult": {
+        "type": "object",
+        "description": "One capability on one zone.",
+        "required": [
+          "grant"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, in plain words (denied, unavailable, unknown)."
+          },
+          "grant": {
+            "$ref": "#/components/schemas/CloudflareGrant",
+            "description": "Verdict."
+          }
+        }
+      },
+      "CloudflareCapabilitySummary": {
+        "type": "object",
+        "description": "One capability across the connection's zones.",
+        "required": [
+          "capability",
+          "label",
+          "permission",
+          "unlocks",
+          "status",
+          "granted_zones",
+          "missing_zones"
+        ],
+        "properties": {
+          "capability": {
+            "$ref": "#/components/schemas/CloudflareCapability",
+            "description": "Capability."
+          },
+          "granted_zones": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Zones where it is granted."
+          },
+          "label": {
+            "type": "string",
+            "description": "Short label."
+          },
+          "missing_zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareMissingZone"
+            },
+            "description": "Zones where it is not, with the reason."
+          },
+          "permission": {
+            "type": "string",
+            "description": "Permission the token needs."
+          },
+          "status": {
+            "type": "string",
+            "description": "`granted` (every zone), `partial` (some zones), `denied` (no zone;\nthe token lacks the permission somewhere), `unavailable` (no zone\noffers it), `unknown` (not checked)."
+          },
+          "unlocks": {
+            "type": "string",
+            "description": "What it unlocks."
+          }
+        }
+      },
+      "CloudflareConnectionList": {
+        "type": "object",
+        "description": "Connections.",
+        "required": [
+          "items",
+          "org_names_unmanaged"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareConnectionView"
+            },
+            "description": "Items."
+          },
+          "org_names_unmanaged": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareOrgNamesNotice"
+            },
+            "description": "Organizations' domains in zones only the instance's connections\nhold, while the instance has several organizations: Kubeify does not\nmanage their DNS records (an instance connection keeps an org's names\nonly while the instance has a single org; decision n78), so the org\nshould connect its own token. Instance list: every org; an org's\nlist: its own."
+          }
+        }
+      },
+      "CloudflareConnectionView": {
+        "type": "object",
+        "description": "A Cloudflare connection (the token is never returned).",
+        "required": [
+          "id",
+          "name",
+          "status",
+          "accounts",
+          "zones",
+          "capabilities",
+          "migrated_from_dns_provider",
+          "manage_dns",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareAccount"
+            },
+            "description": "Accounts the token sees."
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareCapabilitySummary"
+            },
+            "description": "Each capability across the zones, with what it unlocks."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Created."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "last_check_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last check."
+          },
+          "last_ok_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last check that found the token working."
+          },
+          "manage_dns": {
+            "type": "boolean",
+            "description": "Kubeify manages DNS records in its zones: proxied records, origin\ncertificates, per-host SSL rules (decision n78). Off for\nconnections carried over from a DNS provider until turned on."
+          },
+          "migrated_from_dns_provider": {
+            "type": "boolean",
+            "description": "Carried over from a Cloudflare DNS provider (same ID)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Owning org (null: instance-owned)."
+          },
+          "status": {
+            "type": "string",
+            "description": "`unchecked` (not checked yet), `ok` (every capability on every\nzone), `limited` (works; some capabilities or zones missing),\n`failed` (Cloudflare refused the token), `error` (the check could\nnot complete)."
+          },
+          "status_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What went wrong or is missing, in plain words."
+          },
+          "token_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the token expires (RFC 3339; null: never or unknown)."
+          },
+          "token_kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`user` or `account` (who owns the token at Cloudflare)."
+          },
+          "token_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`active`, `disabled` or `expired`."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "Updated."
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareZone"
+            },
+            "description": "Zones the token sees, with what it may do on each."
+          }
+        }
+      },
+      "CloudflareDnsName": {
+        "type": "object",
+        "description": "A name whose record Kubeify manages at Cloudflare.",
+        "required": [
+          "hostname",
+          "kind",
+          "zone",
+          "connection_id",
+          "state",
+          "proxied",
+          "proxied_live",
+          "certificate",
+          "ssl_strict_rule",
+          "authenticated_origin_pulls",
+          "origin_pull_certificate",
+          "records",
+          "conflicts",
+          "adopted_dns_only",
+          "wildcard_overlap",
+          "wildcard_approved"
+        ],
+        "properties": {
+          "adopted_dns_only": {
+            "type": "boolean",
+            "description": "Kubeify adopted DNS-only records here and keeps them DNS only\nunder `auto` until the owner switches the proxy on (`POST\n…/cloudflare-connections/{id}/proxy-adopted`)."
+          },
+          "authenticated_origin_pulls": {
+            "type": "boolean",
+            "description": "Cloudflare authenticates itself to the servers for it\n(Authenticated Origin Pulls on in the zone, name proxied)."
+          },
+          "certificate": {
+            "type": "string",
+            "description": "The certificate it gets: `origin_ca` (Cloudflare Origin CA) or\n`acme` (Let's Encrypt)."
+          },
+          "conflicts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareDnsRecord"
+            },
+            "description": "Records Kubeify did not create at the name (state `conflict`)."
+          },
+          "connection_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Connection."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What is missing or why, in plain words."
+          },
+          "domain_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The domain it belongs to (domains, www aliases, database domains)."
+          },
+          "foreign_origin_pull_certificate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "That certificate's ID (send it to take the association over)."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "Host name (`*.base` for the generated names' wildcard)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`domain`, `alias`, `database`, `base`, `ingress`, `panel`,\n`panel_pending`, `fallback`."
+          },
+          "origin_pull_certificate": {
+            "type": "string",
+            "description": "The client certificate the servers check for it: `own` (Kubeify's,\npresented only by this installation's zones), `shared`\n(Cloudflare's shared one is accepted: any Cloudflare customer can\npresent it), `none`."
+          },
+          "proxied": {
+            "type": "boolean",
+            "description": "Kubeify means the name to be proxied."
+          },
+          "proxied_live": {
+            "type": "boolean",
+            "description": "The record is proxied at Cloudflare now."
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareDnsRecord"
+            },
+            "description": "Records Kubeify owns."
+          },
+          "ssl_strict_rule": {
+            "type": "boolean",
+            "description": "Kubeify's SSL Full (strict) rule covers it."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`, `ok`, `waiting` (an ordering step: SSL rule or\ncertificate first; a name meant to be proxied is not published\nuntil then), `blocked` (meant to be proxied, and only the owner can\nunblock it: the zone is not active yet, Cloudflare cannot be made to\ncheck the origin's certificate, or a wildcard rule needs approval;\n`detail` names the fix), `conflict` (records Kubeify did not\ncreate: take them over), `missing_permission` (the token lacks a\npermission, named in `detail`), `error`, `released` (Kubeify no\nlonger manages the record: it stays at Cloudflare as it is;\nobserved only)."
+          },
+          "synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last sync with Cloudflare (RFC 3339)."
+          },
+          "trust_conflict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A trust conflict (Sol H4): the name has someone else's\nper-hostname origin-pull certificate at Cloudflare, so its servers\nrequire no client certificate for it. Remove that association in\nCloudflare, or let Kubeify take it over (`POST\n/domains/{id}/cloudflare/origin-pull-take-over`)."
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A caveat worth showing next to the name (e.g. what the shared\norigin-pull certificate means for IP allowlists and rate limits)."
+          },
+          "wildcard_approved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The overlapping names an admin accepted."
+          },
+          "wildcard_overlap": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "An explicit wildcard route: names under its base Kubeify does not\nmanage, which its SSL rule would also cover (they wait for an admin\nto accept them, `POST /domains/{id}/cloudflare/wildcard-rule`)."
+          },
+          "zone": {
+            "type": "string",
+            "description": "Zone."
+          }
+        }
+      },
+      "CloudflareDnsRecord": {
+        "type": "object",
+        "description": "A record found at Cloudflare.",
+        "required": [
+          "type",
+          "content",
+          "proxied"
+        ],
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "Content."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cloudflare's record ID (what a take-over approves)."
+          },
+          "proxied": {
+            "type": "boolean",
+            "description": "Proxied."
+          },
+          "type": {
+            "type": "string",
+            "description": "`A`, `AAAA` or `CNAME`."
+          }
+        }
+      },
+      "CloudflareFallbackReview": {
+        "type": "object",
+        "description": "A customer domains fallback origin kept for review (Sol r5): no\nresource uses the zone any more, and the setting names Kubeify's\nrecord, but Kubeify never got Cloudflare's answer proving it made the\nsetting (someone may have set the same one since). Kubeify never\nremoves it by itself: the connection's managers say \"This is ours —\nremove it\" or \"Not ours — forget it\".",
+        "required": [
+          "connection_id",
+          "zone_id",
+          "zone_name",
+          "fallback_origin"
+        ],
+        "properties": {
+          "connection_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Connection that set up the zone."
+          },
+          "fallback_origin": {
+            "type": "string",
+            "description": "The fallback origin (Kubeify's record name): send it back with the\nchoice."
+          },
+          "zone_id": {
+            "type": "string",
+            "description": "Zone ID."
+          },
+          "zone_name": {
+            "type": "string",
+            "description": "Zone name."
+          }
+        }
+      },
+      "CloudflareFallbackReviewChoice": {
+        "type": "object",
+        "description": "The owner's choice for a fallback origin kept for review.",
+        "required": [
+          "decision",
+          "fallback_origin"
+        ],
+        "properties": {
+          "decision": {
+            "type": "string",
+            "description": "`ours`: Kubeify made this setting; it is removed at Cloudflare (while\nit still names the record shown), then Kubeify removes its record.\n`not_ours`: someone else's; Kubeify forgets the setting and its\nrecord, both stay at Cloudflare."
+          },
+          "fallback_origin": {
+            "type": "string",
+            "description": "The `fallback_origin` shown: the choice applies only while it is\nunchanged (else `409`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CloudflareGrant": {
+        "type": "string",
+        "description": "A probe's verdict.",
+        "enum": [
+          "granted",
+          "denied",
+          "unavailable",
+          "unknown"
+        ]
+      },
+      "CloudflareIpRanges": {
+        "type": "object",
+        "description": "Cloudflare's edge address ranges in force.",
+        "required": [
+          "source",
+          "ipv4",
+          "ipv6"
+        ],
+        "properties": {
+          "fetched_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last successful fetch."
+          },
+          "ipv4": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IPv4 ranges."
+          },
+          "ipv6": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IPv6 ranges."
+          },
+          "last_attempt_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last attempt."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last attempt's error."
+          },
+          "source": {
+            "$ref": "#/components/schemas/CloudflareRangesSource",
+            "description": "`fetched` (from Cloudflare's `/ips`) or `built_in`."
+          }
+        }
+      },
+      "CloudflareMissingZone": {
+        "type": "object",
+        "description": "A zone where a capability is missing.",
+        "required": [
+          "zone",
+          "grant"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why."
+          },
+          "grant": {
+            "$ref": "#/components/schemas/CloudflareGrant",
+            "description": "Verdict."
+          },
+          "zone": {
+            "type": "string",
+            "description": "Zone name."
+          }
+        }
+      },
+      "CloudflareOnly": {
+        "type": "string",
+        "description": "A server's `cloudflare_only` setting.",
+        "enum": [
+          "auto",
+          "on",
+          "off"
+        ]
+      },
+      "CloudflareOrgNamesNotice": {
+        "type": "object",
+        "description": "An org's domains no connection manages any more (see\n[`CloudflareConnectionList::org_names_unmanaged`]).",
+        "required": [
+          "org_id",
+          "org_name",
+          "hostnames",
+          "count",
+          "message"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "description": "How many.",
+            "minimum": 0
+          },
+          "hostnames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Some of its domains (at most 20)."
+          },
+          "message": {
+            "type": "string",
+            "description": "What to do, in words."
+          },
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The org."
+          },
+          "org_name": {
+            "type": "string",
+            "description": "Its name."
+          }
+        }
+      },
+      "CloudflareOriginPullTakeOver": {
+        "type": "object",
+        "description": "Replace someone else's origin-pull association of a name with\nKubeify's.",
+        "required": [
+          "hostname",
+          "certificate_id"
+        ],
+        "properties": {
+          "certificate_id": {
+            "type": "string",
+            "description": "The other certificate's ID shown (`foreign_origin_pull_certificate`):\nexactly that association is replaced, or `409` (look again)."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "The name (`hostname` of the domain's Cloudflare state)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CloudflareOwnershipReset": {
+        "type": "object",
+        "description": "What a reset forgot.",
+        "required": [
+          "names",
+          "zones",
+          "certificates",
+          "custom_hostnames",
+          "custom_hostnames_dropped",
+          "full_rules"
+        ],
+        "properties": {
+          "certificates": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Origin CA certificates Kubeify no longer revokes.",
+            "minimum": 0
+          },
+          "custom_hostnames": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Customer domains whose Cloudflare objects were forgotten (now\nconflicts: their owner says whether the custom hostname at\nCloudflare is the app's).",
+            "minimum": 0
+          },
+          "custom_hostnames_dropped": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Customer domains being removed that were forgotten (never removed\nfrom here: their custom hostnames are the original's).",
+            "minimum": 0
+          },
+          "full_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Records of SSL Full rules for customer domains forgotten.",
+            "minimum": 0
+          },
+          "names": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Managed names forgotten (their records stay at Cloudflare).",
+            "minimum": 0
+          },
+          "zones": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Zones whose rules and client certificates were forgotten.",
+            "minimum": 0
+          }
+        }
+      },
+      "CloudflareOwnershipResetRequest": {
+        "type": "object",
+        "description": "Reset this installation's Cloudflare ownership.",
+        "required": [
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "string",
+            "description": "`reset cloudflare ownership`, typed to confirm."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CloudflarePermission": {
+        "type": "object",
+        "description": "A permission the token needs.",
+        "required": [
+          "label",
+          "capabilities",
+          "prefilled"
+        ],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareCapability"
+            },
+            "description": "Capabilities it gives (empty: needed to list zones)."
+          },
+          "label": {
+            "type": "string",
+            "description": "As Cloudflare's form names it (`Zone → DNS → Edit`)."
+          },
+          "prefilled": {
+            "type": "boolean",
+            "description": "Whether the links fill it in (otherwise add it by hand)."
+          }
+        }
+      },
+      "CloudflareProxyAdopted": {
+        "type": "object",
+        "description": "Switch adopted DNS-only names to the automatic proxy.",
+        "required": [
+          "hostnames"
+        ],
+        "properties": {
+          "hostnames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names shown (`adopted[].hostname`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CloudflareProxyChoice": {
+        "type": "string",
+        "description": "Cloudflare's proxy for a name whose record Kubeify manages.",
+        "enum": [
+          "auto",
+          "on",
+          "off"
+        ]
+      },
+      "CloudflareRangesSource": {
+        "type": "string",
+        "description": "Where the ranges in force come from.",
+        "enum": [
+          "fetched",
+          "built_in"
+        ]
+      },
+      "CloudflareTakeOver": {
+        "type": "object",
+        "description": "Take over the records at a name that Kubeify did not create.",
+        "required": [
+          "hostname",
+          "record_ids"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string",
+            "description": "The managed name in conflict (a domain's name or its www alias)."
+          },
+          "record_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The IDs of the records shown (`conflicts[].id`): exactly the\nrecords listed now, or `409` (\"look again\"; Sol R2-9). Exactly\nthese are taken over, once; records found later at the name are a\nconflict again."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CloudflareTakeOverName": {
+        "type": "object",
+        "description": "One name of a zone take-over, with the records shown for it.",
+        "required": [
+          "hostname",
+          "record_ids"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string",
+            "description": "The name in conflict."
+          },
+          "record_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The IDs of the records shown for it (`conflicts[].id`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CloudflareTokenTemplate": {
+        "type": "object",
+        "description": "How to create a token.",
+        "required": [
+          "user_token_url",
+          "account_token_url",
+          "permissions"
+        ],
+        "properties": {
+          "account_token_url": {
+            "type": "string",
+            "description": "Opens the \"create account API token\" form, pre-filled (account\ntokens outlive the person who created them)."
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflarePermission"
+            },
+            "description": "Every permission, in the form's terms."
+          },
+          "user_token_url": {
+            "type": "string",
+            "description": "Opens the \"create user API token\" form, pre-filled (all zones of\nall accounts; narrow it there if you like)."
+          }
+        }
+      },
+      "CloudflareWildcardRule": {
+        "type": "object",
+        "description": "Accept an explicit wildcard route's SSL rule over names Kubeify does\nnot manage.",
+        "required": [
+          "hostname",
+          "names"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string",
+            "description": "The wildcard (`*.x.example.com`)."
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names shown (`wildcard_overlap`): exactly those listed now, or\n`409` (look again)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CloudflareZone": {
+        "type": "object",
+        "description": "A zone the token sees, with what it may do there.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "Account ID."
+          },
+          "account_name": {
+            "type": "string",
+            "description": "Account name."
+          },
+          "capabilities": {
+            "type": "object",
+            "description": "Results per capability (`dns_records`, ...).",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CloudflareCapabilityResult"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string",
+            "description": "Cloudflare's zone ID (empty for zones carried over from a DNS\nprovider and not checked yet)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Zone name."
+          },
+          "paused": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Cloudflare is paused for the zone (it serves the records DNS only,\nwhatever their proxy status: Sol H2). None: not known (an entry\nstored before Kubeify read the flag, or an answer without it): the\nentry's status then is no evidence the zone proxies anything (Sol r4\nH2, r5)."
+          },
+          "plan": {
+            "type": "string",
+            "description": "Plan name."
+          },
+          "status": {
+            "type": "string",
+            "description": "`active`, `pending`, ..."
+          }
+        }
+      },
+      "CloudflareZoneConflicts": {
+        "type": "object",
+        "description": "The conflicts in a connection's zones.",
+        "required": [
+          "names",
+          "adopted"
+        ],
+        "properties": {
+          "adopted": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareDnsName"
+            },
+            "description": "Names whose DNS-only records Kubeify adopted and keeps DNS only\n(\"DNS only – adopted, switch to proxied?\")."
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareDnsName"
+            },
+            "description": "Names in conflict (with the records Kubeify did not create)."
+          }
+        }
+      },
+      "CloudflareZoneState": {
+        "type": "object",
+        "description": "A zone's Cloudflare-side state.",
+        "required": [
+          "zone",
+          "connection_id",
+          "authenticated_origin_pulls",
+          "origin_pull_certificate",
+          "ssl_rules",
+          "ssl_rule_hosts",
+          "ssl_overrides",
+          "strict_blocked",
+          "zone_id"
+        ],
+        "properties": {
+          "authenticated_origin_pulls": {
+            "type": "string",
+            "description": "Global Authenticated Origin Pulls (Cloudflare's shared\ncertificate): `on`, `off`, `denied` (the token lacks Zone Settings\nEdit), `error`, `unknown`."
+          },
+          "authenticated_origin_pulls_detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why (not on)."
+          },
+          "connection_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Connection."
+          },
+          "origin_pull_certificate": {
+            "type": "string",
+            "description": "Kubeify's own origin-pull certificate per host name: `own` (in\nuse), `shared` (not possible here: Cloudflare's shared certificate\nis used), `none`."
+          },
+          "ssl_mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The zone's own SSL mode, as last read."
+          },
+          "ssl_overrides": {
+            "type": "string",
+            "description": "Other configuration rules set the SSL mode: `some`, `none`,\n`unknown` (they cannot be read without the Config Rules permission)."
+          },
+          "ssl_rule_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names Kubeify's SSL rules cover."
+          },
+          "ssl_rules": {
+            "type": "string",
+            "description": "Kubeify's SSL rules: `none`, `ok`, `missing_permission`, `error`."
+          },
+          "ssl_rules_detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why."
+          },
+          "ssl_rules_verified_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Kubeify last confirmed its SSL rules at Cloudflare (read back,\nafter every other rule setting the SSL mode; RFC 3339)."
+          },
+          "strict_blocked": {
+            "type": "boolean",
+            "description": "Names meant to be proxied wait because the token cannot write\nConfiguration Rules and the zone is not Full (strict): add the\npermission, or set the zone's SSL mode (`POST\n…/cloudflare-connections/{id}/zones/{zone_id}/ssl-strict`)."
+          },
+          "zone": {
+            "type": "string",
+            "description": "Zone."
+          },
+          "zone_id": {
+            "type": "string",
+            "description": "Cloudflare's zone ID."
+          },
+          "zone_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The zone's status at Cloudflare when Kubeify last read it (`active`,\n`pending`, `paused`, ...); nothing meant to be proxied is published\nin a zone that is not active."
+          }
+        }
+      },
+      "CloudflareZoneStrict": {
+        "type": "object",
+        "description": "Set a zone's own SSL mode to Full (strict).",
+        "required": [
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "string",
+            "description": "The zone's name, typed to confirm (it changes the SSL mode of every\nsite in the zone)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CloudflareZoneStrictResult": {
+        "type": "object",
+        "description": "The zone's SSL mode after the change.",
+        "required": [
+          "zone",
+          "ssl_mode"
+        ],
+        "properties": {
+          "ssl_mode": {
+            "type": "string",
+            "description": "Its SSL mode now, as Cloudflare answered."
+          },
+          "zone": {
+            "type": "string",
+            "description": "Zone."
+          }
+        }
+      },
+      "CloudflareZoneTakeOver": {
+        "type": "object",
+        "description": "Take over every conflict in one zone of a connection.",
+        "required": [
+          "zone",
+          "names"
+        ],
+        "properties": {
+          "names": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareTakeOverName"
+            },
+            "description": "The names shown, each with the IDs of the records shown for it:\nonly those are taken over, and only while each name's conflict\nstill lists exactly those records (else `409`, nothing taken over)."
+          },
+          "zone": {
+            "type": "string",
+            "description": "The zone's name."
           }
         },
         "additionalProperties": false
@@ -28516,6 +31666,62 @@
         },
         "additionalProperties": false
       },
+      "CreateCloudflareConnection": {
+        "type": "object",
+        "description": "Connect Cloudflare.",
+        "required": [
+          "api_token"
+        ],
+        "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account an account-owned token belongs to, when Kubeify cannot\nfind it on its own (optional)."
+          },
+          "api_token": {
+            "type": "string",
+            "description": "The API token (write-only)."
+          },
+          "manage_dns": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Manage DNS records in the token's zones (default true; n78)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name (default `Cloudflare`, or the token's account name)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateCustomHostname": {
+        "type": "object",
+        "description": "Add a customer domain.",
+        "required": [
+          "hostname"
+        ],
+        "properties": {
+          "certificate_validation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`http` (default: automatic once the customer's CNAME is in place) or\n`txt` (the customer adds a TXT record, so the certificate exists\nbefore they switch the CNAME)."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "The customer's host name (`store.alice.test`; no wildcards, not in\nthe resource's own zone)."
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateDatabaseRequest": {
         "type": "object",
         "description": "Create a database.",
@@ -29053,6 +32259,14 @@
             },
             "description": "Org permission strings (see `GET /permissions`)."
           },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Restrict the token to one resource: it grants nothing anywhere else,\ntakes only resource permissions the caller holds on that resource,\nand no instance permissions (e.g. an app's own token with\n`custom_hostname:manage` for its customer domains)."
+          },
           "totp_code": {
             "type": [
               "string",
@@ -29559,6 +32773,441 @@
           }
         }
       },
+      "CustomHostnameCandidate": {
+        "type": "object",
+        "description": "A custom hostname a conflict found, as Cloudflare reported it.",
+        "properties": {
+          "certificate_validation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Certificate validation (`http` or `txt`)."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When Cloudflare created it."
+          },
+          "custom_origin_server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its custom origin (this app's would be the origin domain)."
+          },
+          "custom_origin_sni": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its custom origin SNI (Kubeify never sets one)."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cloudflare's ID."
+          },
+          "min_tls_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Minimum TLS version (Kubeify asks for 1.2)."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cloudflare's status."
+          }
+        }
+      },
+      "CustomHostnameCheck": {
+        "type": "object",
+        "description": "A customer domain's end-to-end check.",
+        "properties": {
+          "checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last check."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "In words."
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`reached`, `cloudflare_526`, `edge_error`, `not_through` (null:\nnot checked yet)."
+          },
+          "verified_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last check that reached the app."
+          }
+        }
+      },
+      "CustomHostnameCleanup": {
+        "type": "object",
+        "description": "A customer domain's failing removal.",
+        "properties": {
+          "blocked": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`auth` (the token is refused) or `zone_gone` (the zone is not in\nthe account any more): it cannot succeed as things stand; the\nconnection or organization can then be deleted with\n`leave_at_cloudflare` (listed, audited)."
+          },
+          "failing_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Failing since."
+          }
+        }
+      },
+      "CustomHostnameConflict": {
+        "type": "object",
+        "description": "A customer domain's conflict: Cloudflare has a custom hostname of the\nname whose ID Cloudflare never returned to Kubeify's own create, so only\nthe owner can say whether it is the app's (Sol H5).",
+        "required": [
+          "reason",
+          "removal"
+        ],
+        "properties": {
+          "candidate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CustomHostnameCandidate",
+                "description": "What Cloudflare reported of it, to compare with this app's."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cloudflare_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cloudflare's ID of the custom hostname found: what \"This is ours\"\nadopts (send it back to confirm)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "`existing` (Cloudflare had it before Kubeify asked) or `unproven`\n(found after a create of Kubeify's that got no clear answer, or was\nrefused as a duplicate)."
+          },
+          "removal": {
+            "type": "boolean",
+            "description": "`true`: the customer domain is being removed (state `deleting`):\n\"This is ours\" removes the custom hostname found at Cloudflare,\n\"Not ours\" forgets the customer domain here."
+          }
+        }
+      },
+      "CustomHostnameList": {
+        "type": "object",
+        "description": "A resource's customer domains.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "cname_target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What customers point their CNAME at (null: customer domains off)."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CustomHostnameView"
+            },
+            "description": "Customer domains, newest first."
+          }
+        }
+      },
+      "CustomHostnameSettingsRequest": {
+        "type": "object",
+        "description": "Switch customer domains on.",
+        "required": [
+          "connection_id",
+          "origin_hostname"
+        ],
+        "properties": {
+          "connection_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "A Cloudflare connection of the resource's org (or of the instance,\nfor instance admins)."
+          },
+          "origin_hostname": {
+            "type": "string",
+            "description": "One of the resource's own domains (exact name, routed at `/`) in a\nzone of that connection: Cloudflare's custom origin for customer\ndomains and the CNAME target customers use. It must be a proxied\nrecord in the zone."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CustomHostnameSettingsView": {
+        "type": "object",
+        "description": "Customer domains of a resource: on or off, where, and what is missing.",
+        "required": [
+          "enabled",
+          "status",
+          "problems",
+          "count",
+          "max_per_resource",
+          "org_count",
+          "max_per_org",
+          "candidates"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CustomerDomainCandidate"
+            },
+            "description": "Zones and domains it could be switched on with (callers with\n`domain:manage` only; empty otherwise)."
+          },
+          "checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last setup check."
+          },
+          "cname_target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What customers point their CNAME at (the origin domain)."
+          },
+          "connection_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Connection."
+          },
+          "connection_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Connection name."
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Customer domains of this resource."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Switched on."
+          },
+          "max_per_org": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Most customer domains of the organization.",
+            "minimum": 0
+          },
+          "max_per_resource": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Most customer domains this resource may have.",
+            "minimum": 0
+          },
+          "org_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Customer domains of the organization."
+          },
+          "origin_hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The resource's own domain: Cloudflare's custom origin for customer\ndomains."
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SetupProblem"
+            },
+            "description": "What is missing, and where to fix it."
+          },
+          "status": {
+            "type": "string",
+            "description": "`ready`, `action_required` (see `problems`), `error` (Cloudflare\ncould not be asked), `off`."
+          },
+          "zone_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Zone."
+          },
+          "zone_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Zone name."
+          }
+        }
+      },
+      "CustomHostnameView": {
+        "type": "object",
+        "description": "A customer domain.",
+        "required": [
+          "id",
+          "hostname",
+          "state",
+          "certificate_validation",
+          "records",
+          "errors",
+          "created_at",
+          "next_check_at",
+          "ssl_exception",
+          "check"
+        ],
+        "properties": {
+          "activated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it became active."
+          },
+          "certificate_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Certificate expiry."
+          },
+          "certificate_validation": {
+            "type": "string",
+            "description": "Certificate validation: `http` (automatic once the CNAME is in\nplace) or `txt` (a TXT record, so the certificate exists before the\nswitch)."
+          },
+          "check": {
+            "$ref": "#/components/schemas/CustomHostnameCheck",
+            "description": "The end-to-end check through Cloudflare (active ones)."
+          },
+          "cleanup": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CustomHostnameCleanup",
+                "description": "Removal at Cloudflare failing (state `deleting`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "conflict": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CustomHostnameConflict",
+                "description": "A conflict: what Kubeify found (state `conflict`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Created."
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cloudflare's validation errors."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "The customer's host name."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "last_checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last time Kubeify asked Cloudflare."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last failed call to Cloudflare, if the last one failed."
+          },
+          "next_check_at": {
+            "type": "string",
+            "description": "Next time Kubeify asks."
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CustomerRecord"
+            },
+            "description": "What the customer adds, in their DNS (or on their site for `HTTP`)."
+          },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Resource (null: the resource is gone; removal at Cloudflare pending)."
+          },
+          "ssl_exception": {
+            "type": "string",
+            "description": "Kubeify's `ssl: full` exception for this customer domain only:\n`none`, `on` (Cloudflare refused Full (strict) with its own 526 on\ntwo checks at least 10 minutes apart), `declined` (removed by the\nowner; not added again by itself)."
+          },
+          "ssl_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cloudflare's certificate status (`initializing`,\n`pending_validation`, `pending_issuance`, `active`, ...)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending` (validation or certificate under way), `active` (serving),\n`failed` (see `errors`), `deleting`, `conflict` (Cloudflare has a\ncustom hostname of the name Kubeify did not create or cannot prove\nit created: see `conflict`)."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cloudflare's hostname status (`pending`, `active`, `moved`,\n`blocked`, ...)."
+          }
+        }
+      },
       "CustomMetric": {
         "type": "object",
         "description": "A per-pod custom metric target.",
@@ -29577,6 +33226,90 @@
           }
         },
         "additionalProperties": false
+      },
+      "CustomerDomainCandidate": {
+        "type": "object",
+        "description": "A zone and domain customer domains can ride on.",
+        "required": [
+          "connection_id",
+          "connection_name",
+          "zone_id",
+          "zone_name",
+          "origin_hostname",
+          "custom_hostnames",
+          "ip_restricted"
+        ],
+        "properties": {
+          "connection_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Connection."
+          },
+          "connection_name": {
+            "type": "string",
+            "description": "Connection name."
+          },
+          "custom_hostnames": {
+            "$ref": "#/components/schemas/CloudflareGrant",
+            "description": "What the connection's last check found for custom hostnames on the\nzone: `granted`, `unavailable` (Cloudflare for SaaS not enabled),\n`denied`, `unknown`."
+          },
+          "ip_restricted": {
+            "type": "boolean",
+            "description": "The domain has an IP allowlist or a rate limit: with customer\ndomains on, its edges also accept Cloudflare's shared origin-pull\ncertificate, so those are only as strong as Cloudflare's shared\ntrust (the dialog warns; `ip_restriction_warning` says why)."
+          },
+          "ip_restriction_warning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The warning, in words (when `ip_restricted`)."
+          },
+          "origin_hostname": {
+            "type": "string",
+            "description": "The resource's domain in that zone."
+          },
+          "zone_id": {
+            "type": "string",
+            "description": "Zone."
+          },
+          "zone_name": {
+            "type": "string",
+            "description": "Zone name."
+          }
+        }
+      },
+      "CustomerRecord": {
+        "type": "object",
+        "description": "A DNS record (or HTTP token) the customer puts in place.",
+        "required": [
+          "type",
+          "name",
+          "value",
+          "purpose",
+          "required"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Record name (`HTTP`: the URL)."
+          },
+          "purpose": {
+            "type": "string",
+            "description": "`routing` (sends the traffic), `ownership` (proves the name is\ntheirs before the switch), `certificate` (lets Cloudflare issue the\ncertificate)."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "Needed (false: optional, e.g. ownership before the CNAME switch)."
+          },
+          "type": {
+            "type": "string",
+            "description": "`CNAME`, `TXT` or `HTTP` (a file the customer serves)."
+          },
+          "value": {
+            "type": "string",
+            "description": "Record value (`HTTP`: the body)."
+          }
+        }
       },
       "DatabaseList": {
         "type": "object",
@@ -29745,6 +33478,24 @@
         },
         "additionalProperties": false
       },
+      "DeleteConnectionRequest": {
+        "type": "object",
+        "description": "Delete a Cloudflare connection.",
+        "required": [
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "string",
+            "description": "The connection's name, typed to confirm."
+          },
+          "leave_at_cloudflare": {
+            "type": "boolean",
+            "description": "Disconnect although Kubeify still keeps objects at Cloudflare\nthrough it: DNS records, configuration rules, client certificates,\nOrigin CA certificates, a zone's customer domains setup (fallback\norigin) or SSL Full rules for customer domains, and custom\nhostnames whose removal is stuck (the token is refused, the zone is\nno longer in the account, or it has failed for more than a day;\nCloudflare keeps billing them). They stay there as they are, listed\nin the `409` before and in the audit entry with their Cloudflare\nIDs, and Kubeify forgets them. Refused while a custom hostname is\nstill being removed normally (`reason: customer_domains_remain`)."
+          }
+        },
+        "additionalProperties": false
+      },
       "DeleteOrgRequest": {
         "type": "object",
         "description": "Delete an organization.",
@@ -29755,6 +33506,10 @@
           "confirm": {
             "type": "string",
             "description": "Must equal the org's slug."
+          },
+          "leave_at_cloudflare": {
+            "type": "boolean",
+            "description": "Delete although Kubeify still keeps objects at Cloudflare for the\norg: DNS records, SSL rules, client and Origin CA certificates for\nits names, its connections' zones' customer domains setup and SSL\nFull rules, and customer domains whose removal is stuck (the token\nis refused, the zone is no longer in the account, or it has failed\nfor more than a day; Cloudflare keeps billing them). They stay at\nCloudflare as they are, listed in the `409` before and in the audit\nentry with their Cloudflare IDs, and Kubeify forgets them. Refused\nwhile a customer domain is still being removed normally (`reason:\ncustomer_domains_remain`)."
           },
           "new_default_org_id": {
             "type": [
@@ -31303,6 +35058,14 @@
           "updated_at"
         ],
         "properties": {
+          "cloudflare_connection_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Set for `cloudflare` entries: they are Cloudflare connections (n76),\nmanaged under `/cloudflare-connections`; this is the connection's ID\n(the same as `id`)."
+          },
           "config": {
             "description": "Non-secret settings."
           },
@@ -31905,6 +35668,17 @@
                 },
                 "description": "Basic-auth users (replaces the list; empty = no basic auth)."
               },
+              "cloudflare_proxy": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/CloudflareProxyChoice",
+                    "description": "Cloudflare's proxy for the name when Kubeify manages its record\nthrough a Cloudflare connection (decision n78): `auto` (default),\n`on` or `off`. Omit to keep it. Database domains are always DNS\nonly."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "middlewares": {
                 "type": [
                   "array",
@@ -31942,6 +35716,8 @@
           "upstream_insecure_skip_verify",
           "middlewares",
           "url",
+          "cloudflare_proxy",
+          "cloudflare",
           "created_at",
           "updated_at"
         ],
@@ -31952,6 +35728,17 @@
               "type": "string"
             },
             "description": "Basic-auth user names."
+          },
+          "cloudflare": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareDnsName"
+            },
+            "description": "The records Kubeify manages at Cloudflare for the name and its www\nalias (empty: no connection holds its zone, or not synced yet)."
+          },
+          "cloudflare_proxy": {
+            "$ref": "#/components/schemas/CloudflareProxyChoice",
+            "description": "Cloudflare's proxy setting (decision n78; applies when a Cloudflare\nconnection manages the name's record)."
           },
           "component": {
             "type": [
@@ -34969,6 +38756,105 @@
           }
         },
         "additionalProperties": false
+      },
+      "InstanceCloudflareDns": {
+        "type": "object",
+        "description": "Managed records of the instance's own names.",
+        "required": [
+          "panel",
+          "ingress",
+          "base",
+          "names",
+          "zones",
+          "fallback_reviews"
+        ],
+        "properties": {
+          "base": {
+            "$ref": "#/components/schemas/CloudflareProxyChoice",
+            "description": "The generated names' wildcard (`*.base`) proxy."
+          },
+          "fallback_reviews": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareFallbackReview"
+            },
+            "description": "Fallback origins of the instance connections kept for review."
+          },
+          "ingress": {
+            "$ref": "#/components/schemas/CloudflareProxyChoice",
+            "description": "The ingress host name's proxy (`auto`: DNS only, names outside\nCloudflare may point at it)."
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareDnsName"
+            },
+            "description": "The instance's managed names (panel, ingress, wildcard base and\nnames under the instance's base)."
+          },
+          "panel": {
+            "$ref": "#/components/schemas/CloudflareProxyChoice",
+            "description": "The panel domain's proxy."
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareZoneState"
+            },
+            "description": "The instance connections' zones Kubeify works in."
+          }
+        }
+      },
+      "InstanceOriginView": {
+        "type": "object",
+        "description": "The instance's origin protection.",
+        "required": [
+          "behind_cloudflare",
+          "setting_behind_cloudflare",
+          "managed_proxied",
+          "cloudflare_ranges",
+          "ranges_source",
+          "exposures",
+          "servers"
+        ],
+        "properties": {
+          "behind_cloudflare": {
+            "type": "boolean",
+            "description": "The instance is behind Cloudflare: a record Kubeify manages is\nproxied through a Cloudflare connection (n78), or the instance\nsetting is on (`setting_behind_cloudflare`)."
+          },
+          "cloudflare_ranges": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cloudflare's ranges the edges trust and firewalls admit."
+          },
+          "exposures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OriginFinding"
+            },
+            "description": "What reveals the instance (panel domain or ingress host name not\nproxied, sslip.io-style names on)."
+          },
+          "managed_proxied": {
+            "type": "boolean",
+            "description": "Some record Kubeify manages is proxied at Cloudflare."
+          },
+          "ranges_source": {
+            "$ref": "#/components/schemas/CloudflareRangesSource",
+            "description": "Where they come from: `fetched` (Cloudflare's `/ips`, refreshed\ndaily) or `built_in` (Kubeify's list, until a fetch succeeded)."
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerOriginView"
+            },
+            "description": "Every server."
+          },
+          "setting_behind_cloudflare": {
+            "type": "boolean",
+            "description": "The instance setting (`PUT /instance/routing`, `behind_cloudflare`):\nan explicit override that also counts names whose DNS Kubeify does\nnot manage as proxied."
+          }
+        }
       },
       "InstancePermissionInfo": {
         "type": "object",
@@ -38767,6 +42653,38 @@
           }
         }
       },
+      "OrgCloudflareDns": {
+        "type": "object",
+        "description": "Managed records of an organization's names.",
+        "required": [
+          "names",
+          "zones",
+          "fallback_reviews"
+        ],
+        "properties": {
+          "fallback_reviews": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareFallbackReview"
+            },
+            "description": "Fallback origins of the organization's connections kept for review."
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareDnsName"
+            },
+            "description": "The organization's managed names."
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloudflareZoneState"
+            },
+            "description": "The organization's connections' zones Kubeify works in."
+          }
+        }
+      },
       "OrgList": {
         "type": "object",
         "description": "Response of `GET /orgs` and `GET /instance/orgs`.",
@@ -38884,6 +42802,29 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "OriginFinding": {
+        "type": "object",
+        "description": "One thing that reveals a server's address, or keeps the Cloudflare-only\nfirewall off.",
+        "required": [
+          "kind",
+          "subject",
+          "message"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`unproxied_name`, `sslip_name`, `raw_port`, `database_domain`,\n`web_ports_open`, `join_endpoint`, `firewall_unmanaged`,\n`not_behind_cloudflare`, `turned_off`, `kubernetes_node`,\n`agent_too_old`, `no_ranges`, `edge_unknown`, `panel_unproxied`,\n`ingress_unproxied`, `sslip_enabled`, `installer_host`."
+          },
+          "message": {
+            "type": "string",
+            "description": "In plain words."
+          },
+          "subject": {
+            "type": "string",
+            "description": "What it is about (a host name, `8080/tcp`…; empty for the server)."
           }
         }
       },
@@ -41799,6 +45740,27 @@
         },
         "additionalProperties": false
       },
+      "ResolveConflictRequest": {
+        "type": "object",
+        "description": "The owner's answer to a customer domain's conflict.",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "cloudflare_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `conflict.cloudflare_id` shown (required for `ours`): Kubeify\nadopts exactly that one, or answers `409` when it changed."
+          },
+          "decision": {
+            "type": "string",
+            "description": "`ours`: the custom hostname found is this app's; Kubeify adopts it\n(polls, routes and later removes it). `not_ours`: Kubeify forgets\nthe customer domain here; nothing changes at Cloudflare."
+          }
+        },
+        "additionalProperties": false
+      },
       "ResolveProblem": {
         "type": "object",
         "description": "A variable that does not resolve.",
@@ -43387,6 +47349,13 @@
         "type": "object",
         "description": "Changes instance routing settings (omitted fields unchanged; an empty\nstring clears a name).",
         "properties": {
+          "behind_cloudflare": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Behind Cloudflare (n77)."
+          },
           "bootstrap_disabled": {
             "type": [
               "boolean",
@@ -43445,9 +47414,14 @@
           "bootstrap_disabled",
           "sslip_enabled",
           "sslip_suffix",
-          "route_from_any_server"
+          "route_from_any_server",
+          "behind_cloudflare"
         ],
         "properties": {
+          "behind_cloudflare": {
+            "type": "boolean",
+            "description": "The instance is behind Cloudflare's proxy (decision n77): the edges\ntrust `X-Forwarded-For` from Cloudflare's ranges (allowlists, rate\nlimits and apps see the visitor), the panel reads\n`CF-Connecting-IP` from them, and servers whose Cloudflare-only\nfirewall is `auto` admit only Cloudflare on 80/443 when every name\nthey answer is proxied (`GET /instance/origin`). Off by default."
+          },
           "bootstrap_disabled": {
             "type": "boolean",
             "description": "The bootstrap port no longer serves the dashboard (it still carries\nthe agents' join endpoint)."
@@ -44601,6 +48575,85 @@
           }
         }
       },
+      "ServerOriginRequest": {
+        "type": "object",
+        "description": "Changes a server's Cloudflare-only firewall setting.",
+        "required": [
+          "cloudflare_only"
+        ],
+        "properties": {
+          "cloudflare_only": {
+            "$ref": "#/components/schemas/CloudflareOnly",
+            "description": "`auto`, `on` or `off`."
+          }
+        }
+      },
+      "ServerOriginView": {
+        "type": "object",
+        "description": "A server's origin protection.",
+        "required": [
+          "server_id",
+          "server_name",
+          "cloudflare_only",
+          "trusts_cloudflare",
+          "cloudflare_only_active",
+          "blockers",
+          "exposures",
+          "in_sync"
+        ],
+        "properties": {
+          "blockers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OriginFinding"
+            },
+            "description": "Why it is not active (empty when it is)."
+          },
+          "cloudflare_only": {
+            "$ref": "#/components/schemas/CloudflareOnly",
+            "description": "The setting: `auto` (default: on when the instance is behind\nCloudflare and every name this server answers is proxied), `on`,\n`off`."
+          },
+          "cloudflare_only_active": {
+            "type": "boolean",
+            "description": "Ports 80/443 of the edge accept only Cloudflare's ranges (asked of\nthe agent; it applies it when Kubeify manages the host firewall)."
+          },
+          "exposures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OriginFinding"
+            },
+            "description": "What reveals this server's address."
+          },
+          "in_sync": {
+            "type": "boolean",
+            "description": "The agent confirmed the current routing document (with this\nsetting)."
+          },
+          "on_refused": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OriginFinding",
+                "description": "Why `on` cannot be chosen on this server (a control-plane host whose\njoin endpoint shares port 443, a Kubernetes node), if it cannot."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "server_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Server."
+          },
+          "server_name": {
+            "type": "string",
+            "description": "Its name."
+          },
+          "trusts_cloudflare": {
+            "type": "boolean",
+            "description": "The edge reads visitors from Cloudflare's `X-Forwarded-For` (the\ninstance is behind Cloudflare, or the setting is `on`)."
+          }
+        }
+      },
       "ServerPortView": {
         "type": "object",
         "description": "A host port on a server and what owns it.",
@@ -45102,6 +49155,36 @@
           }
         },
         "additionalProperties": false
+      },
+      "SetupProblem": {
+        "type": "object",
+        "description": "Something the zone or the resource lacks for customer domains.",
+        "required": [
+          "kind",
+          "message",
+          "blocking"
+        ],
+        "properties": {
+          "action_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where to fix it (Cloudflare's dashboard), when known."
+          },
+          "blocking": {
+            "type": "boolean",
+            "description": "Customer domains cannot work until it is fixed."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`saas_not_enabled`, `token_permission`, `origin_record_missing`,\n`origin_not_proxied`, `origin_pending` (Kubeify is turning the\nmanaged origin record's proxy on), `fallback_origin`,\n`fallback_pending`, `fallback_unconfirmed`, `fallback_record_missing`\n(the fallback origin names Kubeify's record, which is gone, and the\nconnection may not create it again),\n`ssl_mode`, `behind_cloudflare_off`, `connection`, `cloudflare`,\n`tls_unverified` (no HTTPS request through Cloudflare reached the\napp yet, or some customer domains are not verified), `ssl_full_rule`\n(Kubeify set SSL Full for the customer domains Cloudflare refused\nunder Full (strict), or cannot), `tls_failed` (still failing),\n`connection_not_eligible` (new customer domains are refused through\nthe connection), `origin_ip_restrictions` (the origin domain's IP\nallowlist or rate limit also admits Cloudflare's shared trust)."
+          },
+          "message": {
+            "type": "string",
+            "description": "What to do, in words."
+          }
+        }
       },
       "SetupRequest": {
         "type": "object",
@@ -46392,6 +50475,41 @@
         },
         "additionalProperties": false
       },
+      "UpdateCloudflareConnection": {
+        "type": "object",
+        "description": "Change a connection. A new token is verified before it replaces the\nstored one.",
+        "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account of an account-owned token (optional)."
+          },
+          "api_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A new API token (write-only)."
+          },
+          "manage_dns": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Manage DNS records in the token's zones (n78). Turning it off keeps\nthe records Kubeify created (it stops changing them)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name."
+          }
+        },
+        "additionalProperties": false
+      },
       "UpdateClusterRequest": {
         "type": "object",
         "description": "Change a cluster's settings (omitted fields unchanged).",
@@ -46573,6 +50691,46 @@
               "null"
             ],
             "description": "Slug (references `${{ shared.<old>.X }}` must be updated by hand)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateInstanceCloudflareDns": {
+        "type": "object",
+        "description": "Change the instance names' proxy settings (omitted ones stay).",
+        "properties": {
+          "base": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CloudflareProxyChoice",
+                "description": "Wildcard of the generated names."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ingress": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CloudflareProxyChoice",
+                "description": "Ingress host name."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "panel": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CloudflareProxyChoice",
+                "description": "Panel domain."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -48592,7 +52750,11 @@
     },
     {
       "name": "certificates",
-      "description": "TLS certificates (Phase 5): ACME settings and account (instance), certificates ordered from an ACME CA (HTTP-01, DNS-01 for wildcards) or uploaded (key encrypted, never returned), renewal, certificate status per host name, and DNS providers for DNS-01 (Cloudflare, Route 53, RFC 2136; credentials encrypted and write-only). Org objects need `org:read` to read, `domain:manage` (certificates) or `provider:manage` (DNS providers) to change; instance-owned ones need instance admin. Guide: `docs/api.md` (Certificates screens)."
+      "description": "TLS certificates (Phase 5): ACME settings and account (instance), certificates ordered from an ACME CA (HTTP-01, DNS-01 for wildcards) or uploaded (key encrypted, never returned), renewal, certificate status per host name, and DNS providers for DNS-01 (Route 53, RFC 2136; credentials encrypted and write-only; `cloudflare` entries are Cloudflare connections, see the `cloudflare` tag). Org objects need `org:read` to read, `domain:manage` (certificates) or `provider:manage` (DNS providers) to change; instance-owned ones need instance admin. Guide: `docs/api.md` (Certificates screens)."
+    },
+    {
+      "name": "cloudflare",
+      "description": "Cloudflare connections (n76): one API token each (org: `provider:manage`; instance: instance admins), verified on the spot, encrypted and write-only. A connection lists the accounts and zones its token sees and, per zone, which capabilities it has (DNS records, Origin CA certificates, configuration rules, zone settings, custom hostnames), checked without changing anything, daily and on demand. DNS-01 uses the connection holding a name's zone. Also: the pre-filled \"create token\" links and Cloudflare's edge address ranges. Guide: `docs/api.md` (Cloudflare)."
     },
     {
       "name": "clusters",

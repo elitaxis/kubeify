@@ -23,7 +23,7 @@ async function openCreateToken(page: Page, name: string) {
   await settledPage(page)
   await page.getByRole("button", { name: /Create token/ }).first().click()
   const dialog = page.getByRole("dialog", { name: "Create API token" })
-  await dialog.getByLabel("Name").fill(name)
+  await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(name)
   await dialog.getByLabel("org:read").check()
   await dialog.getByRole("button", { name: "Create token" }).click()
 }
@@ -161,6 +161,6 @@ test("a custom role without member:read can find Members and leave", async ({ br
   const confirm = page.getByRole("alertdialog")
   await confirm.getByRole("textbox").fill(member.email)
   await confirm.getByRole("button", { name: "Leave organization" }).click()
-  await expect(page.getByText("You left")).toBeVisible()
+  await expect(page.getByRole("region", { name: "Status messages" }).getByText("You left")).toBeVisible()
   await page.context().close()
 })

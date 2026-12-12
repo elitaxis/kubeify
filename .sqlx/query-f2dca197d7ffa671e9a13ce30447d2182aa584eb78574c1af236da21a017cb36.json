@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM cloudflare_origin_revocations WHERE cloudflare_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f2dca197d7ffa671e9a13ce30447d2182aa584eb78574c1af236da21a017cb36"
+}

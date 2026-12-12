@@ -197,6 +197,9 @@ impl Server {
             mail.clone(),
             agents,
         );
+        // Cloudflare's ranges before the first routing document is built
+        // (the listener keeps them current from here on).
+        crate::cloudflare::ranges::load(&state).await;
         // Absolute links use the panel domain once one is set (then kept
         // current by `public_url::listen`).
         if let Err(e) = crate::public_url::refresh(&state).await {
@@ -285,6 +288,7 @@ impl Server {
         tasks.extend(crate::backup::start(&state, &background));
         tasks.extend(crate::routing::start(&state, &background));
         tasks.extend(crate::certs::start(&state, &background));
+        tasks.extend(crate::cloudflare::start(&state, &background));
         tasks.extend(crate::k8s::reconcile::start(&state, &background));
         tasks.extend(crate::clusters::start(&state, &background));
         tasks.extend(crate::hostmaint::start(&state, &background));

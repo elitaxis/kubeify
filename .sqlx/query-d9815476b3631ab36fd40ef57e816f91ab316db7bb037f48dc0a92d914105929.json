@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE certificates SET cloudflare_cert_id = NULL\n           WHERE org_id = $1 AND source = 'origin_ca'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d9815476b3631ab36fd40ef57e816f91ab316db7bb037f48dc0a92d914105929"
+}
