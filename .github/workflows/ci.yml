@@ -135,12 +135,16 @@ jobs:
           # Cargo compiles the test binaries.
           (
             docker pull -q mirror.gcr.io/library/postgres:16-alpine >/dev/null
+            # --shm-size: parallel migrations overflow Docker's 64 MB /dev/shm
+            # ("could not resize shared memory segment"); each test server
+            # also holds LISTEN connections outside its pool, hence 600.
             docker run -d --name ci-test-pg \
+              --shm-size=1g \
               --tmpfs /var/lib/postgresql/data:size=1g \
               -e POSTGRES_PASSWORD=postgres \
               -p 127.0.0.1:5432:5432 \
               mirror.gcr.io/library/postgres:16-alpine \
-              -c max_connections=500 \
+              -c max_connections=600 \
               -c fsync=off \
               -c synchronous_commit=off \
               -c full_page_writes=off >/dev/null
