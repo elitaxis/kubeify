@@ -109,6 +109,10 @@ impl Inventory {
                 "  - image {i} (used by Kubeify's own containers)\n"
             ));
         }
+        s.push_str(
+            "  - Kubeify's own pinned images (edge router, probes, BuildKit, registry, \
+             scanner) that no container uses\n",
+        );
         s
     }
 }
@@ -148,9 +152,19 @@ pub trait WorkloadDocker: Send + Sync {
     async fn remove_network(&self, name: &str) -> Result<()>;
     /// Removes a volume (missing is fine).
     async fn remove_volume(&self, name: &str) -> Result<()>;
-    /// Removes an image (missing is fine). `Ok(false)`: still used by a
-    /// container (kept).
-    async fn remove_image(&self, id: &str) -> Result<bool>;
+    /// Removes an image by ID or reference (never forced).
+    async fn remove_image(&self, id: &str) -> Result<ImageRemoval>;
+}
+
+/// What removing an image did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageRemoval {
+    /// Removed.
+    Removed,
+    /// Still used by a container: kept.
+    InUse,
+    /// Not on this host.
+    Missing,
 }
 
 /// A listed container: name, labels, running, image ID.
@@ -279,7 +293,7 @@ impl WorkloadDocker for Docker {
         }
     }
 
-    async fn remove_image(&self, id: &str) -> Result<bool> {
+    async fn remove_image(&self, id: &str) -> Result<ImageRemoval> {
         match bollard::Docker::remove_image(
             self,
             id,
@@ -288,9 +302,9 @@ impl WorkloadDocker for Docker {
         )
         .await
         {
-            Ok(_) => Ok(true),
-            Err(e) if status(&e) == Some(404) => Ok(true),
-            Err(e) if status(&e) == Some(409) => Ok(false),
+            Ok(_) => Ok(ImageRemoval::Removed),
+            Err(e) if status(&e) == Some(404) => Ok(ImageRemoval::Missing),
+            Err(e) if status(&e) == Some(409) => Ok(ImageRemoval::InUse),
             Err(e) => Err(docker_err(&format!("removing image {id}"), &e)),
         }
     }
@@ -399,14 +413,44 @@ pub async fn purge(d: &dyn WorkloadDocker, inv: &Inventory, volumes: bool) -> Re
     Ok(out)
 }
 
-/// Removes the images Kubeify's system containers ran (after the
+/// The images a purge removes: those Kubeify's system containers ran
+/// (`ran`, image IDs) and Kubeify's pinned system images by their known
+/// references (live test 2026-12-12, second run: the edge's Traefik, Trivy
+/// and BuildKit images stayed once their containers were gone). Never an
+/// application's image: only these references, and Docker keeps any image
+/// a container still uses.
+#[must_use]
+pub fn purge_image_list(ran: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = ran.to_vec();
+    for r in kubeify_core::deploy::system_images::defaults() {
+        let r = kubeify_core::deploy::system_images::by_digest(r);
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// What [`purge_images`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImagesRemoved {
+    /// Removed.
+    pub removed: Vec<String>,
+    /// Kept: still used by a container.
+    pub in_use: Vec<String>,
+}
+
+/// Removes Kubeify's system images ([`purge_image_list`]; after the
 /// containers, and after the control-plane stack, which may share the
-/// Traefik image). An image still in use is kept. Returns the removed ones.
-pub async fn purge_images(d: &dyn WorkloadDocker, images: &[String]) -> Result<Vec<String>> {
-    let mut out = Vec::new();
+/// Traefik image). An image still in use is kept; one not on this host is
+/// skipped.
+pub async fn purge_images(d: &dyn WorkloadDocker, images: &[String]) -> Result<ImagesRemoved> {
+    let mut out = ImagesRemoved::default();
     for i in images {
-        if d.remove_image(i).await? {
-            out.push(i.clone());
+        match d.remove_image(i).await? {
+            ImageRemoval::Removed => out.removed.push(i.clone()),
+            ImageRemoval::InUse => out.in_use.push(i.clone()),
+            ImageRemoval::Missing => {}
         }
     }
     Ok(out)
@@ -488,18 +532,21 @@ pub(crate) mod tests {
             self.volumes.lock().unwrap().retain(|(n, _)| n != name);
             Ok(())
         }
-        async fn remove_image(&self, id: &str) -> Result<bool> {
+        async fn remove_image(&self, id: &str) -> Result<ImageRemoval> {
             let used = self
                 .containers
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|(_, l)| l.get("test.image").map(String::as_str) == Some(id));
+            if !self.images.lock().unwrap().iter().any(|i| i == id) {
+                return Ok(ImageRemoval::Missing);
+            }
             if used {
-                return Ok(false);
+                return Ok(ImageRemoval::InUse);
             }
             self.images.lock().unwrap().retain(|i| i != id);
-            Ok(true)
+            Ok(ImageRemoval::Removed)
         }
     }
 

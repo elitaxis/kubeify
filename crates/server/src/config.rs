@@ -1369,16 +1369,11 @@ fn build_job_classes(r: &mut Reader<'_>) -> Vec<kubeify_db::queue::ClassSpec> {
     classes
 }
 
-/// Default edge router image (Traefik v3.5, multi-arch index digest).
-pub const DEFAULT_EDGE_IMAGE: &str = "mirror.gcr.io/library/traefik:v3.5@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2";
-/// Default probe helper image (busybox 1.37, multi-arch index digest).
-pub const DEFAULT_PROBE_IMAGE: &str = "mirror.gcr.io/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
-
-/// Default BuildKit image (v0.23.2, multi-arch index digest).
-pub const DEFAULT_BUILDKIT_IMAGE: &str = "mirror.gcr.io/moby/buildkit:v0.23.2@sha256:ddd1ca44b21eda906e81ab14a3d467fa6c39cd73b9a39df1196210edcb8db59e";
-/// Default managed registry image (distribution 3.0.0, multi-arch index
-/// digest).
-pub const DEFAULT_REGISTRY_IMAGE: &str = "mirror.gcr.io/library/registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e";
+// Defaults of Kubeify's own images (also what `kubeify uninstall --purge`
+// removes).
+pub use kubeify_core::deploy::system_images::{
+    DEFAULT_BUILDKIT_IMAGE, DEFAULT_EDGE_IMAGE, DEFAULT_PROBE_IMAGE, DEFAULT_REGISTRY_IMAGE,
+};
 
 /// Docker deployments.
 #[derive(Debug, Clone)]
