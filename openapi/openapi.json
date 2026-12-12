@@ -42371,7 +42371,7 @@
         "properties": {
           "kind": {
             "type": "string",
-            "description": "`unproxied_name`, `sslip_name`, `raw_port`, `database_domain`,\n`web_ports_open`, `join_endpoint`, `firewall_unmanaged`,\n`not_behind_cloudflare`, `turned_off`, `kubernetes_node`,\n`agent_too_old`, `no_ranges`, `edge_unknown`, `panel_unproxied`,\n`ingress_unproxied`, `sslip_enabled`."
+            "description": "`unproxied_name`, `sslip_name`, `raw_port`, `database_domain`,\n`web_ports_open`, `join_endpoint`, `firewall_unmanaged`,\n`not_behind_cloudflare`, `turned_off`, `kubernetes_node`,\n`agent_too_old`, `no_ranges`, `edge_unknown`, `panel_unproxied`,\n`ingress_unproxied`, `sslip_enabled`, `installer_host`."
           },
           "message": {
             "type": "string",

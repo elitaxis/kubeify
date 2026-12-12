@@ -14949,7 +14949,7 @@ export interface components {
              *     `web_ports_open`, `join_endpoint`, `firewall_unmanaged`,
              *     `not_behind_cloudflare`, `turned_off`, `kubernetes_node`,
              *     `agent_too_old`, `no_ranges`, `edge_unknown`, `panel_unproxied`,
-             *     `ingress_unproxied`, `sslip_enabled`.
+             *     `ingress_unproxied`, `sslip_enabled`, `installer_host`.
              */
             kind: string;
             /** @description In plain words. */

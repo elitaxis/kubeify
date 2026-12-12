@@ -305,6 +305,25 @@ pub struct ControlPlaneInputs {
     pub edge_owns_443: Option<bool>,
 }
 
+/// The installer's `--host` (the public base URL's host) on a
+/// control-plane host ([`OriginInputs::installer_host`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallerHost {
+    /// The host name.
+    pub hostname: String,
+    /// The public base URL's port (the bootstrap dashboard's, 8443 by
+    /// default).
+    pub port: u16,
+    /// Visitors reach it on the edge's ports 80/443 (the public base URL
+    /// is on 443 or 80): then it is among [`OriginInputs::names`] and
+    /// counts like any served name. Otherwise only the bootstrap port and
+    /// the join endpoint use it, and it never keeps the Cloudflare-only
+    /// firewall off (live test 2026-12-12, second run).
+    pub served: bool,
+    /// Cloudflare proxies it (evidence).
+    pub proxied: bool,
+}
+
 /// What [`plan`] decides from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OriginInputs {
@@ -323,6 +342,8 @@ pub struct OriginInputs {
     pub database_domains: Vec<String>,
     /// Set on control-plane hosts.
     pub control_plane: Option<ControlPlaneInputs>,
+    /// The installer's `--host` on a control-plane host (a domain name).
+    pub installer_host: Option<InstallerHost>,
     /// A Kubernetes node (its cluster's ingress owns 80/443).
     pub kubernetes_node: bool,
     /// The server's agent applies the section (capability).
@@ -340,7 +361,7 @@ pub struct OriginFinding {
     /// `web_ports_open`, `join_endpoint`, `firewall_unmanaged`,
     /// `not_behind_cloudflare`, `turned_off`, `kubernetes_node`,
     /// `agent_too_old`, `no_ranges`, `edge_unknown`, `panel_unproxied`,
-    /// `ingress_unproxied`, `sslip_enabled`.
+    /// `ingress_unproxied`, `sslip_enabled`, `installer_host`.
     pub kind: String,
     /// What it is about (a host name, `8080/tcp`…; empty for the server).
     pub subject: String,
@@ -410,8 +431,19 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
     let mut exposures = Vec::new();
     // Names: Cloudflare must proxy them for `auto` (and visitors of the
     // others are refused under `on`).
+    let installer = i.installer_host.as_ref();
     for n in &i.names {
-        if n.sslip {
+        if !n.sslip && !n.proxied && installer.is_some_and(|h| h.served && h.hostname == n.hostname)
+        {
+            exposures.push(OriginFinding::new(
+                "installer_host",
+                &n.hostname,
+                format!(
+                    "{} (the address the installer was given with --host, the public base URL) is served on ports 80/443 and is not proxied by Cloudflare: its DNS record shows this server's address. Proxy it at Cloudflare, or set a panel domain in a zone a Cloudflare connection holds (Kubeify creates it proxied) and use that instead",
+                    n.hostname
+                ),
+            ));
+        } else if n.sslip {
             exposures.push(OriginFinding::new(
                 "sslip_name",
                 &n.hostname,
@@ -505,6 +537,18 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
             "join_endpoint",
             if shared { "443/tcp" } else { "" },
             "as a control-plane host it answers the join endpoint and the bootstrap port directly (servers never connect through Cloudflare), which reveals its address",
+        ));
+    }
+    // Only the bootstrap port and the join endpoint use it: it never
+    // keeps the firewall off, but its DNS still shows the address.
+    if let Some(h) = installer.filter(|h| !h.served && !h.proxied) {
+        exposures.push(OriginFinding::new(
+            "installer_host",
+            &h.hostname,
+            format!(
+                "{} (the address the installer was given with --host: the bootstrap dashboard on port {} and the join endpoint) points straight at this server, so its DNS shows the address. It does not keep the Cloudflare-only firewall off: the edge serves nothing on ports 80/443 for it. To reach the panel through Cloudflare, set a panel domain in a zone a Cloudflare connection holds (Kubeify creates it proxied) and close the bootstrap port; servers keep joining through this address",
+                h.hostname, h.port
+            ),
         ));
     }
     for p in &i.raw_ports {
@@ -644,6 +688,55 @@ mod tests {
 
     fn kinds(f: &[OriginFinding]) -> Vec<&str> {
         f.iter().map(|f| f.kind.as_str()).collect()
+    }
+
+    /// Live test (2026-12-12, second run): the installer's `--host` only
+    /// for the bootstrap port and the join endpoint never keeps `auto` off
+    /// (it is not among the served names) but is reported with the fix;
+    /// served on 80/443 it counts like any name, with the same fix.
+    #[test]
+    fn installer_host_counts_only_when_served_on_web_ports() {
+        let cp = Some(ControlPlaneInputs {
+            edge_owns_443: Some(true),
+        });
+        let host = |served: bool, proxied: bool| InstallerHost {
+            hostname: "cp.example.com".into(),
+            port: if served { 443 } else { 8443 },
+            served,
+            proxied,
+        };
+        let p = plan(&OriginInputs {
+            control_plane: cp.clone(),
+            installer_host: Some(host(false, false)),
+            ..inputs()
+        });
+        assert!(p.firewall_only, "{p:?}");
+        assert_eq!(kinds(&p.exposures), ["join_endpoint", "installer_host"]);
+        assert!(p.exposures[1].message.contains("port 8443"));
+        assert!(p.exposures[1].message.contains("panel domain"));
+        // Proxied: nothing to say.
+        let p = plan(&OriginInputs {
+            control_plane: cp.clone(),
+            installer_host: Some(host(false, true)),
+            ..inputs()
+        });
+        assert_eq!(kinds(&p.exposures), ["join_endpoint"]);
+        // Served on 443 and not proxied: it keeps `auto` off.
+        let mut i = OriginInputs {
+            control_plane: cp,
+            installer_host: Some(host(true, false)),
+            ..inputs()
+        };
+        i.names.push(name("cp.example.com", false));
+        let p = plan(&i);
+        assert!(!p.firewall_only);
+        assert_eq!(kinds(&p.blockers), ["unproxied_name"]);
+        let f = p
+            .exposures
+            .iter()
+            .find(|f| f.kind == "installer_host")
+            .unwrap();
+        assert!(f.message.contains("Proxy it at Cloudflare"), "{f:?}");
     }
 
     #[test]

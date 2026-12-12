@@ -405,3 +405,101 @@ async fn the_panel_reads_the_visitor_only_from_cloudflare() {
     assert_eq!(ips[1], "198.51.100.7", "from Cloudflare: the visitor");
     assert_eq!(ips[2], "203.0.113.9", "a direct sender cannot claim one");
 }
+
+/// Live test (2026-12-12, second run): on a control-plane host the
+/// installer's `--host` (`vps3.spwnd.dev`) was passed to the edge as a
+/// kept SNI and counted as an unproxied served name, so `auto` never
+/// turned the Cloudflare-only firewall on there. It names the bootstrap
+/// dashboard (`https://host:8443`) and the join endpoint; the edge serves
+/// nothing on 80/443 for it: it no longer counts, and the exposure report
+/// names it with how to fix it.
+#[tokio::test]
+async fn the_installer_host_does_not_keep_auto_off_on_a_control_plane() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let _held = common::hold_role(&db, kubeify_server::cloudflare::dns::ROLE).await;
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h"),
+            (
+                "KUBEIFY_SERVER_PUBLIC_BASE_URL",
+                "https://cp.cf-test.net:8443",
+            ),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let org = org.to_string();
+    let both = [MESH_INGRESS_CAPABILITY, CLOUDFLARE_ORIGIN_CAPABILITY];
+    let cp = add_server(&db, "cp", &both, true).await;
+    let res = app(&api, &org, "web", cp).await;
+    domain(&api, &res, "app.cf-test.net").await;
+    sqlx::query(
+        "INSERT INTO cloudflare_name_evidence (hostname, proxied, resolved, checked_at)
+         VALUES ('app.cf-test.net', TRUE, '{104.16.0.1}', now())",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // Installed with `--join-port 0`: the edge owns 443.
+    sqlx::query(
+        "INSERT INTO server_routing (server_id, applied_at, front_door) VALUES ($1, now(), FALSE)
+         ON CONFLICT (server_id) DO UPDATE SET applied_at = now(), front_door = FALSE",
+    )
+    .bind(cp.as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    expect(
+        &api.put(
+            "/api/v1/instance/routing",
+            json!({"behind_cloudflare": true}),
+        )
+        .await,
+        200,
+    );
+    let doc = document(&s, cp).await;
+    assert!(
+        doc.control_plane
+            .as_ref()
+            .unwrap()
+            .keep_sni
+            .contains(&"cp.cf-test.net".to_owned()),
+        "the edge still passes it to the installer's Traefik"
+    );
+    assert!(doc.cloudflare.unwrap().firewall_only);
+    let v = expect(&api.get(&format!("/api/v1/servers/{cp}/origin")).await, 200);
+    assert_eq!(v["blockers"], json!([]), "{v}");
+    assert_eq!(v["cloudflare_only_active"], true, "{v}");
+    let ex = v["exposures"].as_array().unwrap();
+    let f = ex
+        .iter()
+        .find(|f| f["kind"] == "installer_host")
+        .unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(f["subject"], "cp.cf-test.net");
+    let msg = f["message"].as_str().unwrap();
+    assert!(
+        msg.contains("8443") && msg.contains("panel domain"),
+        "{msg}"
+    );
+    assert!(
+        !ex.iter()
+            .any(|f| f["kind"] == "unproxied_name" && f["subject"] == "cp.cf-test.net"),
+        "{v}"
+    );
+    // Proxied at Cloudflare: nothing to report about it.
+    sqlx::query(
+        "INSERT INTO cloudflare_name_evidence (hostname, proxied, resolved, checked_at)
+         VALUES ('cp.cf-test.net', TRUE, '{104.16.0.1}', now())",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let v = expect(&api.get(&format!("/api/v1/servers/{cp}/origin")).await, 200);
+    assert!(
+        !kinds(&v["exposures"]).contains(&"installer_host".to_owned()),
+        "{v}"
+    );
+    s.shutdown().await;
+}

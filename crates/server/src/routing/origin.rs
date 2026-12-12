@@ -38,8 +38,8 @@ use ipnet::IpNet;
 use kubeify_core::routing::ServerRouting;
 use kubeify_core::routing::model::CLOUDFLARE_ORIGIN_CAPABILITY;
 use kubeify_core::routing::origin::{
-    ClientAuthGroup, CloudflareOnly, CloudflareOrigin, ControlPlaneInputs, OriginFinding,
-    OriginInputs, OriginPlan, ServedName, document_ranges,
+    ClientAuthGroup, CloudflareOnly, CloudflareOrigin, ControlPlaneInputs, InstallerHost,
+    OriginFinding, OriginInputs, OriginPlan, ServedName, document_ranges,
 };
 use kubeify_core::{Error as CoreError, ServerId};
 use kubeify_db::routing as db;
@@ -109,12 +109,17 @@ pub fn name_proxied(settings: &db::RoutingSettings, proxied: &Proxied, host: &st
 
 /// Every HTTP(S) name `spec`'s edge answers: its routes (and www
 /// aliases), the names it forwards (n60) and the control plane's.
+/// `installer_only`: the installer's `--host` when visitors do not reach
+/// it on ports 80/443 ([`installer_host_served`]): the edges keep its SNI
+/// for the installer's Traefik, but it is not counted (live test
+/// 2026-12-12, second run: it kept Auto off on every server).
 #[must_use]
 pub fn served_names(
     spec: &ServerRouting,
     settings: &db::RoutingSettings,
     proxied: &Proxied,
     here: &[String],
+    installer_only: Option<&str>,
 ) -> Vec<ServedName> {
     let mut names: BTreeSet<String> = spec
         .routes
@@ -145,6 +150,9 @@ pub fn served_names(
         )
         .filter(|h| !names.contains(h))
         .collect();
+    if let Some(h) = installer_only {
+        names.remove(h);
+    }
     names
         .into_iter()
         .map(|h| ServedName {
@@ -160,6 +168,22 @@ pub fn served_names(
             elsewhere: Vec::new(),
         }))
         .collect()
+}
+
+/// Whether visitors reach the installer's `--host` (the public base URL's
+/// host) on the edges' ports 80/443: only when the public base URL itself
+/// is on 443 or 80. By default it names the bootstrap dashboard
+/// (`https://host:8443`) and the join endpoint; on 443 the installer's
+/// Traefik answers it with nothing but GitHub webhook deliveries, which
+/// go to the public base URL (with its port).
+#[must_use]
+pub fn installer_host_served(state: &AppState) -> bool {
+    public_base_port(state).is_some_and(|p| p == 443 || p == 80)
+}
+
+fn public_base_port(state: &AppState) -> Option<u16> {
+    let url = state.config.server.public_base_url.as_deref()?;
+    url::Url::parse(url).ok()?.port_or_known_default()
 }
 
 /// A server's origin protection: its setting, what decided, and the
@@ -242,14 +266,35 @@ pub async fn server_origin(
     if let Some(r) = row.as_ref().and_then(|r| r.public_address.clone()) {
         here.push(r);
     }
+    let installer = crate::routing::public_base_host(state).filter(|h| {
+        Some(h) != settings.panel_domain.as_ref()
+            && Some(h) != settings.panel_domain_pending.as_ref()
+    });
+    let served = installer_host_served(state);
+    let installer_host = installer
+        .as_ref()
+        .filter(|_| srv.is_control_plane)
+        .map(|h| InstallerHost {
+            hostname: h.clone(),
+            port: public_base_port(state).unwrap_or(443),
+            served,
+            proxied: name_proxied(settings, &proxied, h),
+        });
     let inputs = OriginInputs {
         mode,
         behind_cloudflare: behind_cloudflare(settings, &proxied),
         ranges_ok,
-        names: served_names(spec, settings, &proxied, &here),
+        names: served_names(
+            spec,
+            settings,
+            &proxied,
+            &here,
+            installer.as_deref().filter(|_| !served),
+        ),
         raw_ports,
         database_domains,
         control_plane,
+        installer_host,
         kubernetes_node,
         agent_capable: capable,
         firewall_managed,
@@ -522,7 +567,7 @@ mod tests {
             ("*.apps.example.com".to_owned(), true, now),
             ("web.203-0-113-7.sslip.io".to_owned(), true, now),
         ]);
-        let names = served_names(&spec, &settings(true), &evidence, &[]);
+        let names = served_names(&spec, &settings(true), &evidence, &[], None);
         let hosts: Vec<&str> = names.iter().map(|n| n.hostname.as_str()).collect();
         assert_eq!(
             hosts,
@@ -536,7 +581,7 @@ mod tests {
         assert!(names[0].proxied && !names[0].sslip);
         assert!(!names[3].proxied && names[3].sslip);
         assert!(
-            served_names(&spec, &settings(false), &Proxied::default(), &[])
+            served_names(&spec, &settings(false), &Proxied::default(), &[], None)
                 .iter()
                 .all(|n| !n.proxied)
         );

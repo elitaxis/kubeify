@@ -72,6 +72,9 @@ pub async fn refresh(state: &AppState) -> Result<bool, CoreError> {
     }
     names.extend(settings.panel_domain.iter().cloned());
     names.extend(settings.panel_domain_pending.iter().cloned());
+    // The installer's `--host`: whether Cloudflare proxies it decides how
+    // the exposure report lists it (and, served on 80/443, `auto`).
+    names.extend(crate::routing::public_base_host(state));
     if settings.route_from_any_server {
         names.extend(settings.ingress_hostname.iter().cloned());
     }
