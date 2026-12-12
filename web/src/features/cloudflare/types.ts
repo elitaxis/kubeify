@@ -54,10 +54,12 @@ export function managedNameLabel(n: CloudflareDnsName): { tone: "success" | "war
     case "ok":
       return n.proxied_live
         ? { tone: "success", label: n.certificate === "origin_ca" ? "Proxied · origin certificate" : "Proxied" }
-        : { tone: "idle", label: "DNS only" }
+        : { tone: "idle", label: n.adopted_dns_only ? "DNS only · adopted" : "DNS only" }
     case "waiting":
       if (n.proxied && !n.proxied_live && n.records.length === 0) return { tone: "progress", label: "Not published yet" }
       return { tone: "progress", label: n.proxied && !n.proxied_live ? "Turning the proxy on" : n.proxied_live && !n.proxied ? "Turning the proxy off" : "Waiting" }
+    case "blocked":
+      return { tone: "danger", label: n.records.length === 0 ? "Not published · action needed" : "DNS only · action needed" }
     case "released":
       return { tone: "idle", label: n.proxied_live ? "Not managed · proxied" : "Not managed" }
     case "conflict":

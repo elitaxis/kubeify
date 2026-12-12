@@ -7,7 +7,7 @@
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
-import { ConfirmDialog } from "@/components/ui/dialog"
+import { ConfirmDialog, DestructiveConfirm } from "@/components/ui/dialog"
 import { FormField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
@@ -57,13 +57,15 @@ export function TakeOverButton({ name, onDone }: { name: CloudflareDnsName; onDo
       onClick={async () => {
         setBusy(true)
         try {
-          // Exactly the records shown: one-shot, records added later stay a conflict.
+          // Exactly the records shown: one-shot, records added later stay a conflict. If they changed meanwhile, the
+          // server refuses (409) and the list is shown again.
           const ids = name.conflicts.map((r) => r.id).filter((id): id is string => Boolean(id))
-          await api.post(path, { hostname: name.hostname, ...(ids.length ? { record_ids: ids } : {}) })
+          await api.post(path, { hostname: name.hostname, record_ids: ids })
           notify.success(`Kubeify manages ${name.hostname} now`, { description: "Its records point at Kubeify within seconds." })
           await onDone?.()
         } catch (caught) {
           notify.error("Couldn’t take the records over", { description: errorMessage(caught) })
+          await onDone?.()
         } finally {
           setBusy(false)
         }
@@ -71,6 +73,92 @@ export function TakeOverButton({ name, onDone }: { name: CloudflareDnsName; onDo
     >
       Take over records
     </Button>
+  )
+}
+
+// Lets the automatic proxy apply to names whose DNS-only records Kubeify adopted (they stay DNS only until switched).
+export function ProxyAdoptedButton({ name, onDone }: { name: CloudflareDnsName; onDone?: () => Promise<void> | void }) {
+  const [busy, setBusy] = useState(false)
+  return (
+    <Button
+      size="sm"
+      variant="secondary"
+      disabled={busy}
+      aria-busy={busy || undefined}
+      onClick={async () => {
+        setBusy(true)
+        try {
+          await api.post(`/cloudflare-connections/${name.connection_id}/proxy-adopted`, { hostnames: [name.hostname] })
+          notify.success(`${name.hostname} follows the automatic proxy now`, {
+            description: "It turns proxied once Cloudflare checks your servers’ certificate for it.",
+          })
+          await onDone?.()
+        } catch (caught) {
+          notify.error("Couldn’t switch the proxy", { description: errorMessage(caught) })
+        } finally {
+          setBusy(false)
+        }
+      }}
+    >
+      Switch to proxied
+    </Button>
+  )
+}
+
+// An explicit wildcard route's SSL rule would also cover names Kubeify doesn't manage: applied only once accepted.
+export function WildcardRuleButton({ name, onDone }: { name: CloudflareDnsName; onDone?: () => Promise<void> | void }) {
+  const [open, setOpen] = useState(false)
+  if (!name.domain_id || name.wildcard_overlap.length === 0) return null
+  return (
+    <>
+      <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>
+        Apply anyway…
+      </Button>
+      <ConfirmDialog
+        open={open}
+        onOpenChange={setOpen}
+        title={`Apply SSL Full (strict) to every name under ${name.hostname.slice(2)}?`}
+        description="Cloudflare’s wildcard rule also covers these names, which Kubeify doesn’t manage: Cloudflare will check their origin’s certificate strictly too. Names that appear there later need your approval again."
+        confirmLabel="Apply anyway"
+        onConfirm={async () => {
+          await api.post(`/domains/${name.domain_id}/cloudflare/wildcard-rule`, { hostname: name.hostname, names: name.wildcard_overlap })
+          notify.success("The SSL rule follows within seconds")
+          await onDone?.()
+        }}
+      >
+        <ul className={styles.note}>
+          {name.wildcard_overlap.map((h) => (
+            <li key={h} className="mono">
+              {h}
+            </li>
+          ))}
+        </ul>
+      </ConfirmDialog>
+    </>
+  )
+}
+
+// The one-click fix for names blocked without a way to Full (strict): the zone's own SSL mode (every site in it).
+function ZoneStrictButton({ zone, onDone }: { zone: CloudflareZoneState; onDone: () => Promise<void> }) {
+  return (
+    <DestructiveConfirm
+      resourceName={zone.zone}
+      resourceKind="zone"
+      actionLabel="Set SSL to Full (strict) for"
+      triggerLabel="Set zone SSL to Full (strict)…"
+      triggerSize="sm"
+      description="This changes the zone’s own SSL mode at Cloudflare:"
+      consequences={[
+        "Every site in this zone, including ones Kubeify doesn’t manage, must then present a certificate Cloudflare trusts (a valid public or Cloudflare origin certificate), or visitors get error 526.",
+        "Kubeify’s waiting names are published proxied once their origin certificate reached your servers.",
+        "The alternative: add “Zone → Config Rules → Edit” to the token, so Kubeify sets Full (strict) for its own names only.",
+      ]}
+      onConfirm={async () => {
+        await api.post(`/cloudflare-connections/${zone.connection_id}/zones/${zone.zone_id}/ssl-strict`, { confirm: zone.zone })
+        notify.success(`${zone.zone} uses SSL Full (strict) now`)
+        await onDone()
+      }}
+    />
   )
 }
 
@@ -83,8 +171,33 @@ function zoneTone(state: string): Tone {
 const AOP_LABEL: Record<string, string> = { on: "On", off: "Off", denied: "Permission missing", error: "Couldn’t turn on", unknown: "Not checked yet" }
 const RULES_LABEL: Record<string, string> = { ok: "In place", none: "None needed", missing_permission: "Permission missing", error: "Couldn’t update" }
 
-function Zones({ zones }: { zones: readonly CloudflareZoneState[] }) {
+function Zones({ zones, onChanged }: { zones: readonly CloudflareZoneState[]; onChanged: () => Promise<void> }) {
   if (zones.length === 0) return null
+  const blocked = zones.filter((z) => z.strict_blocked)
+  const inactive = zones.filter((z) => z.zone_status && z.zone_status !== "active")
+  return (
+    <>
+      {blocked.map((z) => (
+        <Notice key={`strict-${z.connection_id}-${z.zone}`} tone="warning" title={`Names in ${z.zone} aren’t published`}>
+          <p>
+            Kubeify publishes a proxied name only once Cloudflare checks your servers’ certificate for it (SSL Full (strict)). This token can’t write
+            Configuration Rules and the zone’s SSL mode is {z.ssl_mode ?? "unknown"}. Add “Zone → Config Rules → Edit” to the token (Cloudflare dashboard → My
+            Profile → API Tokens), then check the connection; or set the zone’s own mode:
+          </p>
+          <ZoneStrictButton zone={z} onDone={onChanged} />
+        </Notice>
+      ))}
+      {inactive.map((z) => (
+        <Notice key={`status-${z.connection_id}-${z.zone}`} tone="idle" title={`${z.zone} isn’t active at Cloudflare yet`}>
+          Cloudflare activates a zone once its nameservers point at Cloudflare; until then nothing proxied is published there (status: {z.zone_status}).
+        </Notice>
+      ))}
+      <ZonesTable zones={zones} />
+    </>
+  )
+}
+
+function ZonesTable({ zones }: { zones: readonly CloudflareZoneState[] }) {
   return (
     <DataTable<CloudflareZoneState>
       label="Zones Kubeify works in"
@@ -134,7 +247,19 @@ function Names({ names, onChanged }: { names: readonly CloudflareDnsName[]; onCh
         { key: "name", header: "Name", cell: (n) => <StackedCell primary={<span className="mono">{n.hostname}</span>} secondary={NAME_KIND_LABEL[n.kind] ?? n.kind} /> },
         { key: "state", header: "State", cell: (n) => <ManagedNameStatus name={n} /> },
         { key: "records", header: "Records", hideOnNarrow: true, muted: true, cell: (n) => <span className="mono">{recordsText(n.conflicts.length ? n.conflicts : n.records) || "—"}</span> },
-        { key: "action", header: "", align: "end", cell: (n) => (n.state === "conflict" ? <TakeOverButton name={n} onDone={onChanged} /> : null) },
+        {
+          key: "action",
+          header: "",
+          align: "end",
+          cell: (n) =>
+            n.state === "conflict" ? (
+              <TakeOverButton name={n} onDone={onChanged} />
+            ) : n.adopted_dns_only ? (
+              <ProxyAdoptedButton name={n} onDone={onChanged} />
+            ) : n.wildcard_overlap.length > 0 && n.state === "blocked" ? (
+              <WildcardRuleButton name={n} onDone={onChanged} />
+            ) : null,
+        },
       ]}
     />
   )
@@ -202,7 +327,11 @@ function BulkTakeOver({ names, onDone }: { names: readonly CloudflareDnsName[]; 
                 description="Kubeify rewrites these records to point at your servers (once; records added later stay untouched). A proxied record stays proxied."
                 confirmLabel="Take over all"
                 onConfirm={async () => {
-                  await api.post(`/cloudflare-connections/${first.connection_id}/take-over`, { zone: first.zone, hostnames: group.map((n) => n.hostname) })
+                  // Each name with the records shown for it: if any changed meanwhile, nothing is taken over (409).
+                  await api.post(`/cloudflare-connections/${first.connection_id}/take-over`, {
+                    zone: first.zone,
+                    names: group.map((n) => ({ hostname: n.hostname, record_ids: n.conflicts.map((r) => r.id).filter(Boolean) })),
+                  })
                   notify.success(`Kubeify manages ${group.length} more names`, { description: "Their records point at Kubeify within seconds." })
                   await onDone()
                 }}
@@ -248,10 +377,16 @@ export function ManagedDns({ scope }: { scope: CloudflareScope }) {
               Some names can’t be fully managed; each says which token permission to add. Replace the token with one that has it, then check the connection.
             </Notice>
           ) : null}
+          {data.data.names.some((n) => n.adopted_dns_only) ? (
+            <Notice tone="idle" title="DNS only – adopted">
+              Kubeify adopted records that already pointed at your servers and keeps them DNS only, as they were. Switch a name to proxied to hide your servers’
+              addresses behind Cloudflare.
+            </Notice>
+          ) : null}
           {"panel" in data.data ? <InstanceProxy data={data.data} /> : null}
           <BulkTakeOver names={data.data.names} onDone={reload} />
           <Names names={data.data.names} onChanged={reload} />
-          <Zones zones={data.data.zones} />
+          <Zones zones={data.data.zones} onChanged={reload} />
         </div>
       )}
     </Section>

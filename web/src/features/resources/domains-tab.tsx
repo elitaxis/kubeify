@@ -16,7 +16,7 @@ import { Status, type Tone } from "@/components/ui/status"
 import { CertStatusView } from "@/components/certs/cert-status"
 import { notify } from "@/components/ui/toast"
 import type { HostCertStatus } from "@/features/certs/types"
-import { ManagedNameStatus, TakeOverButton, recordsText } from "@/features/cloudflare/managed-dns"
+import { ManagedNameStatus, ProxyAdoptedButton, TakeOverButton, WildcardRuleButton, recordsText } from "@/features/cloudflare/managed-dns"
 import { PROXY_OPTIONS, type ProxyChoice } from "@/features/cloudflare/types"
 import { LoadError } from "@/features/shared/load-error"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
@@ -672,7 +672,17 @@ function DomainDialog({
             </p>
             <TakeOverButton name={n} onDone={onSaved} />
           </Notice>
-        ) : n.state !== "ok" ? (
+        ) : n.state === "blocked" && n.wildcard_overlap.length > 0 ? (
+          <Notice key={n.hostname} tone="warning" title={`${n.hostname}’s SSL rule would cover names Kubeify doesn’t manage`}>
+            <p>{n.detail}</p>
+            <WildcardRuleButton name={n} onDone={onSaved} />
+          </Notice>
+        ) : n.adopted_dns_only ? (
+          <Notice key={n.hostname} tone="idle" title={`${n.hostname} stays DNS only (adopted)`}>
+            <p>Its record already pointed at your servers, so Kubeify adopted it as it was. Switch it to proxied to hide your servers behind Cloudflare.</p>
+            <ProxyAdoptedButton name={n} onDone={onSaved} />
+          </Notice>
+        ) : n.state !== "ok" || n.warning ? (
           <ManagedNameStatus key={n.hostname} name={n} />
         ) : null,
       )}
