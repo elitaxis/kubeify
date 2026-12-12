@@ -2567,8 +2567,10 @@ What changes in exposure:
   domains). A direct connection to such a name, or one through another
   Cloudflare account's zone, fails the TLS handshake; grey-cloud names on
   the same edge, passthrough to their owner (which checks end to end) and
-  the panel are unaffected. Where the upload is not possible Kubeify falls
-  back to global AOP (`tls_client_auth`) with the shared certificate, which
+  the panel are unaffected. Where the upload is not possible (or while it
+  deploys) Kubeify falls back to global AOP (`tls_client_auth`, turned on
+  only while a live proxied name relies on it, audited, and set back once
+  none does — never one the owner turned on) with the shared certificate, which
   every Cloudflare customer's zone presents, and the name warns that IP
   allowlists and rate limits are only as strong as that (also for a name
   that Cloudflare refused, and for an origin carrying customer domains:

@@ -1516,7 +1516,15 @@ panel domain, public base URL host) through to the installer Traefik's
 TCP router `kubeify-control-plane-tls`; with PROXY v2 when that entrypoint
 trusts it (installs from this release: `proxyProtocol.trustedIPs` = the
 edge network's container addresses, gateway excluded). The panel check
-tests `https://<panel>` on `deploy.edge_websecure_port` (443).
+tests `https://<panel>` on `deploy.edge_websecure_port` (443). Which of
+the two owns 443 can change between routing revisions (re-running
+`kubeify install --join-port …`): the agent's front-door watch
+(`edge::watch_front_door`, every 10 s, only while the installer's Traefik
+runs, a change seen twice) recreates the edge with the edge settings of
+the last routing command (`edge-settings.pb`) and reports the new status
+unsolicited (`edge_status`, envelope tag 43); the server records
+`front_door`/`published` for the applied revision and re-syncs the
+server.
 
 **Panel domain** (D8). An instance setting; when set, every control-plane
 host routes it on 443 (`/api` → `kubeify-server`, the rest → the dashboard, which the server serves too,
@@ -2117,7 +2125,9 @@ refresh.
              or should be proxied; zone_active = fresh active & unpaused) ─▶ explicit
              wildcards' overlap (name.endswith, by remote ownership per connection:
              its stored IDs / marker not held by another connection)
-             ─▶ settings (tls_client_auth on; refreshed_at)
+             ─▶ settings (tls_client_auth on only while a live proxied name relies on
+             the shared CA: Proxied::zones_relying_on_shared; recorded in
+             cloudflare_zone_settings_set before the write, audited; refreshed_at)
              ─▶ policy hosts: kept while live (plan::keeps_policy), added only with a
              fresh listing (fresh_authority; plan::has_policy; wildcards on a fresh
              approved scan) ─▶ SSL rules (own refs, kept last; rules_verified_at,
@@ -2132,7 +2142,9 @@ refresh.
                 ─▶ conflict on a covered live name: policy kept, policy_conflict notified
                 ─▶ paused zone: blocked (records untouched, proxied_live false)
                 ─▶ ordering gates (fresh active zone; fresh verified Full (strict) and
-                   certificate delivered: else blocked / waiting, not published;
+                   certificate delivered: else blocked / waiting, not published,
+                   and records already there stay exactly as they are — a server's
+                   address is never written DNS only for a name meant to be proxied;
                    leaving: trusted certificate delivered, client_auth dropped;
                    one orange record = proxied, never turned grey otherwise)
                 ─▶ plan::changes (in place, never without a record; an orange record
@@ -2141,6 +2153,9 @@ refresh.
                    is never created)
                 ─▶ record_sync (records, proxied_live, authority, adopted_grey,
                    proxied_off_at) ─▶ audit
+   zones whose tls_client_auth Kubeify turned on and no live name needs any more
+             ─▶ set back to the value before (audited; forgotten when someone
+             else changed it) (restore_zone_settings)
    proxied_live or AOP changed ─▶ routing::kick_all (origin plan, client_auth) + certs NOTIFY
  certs leader: Proxied::origin_target ─▶ origin_ca certificate rows ─▶ cert.issue
    (cloudflare::origin_ca::issue: local key, CSR → POST /certificates) ─▶ selection

@@ -1918,8 +1918,13 @@ lists every such container (name, role, resource, running or stopped) and
 network, asks before removing them (`--yes` answers that), and lists the
 workload volumes (application and database data) separately: they are
 deleted only after their own confirmation, which `--yes` never gives — or
-with `--delete-workload-volumes`. Containers, networks and volumes without
-the label (yours) are never touched. On a server that only joined,
+with `--delete-workload-volumes`. Kubeify's own cache volume (the
+vulnerability scanner's database, `kubeify-vulndb`) holds no application
+data and goes with the containers; the images Kubeify's own containers ran
+(the edge router's Traefik, the probe, scanner, BuildKit, registry and
+file helpers) are removed after the stack (one still used by another
+container is kept); application images are not touched. Containers,
+networks and volumes without the label (yours) are never touched. On a server that only joined,
 `kubeify uninstall --purge` removes its workloads the same way.
 
 If the Kubeify agent is installed (a joined server, or the control-plane

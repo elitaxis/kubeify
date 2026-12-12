@@ -1292,7 +1292,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   orders (once until issued); instance admins can forget the ACME account
   (typed directory host, audited; the old account stays at the CA). (12)
   DNS-01 propagation checks query name servers a zone owner chooses
-  (bounded, blind) — documented, not filtered.
+  (bounded, blind) — documented, not filtered. Only name server addresses
+  of a family this host can route to are waited on (a UDP `connect` route
+  lookup; live test 2026-12-12: hosts and the `kubeify-edge` network
+  without an IPv6 route could never reach the AAAA addresses, so DNS-01
+  always failed); every reachable one must still answer, and with none
+  reachable the resolvers are asked.
 - <a id="n41"></a>**2026-12-04, spec §1 / §4 / §6 / §8 / §9 / D8 / D11 (council round 2
   follow-ups for Phases 4–9).** (1) *Self-backups count only when
   verified*: `self_backups.verified` is set when the control plane checked
@@ -3298,7 +3303,14 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     (`reason: join_endpoint`, also `edge_unknown` before the first report)
     explaining to re-run `kubeify install --join-port 0` (servers then join
     through the dashboard port) or another join port. Then the edge owns
-    443 and the restriction applies; the join and bootstrap ports stay
+    443 and the restriction applies. The agent follows such a re-run on
+    its own (live test 2026-12-12: nothing served 443 until the next
+    routing revision): every 10 s it compares the edge's `websecure`
+    placement with the installer Traefik's published ports (only while
+    that Traefik runs; a change must be seen twice), recreates the edge and
+    sends the new status unsolicited (`edge_status` frame); the server
+    records it for the applied revision (`front_door`, `published`) and
+    re-syncs the server, so the origin plan sees who owns 443; the join and bootstrap ports stay
     public and are listed as revealing the host. Kubernetes nodes are never
     restricted (their cluster's ingress owns 80/443), and Kubernetes
     environments' ingress does not trust Cloudflare's headers yet:
@@ -3699,8 +3711,10 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     twice). The first Origin CA request alone does not trigger an ACME
     order. If routing started an automatic HTTP-01 order before Kubeify
     discovered an unpublished name, the certificate leader switches the
-    unissued order to DNS-01 once any running attempt ends. Explicit
-    orders keep their chosen challenge.
+    unissued order to DNS-01 once any running attempt ends, and back to
+    HTTP-01 once every name is published DNS only (live test 2026-12-12);
+    both switches clear the old challenge's error. Explicit orders keep
+    their chosen challenge.
   - **Authenticated Origin Pulls** (`cloudflare.authenticated_origin_pulls`,
     default on). *Kubeify's own certificate* (review fix, Opus M5): per
     zone and connection Kubeify generates a CA and a client certificate it
@@ -3717,8 +3731,16 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     Cloudflare's shared CA while it deploys, or for an origin carrying
     customer domains (which certificate a custom hostname's request
     presents is undocumented). *Global* AOP stays as the fallback: the zone
-    setting `tls_client_auth` is turned on (never off) when a zone has
-    proxied names and the token may edit zone settings; where the upload
+    setting `tls_client_auth` is turned on only while a live proxied name
+    relies on Cloudflare's shared certificate (its own association not
+    active yet or unusable, or it carries customer domains) and the token
+    may edit zone settings — audited, and recorded with the value before
+    (`cloudflare_zone_settings_set`, which outlives the zone's state row);
+    once no name needs it Kubeify sets it back (audited), and only when
+    Kubeify turned it on (an owner's `on` is never changed; one someone
+    turned off meanwhile is forgotten). The record is listed among what a
+    connection or an organization leaves at Cloudflare (`zone_settings`
+    in `left_at_cloudflare`) (live test 2026-12-12); where the upload
     is not possible (no SSL and Certificates Edit, Cloudflare refuses it:
     zone `origin_pull_certificate: shared`) the edges accept Cloudflare's
     shared certificate (the bundled `origin-pull.cloudflare.net` CA, valid
@@ -3807,6 +3829,39 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     name to the origin (documented for Full (strict)), and the 81053
     answer to a CNAME next to other records (the mock follows the
     documented behaviour).
+  - *Live test fixes (2026-12-12, vps3 against a real zone).* A name meant
+    to be proxied that must wait (`waiting`/`blocked`) never gets a
+    server's address written into a DNS-only record: records already there
+    — Kubeify's own grey ones, or ones just taken over or adopted — stay
+    exactly as they are (taken-over ones become Kubeify's, audited) until
+    the name can go proxied; before, a taken-over foreign `A 192.0.2.10`
+    was rewritten to the origin's address, grey, while the name stayed
+    blocked. A fallback origin record kept for the owner's review (no app
+    uses customer domains in the zone any more) is `ok` with a note, not
+    "no public address of a server is known". The exposure report no
+    longer says a name's DNS "shows this server's address" when Kubeify
+    knows it points elsewhere (records it did not create, or what an
+    unmanaged name resolves to): it lists what the DNS shows. Deleting an
+    organization lists its released names (DNS management off: their
+    records stay as the owner's) in `left_at_cloudflare.released_names`,
+    like a connection's deletion; they are never a reason to refuse. The
+    SSL and Certificates capability is probed with a zone-level read
+    (`GET /zones/{id}/origin_tls_client_auth/hostnames/certificates`,
+    SSL and Certificates Read or Write per Cloudflare's docs; refused with
+    10000 on the real zone without the permission) before the invalid
+    Origin CA request: Cloudflare checks a CSR before the permission
+    (`1007 CSR parsed as empty` without it) and answers the Origin CA list
+    (`GET /certificates?zone_id=…`) with an empty list, so neither tells;
+    an inconclusive read is `unknown`. Read is not Edit: a zone-level write
+    (an upload to `…/origin_tls_client_auth/hostnames/certificates` that is
+    not a certificate, never accepted) confirms Edit — refused by the
+    gateway for the token's permissions (10000/9109) it denies the
+    capability; refused because the zone has no per-hostname origin pulls,
+    or for its content, it says nothing and the invalid Origin CA request
+    decides as before. *Not verifiable read-only*: that Cloudflare's
+    gateway refuses that write for a Read-only token before reading its
+    body (it does so for every zone-level SSL read without the
+    permission).
 - <a id="n79"></a>**2026-12-11, spec §6 (routing, certificates): customer
   domains through Cloudflare for SaaS** (Cloudflare integration, phase D;
   builds on [n76](#n76), [n77](#n77) and [n60](#n60); built in parallel
