@@ -130,17 +130,18 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          # Start a fast tmpfs Postgres for TestDatabase (each test gets its own
-          # CREATE DATABASE) and pre-pull this shard's pinned test images while
+          # Start one shared Postgres for TestDatabase (each test gets its own
+          # CREATE DATABASE, never dropped) and pre-pull this shard's pinned test images while
           # Cargo compiles the test binaries.
           (
             docker pull -q mirror.gcr.io/library/postgres:16-alpine >/dev/null
             # --shm-size: parallel migrations overflow Docker's 64 MB /dev/shm
             # ("could not resize shared memory segment"); each test server
             # also holds LISTEN connections outside its pool, hence 600.
+            # Data stays on the runner disk, not a tmpfs: the per-test databases
+            # add up to several GB per shard. fsync=off keeps it in page cache.
             docker run -d --name ci-test-pg \
               --shm-size=1g \
-              --tmpfs /var/lib/postgresql/data:size=1g \
               -e POSTGRES_PASSWORD=postgres \
               -p 127.0.0.1:5432:5432 \
               mirror.gcr.io/library/postgres:16-alpine \
@@ -174,6 +175,12 @@ jobs:
           KUBEIFY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
           SHARD: ${{ matrix.shard }}
         run: python3 deploy/ci/test-shards.py run "$SHARD"
+      - name: Shared test Postgres log and disk space
+        if: failure()
+        run: |
+          docker logs --tail 80 ci-test-pg 2>&1 || true
+          docker exec ci-test-pg du -sh /var/lib/postgresql/data 2>&1 || true
+          df -h / 2>&1 || true
       - name: Stop shared test Postgres
         if: always()
         run: docker rm -f -v ci-test-pg >/dev/null 2>&1 || true

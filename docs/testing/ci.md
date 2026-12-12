@@ -54,9 +54,10 @@ exists or is listed twice.
 
 Each shard still runs `cargo test --workspace --locked` (with `--test`
 filters), so features and dependencies are the same as one unsharded run.
-During compilation (`--no-run`), each shard starts a shared tmpfs
+During compilation (`--no-run`), each shard starts a shared
 PostgreSQL container (`KUBEIFY_TEST_DATABASE_URL`, where each test still
-gets its own `CREATE DATABASE`) and pre-pulls the pinned Docker images
+gets its own `CREATE DATABASE`; `fsync=off`, data on the runner disk because
+the undropped test databases outgrow a tmpfs) and pre-pulls the pinned Docker images
 referenced by that shard's test files. Each shard keeps
 `KUBEIFY_REQUIRE_DOCKER=1` and the `deploy/test/docker-leaks.sh` check. To
 run a shard locally:
