@@ -1019,7 +1019,9 @@ in its DNS column.
   rule in place and last, or the zone's own mode together with a read of
   the zone's Configuration Rules that found none overriding it), and only
   in a zone it read within the last 5 minutes as **active and not
-  paused**: a zone still pending (its nameservers not yet at Cloudflare)
+  paused** (the same goes for changing an orange name's records, e.g.
+  when a server's address changes: while the zone's status cannot be
+  read, the name waits and its records stay as they are): a zone still pending (its nameservers not yet at Cloudflare)
   publishes nothing proxied, and its names say so. If you pause
   Cloudflare for a zone, its records are served DNS only: Kubeify marks
   the proxied names *blocked: zone paused*, stops counting them as

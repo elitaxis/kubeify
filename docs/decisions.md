@@ -3154,7 +3154,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   waits up to 20 s for running passes, and no pass starts before it
   committed, so no writer ever works under the old marker or with
   forgotten IDs after it (the CLI uses the same fence, so it is safe with
-  the servers running too). The reset waits (`409 operation_running`) while
+  the servers running too). The API requests that write to Cloudflare for
+  customer domains take the same shared lock for their Cloudflare work
+  (review round 4, Sol H10): the setup check of the settings `PUT` and of
+  "Check now", a create, a customer domain's "Check now" and adopting a
+  conflict. The reset waits (`409 operation_running`) while
   a pass is still running after 20 s or a customer
   domain operation holds its lease, since it may be talking to Cloudflare
   and record the forgotten ID again), Origin CA (`POST /certificates` with
@@ -3502,7 +3506,14 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     paused` (their records stay as they are; `proxied_live` false, so the
     firewall's `auto` stops counting them) and notifies; for origin
     protection a proxied record counts only while its zone was read as
-    active and not paused within 30 minutes. A record is proxied once
+    active and not paused within 30 minutes. Every protected write needs
+    that observation, on a name already orange too (review round 4, Sol
+    H2): creating a proxied record, rewriting one's content or adding an
+    address to the name; with an expired observation and a failed read the
+    name is `waiting` ("checking that the zone … is active … before
+    changing this name's proxied records") and its records stay as they
+    are. An entry of the connection's zone cache without the `paused` flag
+    (stored before Kubeify read it) is no observation. A record is proxied once
     Cloudflare validates the origin with a
     **current, verified Full (strict)** for it — Kubeify's rule read back
     within the last 15 minutes, in place and after every other rule that
@@ -3574,7 +3585,23 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     deleting it (Sol H9: a failed delete keeps its ID for the next try and
     every other certificate's CA stays trusted). Names are associated
     one at a time, so a name Cloudflare refuses (`refused`, tried again on
-    drift) never moves the rest of the zone to the shared certificate.
+    drift) never moves the rest of the zone to the shared certificate. A
+    `refused` association is not coverage (review round 4, Sol H3): it is
+    tried again only after the same fresh listing as a first write, so a
+    name that became a live conflict meanwhile never gets one. Without SSL
+    and Certificates Edit Kubeify still reads the wanted names'
+    associations (Read suffices; review round 4, Sol H4): someone else's
+    found that way is `foreign` as above; one it cannot read at all is
+    `unverified` — unknown, so the edges require no client certificate for
+    the name (a live site is never broken on missing information) and the
+    name warns "Origin pull unverified" naming the permission. An
+    `unverified` association is written later only on fresh authority,
+    like a `refused` one. Losing Config Rules Edit (or a failed rules
+    write or read) keeps Kubeify's rules as Cloudflare last answered
+    (review round 4, Opus N-1): a name covered then keeps its rule while
+    live when the permission returns, whatever appeared there meanwhile;
+    Kubeify never removes a Full (strict) rule from a name Cloudflare still
+    proxies.
     Association states are read again least recently read first (at most
     50 a pass; Sol S10), and one of Kubeify's found disabled is enabled
     again. Rule writes that failed are retried on every pass, not only on
@@ -3600,8 +3627,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     `(http.host wildcard "*.x")` only once Kubeify listed the zone's
     A/AAAA/CNAME records under `x` (any depth, `name.endswith`) **in the
     same pass** and found none that is not Kubeify's — by current remote
-    ownership in this zone and connection (its marker or a record ID it
-    stored), never by its own rows: a name Kubeify tracks as a `conflict`
+    ownership in this zone and **connection** (a record ID it stored
+    through this connection, or its marker on a record no other
+    connection holds; a name of this installation held through another
+    connection — another owner's — counts like any other, review round 4,
+    Sol H7), never by its own rows: a name Kubeify tracks as a `conflict`
     has someone else's records and counts (review round 3, Sol H7) — or an
     admin accepted exactly the ones found (*Apply anyway*, `POST
     /domains/{id}/cloudflare/wildcard-rule {hostname, names}`, audited
@@ -3702,7 +3732,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   - **Behind Cloudflare, real state** (replaces n77's interim): a managed
     name is proxied when its record is proxied at Cloudflare now
     (`proxied_live`; for origin protection only while its zone was read
-    as active and not paused within 30 minutes, review round 3); the instance is behind Cloudflare once any managed
+    as active and not paused within 30 minutes, review round 3 — this
+    fails open for availability: a zone whose status cannot be read for
+    30 minutes stops limiting its names to Cloudflare under the firewall's
+    `auto`, documented with how to see it in `security.md`, review
+    round 4); the instance is behind Cloudflare once any managed
     record is (the setting stays as an explicit override for DNS kept at
     Cloudflare by hand; names Kubeify does not manage count as proxied only
     on evidence, n77). `routing::origin::behind_cloudflare`
@@ -3936,7 +3970,18 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     records there. One that names Kubeify's record without that answer (a
     lost answer) is kept with its record and shown for review
     (`fallback_unconfirmed`, non-blocking); Kubeify never removes it by
-    itself. Anything else is used and never changed or removed. When no
+    itself. The attempt itself is stored before the `PUT`, apart from
+    ownership (review round 4: `fallback_attempt` = the record name,
+    `fallback_attempt_at`), and cleared once its outcome is known: an
+    answer (Kubeify's), a refusal (nothing set), or a later read of the
+    setting — the attempted record set (created or updated, 5 minutes'
+    clock skew allowed) no earlier than the attempt began is the attempt's
+    and Kubeify's like an answered `PUT`; the same record without
+    timestamps is kept for review as above; none, or another origin, was
+    not Kubeify's. While an attempt is unresolved the zone row and the
+    fallback record stay, and cleanup reads Cloudflare's setting before
+    anything goes (the attempt's own: removed; someone else's: kept;
+    unreadable: the row stays and it is tried again). Anything else is used and never changed or removed. When no
     resource and no customer domain uses the zone any more, Kubeify
     removes the fallback origin only while it still has that identity
     (same origin and the same creation time, read again first; an
@@ -3957,7 +4002,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     origin, and the reconciler publishes the fallback record for a zone
     without one only while some resource using the zone through its
     holder connection is eligible; reads and cleanup of what exists keep
-    working.
+    working. The same holds for a fallback record that is gone (review
+    round 4, Sol H6): kept while it exists and the setting names it (never
+    removed because of eligibility), but never created again through a
+    connection no longer eligible — its name is `blocked` and the setup
+    shows `fallback_record_missing` (blocking) with the fixes.
   - **Customer domains.** `POST /resources/{id}/custom-hostnames
     {hostname, certificate_validation: http | txt}` (`custom_hostname:manage`):
     exact names only (wildcards need Enterprise), not in the app's own zone

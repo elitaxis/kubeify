@@ -2110,17 +2110,21 @@ refresh.
    names still routed but not writable ─▶ released (observed: records or lookup;
                  failed observation = unknown, kept) / untouched (connection failing)
    pass holds db::WriterFence (shared advisory lock; the ownership reset takes it
-   exclusively) from before it reads the marker until it ends
+   exclusively) from before it reads the marker until it ends (so do the API's
+   customer-domain writers, saas::fenced)
    per (zone, connection): zone status + paused (re-read every 5 min while names are
              or should be proxied; zone_active = fresh active & unpaused) ─▶ explicit
-             wildcards' overlap (name.endswith, by remote ownership: marker / stored IDs)
+             wildcards' overlap (name.endswith, by remote ownership per connection:
+             its stored IDs / marker not held by another connection)
              ─▶ settings (tls_client_auth on; refreshed_at)
              ─▶ policy hosts: kept while live (plan::keeps_policy), added only with a
              fresh listing (fresh_authority; plan::has_policy; wildcards on a fresh
              approved scan) ─▶ SSL rules (own refs, kept last; rules_verified_at,
              ssl_overrides + overrides_checked_at, read_overrides with Read access)
              ─▶ aop::sync (read before write, per host; foreign → no client auth +
-             trust conflict, approved take-over; certs dropped only after delete)
+             trust conflict, approved take-over; refused / unverified retried only on
+             fresh authority; without Edit read-only: unreadable → unverified, no
+             client auth; certs dropped only after delete)
              ─▶ strict_blocked / zone_not_active (paused) (notify once)
              ─▶ per name, through its connection: GET dns_records?name.exact
                 ─▶ plan::classify (ours / adopted / approved take-over IDs / conflicts)
@@ -2131,7 +2135,9 @@ refresh.
                    leaving: trusted certificate delivered, client_auth dropped;
                    one orange record = proxied, never turned grey otherwise)
                 ─▶ plan::changes (in place, never without a record; an orange record
-                   is the survivor of a type change)
+                   is the survivor of a type change; a proxied create/update waits
+                   without a fresh active zone; a fallback record with may_create off
+                   is never created)
                 ─▶ record_sync (records, proxied_live, authority, adopted_grey,
                    proxied_off_at) ─▶ audit
    proxied_live or AOP changed ─▶ routing::kick_all (origin plan, client_auth) + certs NOTIFY
@@ -2163,7 +2169,11 @@ dropped by the contract `…120001`); round 2 `20280228120000`
 `20280305120000` (`cloudflare_zone_state.overrides_checked_at`,
 `cloudflare_dns_names.aop_take_over`, `custom_hostnames.conflict_candidate`,
 `cloudflare_saas_zones.fallback_created_at` / `fallback_updated_at`; the
-zones cache's `paused` lives in the connection's `zones` JSON).
+zones cache's `paused` lives in the connection's `zones` JSON, left out
+when not read yet, which then counts as no observation); round 4
+`20280308120000` (`cloudflare_saas_zones.fallback_attempt` /
+`fallback_attempt_at`: a fallback origin `PUT` under way or whose answer
+was lost, kept apart from `fallback_set`).
 
 **Readers.** `cloudflare::proxied::Proxied` (names, zones' AOP and the
 evidence) answers "managed?", "proxied now?" (`counts_proxied`: live in a
@@ -2371,8 +2381,16 @@ through.
   `saas::may_provision`. One of someone else's is used and never touched:
   `fallback_set` is true only after Cloudflare answered Kubeify's `PUT`
   (preceded by a fresh `GET /zones/{id}`: active and not paused), with
-  the returned timestamps (`fallback_identity`); one naming this
-  installation's record without that is `fallback_unconfirmed`.
+  the returned timestamps (`fallback_identity`); the attempt is stored
+  first (`fallback_attempt`, resolved by the next read with
+  `attempt_identity`: the attempted record set no earlier than the
+  attempt began is Kubeify's; while unresolved, `cleanup_zones` reads
+  before it drops anything and `dns::wanted` keeps the record); one
+  naming this installation's record without that is
+  `fallback_unconfirmed`. `dns::wanted` keeps an existing fallback record
+  whatever the eligibility but marks it `may_create` only while
+  `saas::may_provision` (`sync_name` never creates it otherwise: `blocked`,
+  setup problem `fallback_record_missing`).
   Without one, the zone row says so; n78's
   reconciler then keeps the proxied record `kubeify-saas-fallback-<marker>.<zone>`
   (a CNAME to the ingress host name only while that one is proxied, else proxied A/AAAA records of the forwarding servers' addresses; without route from any server, a CNAME to the origin domain) through the
