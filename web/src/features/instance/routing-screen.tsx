@@ -12,6 +12,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
+import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
 import { notify } from "@/components/ui/toast"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
@@ -355,7 +356,7 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
             items={origin.data.servers.map((s) => ({
               term: s.server_name,
               value: (
-                <Status
+                <WrappingStatus
                   tone={s.cloudflare_only_active ? "success" : "idle"}
                   label={s.cloudflare_only_active ? "Only Cloudflare on 80/443" : "Open to everyone"}
                   detail={s.cloudflare_only_active ? undefined : s.blockers[0]?.message}

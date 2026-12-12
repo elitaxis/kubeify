@@ -17,6 +17,8 @@ import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Status, type Tone } from "@/components/ui/status"
+import { sentenceStart } from "@/features/cloudflare/text"
+import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
 import { notify } from "@/components/ui/toast"
 import { ReauthCancelled, useReauth } from "@/features/account/reauth"
 import { LoadError } from "@/features/shared/load-error"
@@ -52,7 +54,7 @@ const setupLabel: Record<string, string> = {
 }
 const purposeLabel: Record<string, string> = {
   routing: "Sends the traffic",
-  ownership: "Proves the name is theirs before the switch (optional)",
+  ownership: "Proves the name is theirs before the switch",
   certificate: "Lets Cloudflare issue the certificate",
 }
 
@@ -129,7 +131,7 @@ export function CustomerDomains() {
       key: "state",
       header: "Status",
       cell: (row) => (
-        <Status
+        <WrappingStatus
           tone={stateTone[row.state] ?? "idle"}
           label={stateLabel[row.state] ?? row.state}
           detail={row.state === "active" ? undefined : [words(row.status), row.ssl_status ? `certificate ${words(row.ssl_status)}` : ""].filter(Boolean).join(" · ")}
@@ -223,7 +225,7 @@ export function CustomerDomains() {
                 ) : undefined
               }
             >
-              {p.message}
+              {sentenceStart(p.message)}
             </Notice>
           ))}
           {list.error ? (
@@ -466,16 +468,26 @@ function AddDialog({ resourceId, onClose, onAdded }: { resourceId: string; onClo
   )
 }
 
+// One record to give the customer: what it's for, then its name and value, each labelled and copyable.
 function RecordRow({ record }: { record: CustomerRecord }) {
+  const valueLabel = record.type === "CNAME" ? "Target" : "Value"
   return (
-    <div className={styles.usage}>
-      <span className={styles.muted}>
-        {record.type} · {purposeLabel[record.purpose] ?? record.purpose}
-        {record.required ? "" : " · optional"}
-      </span>
-      <Copyable value={record.name} label={`${record.type} name`} variant="block" />
-      <Copyable value={record.value} label={`${record.type} value`} variant="block" />
-    </div>
+    <section className={styles.customerRecord} aria-label={`${record.type} record, ${purposeLabel[record.purpose] ?? record.purpose}`}>
+      <p className={styles.customerRecordTitle}>
+        <span className="mono">{record.type}</span> · {purposeLabel[record.purpose] ?? record.purpose}
+        {record.required ? "" : <span className={styles.muted}> · optional</span>}
+      </p>
+      <dl className={styles.customerRecordFields}>
+        <dt>Name</dt>
+        <dd>
+          <Copyable value={record.name} label={`${record.type} name`} variant="block" />
+        </dd>
+        <dt>{valueLabel}</dt>
+        <dd>
+          <Copyable value={record.value} label={`${record.type} ${valueLabel.toLowerCase()}`} variant="block" />
+        </dd>
+      </dl>
+    </section>
   )
 }
 

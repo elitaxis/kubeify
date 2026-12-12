@@ -1,6 +1,7 @@
 import type { ReactNode } from "react"
 import { DetailList } from "@/components/ui/detail-list"
 import type { OriginFinding } from "@/lib/api/types"
+import { sentenceStart } from "@/features/cloudflare/text"
 
 // What reveals a server's address behind Cloudflare (decision n77): one ruled row per finding, named by what it is
 // about (a host name, a port) or, for the server as a whole, by its kind.
@@ -33,10 +34,10 @@ export function OriginFindings({
       term: n === 1 ? base : `${base} (${n})`,
       value: action ? (
         <>
-          {f.message} {action}
+          {sentenceStart(f.message)} {action}
         </>
       ) : (
-        f.message
+        sentenceStart(f.message)
       ),
     }
   })
