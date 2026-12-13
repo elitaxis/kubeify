@@ -837,11 +837,13 @@ pub async fn put_evidence<'e>(
 }
 
 /// Notes that a name's lookup failed (unknown: what was observed before
-/// stays, with its time, and ages out).
+/// stays, with its time, and ages out). A name never observed gets
+/// `checked_at` = the Unix epoch (long stale; `-infinity` cannot be read
+/// back into an `OffsetDateTime`).
 pub async fn evidence_failed<'e>(e: impl PgExecutor<'e>, hostname: &str) -> Result<(), DbError> {
     sqlx::query!(
         r#"INSERT INTO cloudflare_name_evidence (hostname, proxied, checked_at, failed_at)
-           VALUES ($1, FALSE, '-infinity', now())
+           VALUES ($1, FALSE, 'epoch', now())
            ON CONFLICT (hostname) DO UPDATE SET failed_at = now()"#,
         hostname
     )
