@@ -414,34 +414,61 @@ function SessionList({ path, title }: { path: string; title: string }) {
           rowKey={(row) => row.id}
           loading={sessions.loading && !sessions.data}
           empty="No sessions yet."
-          onRowSelect={(row) => (row.recorded ? setOpen(row) : undefined)}
+          onRowSelect={setOpen}
           columns={[
             { key: "who", header: "Who", cell: (row) => row.user_label },
             { key: "target", header: "Target", cell: (row) => row.container ?? "Host", mono: true, muted: true },
             { key: "when", header: "Opened", cell: (row) => formatDateTime(row.started_at), muted: true, hideOnNarrow: true },
-            { key: "state", header: "State", cell: (row) => <Status tone={row.state === "open" ? "progress" : "idle"} label={row.state === "open" ? "Open" : `Closed${row.exit_code !== null && row.exit_code !== undefined ? `, exit ${row.exit_code}` : ""}`} /> },
-            { key: "took", header: "Length", cell: (row) => `${Math.round(row.duration_seconds / 60)} min`, align: "end", muted: true, hideOnNarrow: true },
+            { key: "state", header: "State", cell: (row) => <SessionState session={row} /> },
+            { key: "took", header: "Length", cell: (row) => sessionLength(row), align: "end", muted: true, hideOnNarrow: true },
             { key: "from", header: "From", cell: (row) => row.ip ?? "—", mono: true, muted: true, hideOnNarrow: true },
             { key: "recorded", header: "Recording", cell: (row) => (row.recorded ? "Recorded" : "—"), muted: true },
           ]}
         />
       )}
-      {open ? <RecordingPanel session={open} onClose={() => setOpen(null)} /> : null}
+      {open ? <SessionPanel session={open} onClose={() => setOpen(null)} /> : null}
     </Section>
   )
 }
 
-function RecordingPanel({ session, onClose }: { session: TerminalSession; onClose: () => void }) {
-  const cast = useApi<string>(`/terminal-sessions/${session.id}/recording`)
+function SessionState({ session }: { session: TerminalSession }) {
+  if (session.state === "open") return <Status tone="progress" label="Open" />
+  return <Status tone="idle" label={`Closed${session.exit_code !== null && session.exit_code !== undefined ? `, exit ${session.exit_code}` : ""}`} />
+}
+
+function sessionLength(session: TerminalSession) {
+  return `${Math.round(session.duration_seconds / 60)} min`
+}
+
+function SessionPanel({ session, onClose }: { session: TerminalSession; onClose: () => void }) {
+  const cast = useApi<string>(session.recorded ? `/terminal-sessions/${session.id}/recording` : null)
   return (
-    <SidePanel open onOpenChange={(next) => (next ? undefined : onClose())} title="Session recording" description={`${session.user_label} · ${formatDateTime(session.started_at)} · reading it is audited`}>
-      {cast.error ? (
-        <LoadError error={cast.error} onRetry={() => cast.reload()} what="the recording" />
-      ) : typeof cast.data !== "string" ? (
-        <SkeletonLines lines={6} label="Loading the recording…" />
-      ) : (
-        <RecordingPlayer cast={cast.data} target={[session.user_label, session.container ?? "host"]} />
-      )}
+    <SidePanel open onOpenChange={(next) => (next ? undefined : onClose())} title="Terminal session">
+      <div className={styles.panel}>
+        <DetailList
+          label="Session"
+          items={[
+            { term: "Who", value: session.user_label },
+            { term: "Target", value: session.container ? <span className="mono">{session.container}</span> : "Host" },
+            { term: "Opened", value: formatDateTime(session.started_at) },
+            { term: "State", value: <SessionState session={session} /> },
+            { term: "Length", value: sessionLength(session) },
+            { term: "From", value: session.ip ? <span className="mono">{session.ip}</span> : "—" },
+          ]}
+        />
+        {!session.recorded ? (
+          <p className={styles.reason}>Not recorded. Recording was off when this session opened.</p>
+        ) : cast.error ? (
+          <LoadError error={cast.error} onRetry={() => cast.reload()} what="the recording" />
+        ) : typeof cast.data !== "string" ? (
+          <SkeletonLines lines={6} label="Loading the recording…" />
+        ) : (
+          <div className={styles.terminal}>
+            <RecordingPlayer cast={cast.data} target={[session.user_label, session.container ?? "host"]} />
+            <p className={styles.note}>Reading the recording is audited.</p>
+          </div>
+        )}
+      </div>
     </SidePanel>
   )
 }
