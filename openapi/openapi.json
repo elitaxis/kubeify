@@ -10,7 +10,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "1.4.3"
+    "version": "1.4.4"
   },
   "paths": {
     "/api/v1/account/ai": {
