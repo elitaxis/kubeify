@@ -223,18 +223,27 @@
 .chevron {
   width: 1rem;
   color: var(--color-text-3);
-  transition:
-    color var(--duration-fast) ease,
-    translate var(--duration-fast) ease;
+  transition: color var(--duration-fast) ease;
+}
+
+/* The hover nudge moves the icon, never the cell, and the cell keeps room for it: the chevron column is the
+   table's last, flush with the frame, so anything sliding past its edge overflows the frame and flashes a
+   horizontal scrollbar on hover. */
+.td.chevron {
+  padding-right: 2px;
 }
 
 .row[data-linked]:hover .chevron {
   color: var(--color-text);
-  translate: 2px 0;
 }
 
 .chevron svg {
   display: block;
+  transition: translate var(--duration-fast) ease;
+}
+
+.row[data-linked]:hover .chevron svg {
+  translate: 2px 0;
 }
 
 .stacked {
@@ -305,7 +314,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .row[data-linked]:hover .chevron {
+  .row[data-linked]:hover .chevron svg {
     translate: none;
   }
 }
