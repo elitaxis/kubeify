@@ -132,7 +132,11 @@ mod tests {
         // Config Rules → Edit (`config_settings`) is filled in too.
         let config = "%7B%22key%22%3A%22config_settings%22%2C%22type%22%3A%22edit%22%7D%5D&";
         assert!(t.user_token_url.contains(config), "{}", t.user_token_url);
-        assert!(t.account_token_url.contains(config), "{}", t.account_token_url);
+        assert!(
+            t.account_token_url.contains(config),
+            "{}",
+            t.account_token_url
+        );
         assert!(t.permissions.iter().all(|p| p.prefilled));
         let ssl = t
             .permissions
