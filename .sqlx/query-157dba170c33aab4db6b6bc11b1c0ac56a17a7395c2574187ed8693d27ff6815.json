@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO cloudflare_name_evidence (hostname, proxied, checked_at, failed_at)\n           VALUES ($1, FALSE, 'epoch', now())\n           ON CONFLICT (hostname) DO UPDATE SET failed_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "157dba170c33aab4db6b6bc11b1c0ac56a17a7395c2574187ed8693d27ff6815"
+}
