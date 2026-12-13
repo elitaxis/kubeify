@@ -662,9 +662,20 @@ async fn prune_files(docker: &Docker, files: &[(String, Vec<u8>)]) -> Result<(),
 }
 
 async fn api_get(docker: &Docker, path: &str) -> Option<Value> {
-    let out = exec(
+    api_get_in(docker, naming::EDGE_CONTAINER, path).await
+}
+
+/// The largest Traefik API response read (full router listings run to tens
+/// of KiB: Cloudflare's source-split routers carry long rules).
+const API_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// GETs `path` from the Traefik API of `container` (the edge, or a test's
+/// Traefik): `None` when it does not answer with JSON, or answers more
+/// than [`API_RESPONSE_LIMIT`].
+pub async fn api_get_in(docker: &Docker, container: &str, path: &str) -> Option<Value> {
+    let out = super::exec_capped(
         docker,
-        naming::EDGE_CONTAINER,
+        container,
         vec![
             "wget".into(),
             "-q".into(),
@@ -675,10 +686,11 @@ async fn api_get(docker: &Docker, path: &str) -> Option<Value> {
             format!("http://{API_ADDR}{path}"),
         ],
         Duration::from_secs(5),
+        API_RESPONSE_LIMIT,
     )
     .await
     .ok()?;
-    if out.exit_code != 0 {
+    if out.exit_code != 0 || out.truncated {
         return None;
     }
     serde_json::from_str(&out.output).ok()

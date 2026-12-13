@@ -322,7 +322,7 @@ async fn op(
                 .filter(|n| !n.is_empty() && !n.contains('/'))
                 .collect();
             names.sort_unstable();
-            if names.len() > MAX_ENTRIES || listing.output.len() >= 16 * 1024 {
+            if names.len() > MAX_ENTRIES || listing.truncated {
                 out.truncated = true;
             }
             for n in names.into_iter().take(MAX_ENTRIES) {
