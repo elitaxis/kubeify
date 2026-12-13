@@ -4684,3 +4684,94 @@ async fn deleted_origin_pull_association_allows_reconnecting_the_same_name() {
     );
     fx.s.shutdown().await;
 }
+
+/// A Full (strict) zone whose Configuration Rules the token cannot read
+/// (no Config Rules permission): every name meant to be proxied there is
+/// blocked until the owner fixes the token. The certificates leader is
+/// held by the test.
+async fn unverifiable_strict_fixture() -> (R4, Option<common::HeldRole>, String) {
+    let m = MockCloudflare::new();
+    m.account("acc1", "Acme");
+    let zone = m.zone("kbtest.net", "acc1", false);
+    m.set_setting(&zone, "ssl", json!("strict"));
+    m.token(
+        "tok",
+        None,
+        &[(
+            &zone,
+            &[Perm::ZoneRead, Perm::Dns, Perm::Ssl, Perm::ZoneSettings],
+        )],
+    );
+    let (fx, certs) = controlled_leaders(m, zone, true).await;
+    let did = add_domain(&fx.api, &fx.res, HANDOFF_HOST).await;
+    let n = wait_for("the name blocked", || async {
+        dns_pass(&fx.s).await;
+        let n = name_state(&fx.api, &did, HANDOFF_HOST).await?;
+        (n["state"] == "blocked").then_some(n)
+    })
+    .await;
+    assert!(
+        n["detail"]
+            .as_str()
+            .unwrap()
+            .contains("cannot read its Configuration Rules"),
+        "{n}"
+    );
+    (fx, certs, did)
+}
+
+async fn certs_pass(fx: &R4) {
+    kubeify_server::certs::reconcile::pass(fx.s.state())
+        .await
+        .unwrap();
+}
+
+/// Production (1.4.1, 2026-12-13): on a Full (strict) zone whose
+/// Configuration Rules the token cannot read, blocked names turned
+/// `waiting` ("checking the zone's SSL mode at Cloudflare again") once the
+/// zone's last read was older than `STRICT_FRESH` (15 minutes), and stayed
+/// so until the next regular read (`ZONE_REFRESH_ACTIVE`, 30 minutes) —
+/// nothing reads the zone for them sooner, only the owner can unblock
+/// them. Every half hour the certificates leader ordered an Origin CA
+/// certificate for each and revoked it once it was blocked again. A name
+/// blocked for a reason a fresh read cannot change stays blocked, and no
+/// certificate is ordered for it.
+#[tokio::test]
+async fn unverifiable_strict_block_survives_an_aging_zone_read() {
+    let (fx, _certs, did) = unverifiable_strict_fixture().await;
+    // 20 minutes on: the zone's read is older than STRICT_FRESH, its
+    // regular read not due yet.
+    fx.sql("UPDATE cloudflare_zone_state SET refreshed_at = now() - interval '20 minutes'")
+        .await;
+    for _ in 0..3 {
+        fx.sql("UPDATE cloudflare_dns_names SET synced_at = now() - interval '2 minutes'")
+            .await;
+        dns_pass(&fx.s).await;
+        let n = name_state(&fx.api, &did, HANDOFF_HOST).await.unwrap();
+        assert_eq!(n["state"], "blocked", "{n}");
+        assert!(
+            n["detail"]
+                .as_str()
+                .unwrap()
+                .contains("cannot read its Configuration Rules"),
+            "{n}"
+        );
+        certs_pass(&fx).await;
+    }
+    assert_eq!(
+        count(
+            &fx.db,
+            "SELECT count(*) FROM certificates WHERE source = 'origin_ca'"
+        )
+        .await,
+        0,
+        "no Origin CA certificate for a blocked name"
+    );
+    assert!(fx.m.origin_certs().is_empty());
+    assert!(fx.m.records_named(HANDOFF_HOST).is_empty());
+    // The regular read: still blocked.
+    fx.drift_pass().await;
+    let n = name_state(&fx.api, &did, HANDOFF_HOST).await.unwrap();
+    assert_eq!(n["state"], "blocked", "{n}");
+    fx.s.shutdown().await;
+}

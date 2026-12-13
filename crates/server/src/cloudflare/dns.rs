@@ -2584,11 +2584,16 @@ async fn not_ready(
                 ))
             }));
         }
-        if zs.ssl_mode.as_deref() == Some("strict") && !fresh(zs.refreshed_at) {
-            return Ok(Some(NotReady::Waiting(
-                "checking the zone's SSL mode at Cloudflare again".into(),
-            )));
-        }
+        // Blocked on what only the owner can fix (no Config Rules Edit,
+        // and the rules that could override the zone's Full (strict) are
+        // unreadable or one does): judged on the last read, before its
+        // age. A fresh read of the zone's mode could not make the name
+        // ready, and nothing reads it sooner than the regular refresh for
+        // these (`needs_verify`), so an aged read meant `waiting` for half
+        // of every refresh interval, an Origin CA certificate ordered and
+        // revoked each time (production, 2026-12-13). Only the hold's
+        // wording depends on it; publishing still needs `rule_ok` or
+        // `zone_ok` above, both fresh affirmative reads.
         if !plan::may(ctx.zone, Capability::ConfigRules)
             && zs.ssl_mode.as_deref() == Some("strict")
             && zs.ssl_overrides == UNREADABLE
@@ -2606,6 +2611,11 @@ async fn not_ready(
                 "Cloudflare must check the servers' certificate for it (SSL Full (strict)). The zone {} is Full (strict), but another Configuration Rule sets the SSL mode, and the token cannot write Kubeify's own rule after it. Add \"Zone → Config Rules → Edit\" to the token",
                 ctx.zone.name
             ))));
+        }
+        if zs.ssl_mode.as_deref() == Some("strict") && !fresh(zs.refreshed_at) {
+            return Ok(Some(NotReady::Waiting(
+                "checking the zone's SSL mode at Cloudflare again".into(),
+            )));
         }
         if !plan::may(ctx.zone, Capability::ConfigRules) && zs.ssl_mode.as_deref() == Some("strict")
         {
