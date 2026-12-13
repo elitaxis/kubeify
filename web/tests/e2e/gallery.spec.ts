@@ -89,6 +89,43 @@ test("a short task dialog fits its form and centers vertically", async ({ page }
   })).toBe(true)
 })
 
+test("a password manager's inline menu settles inside a dialog instead of fighting the toast layer", async ({ page }) => {
+  await page.locator('[aria-labelledby="overlays-title"]').getByRole("button", { name: "Add domain" }).click()
+  const dialog = page.getByRole("dialog", { name: "Add a domain" })
+  await dialog.getByRole("textbox", { name: "Domain" }).focus()
+  // Stand-in for Bitwarden's inline menu (autofill-inline-menu-content.service.ts and the toggle listeners in
+  // collect-autofill-content.service.ts): a manual popover appended inside the modal that holds the focused field,
+  // re-shown 100 ms after any other popover or dialog opens. Bitwarden turns itself off with a "this page is
+  // interfering" alert on the seventh re-show within 5 s; the toast region used to answer each one with its own.
+  const result = await page.evaluate(async () => {
+    const container = document.activeElement?.closest<HTMLElement>('[role="dialog"][aria-modal="true"]')
+    const menu = document.createElement("div")
+    menu.setAttribute("popover", "manual")
+    ;(container ?? document.body).append(menu)
+    menu.showPopover()
+    let raises = 0
+    const raise = () => {
+      const others = [...document.querySelectorAll(":modal, :popover-open")].filter((element) => element !== menu)
+      if (!others.length || !menu.isConnected) return
+      menu.hidePopover()
+      menu.showPopover()
+      raises++
+    }
+    for (const element of document.querySelectorAll("[popover], dialog")) {
+      if (element === menu) continue
+      element.addEventListener("toggle", (event) => {
+        if ((event as ToggleEvent).newState === "open") setTimeout(raise, 100)
+      })
+    }
+    raise()
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+    menu.remove()
+    return { inDialog: Boolean(container), raises }
+  })
+  expect(result.inDialog).toBe(true)
+  expect(result.raises).toBeLessThanOrEqual(2)
+})
+
 test("destructive confirm stays disarmed until the name is typed", async ({ page }) => {
   await page.getByRole("button", { name: "Delete database" }).click()
   const dialog = page.getByRole("alertdialog", { name: /Delete database postgres/ })
