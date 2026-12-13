@@ -165,7 +165,7 @@ function ConnectDialog({ scope, open, onOpenChange }: { scope: CloudflareScope; 
                   Account-owned token instead
                 </a>
               </div>
-              <p className={styles.note}>The form opens with these permissions filled in. Add the one marked “add by hand”, pick the zones Kubeify may use, then create the token.</p>
+              <p className={styles.note}>The form opens with these permissions filled in.{t.permissions.some((p) => !p.prefilled) ? " Add any marked “add by hand”." : null} Pick the zones Kubeify may use, then create the token.</p>
               <ul className={styles.permissions} aria-label="Permissions the token needs">
                 {t.permissions.map((p) => (
                   <li key={p.label} className={styles.permission}>

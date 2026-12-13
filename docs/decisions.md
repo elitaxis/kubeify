@@ -3129,7 +3129,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   `zone_settings` edit; `accountId=*`, `zoneId=all`, `name`; and the
   account-token form `?to=/:account/api-tokens`). Config Rules has no
   documented short key and unknown keys are dropped silently, so the page
-  lists it to add by hand. (5) *Client* for later phases: token
+  listed it to add by hand; tokens made that way often missed it. Since
+  1.4.4 the links also fill in `config_settings` edit (Config Rules → Edit),
+  an undocumented key that both forms were checked to apply on
+  2026-12-13 (the account form also accepted the group ID
+  `06f0526e6e464647bd61b63c54935235` and named three wrong guesses as
+  unknown). (5) *Client* for later phases: token
   verification, accounts, zones, DNS records (Kubeify's marker is the
   comment `Managed by Kubeify <installation marker> (…)`: tags need a paid
   plan and comments are limited to 100 characters on Free; the marker is a

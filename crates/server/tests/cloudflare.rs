@@ -390,7 +390,7 @@ async fn connecting_tokens() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["label"] == "Zone → Config Rules → Edit" && p["prefilled"] == false)
+            .any(|p| p["label"] == "Zone → Config Rules → Edit" && p["prefilled"] == true)
     );
 
     // A refused token is an input error and stores nothing.

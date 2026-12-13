@@ -1,13 +1,14 @@
 //! "Connect Cloudflare": links that open Cloudflare's "create API token"
-//! form with Kubeify's permissions filled in, and the permission list to
-//! add by hand.
+//! form with Kubeify's permissions filled in, and the permission list.
 //!
 //! Cloudflare documents template URLs for user tokens
 //! (`dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=...&accountId=*&zoneId=all&name=...`)
 //! and account tokens (`dash.cloudflare.com/?to=/:account/api-tokens&permissionGroupKeys=...&name=...`),
 //! with short permission keys (`zone`, `dns`, `ssl_and_certificates`,
-//! `zone_settings`, ...). Config Rules has no documented short key, so it
-//! is listed to add by hand (an unknown key would be dropped silently).
+//! `zone_settings`, ...). Config Rules is `config_settings`: Cloudflare
+//! doesn't document it, but both forms fill it in (checked by hand on
+//! 2026-12-13; the account form names keys it doesn't know, the user form
+//! drops them silently, so a wrong key would go unnoticed there).
 
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -46,11 +47,12 @@ pub struct TokenTemplate {
 }
 
 /// `(short key, type)` pairs the links fill in.
-const KEYS: [(&str, &str); 4] = [
+const KEYS: [(&str, &str); 5] = [
     ("zone", "read"),
     ("dns", "edit"),
     ("ssl_and_certificates", "edit"),
     ("zone_settings", "edit"),
+    ("config_settings", "edit"),
 ];
 
 fn encode(s: &str) -> String {
@@ -83,19 +85,19 @@ pub fn template() -> TokenTemplate {
         capabilities: Vec::new(),
         prefilled: true,
     }];
-    let mut push = |label: &str, cap: Capability, prefilled: bool| {
+    let mut push = |label: &str, cap: Capability| {
         if let Some(p) = permissions.iter_mut().find(|p| p.label == label) {
             p.capabilities.push(cap);
         } else {
             permissions.push(Permission {
                 label: label.to_owned(),
                 capabilities: vec![cap],
-                prefilled,
+                prefilled: true,
             });
         }
     };
     for cap in ALL {
-        push(cap.permission(), cap, cap != Capability::ConfigRules);
+        push(cap.permission(), cap);
     }
     TokenTemplate {
         user_token_url: format!(
@@ -127,12 +129,11 @@ mod tests {
         assert!(t.account_token_url.starts_with(
             "https://dash.cloudflare.com/?to=/:account/api-tokens&permissionGroupKeys="
         ));
-        let config = t
-            .permissions
-            .iter()
-            .find(|p| p.label.contains("Config Rules"))
-            .unwrap();
-        assert!(!config.prefilled);
+        // Config Rules → Edit (`config_settings`) is filled in too.
+        let config = "%7B%22key%22%3A%22config_settings%22%2C%22type%22%3A%22edit%22%7D%5D&";
+        assert!(t.user_token_url.contains(config), "{}", t.user_token_url);
+        assert!(t.account_token_url.contains(config), "{}", t.account_token_url);
+        assert!(t.permissions.iter().all(|p| p.prefilled));
         let ssl = t
             .permissions
             .iter()
