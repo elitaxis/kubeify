@@ -315,14 +315,22 @@ async fn op(
                     "-print0".into(),
                 ])
                 .await?;
-            let mut names: Vec<&str> = listing
-                .output
+            // A cut listing ends in part of a name: keep whole names only.
+            let complete = if listing.truncated {
+                listing
+                    .output
+                    .rsplit_once('\0')
+                    .map_or("", |(whole, _)| whole)
+            } else {
+                listing.output.as_str()
+            };
+            let mut names: Vec<&str> = complete
                 .split('\0')
                 .filter_map(|p| p.strip_prefix(&format!("{path}/")))
                 .filter(|n| !n.is_empty() && !n.contains('/'))
                 .collect();
             names.sort_unstable();
-            if names.len() > MAX_ENTRIES || listing.output.len() >= 16 * 1024 {
+            if names.len() > MAX_ENTRIES || listing.truncated {
                 out.truncated = true;
             }
             for n in names.into_iter().take(MAX_ENTRIES) {

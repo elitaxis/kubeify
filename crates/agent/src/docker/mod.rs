@@ -301,8 +301,22 @@ pub fn summary_name(c: &bollard::models::ContainerSummary) -> String {
 pub struct ExecOutput {
     /// Exit status (`-1` when unknown).
     pub exit_code: i64,
-    /// Combined stdout and stderr (capped at 16 KiB).
+    /// Combined stdout and stderr (the first [`EXEC_OUTPUT_LIMIT`] bytes,
+    /// or the limit given to [`exec_capped`]).
     pub output: String,
+    /// The command printed more than the limit (`output` is cut there).
+    pub truncated: bool,
+}
+
+/// How much of a command's output [`exec`] keeps.
+pub const EXEC_OUTPUT_LIMIT: usize = 16 * 1024;
+
+/// Appends `chunk` to `buf` up to `limit` bytes in all. Returns whether
+/// anything was cut.
+fn append_capped(buf: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
+    let room = limit.saturating_sub(buf.len());
+    buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    chunk.len() > room
 }
 
 /// Runs a command in a running container and waits (bounded by
@@ -316,6 +330,18 @@ pub async fn exec(
     exec_as(docker, container, cmd, None, timeout).await
 }
 
+/// [`exec`] keeping up to `limit` bytes of output (a whole API response
+/// rather than a log tail).
+pub async fn exec_capped(
+    docker: &Docker,
+    container: &str,
+    cmd: Vec<String>,
+    timeout: Duration,
+    limit: usize,
+) -> Result<ExecOutput, RuntimeError> {
+    exec_inner(docker, container, cmd, None, timeout, limit).await
+}
+
 /// [`exec`] as `user` (`None`: the container's user).
 pub async fn exec_as(
     docker: &Docker,
@@ -323,6 +349,17 @@ pub async fn exec_as(
     cmd: Vec<String>,
     user: Option<&str>,
     timeout: Duration,
+) -> Result<ExecOutput, RuntimeError> {
+    exec_inner(docker, container, cmd, user, timeout, EXEC_OUTPUT_LIMIT).await
+}
+
+async fn exec_inner(
+    docker: &Docker,
+    container: &str,
+    cmd: Vec<String>,
+    user: Option<&str>,
+    timeout: Duration,
+    limit: usize,
 ) -> Result<ExecOutput, RuntimeError> {
     let work = async {
         let created = docker
@@ -338,7 +375,8 @@ pub async fn exec_as(
             )
             .await
             .map_err(|e| RuntimeError::docker("exec_failed", "exec", &e))?;
-        let mut output = String::new();
+        let mut output = Vec::new();
+        let mut truncated = false;
         if let bollard::exec::StartExecResults::Attached {
             output: mut out, ..
         } = docker
@@ -346,11 +384,11 @@ pub async fn exec_as(
             .await
             .map_err(|e| RuntimeError::docker("exec_failed", "exec", &e))?
         {
+            // Read to the end (the exit code is known only then), keeping
+            // the first `limit` bytes.
             while let Some(chunk) = out.next().await {
                 let Ok(chunk) = chunk else { break };
-                if output.len() < 16 * 1024 {
-                    output.push_str(&String::from_utf8_lossy(&chunk.into_bytes()));
-                }
+                truncated |= append_capped(&mut output, &chunk.into_bytes(), limit);
             }
         }
         let inspect = docker
@@ -359,7 +397,8 @@ pub async fn exec_as(
             .map_err(|e| RuntimeError::docker("exec_failed", "exec", &e))?;
         Ok(ExecOutput {
             exit_code: inspect.exit_code.unwrap_or(-1),
-            output,
+            output: String::from_utf8_lossy(&output).into_owned(),
+            truncated,
         })
     };
     tokio::time::timeout(timeout, work)
@@ -728,6 +767,36 @@ pub async fn tail_logs(docker: &Docker, name: &str, lines: usize) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Docker delivers exec output in chunks of up to ~32 KiB: a response
+    /// spread over several chunks is kept whole up to the limit, and cut
+    /// exactly at it (2026-12-13: the second chunk of a 50 KB Traefik
+    /// router listing was dropped and the edge never confirmed a change).
+    #[test]
+    fn exec_output_keeps_every_chunk_up_to_the_limit() {
+        let chunks = [vec![b'a'; 32 * 1024], vec![b'b'; 18 * 1024]];
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        for c in &chunks {
+            truncated |= append_capped(&mut buf, c, 1024 * 1024);
+        }
+        assert!(!truncated);
+        assert_eq!(buf, chunks.concat());
+
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        for c in &chunks {
+            truncated |= append_capped(&mut buf, c, EXEC_OUTPUT_LIMIT);
+        }
+        assert!(truncated);
+        assert_eq!(buf.len(), EXEC_OUTPUT_LIMIT);
+
+        // Exactly the limit is not a cut; one byte more is.
+        let mut buf = Vec::new();
+        assert!(!append_capped(&mut buf, b"abcd", 4));
+        assert!(append_capped(&mut buf, b"e", 4));
+        assert_eq!(buf, b"abcd");
+    }
 
     #[test]
     fn workload_scrubber_masks_env_files_and_extra_values() {

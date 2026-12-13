@@ -641,15 +641,24 @@ pub fn stray_files(present: &str, files: &[(String, Vec<u8>)]) -> Vec<String> {
 /// over from a failed change, or put there by anything else), so the edge
 /// serves exactly what the state files describe.
 async fn prune_files(docker: &Docker, files: &[(String, Vec<u8>)]) -> Result<(), RuntimeError> {
-    let out = exec(
+    let out = super::exec_capped(
         docker,
         naming::EDGE_CONTAINER,
         vec!["ls".into(), "-1".into(), DYNAMIC_DIR.into()],
         Duration::from_secs(10),
+        API_RESPONSE_LIMIT,
     )
     .await?;
     if out.exit_code != 0 {
         return Ok(());
+    }
+    // A cut listing would leave the files past the cut in place (and the
+    // exact routing check would then never pass).
+    if out.truncated {
+        return Err(RuntimeError::new(
+            "edge_failed",
+            "the edge router's dynamic directory lists too many files",
+        ));
     }
     let stray = stray_files(&out.output, files);
     if stray.is_empty() {
@@ -662,9 +671,21 @@ async fn prune_files(docker: &Docker, files: &[(String, Vec<u8>)]) -> Result<(),
 }
 
 async fn api_get(docker: &Docker, path: &str) -> Option<Value> {
-    let out = exec(
+    api_get_in(docker, naming::EDGE_CONTAINER, path).await
+}
+
+/// The largest Traefik API response (or dynamic directory listing) read:
+/// full router listings run to tens of KiB (Cloudflare's source-split
+/// routers carry long rules).
+const API_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// GETs `path` from the Traefik API of `container` (the edge, or a test's
+/// Traefik): `None` when it does not answer with JSON, or answers more
+/// than [`API_RESPONSE_LIMIT`].
+pub async fn api_get_in(docker: &Docker, container: &str, path: &str) -> Option<Value> {
+    let out = super::exec_capped(
         docker,
-        naming::EDGE_CONTAINER,
+        container,
         vec![
             "wget".into(),
             "-q".into(),
@@ -675,10 +696,11 @@ async fn api_get(docker: &Docker, path: &str) -> Option<Value> {
             format!("http://{API_ADDR}{path}"),
         ],
         Duration::from_secs(5),
+        API_RESPONSE_LIMIT,
     )
     .await
     .ok()?;
-    if out.exit_code != 0 {
+    if out.exit_code != 0 || out.truncated {
         return None;
     }
     serde_json::from_str(&out.output).ok()
