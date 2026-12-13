@@ -228,13 +228,21 @@ test("a window is added, an update is scheduled into it and cancelled", async ({
   await open(page)
   await page.getByRole("button", { name: "Add window" }).click()
   const add = page.getByRole("dialog", { name: "Add maintenance window" })
-  await add.getByRole("checkbox", { name: "Sat" }).click()
+  // A day three days from today in Berlin, so the window is never open while the test runs (an open
+  // window starts the update instead of scheduling it). The dialog starts with Sun checked.
+  const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+  const today = new Intl.DateTimeFormat("en-US", { weekday: "short", timeZone: "Europe/Berlin" }).format(new Date())
+  const day = days[(days.indexOf(today) + 3) % 7]
+  if (day !== "Sun") {
+    await add.getByRole("checkbox", { name: day }).click()
+    await add.getByRole("checkbox", { name: "Sun" }).click()
+  }
   await add.getByLabel("Starts at").fill("03:30")
   await add.getByLabel("Time zone").fill("Europe/Berlin")
   await review(page, "maintenance-window-dialog", shots)
   await add.getByRole("button", { name: "Add window" }).click()
   const windows = page.getByRole("table", { name: "Maintenance windows" })
-  await expect(windows).toContainText("Sat, Sun 03:30 for 2 h (Europe/Berlin)")
+  await expect(windows).toContainText(`${day} 03:30 for 2 h (Europe/Berlin)`)
 
   await page.getByRole("button", { name: "Update all…" }).click()
   const dialog = page.getByRole("dialog", { name: "Update all" })
