@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH released AS (\n             DELETE FROM github_runner_leases WHERE id = $1 AND command_id IS NULL\n             RETURNING installation_ref, repository_id, job_id, server_id\n         ), failed AS (\n             UPDATE github_runner_servers SET last_error = $3\n             WHERE $3::text IS NOT NULL AND server_id IN (SELECT server_id FROM released)\n         ), retry AS (\n             UPDATE github_runner_jobs j SET queued = NOT $2, attempts = attempts + 1,\n                failed_server = r.server_id, failed_slot = NULL,\n                retry_at = now() + make_interval(secs => 15 * (1 << least(attempts, 5)))\n             FROM released r WHERE j.queued AND j.installation_ref = r.installation_ref\n               AND j.repository_id = r.repository_id AND j.job_id = r.job_id\n         )\n         SELECT EXISTS (SELECT 1 FROM released) AS \"released!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "released!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2736d859a9f247963c27cad6f6713627da410a553b4fd652280696eceae87c7c"
+}

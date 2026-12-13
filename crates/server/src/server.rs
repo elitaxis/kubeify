@@ -272,6 +272,10 @@ impl Server {
             state.clone(),
             background.clone(),
         )));
+        tasks.push(tokio::spawn(crate::github::runners::run(
+            state.clone(),
+            background.clone(),
+        )));
         tasks.push(tokio::spawn(crate::github::report::run(
             state.clone(),
             background.clone(),

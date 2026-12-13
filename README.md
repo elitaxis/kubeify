@@ -1,7 +1,13 @@
 # Kubeify
 
 Kubeify is a self-hosted platform for deploying and operating applications on
-your own servers. It runs in two modes:
+your own servers. You can also [run GitHub Actions jobs](docs/install.md#self-hosted-github-actions-runners)
+in disposable containers on servers you select, with
+[cross-server package caching](docs/install.md#cross-server-package-caching),
+[Docker layer caching](docs/install.md#docker-builds-and-layer-caching),
+[service containers](docs/install.md#docker-service-containers) and
+[CI analytics](docs/install.md#ci-analytics).
+Kubeify runs in two modes:
 
 - **Docker**: one or more servers running Docker Engine.
 - **Docker + Kubernetes**: Docker for builds, Kubernetes for workloads (k3s

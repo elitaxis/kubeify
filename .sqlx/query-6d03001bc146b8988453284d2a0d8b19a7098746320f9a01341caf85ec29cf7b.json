@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id FROM github_runner_snapshots d\n         JOIN github_runner_snapshot_access a ON a.snapshot_id=d.id\n         WHERE a.server_id=$1 AND a.command_id=$2 FOR UPDATE OF d",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_runner_snapshots",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6d03001bc146b8988453284d2a0d8b19a7098746320f9a01341caf85ec29cf7b"
+}

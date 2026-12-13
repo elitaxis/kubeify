@@ -979,9 +979,13 @@ container table, server Workloads and Terminal tabs).
 
 | Route | Who | Notes |
 |---|---|---|
-| `POST /github/webhooks/{app_id}` | **public** (GitHub) | `X-Hub-Signature-256` HMAC required (`401`, reason `webhook_signature_invalid`); `202 {"result":"queued"}`, `200 {"result":"duplicate"}` for a known `X-GitHub-Delivery` or a signed body seen before (90 days), `200 {"result":"pong"}` for `ping`; `422 delivery_stale` for a `push`/`pull_request` older than 90 days; bodies up to 25 MB (`413` beyond), sent within 15 s (`408` after); `429` past 600/min per client address or per app, or when two deliveries from the same address are still being read after 10 s of waiting (a burst from one address waits its turn); `503` when no shared read slot frees within those 10 s |
+| `POST /github/webhooks/{app_id}` | **public** (GitHub) | `X-Hub-Signature-256` HMAC required (`401`, reason `webhook_signature_invalid`); `202 {"result":"queued"}`, `200 {"result":"duplicate"}` for a known `X-GitHub-Delivery` or a signed body seen before (90 days), `200 {"result":"ignored"}` for unrelated workflow jobs, `200 {"result":"pong"}` for `ping`; `422 delivery_stale` for a `push`/`pull_request`/`workflow_job` older than 90 days; bodies up to 25 MB (`413` beyond), sent within 15 s (`408` after); `429` past 600/min per client address or per app, or when two deliveries from the same address are still being read after 10 s of waiting (a burst from one address waits its turn); `503` when no shared read slot frees within those 10 s |
+| `GET /servers/{server_id}/github-runners` | `instance:servers` | Settings, `active` slots, visible repositories with `full_name` and `private`, count of `hidden_repositories`, `can_edit_repositories`, `cleanup_pending`, `docker_ready`, `services_ready` and nullable `last_error` |
+| `POST /servers/{server_id}/github-runners/clear-caches` | `instance:servers` and `provider:manage` for all selected organizations | Clear shared snapshots across participating hosts when sharing is enabled, drain this server and remove its local caches. Returns `202` with updated settings. |
+| `GET /orgs/{org_id}/github/runners/analytics?days=7` | `org:read` | Summary, daily UTC totals, top repositories and recent jobs for 7 (default) or 30 days. |
+| `PUT /servers/{server_id}/github-runners` | `instance:servers` and `provider:manage` in each affected org | Replace settings with `{enabled, slots: 1–8, cache_enabled, shared_cache_enabled, docker_cache_enabled, services_enabled, allow_public, repositories: [{installation_id, repository_id}]}`. Use the Kubeify installation UUID and numeric GitHub repository ID. An instance admin can always send `{"enabled":false}` to disable and clear. |
 | `GET /orgs/{org_id}/github/apps` · `GET /github/apps/{id}` | members | `state` `pending`/`active`, `webhook_url`, `install_url`; never credentials |
-| `POST /orgs/{org_id}/github/apps/manifest` | `provider:manage` | `{name?, organization?, web_url?, api_url?}` → `201 {app, post_url, manifest, state, expires_at}`; `409` without `server.public_base_url` |
+| `POST /orgs/{org_id}/github/apps/manifest` | `provider:manage` | `{name?, organization?, web_url?, api_url?, runners?}` → `201 {app, post_url, manifest, state, expires_at}`; `409` without `server.public_base_url` |
 | `POST /github/apps/manifest/complete` | `provider:manage` | `{state, code}` from the redirect → the active app; `404` unknown/expired/used state; `503` GitHub refused the code |
 | `POST /orgs/{org_id}/github/apps` | `provider:manage` | import an existing app `{app_id, private_key, webhook_secret, web_url?, api_url?}` (checked with `GET /app`) |
 | `PUT /github/apps/{id}/credentials` | `provider:manage` | `{private_key?, webhook_secret?}` (write-only) |
@@ -993,6 +997,28 @@ container table, server Workloads and Terminal tabs).
 | `GET/PUT /environments/{id}/github/preview-settings` | `project:read` · `settings:manage` (+ `env:read_secret` for `include_secrets`) | `{enabled, include_secrets, fork_previews, max_previews 1–50, ttl_hours 1–720}`; `409` on a preview environment. Saving closes the live previews the new settings no longer allow (previews off: all; fork previews off: the forks'); with `include_secrets` off, housekeeping blanks the copied secret variables and secret files (turning it back on does not refill live previews) |
 | `GET /environments/{id}/github/previews` | `project:read` | previews of a template: `state` `active`/`closed`/`expired`/`skipped`, `note` (why a preview was skipped, e.g. quotas), `environment_id`, `pull_request_url` (on the app's GitHub host) |
 | `GET /deployments/{id}/commit-statuses` | `resource:read` | the commit statuses Kubeify reports for the deployment: `state`, `description`, `reported_state`/`reported_at` (what GitHub last accepted), `last_error`, `commit_url` |
+
+The server's `docker_cache_enabled` setting defaults to false. Set it to
+true to accept [Docker builds](install.md#docker-builds-and-layer-caching)
+from private repositories using the `kubeify-docker` label. This setting
+is independent of `cache_enabled`, which controls local package caches.
+Set `services_enabled` to accept private `kubeify-services` jobs after the
+agent passes its service check (`services_ready`). Set `shared_cache_enabled`
+to share private dependency snapshots between servers. Both settings
+default to false. Sharing overrides local package caching.
+For each visible shared repository, `snapshot_bytes` and `snapshot_saved_at`
+describe the available compressed snapshot for this architecture.
+`snapshot_outcome` and `snapshot_reported_at` describe the last transfer on
+this server in the past seven days. Outcomes are `miss`, `restored`, `saved`,
+`busy`, `too_large`, `restore_failed` or `save_failed`. Missing values are null.
+The server's `allow_public` setting defaults to false. Public repositories
+never use the local cache. When the server has reported its total RAM,
+the API checks for at least 4 GiB per configured slot.
+
+The manifest field `runners` defaults to false. Setting it requests the extra
+GitHub permissions and `workflow_job` subscription for [self-hosted
+runners](install.md#self-hosted-github-actions-runners). Server settings
+are independent and audited as `server.github_runners.update`.
 
 Resource sources: `spec.source` `dockerfile` (or `compose`) with
 `"repository": {"type": "github", "installation_id": "<installation id>",

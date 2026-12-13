@@ -1,0 +1,132 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH jobs AS (\n             SELECT (a.queued_at AT TIME ZONE 'UTC')::date AS day,\n                    a.github_host, a.repository_id, a.repository, a.status, a.conclusion, a.server_id,\n                    CASE WHEN a.started_at >= a.queued_at\n                         THEN EXTRACT(EPOCH FROM a.started_at - a.queued_at) END AS wait,\n                    CASE WHEN a.completed_at >= a.started_at\n                         THEN EXTRACT(EPOCH FROM a.completed_at - a.started_at) END AS duration\n             FROM github_runner_report_jobs a\n             WHERE a.org_id = $1 AND a.queued_at >= $2\n           ), counts AS (\n             SELECT day, github_host, repository_id,\n                    CASE WHEN repository_id IS NOT NULL THEN min(repository) END AS repository,\n                    count(*) AS total,\n                    count(*) FILTER (WHERE status = 'queued') AS queued,\n                    count(*) FILTER (WHERE status = 'in_progress') AS running,\n                    count(*) FILTER (WHERE status = 'completed') AS completed,\n                    count(*) FILTER (WHERE conclusion = 'success') AS succeeded,\n                    count(*) FILTER (WHERE conclusion IN ('failure', 'timed_out', 'action_required',\n                                                         'startup_failure', 'stale')) AS failed,\n                    count(*) FILTER (WHERE conclusion = 'cancelled') AS cancelled,\n                    count(DISTINCT server_id) AS active_servers,\n                    avg(wait)::float8 AS avg_queue_seconds, avg(duration)::float8 AS avg_duration_seconds\n             FROM jobs GROUP BY GROUPING SETS ((), (day), (github_host, repository_id))\n           )\n           SELECT day AS \"day?\", repository AS \"repository?\", github_host AS \"github_host?\",\n                  repository_id AS \"repository_id?\", total AS \"total!\",\n                  queued AS \"queued!\", running AS \"running!\", completed AS \"completed!\",\n                  succeeded AS \"succeeded!\", failed AS \"failed!\", cancelled AS \"cancelled!\",\n                  100::float8 * succeeded / NULLIF(succeeded + failed, 0) AS \"success_rate?\",\n                  active_servers AS \"active_servers!\", avg_queue_seconds AS \"avg_queue_seconds?\",\n                  avg_duration_seconds AS \"avg_duration_seconds?\"\n           FROM (SELECT *, row_number() OVER (PARTITION BY repository IS NULL\n                                             ORDER BY total DESC, repository, github_host, repository_id) AS rank FROM counts) c\n           WHERE repository IS NULL OR rank <= 10 ORDER BY total DESC, repository, github_host, repository_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "day?",
+        "type_info": "Date",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "repository?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "github_host?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runner_report_jobs",
+            "name": "github_host"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "repository_id?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_runner_report_jobs",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "total!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "queued!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "running!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "completed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "succeeded!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "failed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "cancelled!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "success_rate?",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "active_servers!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "avg_queue_seconds?",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "avg_duration_seconds?",
+        "type_info": "Float8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "67d8631b363deb9faf2a8cc93fc4915ec3e9d5a6b030a0ee6fc35edd05345ec1"
+}

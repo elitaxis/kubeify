@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO github_runner_cache_reports\n        (server_id,installation_ref,repository_id,snapshot_id,outcome)\n        SELECT l.server_id,l.installation_ref,l.repository_id,a.snapshot_id,$2\n        FROM github_runner_snapshot_access a JOIN github_runner_leases l USING(command_id,server_id)\n        WHERE a.command_id=$1\n        ON CONFLICT(server_id,installation_ref,repository_id) DO UPDATE SET\n            outcome=EXCLUDED.outcome,snapshot_id=EXCLUDED.snapshot_id,reported_at=now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1c2e3e4bef1c8147f1d5e96e4dd149012e36eb0f45c7c3583d785832add83cfa"
+}

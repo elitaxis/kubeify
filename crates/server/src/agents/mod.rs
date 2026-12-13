@@ -1064,6 +1064,7 @@ impl AgentHub {
         // flight (DS 7–8 N13).
         let mut last_call = false;
         let mut last_progress = tokio::time::Instant::now() - Duration::from_secs(1);
+        let mut snapshot_stages = [false; 2];
         // A frame taken from the queue while coalescing output, handled
         // next (`Some(None)`: the queue closed).
         let mut carry: Option<Option<Frame>> = None;
@@ -1139,6 +1140,28 @@ impl AgentHub {
                 }
                 Some(Frame::Progress(p)) => {
                     write_started |= p.write_started;
+                    // Capture one restore and one save even when ordinary
+                    // progress frames are coalesced during a fast launch.
+                    if record.kind == "github_runner"
+                        && p.message.len() <= 500
+                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&p.message)
+                        && let Some(outcome) = value["outcome"].as_str()
+                        && let Some(index) = match value["stage"].as_str() {
+                            Some("snapshot_restore") => Some(0),
+                            Some("snapshot_save") => Some(1),
+                            _ => None,
+                        }
+                        && !snapshot_stages[index]
+                    {
+                        snapshot_stages[index] = true;
+                        if let Err(error) = kubeify_db::github_runner_jobs::record_snapshot_outcome(
+                            &self.pool, id, outcome,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error,"cannot record runner cache result");
+                        }
+                    }
                     // At most four progress writes per second.
                     if last_progress.elapsed() >= Duration::from_millis(250) {
                         last_progress = tokio::time::Instant::now();
@@ -1191,14 +1214,17 @@ impl AgentHub {
                 // command: it may never have arrived, so it goes back to the
                 // queue (the agent ignores a request ID it already runs, and
                 // a re-attach on its next stream wins over the requeue).
-                Some(Frame::Disconnected) | None if !acked => {
+                // A successfully sent runner can be executing before the
+                // first progress frame. Requeueing would let revocation or
+                // offline cleanup free a live lease. Its next Hello reconciles
+                // the command even if the agent never received it.
+                Some(Frame::Disconnected) | None if !acked && record.kind != "github_runner" => {
                     self.requeue(id, handle.session_id).await;
                     return;
                 }
-                // Acknowledged: the agent keeps running it and reports it in
-                // flight on its next stream (possibly to another instance),
-                // which re-attaches it; otherwise the agents leader fails it
-                // as `agent_disconnected` after a grace period.
+                // Keep the command running until the next stream reconciles
+                // it or its deadline expires. Ordinary acknowledged commands
+                // also have a shorter disconnect grace period.
                 Some(Frame::Disconnected) | None => {
                     if let Err(e) = db::detach_command(&self.pool, id, handle.session_id).await {
                         tracing::warn!(command = %id, error = %e, "cannot record a detached command");

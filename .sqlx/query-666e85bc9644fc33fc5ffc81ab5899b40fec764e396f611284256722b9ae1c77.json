@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH requested AS (\n              SELECT installation_ref, repository_id FROM unnest($2::uuid[], $3::bigint[]) r(installation_ref, repository_id)\n           ), grants AS (\n              SELECT * FROM requested\n              UNION SELECT p.installation_ref, p.repository_id FROM github_runner_repositories p\n                JOIN github_runner_servers g USING (server_id)\n                WHERE p.server_id <> $1 AND g.enabled AND p.repository_id = ANY($3)\n           )\n           SELECT EXISTS (\n              SELECT 1 FROM grants g JOIN github_installations i ON i.id = g.installation_ref\n              JOIN github_apps a ON a.id = i.app_ref\n              LEFT JOIN requested r USING (installation_ref,repository_id)\n              GROUP BY rtrim(a.api_url, '/'), g.repository_id\n              HAVING count(*) > 1 AND count(r.repository_id) > 0\n           ) AS \"conflict!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "conflict!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "666e85bc9644fc33fc5ffc81ab5899b40fec764e396f611284256722b9ae1c77"
+}

@@ -31,6 +31,10 @@ pub(crate) const WEBHOOK_SECRET: &str = "whsec-test-0123456789abcdef";
 /// What the mock saw.
 #[derive(Default)]
 pub(crate) struct Seen {
+    pub(crate) runners: Vec<Value>,
+    pub(crate) removed_runners: Vec<i64>,
+    pub(crate) fail_runner_delete: bool,
+    pub(crate) incomplete_job_once: bool,
     pub(crate) token_requests: Vec<Value>,
     pub(crate) statuses: Vec<(String, String, Value)>,
     pub(crate) comments: Vec<(String, i64, String)>,
@@ -188,6 +192,56 @@ fn api_router(m: &Mock) -> Router {
                     StatusCode::OK,
                     Json(json!({"total_count": repos.len(), "repositories": repos})),
                 )
+            }),
+        )
+        .route(
+            "/repos/acme/api",
+            get(|State(m): State<Mock>, h: HeaderMap| async move {
+                if !token_ok(&m, &h) {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                }
+                let repo = m.repos.lock().unwrap()[0].clone();
+                (StatusCode::OK, Json(repo))
+            }),
+        )
+        .route(
+            "/repos/acme/api/actions/runners/{id}",
+            axum::routing::delete(|State(m): State<Mock>, h: HeaderMap, AxPath(id): AxPath<i64>| async move {
+                if !token_ok(&m, &h) {
+                    return StatusCode::UNAUTHORIZED;
+                }
+                let mut seen = m.seen.lock().unwrap();
+                seen.removed_runners.push(id);
+                if seen.fail_runner_delete {
+                    seen.fail_runner_delete = false;
+                    return StatusCode::SERVICE_UNAVAILABLE;
+                }
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/repos/acme/api/actions/jobs/{job}",
+            get(|State(m): State<Mock>, h: HeaderMap, AxPath(job): AxPath<i64>| async move {
+                if !token_ok(&m, &h) {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                }
+                if std::mem::take(&mut m.seen.lock().unwrap().incomplete_job_once) {
+                    return (StatusCode::OK, Json(json!({})));
+                }
+                let status = if job == 900 { "completed" } else { "queued" };
+                let label = match job {490 => "kubeify-docker",510 => "kubeify-services", _ => "kubeify" };
+                (StatusCode::OK, Json(json!({"id":job, "status":status, "labels":[label]})))
+            }),
+        )
+        .route(
+            "/repos/acme/api/actions/runners/generate-jitconfig",
+            post(|State(m): State<Mock>, h: HeaderMap, Json(body): Json<Value>| async move {
+                if !token_ok(&m, &h) {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                }
+                let mut seen = m.seen.lock().unwrap();
+                seen.runners.push(body);
+                (StatusCode::CREATED, Json(json!({"runner":{"id":seen.runners.len()},"encoded_jit_config":"Y29uZmln"})))
             }),
         )
         .route(

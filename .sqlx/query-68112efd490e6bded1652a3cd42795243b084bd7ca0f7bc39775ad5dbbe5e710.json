@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH ranked AS (\n        SELECT id, sum(octet_length(archive)) OVER(ORDER BY updated_at DESC,id) AS used\n        FROM github_runner_snapshots WHERE archive IS NOT NULL)\n        UPDATE github_runner_snapshots SET archive=NULL\n        WHERE id IN (SELECT id FROM ranked WHERE used>1073741824)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "68112efd490e6bded1652a3cd42795243b084bd7ca0f7bc39775ad5dbbe5e710"
+}

@@ -174,17 +174,26 @@ pub trait Exec: Send + Sync + std::fmt::Debug {
     /// Bridge interfaces of Docker's bridge networks (via the Docker API on
     /// `socket`); `None` when Docker cannot be asked.
     async fn docker_bridges(&self, socket: &str) -> Option<BTreeSet<String>>;
-    /// Bridge interfaces of Kubeify's own networks: `(workload, build)` —
-    /// environment/compose-stack networks, and the labelled system build
-    /// network. `None` when Docker cannot be asked.
-    async fn kubeify_bridges(&self, socket: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    /// Bridge interfaces of Kubeify's own networks, classified by label.
+    /// `None` when Docker cannot be asked.
+    async fn kubeify_bridges(&self, socket: &str) -> Option<KubeifyBridges> {
         let _ = socket;
         None
     }
 }
 
-/// Splits Kubeify's bridge networks into workload and build bridges by
-/// their labels (`(id, labels, options)`).
+/// Docker bridge interfaces grouped by the traffic they need.
+#[derive(Debug, Default)]
+pub struct KubeifyBridges {
+    /// Environment and compose-stack networks.
+    pub workload: BTreeSet<String>,
+    /// Deployment builders that push to the managed registry.
+    pub build: BTreeSet<String>,
+    /// GitHub Actions workers and their job-local builders.
+    pub runner: BTreeSet<String>,
+}
+
+/// Splits Kubeify's bridge networks by their labels (`(id, labels, options)`).
 #[must_use]
 pub fn classify_bridges<'a>(
     nets: impl IntoIterator<
@@ -194,10 +203,9 @@ pub fn classify_bridges<'a>(
             &'a std::collections::HashMap<String, String>,
         ),
     >,
-) -> (BTreeSet<String>, BTreeSet<String>) {
+) -> KubeifyBridges {
     use kubeify_core::deploy::naming;
-    let mut workload = BTreeSet::new();
-    let mut build = BTreeSet::new();
+    let mut bridges = KubeifyBridges::default();
     for (id, labels, options) in nets {
         if labels.get(naming::LABEL_MANAGED).map(String::as_str) != Some("true") {
             continue;
@@ -207,18 +215,21 @@ pub fn classify_bridges<'a>(
         };
         match labels.get(naming::LABEL_ROLE).map(String::as_str) {
             Some(naming::ROLE_BUILDKIT) => {
-                build.insert(name);
+                bridges.build.insert(name);
+            }
+            Some(crate::docker::github_runner::ROLE) => {
+                bridges.runner.insert(name);
             }
             Some(_) => {}
             None if labels.contains_key(naming::LABEL_ENVIRONMENT)
                 || labels.contains_key(naming::LABEL_RESOURCE) =>
             {
-                workload.insert(name);
+                bridges.workload.insert(name);
             }
             None => {}
         }
     }
-    (workload, build)
+    bridges
 }
 
 /// File (agent state directory) recording the managed registry's port as
@@ -319,7 +330,7 @@ impl Exec for HostExec {
         )
     }
 
-    async fn kubeify_bridges(&self, socket: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    async fn kubeify_bridges(&self, socket: &str) -> Option<KubeifyBridges> {
         if !std::path::Path::new(socket).exists() {
             return None;
         }
@@ -407,6 +418,10 @@ struct Applied {
     applied_at: Option<i64>,
     /// `nft list table inet kubeify` right after applying (drift baseline).
     baseline: String,
+    /// With ufw/firewalld, `baseline` is the front end's own listing.
+    /// Keep the nft listing too so a CI worker can verify its live rules.
+    #[serde(default)]
+    forward_baseline: String,
     /// ufw rules / firewalld changes Kubeify added (exact arguments).
     added: Vec<Vec<String>>,
     /// Kubeify's nft table exists (nftables backend or forward table).
@@ -521,6 +536,9 @@ pub struct Manager {
     /// re-read `agent.toml`.
     pinned: std::sync::atomic::AtomicBool,
     lock: Mutex<()>,
+    /// Serialize discovery through apply. An older network snapshot
+    /// must never remove a concurrent runner's newly installed rules.
+    refresh_lock: Mutex<()>,
     /// The backend detected last, and when (see [`BACKEND_RECHECK`]).
     detected: std::sync::Mutex<Option<(std::time::Instant, Backend)>>,
 }
@@ -573,6 +591,7 @@ impl Manager {
             settings: Mutex::new(settings),
             pinned: std::sync::atomic::AtomicBool::new(false),
             lock: Mutex::new(()),
+            refresh_lock: Mutex::new(()),
             detected: std::sync::Mutex::new(None),
         }
     }
@@ -800,9 +819,9 @@ impl Manager {
         out
     }
 
-    /// Kubeify's workload and build bridges: asked from Docker, else the
-    /// ones of the last applied policy.
-    async fn kubeify_bridges(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+    /// Retain all three classes from the last applied policy if Docker
+    /// cannot be queried. A runner needs positive confirmation to start.
+    async fn kubeify_bridges(&self) -> KubeifyBridges {
         let socket = crate::config::AgentConfig::load(&self.paths)
             .map_or_else(|_| "/var/run/docker.sock".to_owned(), |c| c.docker_socket);
         match self.exec.kubeify_bridges(&socket).await {
@@ -810,7 +829,11 @@ impl Manager {
             None => self
                 .load()
                 .policy
-                .map(|p| (p.workload_bridges, p.build_bridges))
+                .map(|p| KubeifyBridges {
+                    workload: p.workload_bridges,
+                    build: p.build_bridges,
+                    runner: p.runner_bridges,
+                })
                 .unwrap_or_default(),
         }
     }
@@ -834,7 +857,32 @@ impl Manager {
                 public_tcp.insert(port);
             }
         }
-        let (workload_bridges, build_bridges) = self.kubeify_bridges().await;
+        let bridges = self.kubeify_bridges().await;
+        let mut runner_dns = BTreeSet::new();
+        if !bridges.runner.is_empty() {
+            // Docker's embedded DNS forwards to non-loopback upstreams
+            // from the container network. Handle systemd-resolved's stub.
+            for path in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
+                if let Some(file) = self.exec.read(path) {
+                    for line in file.lines() {
+                        let mut fields = line.split_whitespace();
+                        if fields.next() == Some("nameserver")
+                            && let Some(ip) = fields
+                                .next()
+                                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                            && !ip.is_loopback()
+                            && !ip.is_unspecified()
+                            && !ip.is_multicast()
+                        {
+                            runner_dns.insert(ip);
+                        }
+                    }
+                }
+                if !runner_dns.is_empty() {
+                    break;
+                }
+            }
+        }
         let registry_ports: BTreeSet<u16> = self
             .exec
             .read(
@@ -895,8 +943,10 @@ impl Manager {
             public_udp,
             mesh: mesh.clone(),
             bridges: self.bridges().await,
-            workload_bridges,
-            build_bridges,
+            workload_bridges: bridges.workload,
+            build_bridges: bridges.build,
+            runner_bridges: bridges.runner,
+            runner_dns,
             registry_ports,
             cluster_bridges,
             cluster_mesh_ports,
@@ -1222,7 +1272,7 @@ impl Manager {
 
     async fn forward_table(&self, plan: &Plan, st: &mut Applied) -> Result<(), FirewallError> {
         if self.exec.which("nft") {
-            self.nft_apply(&plan.policy.nft_forward_table()).await?;
+            st.forward_baseline = self.nft_apply(&plan.policy.nft_forward_table()).await?;
             st.table = true;
         }
         Ok(())
@@ -1597,6 +1647,7 @@ impl Manager {
     /// [`Self::update_mesh`]; with `force`, the policy is applied even when
     /// it equals the last applied one (the live rules went missing).
     async fn reapply(&self, mesh: &MeshInputs, force: bool) -> Result<bool, FirewallError> {
+        let _refresh = self.refresh_lock.lock().await;
         if let Err(e) = self.settle_pending().await {
             let _g = self.lock.lock().await;
             let mut st = self.load();
@@ -1655,6 +1706,40 @@ impl Manager {
     pub async fn refresh(&self) -> Result<bool, FirewallError> {
         let mesh = self.last_mesh().unwrap_or_default();
         self.update_mesh(&mesh).await
+    }
+
+    /// Managed hosts must have applied rules for this exact CI bridge.
+    /// A stale Docker snapshot, pending apply, missing table or changed
+    /// ruleset cannot authorize launching a job.
+    pub(crate) async fn runner_bridge_ready(&self, network_id: &str) -> bool {
+        if !self.settings().await.managed {
+            return true;
+        }
+        let Some(bridge) = plan::docker_bridge_name(network_id, &Default::default()) else {
+            return false;
+        };
+        let _g = self.lock.lock().await;
+        let state = self.load();
+        if !state.table
+            || state.pending.is_some()
+            || state.last_error.is_some()
+            || !state
+                .policy
+                .is_some_and(|p| p.runner_bridges.contains(&bridge))
+        {
+            return false;
+        }
+        let baseline = match state.backend {
+            Some(Backend::Nftables) => state.baseline,
+            Some(Backend::Ufw | Backend::Firewalld) => state.forward_baseline,
+            None => return false,
+        };
+        !baseline.is_empty()
+            && self
+                .exec
+                .run(&s(&["nft", "list", "table", "inet", plan::TABLE]), None)
+                .await
+                .is_ok_and(|live| normalize_listing(&live) == normalize_listing(&baseline))
     }
 
     /// Whether Kubeify's nft table should be live but is gone (`nft flush
@@ -2027,20 +2112,26 @@ mod tests {
         let env = l(&[("kubeify.managed", "true"), ("kubeify.environment", "e")]);
         let stack = l(&[("kubeify.managed", "true"), ("kubeify.resource", "r")]);
         let build = l(&[("kubeify.managed", "true"), ("kubeify.role", "buildkit")]);
+        let runner = l(&[
+            ("kubeify.managed", "true"),
+            ("kubeify.role", "github_runner"),
+        ]);
         let foreign = l(&[("kubeify.environment", "e")]);
         let plain = l(&[("kubeify.managed", "true")]);
-        let (w, b) = classify_bridges([
+        let bridges = classify_bridges([
             ("aaaaaaaaaaaa0000", &env, &none),
             ("bbbbbbbbbbbb0000", &stack, &none),
             ("cccccccccccc0000", &build, &none),
             ("dddddddddddd0000", &foreign, &none),
             ("eeeeeeeeeeee0000", &plain, &none),
+            ("ffffffffffff0000", &runner, &none),
         ]);
         assert_eq!(
-            w,
+            bridges.workload,
             ["br-aaaaaaaaaaaa".to_owned(), "br-bbbbbbbbbbbb".to_owned()].into()
         );
-        assert_eq!(b, ["br-cccccccccccc".to_owned()].into());
+        assert_eq!(bridges.build, ["br-cccccccccccc".to_owned()].into());
+        assert_eq!(bridges.runner, ["br-ffffffffffff".to_owned()].into());
     }
 
     /// Sec review B #3: every org's own build network (and the system one)
@@ -2065,14 +2156,15 @@ mod tests {
             ("kubeify.build-org", "b"),
         ]);
         let system = l(&[("kubeify.managed", "true"), ("kubeify.role", "buildkit")]);
-        let (w, b) = classify_bridges([
+        let bridges = classify_bridges([
             ("aaaaaaaaaaaa0000", &org_a, &none),
             ("bbbbbbbbbbbb0000", &org_b, &none),
             ("cccccccccccc0000", &system, &none),
         ]);
-        assert!(w.is_empty());
+        assert!(bridges.workload.is_empty());
+        assert!(bridges.runner.is_empty());
         assert_eq!(
-            b,
+            bridges.build,
             [
                 "br-aaaaaaaaaaaa".to_owned(),
                 "br-bbbbbbbbbbbb".to_owned(),
@@ -2093,6 +2185,53 @@ mod tests {
             managed: true,
             public_tcp: vec![80, 443, 8443],
             ..Settings::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_runners_require_live_rules_for_the_exact_bridge() {
+        for ufw_active in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let exec = Arc::new(FakeExec {
+                programs: vec!["nft".into(), "ufw".into()],
+                ufw_active,
+                sshd_t: Some("port 22\n".into()),
+                files: [
+                    ("/etc/resolv.conf".into(), "nameserver 127.0.0.53\n".into()),
+                    (
+                        "/run/systemd/resolve/resolv.conf".into(),
+                        "nameserver 192.168.1.1\n".into(),
+                    ),
+                ]
+                .into(),
+                ..FakeExec::default()
+            });
+            let m = Manager::new(&paths(dir.path()), exec.clone(), settings());
+            let network = "ffffffffffff0000";
+            assert!(!m.runner_bridge_ready(network).await);
+            let mut plan = m.plan(&mesh()).await.unwrap();
+            plan.policy.runner_bridges.insert("br-ffffffffffff".into());
+            m.apply(&plan, None).await.unwrap();
+            assert!(m.runner_bridge_ready(network).await);
+            assert!(!m.runner_bridge_ready("aaaaaaaaaaaa0000").await);
+            // Docker is unreachable; preserve the last known CI interfaces
+            // and recover upstream DNS from behind systemd-resolved.
+            let retained = m.plan(&mesh()).await.unwrap();
+            assert_eq!(retained.policy.runner_bridges, plan.policy.runner_bridges);
+            assert_eq!(
+                retained.policy.runner_dns,
+                ["192.168.1.1".parse::<std::net::IpAddr>().unwrap()].into()
+            );
+            *exec.table.lock().unwrap() = Some("table inet kubeify { }".into());
+            assert!(!m.runner_bridge_ready(network).await);
+            *exec.table.lock().unwrap() = None;
+            assert!(!m.runner_bridge_ready(network).await);
+            m.set_settings(Settings {
+                managed: false,
+                ..settings()
+            })
+            .await;
+            assert!(m.runner_bridge_ready(network).await);
         }
     }
 

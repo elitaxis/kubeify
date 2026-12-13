@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.kind || ':' || c.id::text AS \"key!\"\n           FROM github_runner_caches c JOIN github_repositories r USING (installation_ref, repository_id)\n           WHERE c.server_id=$1 AND r.private ORDER BY c.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5e83b026d29d60f87249e2951c2bc4fb28b91cb8655a8ff70adab7d763e646f4"
+}

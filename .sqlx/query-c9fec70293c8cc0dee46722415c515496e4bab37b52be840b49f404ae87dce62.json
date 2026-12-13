@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH requested AS (\n             SELECT * FROM unnest($2::uuid[], $3::bigint[]) AS p (installation_ref, repository_id)\n         ), removed AS (\n             DELETE FROM github_runner_repositories g\n             WHERE g.server_id = $1 AND NOT EXISTS (\n                 SELECT 1 FROM requested r WHERE r.installation_ref = g.installation_ref\n                    AND r.repository_id = g.repository_id)\n         )\n         INSERT INTO github_runner_repositories (server_id, installation_ref, repository_id)\n         SELECT $1, installation_ref, repository_id FROM requested ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c9fec70293c8cc0dee46722415c515496e4bab37b52be840b49f404ae87dce62"
+}

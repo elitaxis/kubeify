@@ -35,7 +35,7 @@ pub const MAX_SLEEP: Duration = Duration::from_secs(600);
 pub const REMEMBER_RESULTS: Duration = Duration::from_secs(3600);
 /// Pause between firewall refresh attempts before containers start
 /// (attempt `n` waits `n` times this).
-const FIREWALL_RETRY: Duration = Duration::from_millis(500);
+pub(crate) const FIREWALL_RETRY: Duration = Duration::from_millis(500);
 
 /// Refreshes the host firewall for new Docker networks, trying three
 /// times; the last error otherwise. An unconfirmed apply still pending
@@ -43,7 +43,7 @@ const FIREWALL_RETRY: Duration = Duration::from_millis(500);
 /// pending apply's confirmation or revert decides), so the new networks'
 /// bridges are not classified yet. (One that outlived its revert timer is
 /// reverted by the refresh itself, see `Manager::settle_pending`.)
-async fn refresh_for_networks(
+pub(crate) async fn refresh_for_networks(
     fw: &crate::firewall::Manager,
     pause: Duration,
 ) -> Result<(), String> {
@@ -83,6 +83,10 @@ struct Running {
 struct State {
     running: HashMap<String, Running>,
     done: HashMap<String, (Instant, pb::CommandResult)>,
+    /// Held through the gap between the command result and systemd restart.
+    agent_updating: bool,
+    /// Explicit cache eviction has exclusive runner access.
+    runner_maintenance: bool,
 }
 
 /// Runs commands and routes their frames to the current stream.
@@ -95,6 +99,8 @@ pub struct Executor {
     mesh: Option<Arc<dyn crate::mesh::MeshAgent>>,
     firewall: Option<Arc<crate::firewall::Manager>>,
     docker: Option<crate::docker::Runtime>,
+    runner_tasks: tokio_util::task::TaskTracker,
+    pub(crate) runner_cache: Arc<watch::Sender<Option<crate::docker::github_runner::CacheClient>>>,
     /// Inputs of interactive channels (terminals) by request ID.
     channels: Arc<Mutex<HashMap<String, ops::ChannelSlot>>>,
     /// Acknowledgements of shipped log batches.
@@ -245,6 +251,8 @@ impl Executor {
             mesh: None,
             firewall: None,
             docker: None,
+            runner_tasks: tokio_util::task::TaskTracker::new(),
+            runner_cache: Arc::new(watch::channel(None).0),
             channels: Arc::new(Mutex::new(HashMap::new())),
             log_acks: Arc::new(Mutex::new(None)),
             k3s: None,
@@ -297,6 +305,19 @@ impl Executor {
     pub fn with_docker(mut self, runtime: crate::docker::Runtime) -> Self {
         self.docker = Some(runtime);
         self
+    }
+
+    /// A configured socket alone does not mean Docker is available. Never
+    /// delay the control connection indefinitely for a stalled Engine.
+    pub(crate) async fn github_runner_available(&self) -> bool {
+        let Some(docker) = self.docker.as_ref().and_then(|rt| rt.client().ok()) else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), docker.version()).await,
+            Ok(Ok(v)) if v.os.as_deref() == Some("linux")
+                && matches!(v.arch.as_deref(), Some("amd64" | "arm64"))
+        )
     }
 
     /// Mesh and firewall for the network commands.
@@ -398,6 +419,22 @@ impl Executor {
         let key = command.idempotency_key.clone();
         let cancel = CancellationToken::new();
         let write_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // A networkless probe has no persistent mounts. It can run with
+        // ordinary jobs but, like any worker, excludes agent updates.
+        let is_runner = matches!(command.kind, Some(pb::command::Kind::GithubRunner(_)))
+            || matches!(&command.kind, Some(pb::command::Kind::GithubRunnerMaintenance(c)) if c.probe_buildkit || c.probe_services);
+        let maintenance = matches!(
+            &command.kind,
+            Some(pb::command::Kind::GithubRunnerMaintenance(c)) if !c.probe_buildkit && !c.probe_services
+        );
+        let update = matches!(
+            command.kind,
+            Some(
+                pb::command::Kind::SelfUpdateAgent(_)
+                    | pb::command::Kind::SelfUpdateAgentRollback(_)
+            )
+        );
+        let runner;
         {
             let Ok(mut s) = self.state.lock() else {
                 return;
@@ -414,6 +451,30 @@ impl Executor {
                 self.emit(envelope(&request_id, Payload::CommandResult(r)));
                 return;
             }
+            // Admit the runner or the update while holding the same lock.
+            // A runner includes pulling the image and its final cleanup.
+            let busy = if (is_runner || maintenance || update) && s.runner_maintenance {
+                Some("GitHub Actions runner maintenance is in progress.")
+            } else if maintenance && !self.runner_tasks.is_empty() {
+                Some("GitHub Actions runners are active. Retry maintenance after jobs finish.")
+            } else if update && !self.runner_tasks.is_empty() {
+                Some(
+                    "GitHub Actions runners are active. Disable new assignments and retry the agent update after jobs finish.",
+                )
+            } else if (is_runner || maintenance || update) && s.agent_updating {
+                Some("An agent update or rollback is in progress. Retry after it finishes.")
+            } else {
+                None
+            };
+            if let Some(why) = busy {
+                drop(s);
+                let r = result(pb::command_result::Status::Failed, why, "busy");
+                self.emit(envelope(&request_id, Payload::CommandResult(r)));
+                return;
+            }
+            runner = (is_runner || maintenance).then(|| self.runner_tasks.token());
+            s.runner_maintenance |= maintenance;
+            s.agent_updating |= update;
             s.running.insert(
                 request_id.clone(),
                 Running {
@@ -433,6 +494,8 @@ impl Executor {
                 Some(pb::command::Kind::DockerRollout(_))
                     | Some(pb::command::Kind::DockerPullImage(_))
                     | Some(pb::command::Kind::DockerRunJob(_))
+                    | Some(pb::command::Kind::GithubRunner(_))
+                    | Some(pb::command::Kind::GithubRunnerMaintenance(_))
                     | Some(pb::command::Kind::OpenChannel(_))
                     | Some(pb::command::Kind::BuildImage(_))
                     | Some(pb::command::Kind::GitResolve(_))
@@ -481,6 +544,16 @@ impl Executor {
                 r.error_message = "the command ran past its timeout".to_owned();
             }
             if let Ok(mut s) = exec.state.lock() {
+                drop(runner);
+                if maintenance {
+                    s.runner_maintenance = false;
+                }
+                if update {
+                    s.agent_updating = matches!(
+                        &r.output,
+                        Some(pb::command_result::Output::SelfUpdateAgent(out)) if out.restarting
+                    );
+                }
                 s.running.remove(&request_id);
                 if !key.is_empty() {
                     s.done.insert(key, (Instant::now(), r.clone()));
@@ -535,6 +608,19 @@ impl Executor {
             for r in s.running.values() {
                 r.cancel.cancel();
             }
+        }
+    }
+
+    /// The Docker daemon outlives the agent. On exit, give cancelled
+    /// runners time to remove their containers and private networks.
+    pub(crate) async fn shutdown(&self) {
+        self.cancel_all();
+        self.runner_tasks.close();
+        if tokio::time::timeout(Duration::from_secs(15), self.runner_tasks.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out cleaning up GitHub runners on shutdown");
         }
     }
 
@@ -666,11 +752,16 @@ impl Executor {
                 | Kind::GitResolve(_)
                 | Kind::SourceDetect(_)
                 | Kind::BuildImage(_)
+                | Kind::GithubRunner(_)
+                | Kind::GithubRunnerMaintenance(_)
                 | Kind::BuildCacheClear(_)
                 | Kind::RegistryEnsure(_)
                 | Kind::RegistryGc(_)
                 | Kind::EdgeApplyRouting(_)),
-            ) => self.execute_docker(request_id, k, cancel).await,
+            ) => {
+                self.execute_docker(request_id, k, duration(command.timeout.as_ref()), cancel)
+                    .await
+            }
             Some(
                 k @ (Kind::OpenChannel(_)
                 | Kind::DockerContainerAction(_)
@@ -975,6 +1066,7 @@ impl Executor {
         &self,
         request_id: &str,
         kind: pb::command::Kind,
+        timeout: Option<Duration>,
         cancel: CancellationToken,
     ) -> pb::CommandResult {
         // Published ports may have changed: the host firewall follows the
@@ -1000,7 +1092,7 @@ impl Executor {
                 "firewall_refresh_failed",
             );
         }
-        let r = self.run_docker(request_id, kind, cancel).await;
+        let r = self.run_docker(request_id, kind, timeout, cancel).await;
         if changes_ports
             && let Some(fw) = &self.firewall
             && let Err(e) = fw.refresh().await
@@ -1014,6 +1106,7 @@ impl Executor {
         &self,
         request_id: &str,
         kind: pb::command::Kind,
+        timeout: Option<Duration>,
         cancel: CancellationToken,
     ) -> pb::CommandResult {
         use pb::command::Kind;
@@ -1048,6 +1141,51 @@ impl Executor {
             offset: Mutex::new(0),
         };
         match kind {
+            Kind::GithubRunnerMaintenance(cmd) => {
+                let work = async {
+                    if cmd.probe_services && cmd.probe_buildkit {
+                        return Err(crate::docker::RuntimeError::new(
+                            "invalid_command",
+                            "Choose one GitHub runner probe",
+                        ));
+                    } else if cmd.probe_services {
+                        crate::docker::github_runner::probe_services(
+                            rt, request_id, &report, &cancel,
+                        )
+                        .await?;
+                    } else if cmd.probe_buildkit {
+                        crate::docker::github_runner::probe_buildkit(
+                            rt, request_id, &report, &cancel,
+                        )
+                        .await?;
+                    } else {
+                        crate::docker::github_runner::reconcile_caches(rt, &cmd.keep).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                match work {
+                    Ok(()) => result(Status::Succeeded, "", ""),
+                    Err(e) => failed(e, None),
+                }
+            }
+            Kind::GithubRunner(r) => {
+                match crate::docker::github_runner::run(
+                    rt,
+                    &self.runner_cache,
+                    &r,
+                    request_id,
+                    timeout,
+                    self.firewall.as_deref(),
+                    &report,
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(()) => result(Status::Succeeded, "", ""),
+                    Err(e) => failed(e, None),
+                }
+            }
             Kind::DockerPullImage(p) => {
                 let docker = match rt.client() {
                     Ok(d) => d,
@@ -1202,6 +1340,75 @@ mod tests {
         FactsSource {
             docker_socket: "/nonexistent".into(),
             root: "/".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn github_runner_requires_a_working_docker_engine() {
+        let ex = Executor::new(src());
+        assert!(!ex.github_runner_available().await);
+        let ex = ex.with_docker(crate::docker::Runtime::new("/nonexistent", "/nonexistent"));
+        assert!(!ex.github_runner_available().await);
+    }
+
+    // On the single-threaded test runtime neither spawned command runs
+    // before both starts. The first holds admission even before its first
+    // poll. These fixtures have no Docker or self-updater, so the first
+    // command then fails without side effects and releases admission.
+    #[tokio::test]
+    async fn github_runner_maintenance_and_agent_restart_exclude_each_other() {
+        use pb::command::Kind;
+        let runner = Kind::GithubRunner(pb::GithubRunner::default());
+        let maint = Kind::GithubRunnerMaintenance(pb::GithubRunnerMaintenance::default());
+        let probe = Kind::GithubRunnerMaintenance(pb::GithubRunnerMaintenance {
+            probe_buildkit: true,
+            ..Default::default()
+        });
+        let service_probe = Kind::GithubRunnerMaintenance(pb::GithubRunnerMaintenance {
+            probe_services: true,
+            ..Default::default()
+        });
+        for (first, second) in [
+            (&probe, &runner),
+            (&runner, &probe),
+            (&service_probe, &runner),
+            (&runner, &service_probe),
+        ] {
+            let ex = Executor::new(src());
+            let (tx, mut rx) = mpsc::channel(8);
+            ex.attach(tx);
+            ex.start("first".into(), cmd(first.clone(), None, ""));
+            ex.start("second".into(), cmd(second.clone(), None, ""));
+            assert_ne!(next_result(&mut rx).await.1.error_code, "busy");
+            assert_ne!(next_result(&mut rx).await.1.error_code, "busy");
+        }
+        let update = Kind::SelfUpdateAgent(pb::SelfUpdateAgent::default());
+        let rollback = Kind::SelfUpdateAgentRollback(pb::SelfUpdateAgentRollback {});
+        for (left, right) in [
+            (&runner, &update),
+            (&runner, &rollback),
+            (&probe, &update),
+            (&probe, &maint),
+            (&service_probe, &update),
+            (&service_probe, &maint),
+            (&maint, &runner),
+            (&maint, &update),
+            (&maint, &rollback),
+            (&maint, &maint),
+        ] {
+            for (first, second) in [(left, right), (right, left)] {
+                let ex = Executor::new(src());
+                let (tx, mut rx) = mpsc::channel(8);
+                ex.attach(tx);
+                ex.start("first".into(), cmd(first.clone(), None, ""));
+                ex.start("second".into(), cmd(second.clone(), None, "retry"));
+                let mut results = [next_result(&mut rx).await, next_result(&mut rx).await];
+                results.sort_by(|a, b| a.0.cmp(&b.0));
+                assert_ne!(results[0].1.error_code, "busy");
+                assert_eq!(results[1].1.error_code, "busy");
+                ex.start("retry".into(), cmd(second.clone(), None, "retry"));
+                assert_ne!(next_result(&mut rx).await.1.error_code, "busy");
+            }
         }
     }
 

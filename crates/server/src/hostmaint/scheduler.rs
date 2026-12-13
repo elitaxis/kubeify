@@ -142,7 +142,7 @@ pub async fn dispatch(state: &AppState, now: OffsetDateTime) -> Result<(), kubei
         if used >= concurrency {
             continue;
         }
-        if start_run(state, r.id).await? {
+        if start_run(state, r.id, ServerId::from_uuid(r.server_id)).await? {
             *running.entry(r.group_key.clone()).or_default() += 1;
         }
     }
@@ -153,13 +153,27 @@ pub async fn dispatch(state: &AppState, now: OffsetDateTime) -> Result<(), kubei
 /// `host_update.guarded`, a kind control planes before the guarded updates
 /// never claim (they would send the agent commands without the runtime
 /// refusal and the write deadline; Sol R2 #1).
-async fn start_run(state: &AppState, run: uuid::Uuid) -> Result<bool, kubeify_core::Error> {
+async fn start_run(
+    state: &AppState,
+    run: uuid::Uuid,
+    server: ServerId,
+) -> Result<bool, kubeify_core::Error> {
     let queue = JobQueue::new(state.pool.clone());
     let mut tx = state
         .pool
         .begin()
         .await
         .map_err(kubeify_db::DbError::from)?;
+    // The queued update already prevents new reservations. Serialize
+    // with a concurrent reservation, then check in a fresh snapshot so
+    // an update or reboot cannot interrupt workers on the server.
+    kubeify_db::servers::lock_server(&mut tx, server).await?;
+    if kubeify_db::github_runners::get(&mut *tx, server)
+        .await?
+        .is_some_and(|r| r.active > 0)
+    {
+        return Ok(false);
+    }
     let job = queue
         .enqueue_in(
             &mut tx,

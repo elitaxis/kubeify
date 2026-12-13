@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO github_runner_servers (server_id,cleanup_requested,purge_requested)\n                 VALUES ($1,true,true) ON CONFLICT (server_id) DO UPDATE SET\n                 cleanup_requested=true, purge_requested=true, maintenance_after=now(), maintenance_error=NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e96b8885bde6f9f28fb0c77092290d1b7a00f7c31853e629d7e6a667d4c80af2"
+}

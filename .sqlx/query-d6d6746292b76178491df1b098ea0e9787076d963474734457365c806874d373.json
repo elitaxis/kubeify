@@ -1,0 +1,198 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(g.enabled, false) AS \"enabled!\",\n                  COALESCE(g.slots, 1) AS \"slots!\",\n                  COALESCE(g.cache_enabled, false) AS \"cache_enabled!\",\n                  COALESCE(g.docker_cache_enabled, false) AS \"docker_cache_enabled!\",\n                  COALESCE(g.services_enabled, false) AS \"services_enabled!\",\n                  COALESCE(g.shared_cache_enabled, false) AS \"shared_cache_enabled!\",\n                  COALESCE(s.status='online' AND 'github_runner_services'=ANY(s.agent_capabilities),false) AS \"services_ready!\",\n                  COALESCE(g.allow_public, false) AS \"allow_public!\",\n                  CASE WHEN s.status='online' AND (g.enabled OR g.cleanup_requested)\n                         AND NOT ('github_runner'=ANY(s.agent_capabilities))\n                       THEN 'Runners unavailable. Check Docker and upgrade the agent on this server.'\n                       WHEN s.status='online' AND (g.docker_cache_enabled OR g.cleanup_requested)\n                         AND NOT ('github_runner_maintenance'=ANY(s.agent_capabilities))\n                       THEN 'Upgrade the agent on this server for Docker builds and cache maintenance.'\n                       WHEN s.status='online' AND g.services_enabled AND NOT ('github_runner_services_probe'=ANY(s.agent_capabilities))\n                       THEN 'Upgrade the agent to run Docker service containers.'\n                       WHEN s.status='online' AND g.shared_cache_enabled AND NOT ('github_runner_shared_cache'=ANY(s.agent_capabilities))\n                       THEN 'Upgrade the agent to share dependency caches.'\n                       ELSE COALESCE(g.services_error,g.maintenance_error,g.last_error) END AS \"last_error?\",\n                  COALESCE(g.cleanup_requested OR (g.maintenance_command IS NOT NULL AND NOT g.maintenance_probe),false) AS \"cleanup_pending!\",\n                  COALESCE(s.status='online' AND 'github_runner_buildkit'=ANY(s.agent_capabilities)\n                     AND 'github_runner_maintenance'=ANY(s.agent_capabilities),false) AS \"docker_ready!\",\n                  (SELECT count(*) FROM github_runner_leases l WHERE l.server_id = s.id) AS \"active!\",\n                  r.installation_ref AS \"installation_id?\", r.repository_id AS \"repository_id?\",\n                  CASE WHEN d.updated_at > now()-interval '7 days' THEN octet_length(d.archive) END AS \"snapshot_bytes?\",\n                  CASE WHEN d.archive IS NOT NULL AND d.updated_at > now()-interval '7 days' THEN d.updated_at END AS \"snapshot_saved_at?\",\n                  report.outcome AS \"snapshot_outcome?\", report.reported_at AS \"snapshot_reported_at?\",\n                  r.full_name AS \"full_name?\", r.private AS \"private?\", i.org_id AS \"org_id?: OrgId\"\n           FROM servers s\n           LEFT JOIN github_runner_servers g ON g.server_id = s.id\n           LEFT JOIN github_runner_repositories p ON p.server_id = s.id\n           LEFT JOIN github_repositories r USING (installation_ref, repository_id)\n           LEFT JOIN github_installations i ON i.id = r.installation_ref\n           LEFT JOIN github_runner_snapshots d ON g.shared_cache_enabled AND g.enabled AND r.private\n                 AND d.installation_ref=r.installation_ref AND d.repository_id=r.repository_id\n                 AND d.arch=s.arch\n           LEFT JOIN github_runner_cache_reports report ON report.snapshot_id=d.id AND report.server_id=s.id\n                 AND report.reported_at > now()-interval '7 days'\n           WHERE s.id = $1 AND s.removed_at IS NULL\n           ORDER BY r.full_name, r.installation_ref, r.repository_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "enabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "slots!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "cache_enabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "docker_cache_enabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "services_enabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "shared_cache_enabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "services_ready!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "allow_public!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "last_error?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "cleanup_pending!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "docker_ready!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "active!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "installation_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "installation_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "repository_id?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "snapshot_bytes?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "snapshot_saved_at?",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "snapshot_outcome?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runner_cache_reports",
+            "name": "outcome"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "snapshot_reported_at?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_runner_cache_reports",
+            "name": "reported_at"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "full_name?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "full_name"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "private?",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "private"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "org_id?: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "org_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      false,
+      false,
+      null,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d6d6746292b76178491df1b098ea0e9787076d963474734457365c806874d373"
+}

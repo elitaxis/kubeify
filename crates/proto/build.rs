@@ -22,6 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(out_dir.join("kubeify_descriptor.bin"), fds.encode_to_vec())?;
 
     tonic_prost_build::configure()
+        .skip_debug([".kubeify.agent.v1.GithubRunner"])
         .build_client(true)
         .build_server(true)
         .compile_fds(fds)?;

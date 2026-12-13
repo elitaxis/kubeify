@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id FROM github_runner_snapshots d\n         WHERE d.archive IS NULL\n           AND NOT EXISTS (SELECT 1 FROM github_runner_cache_reports r\n                    WHERE r.snapshot_id=d.id AND r.reported_at > now()-interval '7 days')\n           AND NOT EXISTS (SELECT 1 FROM github_runner_leases l WHERE l.snapshot_id=d.id)\n         ORDER BY d.updated_at LIMIT 1000 FOR UPDATE SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_runner_snapshots",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "791d93c9eb98965ef7ffd886da42231efb22c7964bd375a8c5d0a8f5bbc837c8"
+}

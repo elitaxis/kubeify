@@ -170,6 +170,10 @@ pub enum AgentCommand {
     SelfUpdateAgentRollback,
     /// Image vulnerability scanning with the pinned scanner.
     ImageScan(Box<pb::ImageScan>),
+    /// Ephemeral GitHub Actions runner (single-use JIT credentials).
+    GithubRunner(Box<pb::GithubRunner>),
+    /// Reconcile the local cache set and optionally verify rootless BuildKit.
+    GithubRunnerMaintenance(pb::GithubRunnerMaintenance),
 }
 
 impl AgentCommand {
@@ -225,6 +229,8 @@ impl AgentCommand {
             Self::SelfUpdateAgent(_) => "self_update_agent",
             Self::SelfUpdateAgentRollback => "self_update_agent_rollback",
             Self::ImageScan(_) => "image_scan",
+            Self::GithubRunner(_) => "github_runner",
+            Self::GithubRunnerMaintenance(_) => "github_runner_maintenance",
         }
     }
 
@@ -243,7 +249,7 @@ impl AgentCommand {
             | Self::BackupPrune(_)
             | Self::BackupDestinationTest(_) => true,
             Self::DockerPullImage(p) => p.auth.is_some(),
-            Self::DockerRunJob(_) | Self::DockerReloadFiles(_) => true,
+            Self::DockerRunJob(_) | Self::DockerReloadFiles(_) | Self::GithubRunner(_) => true,
             Self::DockerVolumeFiles(f) => !f.data.is_empty(),
             Self::GitResolve(g) => g
                 .source
@@ -273,6 +279,7 @@ impl AgentCommand {
                 .and_then(|w| parse(&w.org_id))
                 .map(OrgHint::Org),
             Self::BuildImage(b) => parse(&b.org_id).map(OrgHint::Org),
+            Self::GithubRunner(r) => parse(&r.org_id).map(OrgHint::Org),
             Self::DockerVolumeFiles(f) => parse(&f.resource_id).map(OrgHint::Resource),
             Self::BackupRun(b) => parse(&b.backup_id).map(OrgHint::Backup),
             Self::BackupRestore(b) => parse(&b.backup_id).map(OrgHint::Backup),
@@ -289,6 +296,7 @@ impl AgentCommand {
         matches!(
             self,
             Self::BuildImage(_)
+                | Self::GithubRunner(_)
                 | Self::OpenChannel(_)
                 | Self::BackupRun(_)
                 | Self::BackupRestore(_)
@@ -369,6 +377,10 @@ impl AgentCommand {
                 pb::command::Kind::SelfUpdateAgentRollback(pb::SelfUpdateAgentRollback {})
             }
             Self::ImageScan(c) => pb::command::Kind::ImageScan((**c).clone()),
+            Self::GithubRunner(c) => pb::command::Kind::GithubRunner((**c).clone()),
+            Self::GithubRunnerMaintenance(c) => {
+                pb::command::Kind::GithubRunnerMaintenance(c.clone())
+            }
         };
         pb::Command {
             timeout: timeout.map(proto_duration),
@@ -1001,6 +1013,28 @@ mod tests {
             .kind(),
             "metrics_snapshot"
         );
+    }
+
+    #[test]
+    fn github_runner_is_long_running_sealed_and_redacted() {
+        let org = uuid::Uuid::now_v7();
+        let cmd = AgentCommand::GithubRunner(Box::new(pb::GithubRunner {
+            org_id: org.to_string(),
+            runner_name: format!("kubeify-{}", uuid::Uuid::now_v7()),
+            jit_config: "private-material".into(),
+            cache_key: String::new(),
+            slot: 1,
+            ..Default::default()
+        }));
+        assert!(cmd.carries_secrets());
+        assert!(cmd.long_running());
+        assert!(matches!(cmd.org_hint(), Some(OrgHint::Org(id)) if id == org));
+        let wire = cmd.to_proto(Some(MAX_LONG_COMMAND_TIMEOUT), None);
+        assert!(!format!("{wire:?}").contains("private-material"));
+        assert!(matches!(
+            wire.kind,
+            Some(pb::command::Kind::GithubRunner(_))
+        ));
     }
 
     #[test]

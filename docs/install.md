@@ -1466,6 +1466,264 @@ requests, installations). That needs:
 Webhook payloads larger than `server.body_limit` (2 MiB by default) are
 refused with `413`; raise it for very large pushes.
 
+### Self-hosted GitHub Actions runners
+
+Every server starts with runners disabled. Use a separate Linux Docker
+host for CI and only allow repositories whose workflows and contributors
+you trust. A job can reach destinations allowed by the host network and
+write to any cache you enable. In particular, review fork and pull
+request policies before enabling a repository. A container shares the
+host kernel.
+
+1. Update the control plane and each participating agent. The host needs
+   access to `ghcr.io/actions/actions-runner` and the runner needs outbound
+   HTTPS to GitHub and the services used by the workflow.
+2. In **Settings → Integrations → GitHub**, select **Request self-hosted
+   runner permissions** when creating the app. For an existing GitHub App,
+   set repository permissions **Administration** to **Read and write** and
+   **Actions** to **Read-only**, subscribe to **Workflow job**, and approve
+   the new permissions on the installation. Limit the installation to the
+   repositories that need it. GitHub requires administration write access
+   for [repository runner registration](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-a-repository).
+3. Open **Servers**, choose a server and enable **Run GitHub Actions on
+   this server**. Select trusted repositories, set the maximum simultaneous
+   jobs (1–8), optionally enable the local cache and save. Repeat on each
+   participating server. Public repositories require a separate opt-in.
+   They cannot use persistent caches, Docker builds or services. Enabling a repository
+   requires both instance server administration and permission to manage
+   the organization's providers.
+4. Use `runs-on: kubeify` for regular jobs,
+   [`runs-on: kubeify-docker`](#docker-builds-and-layer-caching) for Docker
+   builds or [`runs-on: kubeify-services`](#docker-service-containers) for
+   services. Use only one label. To check the local package cache, enable it
+   for a private repository on one server with one slot. Save this workflow
+   under `.github/workflows/` and run it twice. The second run should report
+   a local cache hit.
+
+```yaml
+name: Kubeify runner check
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: kubeify
+    steps:
+      - run: |
+          marker="$KUBEIFY_CACHE_DIR/kubeify-example"
+          if test -f "$marker"; then echo "Local cache hit"; fi
+          touch "$marker"
+```
+
+Kubeify prioritizes organizations and repositories with fewer active jobs,
+then older requests. It prefers healthy servers with the lowest fraction of
+slots in use. On ties, it favors a free slot with a recent cache for the
+repository, then the server that has waited longest. A startup failure
+lowers that server's priority for ten minutes. If a runner times out
+without receiving a job, Kubeify retries any remaining demand on another
+eligible server or slot when possible. Retries skip cache affinity.
+Use the same GitHub App installation for a repository on every server.
+GitHub assigns each new runner one matching job in its repository. Use a
+unique pool for each Kubeify label. Reserve the repository for trusted jobs
+even if they use other labels, since GitHub controls final job matching.
+A host may be x86-64 or ARM64, so choose compatible servers for the
+repository. An offline server, an older agent or a server with a pending
+or running host update gets no new work.
+Disabling cancels undelivered assignments and lets running workers finish. See
+GitHub Actions for logs and cancellation. If a job stays queued, check
+GitHub App permissions, the `workflow_job` delivery, online agents and free
+slots. The server settings show the latest provisioning error. Sync
+repositories after a rename and redeliver a missed event after correcting
+the problem. Agents recheck Docker availability during a session. With a
+managed firewall, jobs can reach public destinations but lose access to
+the host, private networks and metadata endpoints. Only configured DNS
+resolvers may receive private DNS queries. A private GitHub Enterprise
+Server or registry may therefore be unreachable. On unmanaged hosts,
+configure equivalent isolation before enabling CI.
+
+**Maintenance.** Disable assignments and wait for the active count to
+reach zero before manual maintenance. Scheduled host updates and reboots
+wait for running workers. A lost connection keeps each active slot reserved
+until the agent reconnects or the command reaches its five-hour deadline.
+If GitHub has not reported pickup after 30 minutes, another free slot can
+retry the job once Kubeify verifies that it is still queued on GitHub.
+Agent self-update and rollback requests are refused while workers are active. Retry once they finish. A forced
+restart, manual agent stop or host reboot can interrupt jobs.
+
+Each slot runs a fresh, non-root container from GitHub's Linux runner
+image, limited to 2 CPUs, 4 GiB RAM and 1,024 processes. The agent pulls
+`ghcr.io/actions/actions-runner:latest` and runs the resolved digest.
+During temporary registry outages the agent can reuse a locally present
+digest it pulled successfully in the last 24 hours.
+Allow up to five hours including startup. An idle runner exits after ten
+minutes. Allow at least 4 GiB of memory per slot plus headroom for
+other services. If the agent can measure free space, it requires at least
+4 GiB free on Docker's filesystem to start a job. If measurable free space
+falls below that level, the agent stops active jobs and attempts to
+reclaim idle caches. This check does not enforce a hard quota. The runner image is
+minimal. Use setup actions for tools. Jobs run directly on the worker.
+There is no sudo, job-level `container:` or support for Docker actions that
+need to bind-mount the workspace. Only service workers have a Docker Engine.
+
+**Cache behavior.** `actions/cache` uses GitHub's cache service and follows
+its repository and branch rules across servers. For private repositories
+the optional local cache is a Docker volume per installation, repository,
+server and slot. It persists `$KUBEIFY_CACHE_DIR` (`/home/runner/.cache`) across jobs and sets
+the npm, pip, Go build, XDG and `RUNNER_TOOL_CACHE` paths. Cached tools
+are executable by later jobs. Workspaces are always fresh.
+Local caches can be cold after placement changes. All branches and
+workflows using that slot share its contents. Keep credentials out and
+validate dependencies using lockfiles.
+
+**Cache cleanup.** Use **Clear runner caches** in the server's runner
+settings to clear all package and Docker build caches on that server.
+If sharing is enabled, this also clears the selected repositories’ shared
+snapshots across all servers. Existing jobs cannot republish a cleared snapshot.
+New assignments pause while running jobs finish. The agent also removes
+unused cache volumes after a grant is revoked, capacity is reduced or
+caching is switched off. Re-enabling a retired cache always starts fresh,
+even if cleanup is still pending. An offline server applies cleanup after it
+reconnects. The agent evicts tracked caches after seven idle days and
+can evict them sooner under disk pressure. Keep monitoring disk usage,
+especially on hosts where the agent cannot measure Docker's filesystem.
+
+#### Cross-server package caching
+
+Turn on **Share package caches across servers** for the same private
+repository on two or more updated servers. This works with all three
+runner labels. The agent restores `$KUBEIFY_CACHE_DIR` into a fresh
+volume before the worker starts. After the listener exits normally, the
+agent uploads the directory and discards the volume. No workflow token
+or storage configuration is needed. The last complete upload wins.
+To verify, run the marker workflow above, wait for the active count to
+reach zero and run it again on a different participating host.
+
+Snapshots are scoped to a GitHub installation, repository and CPU
+architecture. **All branches and participating hosts can affect later
+jobs.** Only share caches between trusted workflows and hosts. Never
+put credentials there. Shared mode takes precedence over local package
+caching. GitHub's `actions/cache` and BuildKit's layer store remain separate.
+
+A snapshot can contain up to 512 MiB of tar data and 64 MiB compressed.
+The control plane keeps up to 1 GiB of compressed payloads in PostgreSQL,
+evicting the oldest uploads first. Snapshots expire seven days after upload.
+Allow extra space for database overhead, WAL and backups. Transfers are
+best effort. Workers wait up to 15 seconds for a transfer slot. A worker
+that times out waiting starts cold and can still upload afterward.
+Each transfer has about 45 seconds including the wait. On slower links,
+keep the cache small enough to transfer within that window.
+Oversized uploads leave the previous snapshot in place.
+In server settings, each participating repository shows the current snapshot
+size and age and the latest transfer result on that server. A successful
+upload can still be evicted later to make room for other jobs. Removing the last
+participating grant removes its shared snapshots.
+
+#### Docker service containers
+
+Turn on **Enable Docker service containers** on a dedicated Linux Docker server
+for a trusted private repository. The host needs user namespaces, access
+to `/dev/net/tun` and the pinned rootless Docker image from `mirror.gcr.io`.
+Kubeify checks that a nested container can respond on a mapped port before
+routing `kubeify-services` jobs to the server. Each job gets a disposable
+rootless daemon and a private Unix socket. All steps can control this
+daemon. The host Docker socket stays inaccessible.
+
+Use GitHub's `services:` syntax with published ports. For example, add
+this job under `jobs:` to test Redis from the worker.
+
+```yaml
+integration:
+  runs-on: kubeify-services
+  services:
+    redis:
+      image: redis:8-alpine
+      ports:
+        - 6379:6379
+      options: >-
+        --health-cmd "redis-cli ping"
+        --health-interval 5s
+        --health-timeout 3s
+        --health-retries 10
+  steps:
+    - name: Verify Redis
+      shell: bash
+      run: |
+        exec 3<>/dev/tcp/127.0.0.1/6379
+        printf 'PING\r\n' >&3
+        grep -q '^+PONG' <&3
+```
+
+Use high ports on `127.0.0.1`. Each job has its own network namespace,
+so separate jobs can use the same port. The runner gets 1 CPU and 2 GiB
+RAM. The daemon and all services share another 1 CPU and 2 GiB. The
+daemon cannot bind-mount paths from the worker container. Its images,
+layers and service data are discarded after each job.
+
+#### CI analytics
+
+Open **Settings → Integrations → GitHub → CI analytics**. Choose 7 or 30
+UTC calendar days to compare job outcomes, queue time, run duration and
+server usage. The page lists the ten busiest repositories and 25 most
+recent jobs with links back to GitHub. Success rate counts successes and
+failures. Durations use jobs with the corresponding timestamps. The
+dashboard uses signed workflow events received since tracking began.
+If two GitHub Apps report the same job during a handoff, the dashboard
+counts it once. Repositories on different GitHub hosts stay separate.
+A missed completion may leave a stale status until redelivery or expiry.
+Kubeify keeps 30 days of job metadata. Logs stay on GitHub.
+
+#### Docker builds and layer caching
+
+On a dedicated Linux Docker server, select a trusted **private** repository
+and turn on **Enable Docker builds and layer caching**. This setting is
+independent of the local package cache. The host must allow unprivileged
+user namespaces and be able to pull the pinned rootless BuildKit image
+from `mirror.gcr.io`. See the [isolation settings](security.md#github-app-integration-phase-4)
+before enabling it. Public repositories cannot use this pool. On each agent
+connection, Kubeify verifies that a networkless rootless builder can start
+before registering Docker workers. A failed probe appears in server settings
+and retries after five minutes, doubling up to 80 minutes. Regular jobs
+can run during the check and between retries. Any step in a Docker job can operate its
+builder. Only allow trusted workflows.
+
+Use `kubeify-docker` as the only label. Kubeify configures a Buildx remote
+builder named `kubeify` before the runner takes the job. Use it directly
+and skip any step that creates a second builder. For a repository with
+a Dockerfile at its root, try this job twice and look for `CACHED` in
+the second build's output.
+
+```yaml
+jobs:
+  image:
+    runs-on: kubeify-docker
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker buildx build --progress=plain --output type=oci,dest=/tmp/image.tar .
+```
+
+For registry publication, authenticate in the job and replace the output
+option with `--tag <registry>/<image>:<tag> --push`. To share layers across
+servers, supply a [registry cache](https://docs.docker.com/build/cache/backends/registry/)
+with `--cache-from type=registry,ref=<cache-image>` and
+`--cache-to type=registry,ref=<cache-image>,mode=max`. Grant cache write
+access only to trusted workflows. The builder supports Dockerfile
+`RUN --mount=type=cache` directories locally. There is no Docker Engine in
+the job, so `--load`, `docker run`, Compose and service containers are
+unavailable.
+
+Each job starts a new rootless BuildKit container. The runner and builder
+each get 1 CPU, 2 GiB RAM and 512 processes. Kubeify removes both containers
+and their private socket volume after the job. Layers and cache mounts
+persist in a separate volume per installation, repository, server and
+slot. All branches using the slot can reuse that data. Keep secrets out
+of layers and use BuildKit secret mounts for credentials.
+
+BuildKit garbage collection targets 10 GB per active layer store and
+4,096 MB of free disk. These are soft targets. The same cleanup rules as
+for package caches apply to inactive layer stores.
+
 ### Manual end-to-end check (owner, with a real GitHub account)
 
 The automated tests use an in-process mock of GitHub's API. To check the

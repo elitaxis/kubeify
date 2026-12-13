@@ -15,6 +15,7 @@ export interface SparklineProps {
   // The scale is fixed from 0 to max, so a quiet line looks quiet.
   max: number
   format: (value: number) => string
+  formatWhen?: (at: string) => string
   height?: number
 }
 
@@ -22,7 +23,7 @@ const WIDTH = 240
 const time = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" })
 
 // A history line under a reading: one series in ink, 0 to max, with a hover readout and a spoken summary.
-export function Sparkline({ label, points, max, format, height = 32 }: SparklineProps) {
+export function Sparkline({ label, points, max, format, formatWhen, height = 32 }: SparklineProps) {
   const [hover, setHover] = useState<number | null>(null)
   const shape = useMemo(() => {
     if (points.length < 2) return null
@@ -74,7 +75,7 @@ export function Sparkline({ label, points, max, format, height = 32 }: Sparkline
       <p className={styles.caption}>
         {point ? (
           <>
-            <span className={styles.value}>{format(point.value)}</span> at {time.format(new Date(point.at))}
+            <span className={styles.value}>{format(point.value)}</span> {formatWhen ? formatWhen(point.at) : `at ${time.format(new Date(point.at))}`}
           </>
         ) : (
           <>

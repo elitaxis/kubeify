@@ -28,6 +28,8 @@ pub mod deploy_controls;
 pub mod deployments;
 pub mod detect;
 pub mod github;
+pub mod github_runner_analytics;
+pub mod github_runners;
 pub mod hostmaint;
 pub mod image_updates;
 pub mod instance;
@@ -362,6 +364,11 @@ fn server_routes() -> OpenApiRouter<AppState> {
             servers::remove_server
         ))
         .routes(routes!(servers::set_server_dedication))
+        .routes(routes!(
+            github_runners::get_server_github_runners,
+            github_runners::set_server_github_runners
+        ))
+        .routes(routes!(github_runners::clear_server_github_runner_caches))
         .routes(routes!(servers::server_metrics))
         .routes(routes!(servers::server_events))
         .routes(routes!(servers::ping_server))
@@ -670,6 +677,7 @@ fn backups_routes() -> OpenApiRouter<AppState> {
 fn github_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(github::list_apps, github::import_app))
+        .routes(routes!(github_runner_analytics::get))
         .routes(routes!(github::start_manifest))
         .routes(routes!(github::complete_manifest))
         .routes(routes!(github::get_app, github::delete_app))

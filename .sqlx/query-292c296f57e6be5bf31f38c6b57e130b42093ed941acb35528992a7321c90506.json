@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH authorized AS (\n            SELECT l.snapshot_id FROM github_runner_leases l\n            JOIN github_runner_snapshot_access a USING(server_id,command_id,snapshot_id)\n            WHERE l.server_id=$1 AND l.command_id=$2 AND l.snapshot_id=$3\n            FOR SHARE OF l SKIP LOCKED\n         )\n         UPDATE github_runner_snapshots d SET archive=$4,updated_at=clock_timestamp()\n         FROM authorized a WHERE d.id=a.snapshot_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "292c296f57e6be5bf31f38c6b57e130b42093ed941acb35528992a7321c90506"
+}

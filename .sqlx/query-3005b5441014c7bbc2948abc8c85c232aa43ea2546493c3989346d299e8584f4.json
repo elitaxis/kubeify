@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO github_runner_analytics AS a\n           (installation_ref, repository_id, job_id, run_id, name, label, status,\n            conclusion, queued_at, started_at, completed_at, server_id)\n         SELECT i.id, $3, $4, $5, $6, $7, $8, $9,\n                LEAST($10::timestamptz, j.created_at, old.queued_at, now()), $11, $12, l.server_id\n         FROM github_installations i\n         LEFT JOIN github_runner_jobs j ON j.installation_ref = i.id\n              AND j.repository_id = $3 AND j.job_id = $4\n         LEFT JOIN github_runner_analytics old ON old.installation_ref = i.id\n              AND old.repository_id = $3 AND old.job_id = $4\n         LEFT JOIN github_runner_leases l ON l.id = $13 AND l.installation_ref = i.id\n              AND l.repository_id = $3 AND l.org_id = i.org_id\n         WHERE i.app_ref = $1 AND i.installation_id = $2\n            AND (j.job_id IS NOT NULL OR old.job_id IS NOT NULL)\n         ON CONFLICT (installation_ref, repository_id, job_id) DO UPDATE\n         SET status = CASE WHEN a.status = 'completed' OR EXCLUDED.status = 'queued'\n                           THEN a.status ELSE EXCLUDED.status END,\n             run_id = COALESCE(a.run_id, EXCLUDED.run_id),\n             name = COALESCE(a.name, EXCLUDED.name),\n             conclusion = COALESCE(a.conclusion, EXCLUDED.conclusion),\n             queued_at = LEAST(a.queued_at, EXCLUDED.queued_at),\n             started_at = COALESCE(a.started_at, EXCLUDED.started_at),\n             completed_at = COALESCE(a.completed_at, EXCLUDED.completed_at),\n             server_id = COALESCE(a.server_id, EXCLUDED.server_id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3005b5441014c7bbc2948abc8c85c232aa43ea2546493c3989346d299e8584f4"
+}

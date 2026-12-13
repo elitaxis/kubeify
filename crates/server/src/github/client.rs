@@ -46,6 +46,15 @@ pub enum GithubError {
         /// GitHub's `message`.
         message: String,
     },
+    /// The live GitHub repository cannot use this reservation.
+    #[error("GitHub runner repository is no longer eligible")]
+    RunnerRepositoryChanged,
+    /// No authoritative answer about the job. Preserve queued demand.
+    #[error("GitHub returned incomplete runner job details")]
+    InvalidRunnerJob,
+    /// The repository response could not establish eligibility.
+    #[error("GitHub returned incomplete runner repository details")]
+    InvalidRunnerRepository,
     /// Unusable answer or local failure.
     #[error("{0}")]
     Other(String),
@@ -68,7 +77,7 @@ impl GithubError {
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Network(_) => true,
+            Self::Network(_) | Self::InvalidRunnerJob | Self::InvalidRunnerRepository => true,
             Self::Status { status, .. } => *status == 429 || *status >= 500,
             _ => false,
         }
@@ -612,6 +621,175 @@ pub async fn installation_repositories(
         }
     }
     Ok(out)
+}
+
+/// Pin the token by immutable repository ID so a rename followed by
+/// reuse of the old name cannot redirect it.
+async fn runner_auth(
+    state: &AppState,
+    app: &GithubApp,
+    installation: i64,
+    repo_id: i64,
+) -> Result<Zeroizing<String>, GithubError> {
+    let token = scoped_token(
+        state,
+        app,
+        installation,
+        Some(serde_json::json!({
+            "repository_ids": [repo_id],
+            "permissions": {"actions": "read", "administration": "write"}
+        })),
+        format!("runner:{}", repo_id),
+    )
+    .await?;
+    Ok(Zeroizing::new(format!("token {}", token.as_str())))
+}
+
+pub(super) struct Registration {
+    pub id: i64,
+    pub private: bool,
+    pub config: Zeroizing<String>,
+}
+
+/// Check current demand before registering, including on redelivery or
+/// after a lost completion webhook. Check visibility live, since a private
+/// repository can become public without a fresh installation listing.
+pub(super) async fn register_runner(
+    state: &AppState,
+    app: &GithubApp,
+    lease: &kubeify_db::github_runner_jobs::Lease,
+    name: &str,
+) -> Result<Option<Registration>, GithubError> {
+    let repo = &lease.full_name;
+    if !kubeify_core::deploy::spec::valid_github_repository(repo) {
+        return Err(GithubError::Other("invalid runner repository".into()));
+    }
+    let auth = runner_auth(state, app, lease.installation_id, lease.repository_id).await?;
+    let metadata = send(
+        state,
+        Method::GET,
+        &api(app, &format!("/repos/{repo}")),
+        Some(&auth),
+        None,
+    )
+    .await?;
+    let (Some(repo_id), Some(private), Some(archived)) = (
+        metadata["id"].as_i64(),
+        metadata["private"].as_bool(),
+        metadata["archived"].as_bool(),
+    ) else {
+        return Err(GithubError::InvalidRunnerRepository);
+    };
+    if repo_id != lease.repository_id
+        || archived
+        || (!private && (!lease.allow_public || lease.docker_build || lease.services))
+    {
+        return Err(GithubError::RunnerRepositoryChanged);
+    }
+    let job = send(
+        state,
+        Method::GET,
+        &api(app, &format!("/repos/{repo}/actions/jobs/{}", lease.job_id)),
+        Some(&auth),
+        None,
+    )
+    .await?;
+    if job["id"].as_i64() != Some(lease.job_id) {
+        return Err(GithubError::InvalidRunnerJob);
+    }
+    match job["status"].as_str() {
+        Some("completed" | "in_progress") => return Ok(None),
+        Some("queued")
+            if super::runners::pool(&job["labels"]) == Some(super::runners::label(lease)) => {}
+        Some("queued")
+            if job["labels"].as_array().is_some_and(|labels| {
+                !labels.is_empty()
+                    && labels
+                        .iter()
+                        .all(|l| l.as_str().is_some_and(|s| !s.is_empty()))
+            }) =>
+        {
+            return Ok(None);
+        }
+        _ => return Err(GithubError::InvalidRunnerJob),
+    }
+    let mut response = send(
+        state,
+        Method::POST,
+        &api(
+            app,
+            &format!("/repos/{repo}/actions/runners/generate-jitconfig"),
+        ),
+        Some(&auth),
+        Some(&serde_json::json!({
+            "name": name, "runner_group_id": 1, "labels": [super::runners::label(lease)], "work_folder": "_work"
+        })),
+    )
+    .await?;
+    let id = response["runner"]["id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| GithubError::Other("GitHub returned no runner ID".into()))?;
+    // No credential is needed to retry a later DELETE. Record the ID
+    // before even parsing the configuration, so malformed responses are
+    // cleaned up after release too. If persistence fails, never dispatch.
+    if kubeify_db::github_runner_jobs::remember(&state.pool, lease, id)
+        .await
+        .is_err()
+    {
+        let _ = remove_runner(
+            state,
+            app,
+            lease.installation_id,
+            lease.repository_id,
+            repo,
+            id,
+        )
+        .await;
+        return Err(GithubError::Other(
+            "cannot record runner registration".into(),
+        ));
+    }
+    match response["encoded_jit_config"].take() {
+        Value::String(config) if !config.is_empty() && config.len() <= 64 * 1024 => {
+            Ok(Some(Registration {
+                id,
+                private,
+                config: Zeroizing::new(config),
+            }))
+        }
+        _ => Err(GithubError::Other(
+            "GitHub returned no usable JIT configuration".into(),
+        )),
+    }
+}
+
+/// Best effort cleanup of a registration that never started a job.
+pub(super) async fn remove_runner(
+    state: &AppState,
+    app: &GithubApp,
+    installation: i64,
+    repo_id: i64,
+    repo: &str,
+    id: i64,
+) -> Result<(), GithubError> {
+    if !kubeify_core::deploy::spec::valid_github_repository(repo) {
+        return Err(GithubError::Other("invalid runner repository".into()));
+    }
+    let auth = runner_auth(state, app, installation, repo_id).await?;
+    match send(
+        state,
+        Method::DELETE,
+        &api(app, &format!("/repos/{repo}/actions/runners/{id}")),
+        Some(&auth),
+        None,
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.is_not_found() => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Sets a commit status (`POST /repos/{repo}/statuses/{sha}`).

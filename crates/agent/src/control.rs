@@ -164,6 +164,11 @@ pub async fn run(
         rt.clone(),
         stop.clone(),
     ));
+    tokio::spawn(crate::docker::github_runner::sweeper(
+        rt.clone(),
+        executor.clone(),
+        stop.clone(),
+    ));
     // k3s nodes: the HTTP-01 relay for the cluster's Traefik (runs only
     // when `k3s.json` lists the control plane's responders).
     tokio::spawn(crate::acme_relay::run(
@@ -343,7 +348,7 @@ pub async fn run(
         }
         backoff = (backoff * 2).min(timing.max_backoff);
     }
-    executor.cancel_all();
+    executor.shutdown().await;
     status.set(State::Stopped, "", "", None);
     Ok(Exit::Stopped)
 }
@@ -356,7 +361,7 @@ async fn decommission(
     reason: String,
 ) -> Result<Exit, AgentError> {
     tracing::error!(%reason, "this server was removed from Kubeify; deleting the agent identity and stopping");
-    executor.cancel_all();
+    executor.shutdown().await;
     if let Err(e) = mesh.teardown().await {
         tracing::warn!(error = %e, "mesh teardown failed");
     }
@@ -411,12 +416,13 @@ async fn session(
     }
 
     let (tx, rx) = mpsc::channel::<pb::Envelope>(256);
+    let github_runner = executor.github_runner_available().await;
     let hello = envelope(
         "",
         Payload::Hello(pb::Hello {
             agent: Some(crate::agent_info()),
             protocol_version: kubeify_proto::PROTOCOL_VERSION,
-            capabilities: capabilities(mesh.as_ref()),
+            capabilities: capabilities(mesh.as_ref(), github_runner),
             in_flight_request_ids: executor.in_flight(),
             warnings: warnings.clone(),
         }),
@@ -424,6 +430,9 @@ async fn session(
     tx.send(hello)
         .await
         .map_err(|_| AgentError::Config("stream closed".into()))?;
+    // Cache transfers use independent RPCs on this verified connection.
+    // Active workers pick up the replacement client after reconnecting.
+    executor.runner_cache.send_replace(Some(client.clone()));
     let response = client.session(ReceiverStream::new(rx)).await;
     let mut inbound = match response {
         Ok(r) => r.into_inner(),
@@ -525,6 +534,8 @@ async fn session(
     let mut prefer_tick = tokio::time::interval(PREFER_CHECK);
     prefer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     prefer_tick.tick().await;
+    let docker_changed = runner_availability_changed(executor, github_runner);
+    tokio::pin!(docker_changed);
     let mut seq: u64 = 0;
     let end = loop {
         tokio::select! {
@@ -533,6 +544,11 @@ async fn session(
                 executor.cancel_all();
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 break End::Stopped;
+            }
+            () = &mut docker_changed => {
+                // Hello is the authoritative capability snapshot. Reconnect
+                // without stopping commands, which reattach on the new stream.
+                break End::Lost("Docker availability changed".into(), started.elapsed());
             }
             _ = beat.tick() => {
                 if last_heard.elapsed() > interval * 3 + Duration::from_secs(5) {
@@ -623,7 +639,21 @@ async fn reachable(endpoint: &str) -> bool {
     )
 }
 
-fn capabilities(mesh: &dyn MeshAgent) -> Vec<String> {
+/// Check without blocking heartbeat processing. Ignore a single slow
+/// Engine response to avoid bouncing otherwise healthy control streams.
+async fn runner_availability_changed(executor: &Executor, advertised: bool) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        if executor.github_runner_available().await != advertised {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if executor.github_runner_available().await != advertised {
+                return;
+            }
+        }
+    }
+}
+
+fn capabilities(mesh: &dyn MeshAgent, github_runner: bool) -> Vec<String> {
     let mut caps = vec![
         "host_facts".to_owned(),
         "metrics".to_owned(),
@@ -646,6 +676,14 @@ fn capabilities(mesh: &dyn MeshAgent) -> Vec<String> {
         // write deadline, and commits exactly the resolved transaction.
         kubeify_core::hostmaint::GUARDED_APPLY_CAPABILITY.to_owned(),
     ];
+    if github_runner {
+        caps.push(crate::docker::github_runner::ROLE.to_owned());
+        // The server records rootless BuildKit support only after its
+        // opt-in maintenance request successfully launches a real worker.
+        caps.push("github_runner_maintenance".to_owned());
+        caps.push("github_runner_services_probe".to_owned());
+        caps.push("github_runner_shared_cache".to_owned());
+    }
     caps.extend(mesh.capabilities());
     caps
 }
@@ -779,6 +817,26 @@ pub async fn renew(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_alone_never_advertises_a_working_rootless_builder() {
+        for available in [false, true] {
+            let caps = capabilities(&crate::mesh::NoMesh, available);
+            for feature in [
+                "github_runner",
+                "github_runner_maintenance",
+                "github_runner_services_probe",
+                "github_runner_shared_cache",
+            ] {
+                assert_eq!(caps.iter().any(|c| c == feature), available);
+            }
+            assert!(
+                !caps
+                    .iter()
+                    .any(|c| c == "github_runner_buildkit" || c == "github_runner_services")
+            );
+        }
+    }
 
     #[test]
     fn jitter_range() {

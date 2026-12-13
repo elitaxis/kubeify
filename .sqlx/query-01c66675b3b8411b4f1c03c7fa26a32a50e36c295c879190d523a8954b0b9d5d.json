@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM github_runner_snapshots d USING github_runner_repositories p\n            WHERE p.server_id=$1 AND p.installation_ref=d.installation_ref AND p.repository_id=d.repository_id\n              AND NOT EXISTS(SELECT 1 FROM github_runner_repositories r JOIN github_runner_servers g USING(server_id)\n                WHERE r.installation_ref=d.installation_ref AND r.repository_id=d.repository_id\n                  AND g.enabled AND g.shared_cache_enabled)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "01c66675b3b8411b4f1c03c7fa26a32a50e36c295c879190d523a8954b0b9d5d"
+}

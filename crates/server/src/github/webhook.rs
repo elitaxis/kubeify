@@ -74,7 +74,7 @@ const SECRET_TTL: Duration = Duration::from_secs(60);
 /// What the webhook endpoint answers.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct WebhookAck {
-    /// `queued`, `duplicate` or `pong`.
+    /// `queued`, `duplicate`, `ignored` or `pong`.
     pub result: String,
     /// The recorded delivery (when queued).
     pub delivery_id: Option<Uuid>,
@@ -393,6 +393,42 @@ pub async fn receive(
             "the event is older than 90 days (a replayed delivery?)",
         ));
     }
+    // Most workflow events belong to other pools. Authenticate them
+    // before filtering, but do not queue or retain their payloads.
+    let payload = if event == "workflow_job" {
+        let job = &payload["workflow_job"];
+        if !matches!(
+            payload["action"].as_str(),
+            Some("queued" | "in_progress" | "completed")
+        ) || super::runners::pool(&job["labels"]).is_none()
+        {
+            return Ok((
+                StatusCode::OK,
+                Json(WebhookAck {
+                    result: "ignored".into(),
+                    delivery_id: None,
+                }),
+            ));
+        }
+        // Keep only scheduling and timing data, never steps, source refs or arbitrary URLs.
+        let field = |key: &str, limit: usize| {
+            job[key]
+                .as_str()
+                .map(|s| s.chars().take(limit).collect::<String>())
+        };
+        json!({
+            "action":payload["action"], "installation":{"id":payload["installation"]["id"]},
+            "repository":{"id":payload["repository"]["id"],"full_name":payload["repository"]["full_name"]},
+            "workflow_job":{
+                "id":job["id"], "labels":job["labels"], "runner_name":field("runner_name", 128),
+                "name":field("name", 256), "run_id":job["run_id"].as_i64(),
+                "created_at":field("created_at", 50), "started_at":field("started_at", 50),
+                "completed_at":field("completed_at", 50), "conclusion":field("conclusion", 32)
+            }
+        })
+    } else {
+        payload
+    };
     let action = payload["action"]
         .as_str()
         .map(|s| s.chars().take(64).collect::<String>());
@@ -521,6 +557,68 @@ impl JobHandler for WebhookHandler {
     }
 }
 
+async fn observe_workflow_job(
+    state: &AppState,
+    app: Uuid,
+    payload: &Value,
+) -> Result<bool, kubeify_db::DbError> {
+    use kubeify_db::github_runner_analytics::{self as analytics, Observation};
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+
+    let job = &payload["workflow_job"];
+    let (Some(installation), Some(repository), Some(id), Some(label), Some(status)) = (
+        payload["installation"]["id"].as_i64(),
+        payload["repository"]["id"].as_i64(),
+        job["id"].as_i64(),
+        super::runners::pool(&job["labels"]),
+        payload["action"]
+            .as_str()
+            .filter(|s| matches!(*s, "queued" | "in_progress" | "completed")),
+    ) else {
+        return Ok(false);
+    };
+    let queued = status == "queued";
+    let runner = job["runner_name"]
+        .as_str()
+        .filter(|_| !queued)
+        .and_then(|s| s.strip_prefix("kubeify-"))
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let mut tx = state.pool.begin().await?;
+    let tracked = kubeify_db::github_runner_jobs::observe(
+        &mut *tx,
+        app,
+        installation,
+        repository,
+        id,
+        label == "kubeify-docker",
+        label == "kubeify-services",
+        queued,
+        runner,
+    )
+    .await?;
+    let timestamp = |key: &str| OffsetDateTime::parse(job[key].as_str()?, &Rfc3339).ok();
+    let event = Observation {
+        app,
+        installation,
+        repository,
+        job: id,
+        run_id: job["run_id"].as_i64(),
+        name: job["name"].as_str().filter(|s| !s.is_empty()),
+        label,
+        status,
+        conclusion: job["conclusion"].as_str().filter(|_| status == "completed"),
+        created_at: timestamp("created_at"),
+        // GitHub can send a placeholder started_at on the queued event.
+        started_at: timestamp("started_at").filter(|_| !queued),
+        completed_at: timestamp("completed_at").filter(|_| status == "completed"),
+        runner,
+    };
+    let recorded = (tracked || !queued) && analytics::observe(&mut tx, &event).await?;
+    tx.commit().await?;
+    Ok(recorded)
+}
+
 async fn process(
     state: &AppState,
     app: &GithubApp,
@@ -532,6 +630,17 @@ async fn process(
         "installation" => installation(state, app, payload).await,
         "installation_repositories" => installation_repositories(state, app, payload).await,
         "push" => push(state, app, payload, ev).await,
+        "workflow_job" => {
+            if observe_workflow_job(state, app.id, payload).await? {
+                Ok(Outcome::Processed(
+                    "updated GitHub Actions runner demand".into(),
+                ))
+            } else {
+                Ok(Outcome::Ignored(
+                    "no matching GitHub Actions runner pool or label".into(),
+                ))
+            }
+        }
         "pull_request" => {
             let Some(pr) = events::pull_request(payload) else {
                 return Ok(Outcome::Ignored(format!(

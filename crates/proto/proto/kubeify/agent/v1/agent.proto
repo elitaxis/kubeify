@@ -139,6 +139,9 @@ service AgentControl {
   // `command`s at any time. The agent streams `progress`, `log_chunk` and a
   // final `command_result` for each command, correlated by `request_id`.
   rpc Session(stream Envelope) returns (stream Envelope);
+  // Separate streams keep bulk dependency data out of the command outbox.
+  rpc RestoreRunnerCache(RunnerCacheRequest) returns (stream RunnerCacheChunk);
+  rpc SaveRunnerCache(stream RunnerCacheChunk) returns (RunnerCacheSaved);
 
   // Renews the agent's client certificate using its current (still valid)
   // certificate for authentication. Same response shape as enrollment.
@@ -396,7 +399,37 @@ message Command {
     // Scans images on this server's Docker Engine with a pinned scanner
     // container. Answered with `image_scan`.
     ImageScan image_scan = 140;
+
+    // GitHub Actions. One ephemeral runner. Status only, no job logs.
+    GithubRunner github_runner = 150;
+    GithubRunnerMaintenance github_runner_maintenance = 151;
   }
+}
+
+message GithubRunnerMaintenance {
+  // Retain only cache volumes belonging to these opaque repository slots.
+  repeated string keep = 1;
+  // When true, only test the builder. Never remove cache volumes in this mode.
+  bool probe_buildkit = 2;
+  bool probe_services = 3;
+}
+
+message GithubRunner {
+  // Single-use registration. Secret: never log, store sealed.
+  string jit_config = 1;
+  // kubeify-<uuid>, also the runner name registered with GitHub.
+  string runner_name = 2;
+  // Repository slot UUID. Empty disables persistent dependency caching.
+  string cache_key = 3;
+  string org_id = 4;
+  // Server slot, 1-based. One running container per slot even across
+  // upstream disconnects and expired command leases.
+  uint32 slot = 5;
+  // Non-empty only for private kubeify-docker jobs. Separate BuildKit state.
+  string docker_cache_key = 6;
+  bool services = 7;
+  // Request an agent-managed cache transfer over the authenticated control channel.
+  bool shared_cache = 8;
 }
 
 message ApplyMesh {
@@ -2407,3 +2440,14 @@ message ImageScanReport {
   string platform_digest = 7;
   string platform_digest_kind = 8;
 }
+
+
+message RunnerCacheRequest { string command_id = 1; }
+// The first upload frame carries the command id. A final empty frame with
+// complete=true distinguishes a successful archive from a truncated stream.
+message RunnerCacheChunk {
+  string command_id = 1;
+  bytes data = 2;
+  bool complete = 3;
+}
+message RunnerCacheSaved {}
