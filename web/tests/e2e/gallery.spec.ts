@@ -96,7 +96,7 @@ test("a password manager's inline menu settles inside a dialog instead of fighti
   // Stand-in for Bitwarden's inline menu (autofill-inline-menu-content.service.ts and the toggle listeners in
   // collect-autofill-content.service.ts): a manual popover appended inside the modal that holds the focused field,
   // re-shown 100 ms after any other popover or dialog opens. Bitwarden turns itself off with a "this page is
-  // interfering" alert after more than five re-shows in 5 s; the toast region used to answer each one with its own.
+  // interfering" alert on the seventh re-show within 5 s; the toast region used to answer each one with its own.
   const result = await page.evaluate(async () => {
     const container = document.activeElement?.closest<HTMLElement>('[role="dialog"][aria-modal="true"]')
     const menu = document.createElement("div")

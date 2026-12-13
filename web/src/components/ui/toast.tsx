@@ -25,12 +25,12 @@ const toneFor: Record<string, Tone> = {
 // as a popup opening in the dialog and answers by re-showing the region: a loop that makes Bitwarden disable its
 // menu with "This page is interfering with the Bitwarden experience". The region's re-shows are internal stacking,
 // not something opening, so keep them from the rest of the page (ui-sdk itself ignores them).
-function hideRegionToggles(event: Event) {
-  if (event.target instanceof Element && event.target.matches('[data-slot="toast-region"]')) event.stopImmediatePropagation()
-}
-
 export function ToastViewport() {
   useEffect(() => {
+    // A listener per mount, so one viewport unmounting never removes another's.
+    const hideRegionToggles = (event: Event) => {
+      if (event.target instanceof Element && event.target.matches('[data-slot="toast-region"]')) event.stopImmediatePropagation()
+    }
     window.addEventListener("toggle", hideRegionToggles, true)
     return () => window.removeEventListener("toggle", hideRegionToggles, true)
   }, [])
