@@ -2,6 +2,7 @@
 
 import { Toast, ToastAction, ToastClose, ToastDescription, ToastRegion, ToastTitle, createToaster } from "@ui-sdk/react/toast"
 import { X } from "lucide-react"
+import { useEffect } from "react"
 import { buttonClass } from "./button"
 import { StatusDot, type Tone } from "./status"
 import styles from "./toast.module.css"
@@ -18,7 +19,22 @@ const toneFor: Record<string, Tone> = {
   default: "idle",
 }
 
+// The toast region is a persistent top-layer popover that ui-sdk hides and re-shows whenever another popup opens
+// inside a dialog, to stay on top. Each re-show fires `toggle` on the region. Password managers' inline menus
+// (Bitwarden's, appended inside the open dialog) answer every `toggle` by re-showing themselves, which ui-sdk sees
+// as a popup opening in the dialog and answers by re-showing the region: a loop that makes Bitwarden disable its
+// menu with "This page is interfering with the Bitwarden experience". The region's re-shows are internal stacking,
+// not something opening, so keep them from the rest of the page (ui-sdk itself ignores them).
+function hideRegionToggles(event: Event) {
+  if (event.target instanceof Element && event.target.matches('[data-slot="toast-region"]')) event.stopImmediatePropagation()
+}
+
 export function ToastViewport() {
+  useEffect(() => {
+    window.addEventListener("toggle", hideRegionToggles, true)
+    return () => window.removeEventListener("toggle", hideRegionToggles, true)
+  }, [])
+
   return (
     <ToastRegion toaster={notify} className={styles.region} aria-label="Status messages" pendingAnnouncement="Working…">
       {(toast) => (
