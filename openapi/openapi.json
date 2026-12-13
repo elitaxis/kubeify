@@ -16498,6 +16498,69 @@
         }
       }
     },
+    "/api/v1/orgs/{org_id}/github/runners/analytics": {
+      "get": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Read CI analytics for an organization's GitHub Actions runners (members).",
+        "operationId": "getGithubRunnerAnalytics",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "description": "UTC calendar days including today. Either 7 (default) or 30.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Runner activity.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubRunnerAnalytics"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such org (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unsupported reporting window.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/orgs/{org_id}/invites": {
       "get": {
         "tags": [
@@ -24585,6 +24648,193 @@
           },
           "403": {
             "description": "Missing `instance:servers`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or removed server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/github-runners": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Read GitHub Actions settings for a server (`instance:servers`).",
+        "operationId": "getServerGithubRunners",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Settings and usage.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubRunnerSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:servers.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or removed server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Replace GitHub Actions settings (`instance:servers` and `provider:manage`\non each org). An instance admin can always disable and clear the list.\nOnly select repositories whose workflows can be trusted on this host.",
+        "operationId": "setServerGithubRunners",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetGithubRunnerSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubRunnerSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:servers or provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or removed server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Server dedicated to another organization.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid capacity or repository selection.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/github-runners/clear-caches": {
+      "post": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Clear runner caches after draining this server. Settings stay in place.",
+        "operationId": "clearServerGithubRunnerCaches",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Cache cleanup queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubRunnerSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:servers.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -37467,6 +37717,400 @@
           }
         }
       },
+      "GithubRunnerAnalytics": {
+        "type": "object",
+        "description": "Activity for this organization's tracked self-hosted workflow jobs.",
+        "required": [
+          "days",
+          "summary",
+          "daily",
+          "repositories",
+          "recent"
+        ],
+        "properties": {
+          "daily": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GithubRunnerDay"
+            },
+            "description": "Oldest first."
+          },
+          "days": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "recent": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GithubRunnerRecentJob"
+            },
+            "description": "Up to 25 jobs sorted by creation time, newest first."
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GithubRunnerRepositoryStats"
+            },
+            "description": "Ten busiest repositories by job count."
+          },
+          "summary": {
+            "$ref": "#/components/schemas/GithubRunnerStats"
+          }
+        }
+      },
+      "GithubRunnerDay": {
+        "type": "object",
+        "description": "A UTC calendar day, including days with no activity.",
+        "required": [
+          "date",
+          "stats"
+        ],
+        "properties": {
+          "date": {
+            "type": "string"
+          },
+          "stats": {
+            "$ref": "#/components/schemas/GithubRunnerStats"
+          }
+        }
+      },
+      "GithubRunnerRecentJob": {
+        "type": "object",
+        "description": "A workflow job, with a link back to the configured GitHub host.",
+        "required": [
+          "job_id",
+          "name",
+          "repository",
+          "github_host",
+          "repository_id",
+          "label",
+          "status",
+          "queued_at"
+        ],
+        "properties": {
+          "conclusion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "github_host": {
+            "type": "string",
+            "description": "Canonical GitHub web origin. Repository IDs are scoped to this host."
+          },
+          "job_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "queue_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "queued_at": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "repository_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "status": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "GithubRunnerRepository": {
+        "type": "object",
+        "description": "A repository assigned to a server.",
+        "required": [
+          "installation_id",
+          "repository_id",
+          "full_name",
+          "private"
+        ],
+        "properties": {
+          "full_name": {
+            "type": "string",
+            "description": "Current owner/name."
+          },
+          "installation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Kubeify installation ID."
+          },
+          "private": {
+            "type": "boolean",
+            "description": "Current visibility reported by GitHub."
+          },
+          "repository_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "GitHub repository ID."
+          },
+          "snapshot_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Most recent shared snapshot for this server's architecture."
+          },
+          "snapshot_outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Latest transfer on this server, independent of other servers' uploads."
+          },
+          "snapshot_reported_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snapshot_saved_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "GithubRunnerRepositoryId": {
+        "type": "object",
+        "description": "A repository selected from a GitHub App installation.",
+        "required": [
+          "installation_id",
+          "repository_id"
+        ],
+        "properties": {
+          "installation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Kubeify installation ID."
+          },
+          "repository_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "GitHub repository ID."
+          }
+        },
+        "additionalProperties": false
+      },
+      "GithubRunnerRepositoryStats": {
+        "type": "object",
+        "description": "Job totals for a repository.",
+        "required": [
+          "repository",
+          "github_host",
+          "repository_id",
+          "stats"
+        ],
+        "properties": {
+          "github_host": {
+            "type": "string",
+            "description": "Canonical GitHub web origin. Repository IDs are scoped to this host."
+          },
+          "repository": {
+            "type": "string"
+          },
+          "repository_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "stats": {
+            "$ref": "#/components/schemas/GithubRunnerStats"
+          }
+        }
+      },
+      "GithubRunnerSettings": {
+        "type": "object",
+        "description": "A server's GitHub Actions settings and current usage.",
+        "required": [
+          "enabled",
+          "slots",
+          "cache_enabled",
+          "docker_cache_enabled",
+          "services_enabled",
+          "shared_cache_enabled",
+          "allow_public",
+          "cleanup_pending",
+          "docker_ready",
+          "services_ready",
+          "can_edit_repositories",
+          "repositories",
+          "hidden_repositories",
+          "active"
+        ],
+        "properties": {
+          "active": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of reserved slots, including draining workers."
+          },
+          "allow_public": {
+            "type": "boolean",
+            "description": "Accept workflows from explicitly selected public repositories."
+          },
+          "cache_enabled": {
+            "type": "boolean",
+            "description": "Allow local dependency caches to persist between jobs."
+          },
+          "can_edit_repositories": {
+            "type": "boolean",
+            "description": "Caller can manage the provider in every currently selected org."
+          },
+          "cleanup_pending": {
+            "type": "boolean",
+            "description": "A runner cache cleanup or BuildKit readiness check is pending."
+          },
+          "docker_cache_enabled": {
+            "type": "boolean",
+            "description": "Run kubeify-docker jobs with persistent BuildKit state for private repositories."
+          },
+          "docker_ready": {
+            "type": "boolean",
+            "description": "The current agent session passed its rootless BuildKit check."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "The server accepts new work for the selected repositories."
+          },
+          "hidden_repositories": {
+            "type": "integer",
+            "description": "Number omitted because the caller lacks org:read.",
+            "minimum": 0
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Latest worker provisioning error. Cleared when settings change."
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GithubRunnerRepository"
+            },
+            "description": "Allowed repositories in orgs the caller can read."
+          },
+          "services_enabled": {
+            "type": "boolean",
+            "description": "Allow private workflows to use a dedicated rootless Docker Engine."
+          },
+          "services_ready": {
+            "type": "boolean",
+            "description": "The current agent passed its service container probe."
+          },
+          "shared_cache_enabled": {
+            "type": "boolean",
+            "description": "Share private repository dependency snapshots across opted-in servers."
+          },
+          "slots": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum number of simultaneous workers."
+          }
+        }
+      },
+      "GithubRunnerStats": {
+        "type": "object",
+        "description": "Jobs grouped by their creation date. All times are in seconds.",
+        "required": [
+          "total",
+          "queued",
+          "running",
+          "completed",
+          "succeeded",
+          "failed",
+          "cancelled",
+          "active_servers"
+        ],
+        "properties": {
+          "active_servers": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Distinct servers confirmed by GitHub runner assignments."
+          },
+          "avg_duration_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Mean execution time among jobs with both start and completion times."
+          },
+          "avg_queue_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Mean time from creation to start among jobs with both timestamps."
+          },
+          "cancelled": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "completed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "failed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "queued": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "running": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "succeeded": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "success_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Percentage of successes among successes and failures."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "GroupList": {
         "type": "object",
         "description": "Groups.",
@@ -49138,6 +49782,54 @@
         },
         "additionalProperties": false
       },
+      "SetGithubRunnerSettings": {
+        "type": "object",
+        "description": "Replace a server's GitHub Actions settings.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "allow_public": {
+            "type": "boolean",
+            "description": "Explicitly permit public repositories (default off). Workflows\nmay execute contributions from untrusted forks."
+          },
+          "cache_enabled": {
+            "type": "boolean",
+            "description": "Allow persistent dependency caches for trusted workflows (default off)."
+          },
+          "docker_cache_enabled": {
+            "type": "boolean",
+            "description": "Enable kubeify-docker builds and layer caching for private repositories (default off)."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Accept new work. Disabling lets running jobs finish."
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GithubRunnerRepositoryId"
+            },
+            "description": "Complete set of trusted repositories. Required to enable."
+          },
+          "services_enabled": {
+            "type": "boolean",
+            "description": "Allow private workflows to use a dedicated rootless Docker Engine."
+          },
+          "shared_cache_enabled": {
+            "type": "boolean",
+            "description": "Share private repository dependency snapshots across opted-in servers."
+          },
+          "slots": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum number of simultaneous workers (default 1). Each needs\n4 GiB of host memory when the total is known.",
+            "maximum": 8,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
       "SetRecoveryKeyRequest": {
         "type": "object",
         "description": "Set the recovery key's public half.",
@@ -49693,6 +50385,10 @@
               "null"
             ],
             "description": "GitHub organization to create the app under (default: the signed-in\nGitHub user's account)."
+          },
+          "runners": {
+            "type": "boolean",
+            "description": "Request Actions read, Administration write and workflow_job events\nfor repository runners. Server capacity is enabled separately."
           },
           "web_url": {
             "type": [
@@ -52581,7 +53277,7 @@
           },
           "result": {
             "type": "string",
-            "description": "`queued`, `duplicate` or `pong`."
+            "description": "`queued`, `duplicate`, `ignored` or `pong`."
           }
         }
       },

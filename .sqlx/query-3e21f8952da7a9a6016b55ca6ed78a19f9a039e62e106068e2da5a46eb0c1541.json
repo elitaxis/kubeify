@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_runner_leases l SET picked_up = TRUE\n             FROM github_installations i WHERE l.id = $1 AND l.installation_ref = i.id\n               AND i.app_ref = $2 AND i.installation_id = $3 AND l.repository_id = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3e21f8952da7a9a6016b55ca6ed78a19f9a039e62e106068e2da5a46eb0c1541"
+}

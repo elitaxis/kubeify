@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM github_runner_snapshots d WHERE d.id = ANY($1)\n             AND NOT EXISTS (SELECT 1 FROM github_runner_cache_reports r\n                    WHERE r.snapshot_id=d.id AND r.reported_at > now()-interval '7 days')\n             AND NOT EXISTS (SELECT 1 FROM github_runner_leases l WHERE l.snapshot_id=d.id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5cec41a3991a87e39300fc70ac0a46178bf0110d69bd57e27391793ed7536342"
+}

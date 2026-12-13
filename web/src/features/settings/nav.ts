@@ -22,8 +22,7 @@ export interface SubnavGroup {
 
 const r = (path: string) => path as Route
 
-// The organization's settings: eight entries, two of them holding their related pages as tabs. No phone index:
-// the Settings overview lists them itself, with what's in each.
+// The Settings overview lists the organization's pages and their tabs.
 export const orgSettings: SubnavGroup = {
   label: "Organization",
   items: [
@@ -39,7 +38,15 @@ export const orgSettings: SubnavGroup = {
         { href: r("/settings/roles"), label: "Roles", keywords: ["permissions", "custom role", "rbac"], permission: "member:read" },
       ],
     },
-    { href: r("/settings/integrations/github"), label: "GitHub", keywords: ["github app", "connect github", "webhooks", "installations", "integrations", "pull requests"] },
+    {
+      href: r("/settings/integrations/github"),
+      label: "GitHub",
+      keywords: ["github app", "connect github", "webhooks", "installations", "integrations", "pull requests"],
+      tabs: [
+        { href: r("/settings/integrations/github"), label: "GitHub Apps", keywords: ["github app", "connect github", "webhooks", "installations", "integrations", "pull requests"] },
+        { href: r("/settings/integrations/github/analytics"), label: "CI analytics", keywords: ["actions", "github runners", "workflows", "jobs", "queue"], permission: "org:read" },
+      ],
+    },
     { href: r("/settings/notifications"), label: "Notifications", keywords: ["slack", "discord", "telegram", "email", "webhook", "alerts", "channels"], permission: "notification:manage" },
     {
       href: r("/settings/runtime-policy"),

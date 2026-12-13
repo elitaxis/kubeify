@@ -12,6 +12,9 @@
 //!   carries outside traffic), and the WireGuard UDP port **only from known
 //!   peer addresses** (or, when some peer has no known address, open with a
 //!   rate limit);
+//! - **CI bridges** are an exception to Docker bridge trust. Workers and
+//!   their builders may reach the public internet and upstream DNS, but
+//!   cannot open connections to the host, other containers or private IPs;
 //! - **workloads never reach the mesh**: from the bridges of Kubeify's
 //!   workload networks (environment and compose-stack networks, labelled
 //!   with an environment or resource) traffic to the mesh overlay — the
@@ -179,6 +182,12 @@ pub struct Policy {
     /// [`Policy::registry_ports`].
     #[serde(default)]
     pub build_bridges: BTreeSet<String>,
+    /// Isolated Actions workers and their job-local builders.
+    #[serde(default)]
+    pub runner_bridges: BTreeSet<String>,
+    /// Upstream resolvers used by Docker's embedded DNS.
+    #[serde(default)]
+    pub runner_dns: BTreeSet<IpAddr>,
     /// The managed registry's TCP port(s) on the mesh.
     #[serde(default)]
     pub registry_ports: BTreeSet<u16>,
@@ -292,6 +301,7 @@ impl Policy {
         }
         self.workload_bridges.retain(|b| safe_ifname(b));
         self.build_bridges.retain(|b| safe_ifname(b));
+        self.runner_bridges.retain(|b| safe_ifname(b));
         self.mesh.overlay.retain(|c| valid_cidr(c).is_some());
         self.mesh.overlay.sort();
         self.mesh.overlay.dedup();
@@ -380,6 +390,69 @@ impl Policy {
     fn set_of(names: &BTreeSet<String>) -> String {
         let names: Vec<String> = names.iter().map(|b| format!("\"{b}\"")).collect();
         format!("{{ {} }}", names.join(", "))
+    }
+
+    /// Guard every CI bridge before any trust of public ports or Docker
+    /// interfaces. The builder and runner communicate over a Unix socket.
+    fn runner_guard(&self, out: &mut String, forward: bool) {
+        if self.runner_bridges.is_empty() {
+            return;
+        }
+        let set = Self::set_of(&self.runner_bridges);
+        if !forward {
+            // IPv6 gateway discovery is link-local and requires hop limit 255.
+            let _ = writeln!(
+                out,
+                "\t\tiifname {set} ip6 hoplimit 255 icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept"
+            );
+            let _ = writeln!(
+                out,
+                "\t\tiifname {set} drop comment \"kubeify: runners never reach the host\""
+            );
+            return;
+        }
+        // Docker's published ports and Kubernetes services are translated
+        // before this chain, including ports bound to a public host IP.
+        let _ = writeln!(
+            out,
+            "\t\tiifname {set} ct status dnat drop comment \"kubeify: no runner DNAT\""
+        );
+        let mut local = self.bridges.clone();
+        local.extend(self.mesh.interface.iter().cloned());
+        if !local.is_empty() {
+            let _ = writeln!(
+                out,
+                "\t\tiifname {set} oifname {} drop comment \"kubeify: no runner traffic to local networks\"",
+                Self::set_of(&local)
+            );
+        }
+        for cidr in self.mesh.overlay.iter().chain(&self.cluster_service_cidrs) {
+            let Some(v4) = valid_cidr(cidr) else { continue };
+            let family = if v4 { "ip" } else { "ip6" };
+            let _ = writeln!(out, "\t\tiifname {set} {family} daddr {cidr} drop");
+        }
+        // Docker's resolver at 127.0.0.11 forwards queries from this
+        // namespace, sometimes to a private VPC or link-local resolver.
+        for ip in &self.runner_dns {
+            let family = if ip.is_ipv4() { "ip" } else { "ip6" };
+            let _ = writeln!(
+                out,
+                "\t\tiifname {set} {family} daddr {ip} meta l4proto {{ tcp, udp }} th dport 53 accept comment \"kubeify: runner DNS\""
+            );
+        }
+        let _ = writeln!(
+            out,
+            "\t\tiifname {set} ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 168.63.129.16, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 }} drop comment \"kubeify: no private IPv4 from runners\""
+        );
+        // Global unicast only, excluding IPv4 transition networks.
+        let _ = writeln!(
+            out,
+            "\t\tiifname {set} ip6 daddr != 2000::/3 drop comment \"kubeify: no private IPv6 from runners\""
+        );
+        let _ = writeln!(
+            out,
+            "\t\tiifname {set} ip6 daddr {{ 2001::/32, 2002::/16 }} drop"
+        );
     }
 
     /// Drops that keep containers off the mesh (rendered before the
@@ -550,6 +623,7 @@ impl Policy {
             "\t\ttype filter hook forward priority filter - 5; policy accept;"
         );
         let _ = writeln!(out, "\t\tct state established,related accept");
+        self.runner_guard(out, true);
         if let Some(i) = &self.mesh.interface {
             let _ = writeln!(out, "\t\tiifname \"{i}\" accept comment \"kubeify: mesh\"");
         }
@@ -612,6 +686,7 @@ impl Policy {
         let _ = writeln!(o, "\t\tiifname \"lo\" accept");
         let _ = writeln!(o, "\t\tct state established,related accept");
         let _ = writeln!(o, "\t\tct state invalid drop");
+        self.runner_guard(&mut o, false);
         let _ = writeln!(o, "\t\tmeta l4proto icmp accept");
         let _ = writeln!(o, "\t\tmeta l4proto ipv6-icmp accept");
         let _ = writeln!(
@@ -677,7 +752,8 @@ impl Policy {
 
     /// The `forward`-only table (ufw / firewalld backends), plus an
     /// accept-by-default `input` chain carrying only the drops that keep
-    /// containers off the host's mesh address (a drop in any base chain is
+    /// containers off the host's mesh address and CI off the host
+    /// altogether (a drop in any base chain is
     /// final, whatever ufw or firewalld accept).
     #[must_use]
     pub fn nft_forward_table(&self) -> String {
@@ -685,6 +761,7 @@ impl Policy {
         let _ = writeln!(o, "table inet {TABLE} {{");
         self.origin_sets(&mut o);
         let mut guard = String::new();
+        self.runner_guard(&mut guard, false);
         self.mesh_guard(&mut guard, false);
         self.cluster_guard(&mut guard, false);
         if !guard.is_empty() {
@@ -1085,6 +1162,62 @@ mod tests {
                 .iter()
                 .any(|r| r.join(" ") == "--zone=trusted --add-interface=kubeify0")
         );
+    }
+
+    #[test]
+    fn runner_isolation_precedes_docker_and_public_port_trust_on_all_backends() {
+        let mut p = policy();
+        p.runner_bridges = ["br-ffffffffffff".into(), "bad\"name".into()].into();
+        p.bridges.insert("br-ffffffffffff".into());
+        p.runner_dns = ["10.0.0.2".parse().unwrap(), "fd00::2".parse().unwrap()].into();
+        p.mesh.overlay = vec!["203.0.113.0/24".into()];
+        p.cluster_service_cidrs.insert("10.43.0.0/16".into());
+        let p = p.normalized();
+        for table in [p.nft_table(), p.nft_forward_table()] {
+            assert!(!table.contains("bad\"name"));
+            let (input, forward) = table.split_once("chain forward").unwrap();
+            let (before, _) = input
+                .split_once("iifname { \"br-ffffffffffff\" } drop")
+                .unwrap();
+            assert!(!before.contains("kubeify: ssh"));
+            assert!(!before.contains("containers to host"));
+            let (guards, _) = forward.split_once("kubeify: from containers").unwrap();
+            let (local, private) = guards.split_once("kubeify: runner DNS").unwrap();
+            assert!(local.contains("ct status dnat drop"));
+            assert!(local.contains("oifname"));
+            assert!(local.contains("203.0.113.0/24 drop"));
+            assert!(local.contains("10.43.0.0/16 drop"));
+            assert!(
+                local.contains("ip daddr 10.0.0.2 meta l4proto { tcp, udp } th dport 53 accept")
+            );
+            assert!(
+                private.contains("ip6 daddr fd00::2 meta l4proto { tcp, udp } th dport 53 accept")
+            );
+            for dst in [
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "168.63.129.16",
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "ip6 daddr != 2000::/3 drop",
+            ] {
+                assert!(private.contains(dst), "missing {dst}");
+            }
+        }
+    }
+
+    #[test]
+    fn policies_saved_before_runner_support_keep_their_rules() {
+        let p = policy();
+        let mut old = serde_json::to_value(&p).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        fields.remove("runner_bridges");
+        fields.remove("runner_dns");
+        let restored: Policy = serde_json::from_value(old).unwrap();
+        assert_eq!(restored, p);
+        assert!(!restored.nft_table().contains("runner"));
+        assert!(!restored.nft_forward_table().contains("runner"));
     }
 
     #[test]

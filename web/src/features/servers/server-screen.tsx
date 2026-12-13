@@ -26,6 +26,7 @@ import { UpdatedAgo } from "./parts"
 import { HostShellTab, WorkloadsTab } from "./server-operations"
 import { ServerOverview } from "./server-overview"
 import { DedicationSection } from "./dedication"
+import { GithubRunnersSection } from "./github-runners"
 import { ServerRoutingSection } from "./server-routing"
 import { UpdatesTab } from "./server-updates"
 
@@ -147,6 +148,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
           onSaved={() => invalidate(`/servers/${server.id}`, "/servers")}
         />
       )}
+      {editable ? <GithubRunnersSection server={server} /> : null}
       <ServerRoutingSection server={server} canManage={editable} />
       {editable && server.is_control_plane ? (
         <Section id="remove-server" title="Remove server" description="Not possible for the control-plane server." layout="aside">

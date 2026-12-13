@@ -1305,12 +1305,61 @@ them.
                  push           ─▶ resources with source.repository {type: github, ref == branch,
                                    auto_deploy} ─▶ deploy::ops::start(origin = push, commit)
                  pull_request   ─▶ previews (below)
+                 workflow_job   ─▶ repository runner demand and slot reservations
  builds          git::secrets() ─▶ installation token scoped to the repository (contents: read)
                  ─▶ the existing sealed HTTPS credential helper on the build server
  reporter loop   every 15 s per instance and soon after any job event, at most every 2 s;
                  idle while no GitHub App is installed (rows claimed FOR UPDATE SKIP LOCKED):
                  commit statuses, PR comments; every minute: preview TTL, retention
 ```
+
+**Runner scheduling.** Each control plane checks for demand every three
+seconds. A short advisory lock serializes placement across instances.
+The scheduler prioritizes organizations and repositories with fewer
+active leases and favors healthy servers with the lowest share of slots
+in use. It commits a reservation before calling GitHub. It rechecks the job and server grants,
+then queues an encrypted `GithubRunner` command and links it to the
+reservation in one transaction. Failed registrations back off. A
+reservation without a command expires after two minutes. Commands own
+their slots until terminal, independently of webhook delivery order.
+A disconnected runner keeps its slot through reconciliation or its hard
+deadline. After 30 minutes without pickup, the lease stops counting toward
+queued demand. Another worker can start only if GitHub still reports the
+job as queued. Unclaimed commands are checked against current grants at delivery.
+Registration IDs are stored separately from secrets. When an unused
+registration loses its lease, cleanup retries with backoff for up to a day.
+Webhook processing discards unrelated job labels after signature verification
+and retains only the job and repository fields needed for scheduling.
+
+GitHub can hand any compatible job to a registered runner. The scheduler
+counts unclaimed workers against total queued demand for the same
+installation, repository and label. `kubeify`, `kubeify-docker` and
+`kubeify-services` share server capacity. The two Docker pools require
+private visibility, independent opt-ins and successful rootless BuildKit
+or Docker Engine checks for the current agent session. These checks run
+alongside ordinary jobs. At equal load, initial attempts
+favor a free slot with a recent matching cache. Retries rotate through
+free slots. The dispatch transaction allocates a random volume ID for each
+cache kind, repository grant and slot. Disabling that cache, revoking its
+grant or removing the slot retires the ID immediately, even on offline hosts.
+Clearing caches drains the server and pauses assignments until the agent
+confirms deletion. Automatic collection skips individual busy volumes.
+
+For shared dependency caches the dispatch transaction binds the lease
+to one repository snapshot per architecture. Agents use independent mTLS
+streams to transfer compressed bytes in 256 KiB chunks. The control plane
+checks the node identity and live grant again at publication. A clear
+detaches outstanding leases. Only networkless job helpers handle tar
+files. A 1 GiB payload budget and seven-day expiry bound snapshot storage.
+
+Signed workflow events update scheduler demand and 30-day analytics
+together. Analytics use the actual runner assignment when identifiable.
+The scheduler uses the runner name from job events to
+track actual pickup. Repeated deliveries cannot reopen a finished job.
+Demand expires after 24 hours. The agent gives each slot an exclusive
+container name to prevent overlap across disconnects. See [runner
+setup](install.md#self-hosted-github-actions-runners) for cache scope,
+host requirements and limits.
 
 **Sources.** `spec.source.repository = {"type": "github", "installation_id",
 "repository": "owner/name", "ref", "auto_deploy"}` on `dockerfile` and

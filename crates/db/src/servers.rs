@@ -727,6 +727,16 @@ pub async fn mark_removed(
         "UPDATE server_certificates SET revoked_at = now() WHERE server_id = $1 AND revoked_at IS NULL",
         id as ServerId,
     )
+    .execute(&mut *conn)
+    .await?;
+    // Removal is a soft delete. Remove the grants too, so this server
+    // cannot create demand or bar another GitHub App from taking over.
+    // Live leases remain independent until their commands terminate.
+    crate::github_runners::lock_grants(conn).await?;
+    sqlx::query!(
+        "DELETE FROM github_runner_servers WHERE server_id=$1",
+        id as ServerId
+    )
     .execute(conn)
     .await?;
     Ok(n == 1)
@@ -1725,6 +1735,12 @@ pub async fn claim_command<'e>(
                                      detached_at = NULL, started_at = now()
            WHERE id = $1 AND state = 'pending' AND cancel_requested_at IS NULL
              AND deliver_by > now()
+             AND (kind <> 'github_runner' OR EXISTS (
+                 SELECT 1 FROM github_runner_deliverable d WHERE d.command_id = agent_commands.id))
+             AND (kind <> 'github_runner_maintenance' OR EXISTS (
+                 SELECT 1 FROM github_runner_servers g
+                 WHERE g.maintenance_command=agent_commands.id
+                   AND (NOT g.maintenance_probe OR g.maintenance_session=$3)))
              AND EXISTS (SELECT 1 FROM servers s
                          WHERE s.id = agent_commands.server_id AND s.removed_at IS NULL
                            AND s.session_instance = $2 AND s.session_id = $3)
@@ -2078,6 +2094,10 @@ pub async fn expire_commands<'e>(
                           WHEN c.deadline IS NOT NULL
                                AND c.deadline + make_interval(secs => $1) < now()
                               THEN 'timed_out'
+                          -- A runner continues processing GitHub work without the control
+                          -- stream. Preserve its lease and dedication guard until the next
+                          -- Hello reconciles in-flight IDs, or its bounded deadline passes.
+                          WHEN c.kind = 'github_runner' AND c.deadline IS NOT NULL THEN NULL
                           WHEN c.started_at < now() - make_interval(secs => $1)
                                AND (c.holder_instance IS NULL OR c.holder_instance NOT IN
                                     (SELECT id FROM control_plane_instances

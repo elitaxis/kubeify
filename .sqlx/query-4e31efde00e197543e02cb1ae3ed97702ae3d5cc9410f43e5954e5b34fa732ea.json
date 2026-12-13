@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_runner_snapshots SET archive=NULL\n        WHERE archive IS NOT NULL AND updated_at <= now()-interval '7 days'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "4e31efde00e197543e02cb1ae3ed97702ae3d5cc9410f43e5954e5b34fa732ea"
+}

@@ -14,8 +14,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "github/analytics.rs"]
+mod analytics;
 mod common;
 mod github_mock;
+#[path = "github/shared.rs"]
+mod shared;
 
 use std::path::Path;
 use std::time::Duration;
@@ -2410,4 +2414,1379 @@ async fn previews_are_revoked_by_settings_and_suspension() {
     let (_, _, d) = hook.send("installation", &uninstall).await;
     processed(api, app, &d).await;
     assert_eq!(pending().await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_runner_settings_require_server_and_repository_access() {
+    use kubeify_core::authz::BuiltinRole;
+    use kubeify_db::{github, tenancy};
+
+    let c = setup().await;
+    let api = &c.api;
+    let path = format!("/api/v1/servers/{}/github-runners", c.server_id);
+    let repo = json!({"installation_id": c.installation, "repository_id": 501});
+    let enable =
+        json!({"enabled": true, "slots": 2, "cache_enabled": true, "repositories": [repo]});
+    let defaults = expect(&api.get(&path).await, 200);
+    assert_eq!(
+        defaults,
+        json!({"enabled": false, "slots": 1, "cache_enabled": false,
+        "services_ready":false,"services_enabled":false,"shared_cache_enabled":false,"cleanup_pending":false, "docker_ready":false, "docker_cache_enabled": false, "allow_public": false, "last_error": null, "can_edit_repositories": true,
+        "repositories": [], "hidden_repositories": 0, "active": 0})
+    );
+
+    for invalid in [
+        json!({"enabled": true}),
+        json!({"enabled": true, "slots": 0, "repositories": [repo]}),
+        json!({"enabled": true, "slots": 9, "repositories": [repo]}),
+        json!({"enabled": true, "repositories": [repo, repo]}),
+        json!({"enabled": true, "repositories": [{"installation_id": c.installation, "repository_id": 999}]}),
+    ] {
+        expect(&api.put(&path, invalid).await, 422);
+    }
+    let app = Uuid::parse_str(&c.app).unwrap();
+    github::set_installation_suspended(&c.db.pool, app, 77, true)
+        .await
+        .unwrap();
+    expect(&api.put(&path, enable.clone()).await, 422);
+    github::set_installation_suspended(&c.db.pool, app, 77, false)
+        .await
+        .unwrap();
+
+    let dedicate = format!("/api/v1/servers/{}/dedication", c.server_id);
+    let other = expect(
+        &api.post("/api/v1/orgs", json!({"name": "Other"})).await,
+        201,
+    );
+    expect(
+        &api.put(&dedicate, json!({"org_id": other["id"]})).await,
+        200,
+    );
+    expect(&api.put(&path, enable.clone()).await, 409);
+    expect(&api.put(&dedicate, json!({"org_id": c.org})).await, 200);
+    let user = common::user(&c.db, "server-admin@example.com").await;
+    let admin = Api::new(&c.s, Some(&user));
+    expect(&admin.get(&path).await, 403);
+    expect(&admin.put(&path, enable.clone()).await, 403);
+    tenancy::set_instance_admin(&c.db.pool, user.id, true)
+        .await
+        .unwrap();
+    assert_eq!(expect(&api.get(&path).await, 200), defaults);
+
+    let configured = expect(&api.put(&path, enable.clone()).await, 200);
+    assert_eq!(configured["enabled"], true);
+    assert_eq!(configured["slots"], 2);
+    assert_eq!(configured["cache_enabled"], true);
+    assert_eq!(configured["repositories"][0]["full_name"], "acme/api");
+    assert_eq!(configured["repositories"][0]["private"], true);
+    assert_eq!(configured["can_edit_repositories"], true);
+    assert_eq!(expect(&api.get(&path).await, 200), configured);
+
+    // A second installation of the same repository would deliver
+    // duplicate workflow demand. Reject it even on a different server.
+    let other_install = Uuid::now_v7();
+    let other_server = Uuid::now_v7();
+    sqlx::query("INSERT INTO github_installations (id,app_ref,org_id,installation_id,account_login,account_type)
+                 SELECT $1,app_ref,org_id,78,account_login,account_type FROM github_installations WHERE id=$2")
+        .bind(other_install).bind(Uuid::parse_str(&c.installation).unwrap()).execute(&c.db.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO github_repositories (installation_ref,repository_id,full_name,clone_url)
+                 VALUES ($1,501,'acme/api','https://github.com/acme/api.git')",
+    )
+    .bind(other_install)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO servers (id,name) VALUES ($1,'other-runner')")
+        .bind(other_server)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    expect(&api.put(&format!("/api/v1/servers/{other_server}/github-runners"),
+        json!({"enabled":true,"repositories":[{"installation_id":other_install,"repository_id":501}]})).await,409);
+
+    // An instance administrator gains no implicit access to private orgs.
+    let hidden = expect(&admin.get(&path).await, 200);
+    assert_eq!(hidden["hidden_repositories"], 1);
+    assert_eq!(hidden["can_edit_repositories"], false);
+    assert_eq!(hidden["repositories"], json!([]));
+    expect(&admin.put(&path, enable.clone()).await, 403);
+    common::add_member(
+        api,
+        &format!("/api/v1/orgs/{}/members", c.org),
+        json!({"user_id": user.id, "role_id": BuiltinRole::Viewer.id()}),
+    )
+    .await;
+    let viewer = expect(&admin.get(&path).await, 200);
+    assert_eq!(viewer["repositories"], configured["repositories"]);
+    assert_eq!(viewer["can_edit_repositories"], false);
+    expect(
+        &admin.post(&format!("{path}/clear-caches"), json!({})).await,
+        403,
+    );
+    expect(&admin.put(&path, enable.clone()).await, 403);
+
+    // Even after disable, the slot remains occupied and the old org's
+    // job prevents rededicating this server until it drains.
+    let lease = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO github_runner_leases
+        (id, server_id, slot, org_id, installation_ref, repository_id, job_id)
+        VALUES ($1, $2, 1, $3, $4, 501, 111)",
+    )
+    .bind(lease)
+    .bind(Uuid::parse_str(&c.server_id).unwrap())
+    .bind(c.org)
+    .bind(Uuid::parse_str(&c.installation).unwrap())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let disabled = expect(&admin.put(&path, json!({"enabled": false})).await, 200);
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(disabled["repositories"], json!([]));
+    assert_eq!(disabled["active"], 1);
+    expect(
+        &api.put(&dedicate, json!({"org_id": other["id"]})).await,
+        409,
+    );
+    sqlx::query("DELETE FROM github_runner_leases WHERE id = $1")
+        .bind(lease)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    // The server is offline. Its grant is gone immediately, while the
+    // request to delete the revoked cache must survive until reconnect.
+    let mut pending = defaults.clone();
+    pending["cleanup_pending"] = json!(true);
+    assert_eq!(expect(&api.get(&path).await, 200), pending);
+
+    expect(&api.put(&path, enable).await, 200);
+    github::delete_installation(&c.db.pool, app, 77)
+        .await
+        .unwrap();
+    assert_eq!(
+        expect(&api.get(&path).await, 200)["repositories"],
+        json!([])
+    );
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'server.github_runners.update'",
+    )
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 3);
+    c.s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_runner_settings_check_visibility_memory_and_clear_errors() {
+    let c = setup().await;
+    let path = format!("/api/v1/servers/{}/github-runners", c.server_id);
+    let server = Uuid::parse_str(&c.server_id).unwrap();
+    let mut enable = json!({"enabled": true, "slots": 2,
+        "repositories": [{"installation_id": c.installation, "repository_id": 501}]});
+    sqlx::query("UPDATE github_repositories SET private = FALSE WHERE installation_ref = $1 AND repository_id = 501")
+        .bind(Uuid::parse_str(&c.installation).unwrap()).execute(&c.db.pool).await.unwrap();
+    let refused = expect(&c.api.put(&path, enable.clone()).await, 422);
+    assert_eq!(refused["errors"][0]["field"], "allow_public");
+    enable["allow_public"] = json!(true);
+    let set_memory = async |bytes: u64| {
+        sqlx::query("UPDATE servers SET facts = $1 WHERE id = $2")
+            .bind(json!({"memory_total_bytes": bytes}))
+            .bind(server)
+            .execute(&c.db.pool)
+            .await
+            .unwrap();
+    };
+    set_memory((8 << 30) - 1).await;
+    let refused = expect(&c.api.put(&path, enable.clone()).await, 422);
+    assert_eq!(refused["errors"][0]["field"], "slots");
+    set_memory(8 << 30).await;
+    let enabled = expect(&c.api.put(&path, enable).await, 200);
+    assert_eq!(enabled["allow_public"], true);
+    assert_eq!(enabled["repositories"][0]["private"], false);
+
+    sqlx::query(
+        "UPDATE github_runner_servers SET last_error = 'registration failed' WHERE server_id = $1",
+    )
+    .bind(server)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        expect(&c.api.get(&path).await, 200)["last_error"],
+        "registration failed"
+    );
+    // Even if RAM has since shrunk, the admin can disable the server.
+    set_memory(1 << 30).await;
+    let disabled = expect(&c.api.put(&path, json!({"enabled": false})).await, 200);
+    assert_eq!(disabled["last_error"], Value::Null);
+    assert_eq!(disabled["allow_public"], false);
+    c.s.shutdown().await;
+}
+
+async fn workflow_job(c: &Ctx, id: i64, action: &str, label: &str) -> String {
+    let body = json!({
+        "action": action, "installation": {"id":77}, "repository":{"id":501,"full_name":"acme/api"},
+        "workflow_job":{"id":id,"labels":[label],"status":action},
+        "sender":{"id":id}
+    });
+    let (code, ack, delivery) = c.hook.send("workflow_job", &body).await;
+    if code == 200 {
+        assert_eq!(ack["result"], "ignored");
+        assert!(ack["delivery_id"].is_null());
+        return "ignored".to_owned();
+    }
+    assert_eq!(code, 202);
+    processed(&c.api, &c.app, &delivery).await.0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_runner_balances_only_opted_in_slots_and_seals_registrations() {
+    use kubeify_core::AgentCommandId;
+    use kubeify_proto::agent::v1 as pb;
+    use kubeify_server::agents::commands::sealed_context;
+    use prost::Message;
+
+    let c = setup().await;
+    let pool = &c.db.pool;
+    assert_eq!(workflow_job(&c, 1, "queued", "kubeify").await, "ignored");
+    let first = Uuid::parse_str(&c.server_id).unwrap();
+    let second = Uuid::now_v7();
+    let old = Uuid::now_v7();
+    for (id, name) in [(second, "second"), (old, "old-agent")] {
+        sqlx::query("INSERT INTO servers(id, name) VALUES ($1, $2)")
+            .bind(id)
+            .bind(name)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    for id in [first, second, old] {
+        let settings = json!({"enabled":true,"slots":1,"cache_enabled":id == first,
+            "repositories":[{"installation_id":c.installation,"repository_id":501}]});
+        expect(
+            &c.api
+                .put(&format!("/api/v1/servers/{id}/github-runners"), settings)
+                .await,
+            200,
+        );
+    }
+    assert_eq!(
+        workflow_job(&c, 2, "queued", "ubuntu-latest").await,
+        "ignored"
+    );
+    // A stale event, a terminal event received first, and three live jobs.
+    for (job, action) in [
+        (900, "queued"),
+        (901, "completed"),
+        (901, "queued"),
+        (10, "queued"),
+        (11, "queued"),
+        (12, "queued"),
+    ] {
+        assert_eq!(workflow_job(&c, job, action, "kubeify").await, "processed");
+    }
+    assert!(c.mock.seen.lock().unwrap().runners.is_empty());
+    // Stand in for two connected agents and one previous release. Their
+    // streams are absent so commands stay queued for inspection.
+    sqlx::query(
+        "UPDATE servers SET status='online', session_id=gen_random_uuid(),
+                session_instance=$1, last_seen_at=now(),
+                agent_capabilities=CASE WHEN id=$2 THEN '{}' ELSE '{github_runner}' END::text[]",
+    )
+    .bind(c.s.state().instance_id.as_uuid())
+    .bind(old)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    wait_for("both slots to be used", Duration::from_secs(35), || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM github_runner_leases WHERE command_id IS NOT NULL",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+            == 2
+    })
+    .await;
+    let rows = sqlx::query_as::<_, (Uuid, Uuid, Vec<u8>, bool, i64)>(
+        "SELECT c.server_id,c.id,c.payload,c.payload_sealed,l.job_id FROM agent_commands c
+         JOIN github_runner_leases l ON l.command_id=c.id WHERE c.kind='github_runner'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].0, rows[1].0);
+    // Simulate both claims before GitHub reports completion. Disabling a
+    // server must drain its running job and cancel only undelivered work.
+    sqlx::query(
+        "UPDATE agent_commands SET state='running',started_at=now(),
+                 holder_instance=$1 WHERE kind='github_runner' AND state='pending'",
+    )
+    .bind(c.s.state().instance_id.as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
+    for (server, command, payload, sealed, job) in &rows {
+        assert!(*server == first || *server == second);
+        assert!(*sealed && !payload.windows(8).any(|s| s == b"Y29uZmln"));
+        let plain =
+            c.s.state()
+                .keyring
+                .decrypt(
+                    &sealed_context(AgentCommandId::from_uuid(*command)),
+                    payload,
+                )
+                .await
+                .unwrap();
+        let Some(pb::command::Kind::GithubRunner(r)) =
+            pb::Command::decode(plain.expose()).unwrap().kind
+        else {
+            panic!("expected a GitHub runner command");
+        };
+        assert_eq!(r.jit_config, "Y29uZmln");
+        assert_eq!(r.org_id, c.org.to_string());
+        assert_eq!(r.cache_key.is_empty(), *server != first);
+        assert!(r.docker_cache_key.is_empty());
+        assert!(r.runner_name.starts_with("kubeify-"));
+        assert_eq!(
+            workflow_job(&c, *job, "completed", "kubeify").await,
+            "processed"
+        );
+    }
+    {
+        let seen = c.mock.seen.lock().unwrap();
+        assert_eq!(seen.runners.len(), 2);
+        assert_eq!(seen.runners[0]["labels"], json!(["kubeify"]));
+        assert!(
+            seen.token_requests
+                .iter()
+                .any(|t| t["repository_ids"] == json!([501])
+                    && t["permissions"] == json!({"actions":"read","administration":"write"}))
+        );
+    }
+    // Even with work waiting, the disabled host gets no new command.
+    let path = format!("/api/v1/servers/{first}/github-runners");
+    assert_eq!(
+        expect(&c.api.put(&path, json!({"enabled":false})).await, 200)["active"],
+        1
+    );
+    sqlx::query(
+        "UPDATE agent_commands SET state='succeeded', finished_at=now() WHERE kind='github_runner'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    wait_for(
+        "queued job on remaining server",
+        Duration::from_secs(30),
+        || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM agent_commands WHERE kind='github_runner' AND server_id=$1",
+            )
+            .bind(second)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+                == 2
+        },
+    )
+    .await;
+    assert_eq!(expect(&c.api.get(&path).await, 200)["active"], 0);
+    assert_eq!(c.mock.seen.lock().unwrap().runners.len(), 3);
+    c.mock.seen.lock().unwrap().fail_runner_delete = true;
+    sqlx::query("UPDATE agent_commands SET state='failed', finished_at=now() WHERE kind='github_runner' AND state='pending'")
+        .execute(pool).await.unwrap();
+    wait_for(
+        "unused registration cleanup",
+        Duration::from_secs(20),
+        || async { c.mock.seen.lock().unwrap().removed_runners == [3] },
+    )
+    .await;
+    let attempts =
+        sqlx::query_scalar::<_, i32>("SELECT attempts FROM github_runner_jobs WHERE queued")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>(
+            "SELECT attempts FROM github_runner_registrations WHERE runner_id=3"
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+        1
+    );
+    sqlx::query("UPDATE github_runner_registrations SET retry_at=now() WHERE runner_id=3")
+        .execute(pool)
+        .await
+        .unwrap();
+    wait_for(
+        "retry of failed deletion",
+        Duration::from_secs(15),
+        || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT NOT EXISTS (SELECT 1 FROM github_runner_registrations WHERE runner_id=3)",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        },
+    )
+    .await;
+    assert_eq!(c.mock.seen.lock().unwrap().removed_runners, [3, 3]);
+    c.s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_runner_reservations_survive_races_and_expire_on_crash() {
+    use kubeify_db::github_runner_jobs as jobs;
+    let c = setup().await;
+    let path = format!("/api/v1/servers/{}/github-runners", c.server_id);
+    expect(
+        &c.api
+            .put(
+                &path,
+                json!({"enabled":true,"slots":2,
+        "repositories":[{"installation_id":c.installation,"repository_id":501}]}),
+            )
+            .await,
+        200,
+    );
+    // Stop the background dispatcher, then race two control planes against
+    // the same pool without ever contacting the external API.
+    c.s.shutdown().await;
+    let pool = &c.db.pool;
+    let app = Uuid::parse_str(&c.app).unwrap();
+    sqlx::query(
+        "UPDATE servers SET status='online', session_id=gen_random_uuid(),
+                 agent_capabilities='{github_runner}'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        assert!(
+            jobs::observe(pool, app, 77, 501, 7, false, false, true, None)
+                .await
+                .unwrap()
+        );
+    }
+    let (a, b) = tokio::join!(jobs::reserve(pool), jobs::reserve(pool));
+    let claims: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+    assert_eq!(claims.len(), 1);
+    assert!(jobs::reserve(pool).await.unwrap().is_none());
+    let lease = &claims[0];
+    // Disabling while the JIT request is in flight prevents dispatch.
+    sqlx::query("UPDATE github_runner_servers SET enabled=false")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        jobs::lock_for_dispatch(&mut tx, lease, true).await.unwrap(),
+        None
+    );
+    tx.rollback().await.unwrap();
+    sqlx::query("UPDATE github_runner_leases SET created_at=now()-interval '3 minutes'")
+        .execute(pool)
+        .await
+        .unwrap();
+    jobs::reap(pool).await.unwrap();
+    sqlx::query("UPDATE github_runner_servers SET enabled=true")
+        .execute(pool)
+        .await
+        .unwrap();
+    let retry = jobs::reserve(pool).await.unwrap().unwrap();
+    assert_ne!(retry.id, lease.id);
+    assert_eq!(retry.slot, lease.slot);
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        jobs::lock_for_dispatch(&mut tx, &retry, true)
+            .await
+            .unwrap(),
+        Some(false)
+    );
+    tx.rollback().await.unwrap();
+    // The repository turned public after syncing. Recheck the live
+    // visibility at dispatch and never hand a public job a local cache.
+    sqlx::query("UPDATE github_runner_servers SET cache_enabled=true")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        jobs::lock_for_dispatch(&mut tx, &retry, false)
+            .await
+            .unwrap(),
+        None
+    );
+    tx.rollback().await.unwrap();
+    sqlx::query("UPDATE github_runner_servers SET allow_public=true")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        jobs::lock_for_dispatch(&mut tx, &retry, false)
+            .await
+            .unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        jobs::lock_for_dispatch(&mut tx, &retry, true)
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    tx.rollback().await.unwrap();
+    // GitHub gave this worker a different job. The original still needs
+    // capacity. Redelivering the second queued event cannot revive it.
+    jobs::observe(pool, app, 77, 501, 8, false, false, false, Some(retry.id))
+        .await
+        .unwrap();
+    jobs::observe(pool, app, 77, 501, 8, false, false, true, None)
+        .await
+        .unwrap();
+    let next = jobs::reserve(pool).await.unwrap().unwrap();
+    assert_ne!(next.slot, retry.slot);
+    assert_eq!(next.job_id, 7);
+    assert!(jobs::reserve(pool).await.unwrap().is_none());
+
+    // After a shrink the first slot is free, but the job finishing in
+    // slot two still consumes all of the remaining capacity.
+    sqlx::query("UPDATE github_runner_servers SET slots=1")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM github_runner_leases WHERE id=$1")
+        .bind(retry.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    jobs::observe(pool, app, 77, 501, 9, false, false, true, None)
+        .await
+        .unwrap();
+    assert!(jobs::reserve(pool).await.unwrap().is_none());
+    jobs::release(pool, &next, true, None).await.unwrap();
+    let smaller = jobs::reserve(pool).await.unwrap().unwrap();
+    assert_eq!((smaller.job_id, smaller.slot), (9, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_runner_docker_pool_requires_opt_in_capability_and_private_repo() {
+    use kubeify_core::AgentCommandId;
+    use kubeify_db::github_runner_jobs as jobs;
+    use kubeify_proto::agent::v1 as pb;
+    use kubeify_server::agents::commands::sealed_context;
+    use prost::Message;
+    let c = setup().await;
+    let pool = &c.db.pool;
+    let path = format!("/api/v1/servers/{}/github-runners", c.server_id);
+    let mut settings = json!({"enabled":true, "allow_public":true,
+        "repositories":[{"installation_id":c.installation,"repository_id":501}]});
+    expect(&c.api.put(&path, settings.clone()).await, 200);
+    assert_eq!(
+        workflow_job(&c, 490, "queued", "kubeify-docker").await,
+        "ignored"
+    );
+    settings["docker_cache_enabled"] = json!(true);
+    let saved = expect(&c.api.put(&path, settings).await, 200);
+    assert_eq!(saved["docker_cache_enabled"], true);
+    assert_eq!(saved["cache_enabled"], false);
+    sqlx::query("UPDATE github_repositories SET private=false WHERE repository_id=501")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        workflow_job(&c, 490, "queued", "kubeify-docker").await,
+        "ignored"
+    );
+    sqlx::query("UPDATE github_repositories SET private=true WHERE repository_id=501")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        workflow_job(&c, 490, "queued", "kubeify-docker").await,
+        "processed"
+    );
+    sqlx::query(
+        "UPDATE servers SET status='online', session_id=gen_random_uuid(), session_instance=$1,
+        last_seen_at=now(), agent_capabilities='{github_runner}'",
+    )
+    .bind(c.s.state().instance_id.as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(jobs::reserve(pool).await.unwrap().is_none());
+    sqlx::query(
+        "UPDATE servers SET agent_capabilities='{github_runner,github_runner_maintenance}'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    wait_for("BuildKit check", Duration::from_secs(20), || async {
+        sqlx::query_scalar::<_,bool>("SELECT EXISTS (SELECT 1 FROM github_runner_servers WHERE maintenance_command IS NOT NULL)")
+            .fetch_one(pool).await.unwrap()
+    }).await;
+    assert!(c.mock.seen.lock().unwrap().runners.is_empty());
+    assert_eq!(expect(&c.api.get(&path).await, 200)["docker_ready"], false);
+    sqlx::query("UPDATE agent_commands SET state='succeeded',finished_at=now() WHERE kind='github_runner_maintenance'")
+        .execute(pool).await.unwrap();
+    wait_for("Docker runner", Duration::from_secs(30), || async {
+        sqlx::query_scalar::<_,bool>("SELECT EXISTS (SELECT 1 FROM github_runner_leases WHERE docker_build AND command_id IS NOT NULL)")
+            .fetch_one(pool).await.unwrap()
+    }).await;
+    let (command, payload) = sqlx::query_as::<_, (Uuid, Vec<u8>)>(
+        "SELECT id,payload FROM agent_commands WHERE kind='github_runner'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let plain =
+        c.s.state()
+            .keyring
+            .decrypt(
+                &sealed_context(AgentCommandId::from_uuid(command)),
+                &payload,
+            )
+            .await
+            .unwrap();
+    let Some(pb::command::Kind::GithubRunner(r)) =
+        pb::Command::decode(plain.expose()).unwrap().kind
+    else {
+        panic!("missing runner")
+    };
+    assert!(r.cache_key.is_empty());
+    assert!(Uuid::parse_str(&r.docker_cache_key).is_ok());
+    assert_eq!(
+        c.mock.seen.lock().unwrap().runners[0]["labels"],
+        json!(["kubeify-docker"])
+    );
+    c.s.shutdown().await;
+
+    // Complete the build on slot 2. With both servers idle, prefer that
+    // warm slot to the otherwise favored server that has never run a job.
+    let warm = Uuid::parse_str(&c.server_id).unwrap();
+    let other = Uuid::now_v7();
+    let app = Uuid::parse_str(&c.app).unwrap();
+    jobs::observe(pool, app, 77, 501, 490, true, false, false, None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE github_runner_leases SET slot=2 WHERE command_id=$1")
+        .bind(command)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agent_commands SET state='succeeded',finished_at=now() WHERE id=$1")
+        .bind(command)
+        .execute(pool)
+        .await
+        .unwrap();
+    jobs::reap(pool).await.unwrap();
+    sqlx::query("INSERT INTO servers(id,name) VALUES ($1,'cold')")
+        .bind(other)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE servers SET status='online',session_id=gen_random_uuid(),
+            agent_capabilities='{github_runner,github_runner_maintenance,github_runner_buildkit}'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO github_runner_servers (server_id,enabled,docker_cache_enabled) VALUES ($1,true,true)")
+        .bind(other).execute(pool).await.unwrap();
+    sqlx::query("UPDATE github_runner_servers SET slots=2")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO github_runner_repositories (server_id, installation_ref,repository_id)
+            SELECT $1, installation_ref, repository_id FROM github_runner_repositories WHERE server_id=$2")
+        .bind(other).bind(warm).execute(pool).await.unwrap();
+    // The warm listener timed out while GitHub still had queued demand.
+    // Its host stays healthy for other jobs, but this one must try a peer.
+    for (job, error) in [
+        (489_i64, "runner_idle"),
+        (488, "agent_unavailable"),
+        (487, "disconnect"),
+    ] {
+        jobs::observe(pool, app, 77, 501, job, true, false, true, None)
+            .await
+            .unwrap();
+        let idle = jobs::reserve(pool).await.unwrap().unwrap();
+        assert_eq!(idle.server_id.as_uuid(), warm);
+        sqlx::query("UPDATE github_runner_leases SET command_id=$1 WHERE id=$2")
+            .bind(command)
+            .bind(idle.id)
+            .execute(pool)
+            .await
+            .unwrap();
+        if error == "disconnect" {
+            sqlx::query("UPDATE agent_commands SET state='pending',finished_at=NULL,error_code=NULL WHERE id=$1")
+                .bind(command).execute(pool).await.unwrap();
+            sqlx::query("UPDATE servers SET status='offline',session_id=NULL WHERE id=$1")
+                .bind(warm)
+                .execute(pool)
+                .await
+                .unwrap();
+            jobs::reap(pool).await.unwrap();
+            assert_eq!(
+                sqlx::query_scalar::<_, String>(
+                    "SELECT error_code FROM agent_commands WHERE id=$1"
+                )
+                .bind(command)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+                "agent_unavailable"
+            );
+            // Reconnect before the terminal lease is collected.
+            sqlx::query(
+                "UPDATE servers SET status='online',session_id=gen_random_uuid() WHERE id=$1",
+            )
+            .bind(warm)
+            .execute(pool)
+            .await
+            .unwrap();
+        } else {
+            sqlx::query("UPDATE agent_commands SET state='failed',finished_at=now(),error_code=$2 WHERE id=$1")
+                .bind(command)
+                .bind(error)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        jobs::reap(pool).await.unwrap();
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT startup_failed_until IS NULL AND last_error IS NULL
+        FROM github_runner_servers WHERE server_id=$1"
+            )
+            .bind(warm)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        );
+        assert!(jobs::reserve(pool).await.unwrap().is_none());
+        sqlx::query("UPDATE github_runner_jobs SET retry_at=now() WHERE job_id=$1")
+            .bind(job)
+            .execute(pool)
+            .await
+            .unwrap();
+        // Even a more recently assigned peer beats the host that just failed.
+        sqlx::query("UPDATE github_runner_servers SET last_assigned_at=now() WHERE server_id=$1")
+            .bind(other)
+            .execute(pool)
+            .await
+            .unwrap();
+        let rotated = jobs::reserve(pool).await.unwrap().unwrap();
+        assert_eq!(rotated.server_id.as_uuid(), other);
+        jobs::release(pool, &rotated, true, None).await.unwrap();
+    }
+    sqlx::query("UPDATE agent_commands SET error_code=NULL WHERE id=$1")
+        .bind(command)
+        .execute(pool)
+        .await
+        .unwrap();
+    jobs::observe(pool, app, 77, 501, 491, true, false, true, None)
+        .await
+        .unwrap();
+    let hot = jobs::reserve(pool).await.unwrap().unwrap();
+    assert_eq!(hot.server_id.as_uuid(), warm);
+    assert_eq!(hot.slot, 2);
+    // A change to public visibility invalidates even a warm reservation.
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        jobs::lock_for_dispatch(&mut tx, &hot, false).await.unwrap(),
+        None
+    );
+    tx.rollback().await.unwrap();
+    jobs::observe(pool, app, 77, 501, 492, true, false, true, None)
+        .await
+        .unwrap();
+    let cold = jobs::reserve(pool).await.unwrap().unwrap();
+    assert_eq!(cold.server_id.as_uuid(), other);
+    // A third job should prefer one occupied slot out of three over
+    // one out of two, even though the smaller pool was assigned first.
+    sqlx::query("UPDATE github_runner_servers SET slots=3 WHERE server_id=$1")
+        .bind(other)
+        .execute(pool)
+        .await
+        .unwrap();
+    jobs::observe(pool, app, 77, 501, 493, true, false, true, None)
+        .await
+        .unwrap();
+    let third = jobs::reserve(pool).await.unwrap().unwrap();
+    assert_eq!(third.server_id.as_uuid(), other);
+    // Even with its warm cache on slot 2, a failed host cannot starve retries.
+    sqlx::query("UPDATE github_runner_leases SET command_id=$1 WHERE id=$2")
+        .bind(command)
+        .bind(hot.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agent_commands SET state='failed' WHERE id=$1")
+        .bind(command)
+        .execute(pool)
+        .await
+        .unwrap();
+    jobs::reap(pool).await.unwrap();
+    sqlx::query("UPDATE github_runner_jobs SET retry_at=now()")
+        .execute(pool)
+        .await
+        .unwrap();
+    let retry = jobs::reserve(pool).await.unwrap().unwrap();
+    assert_eq!(retry.job_id, 491);
+    assert_eq!(retry.server_id.as_uuid(), other);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_runner_revocation_disconnect_and_maintenance_are_serialized() {
+    use kubeify_core::{AgentCommandId, ServerId};
+    use kubeify_db::{github_runner_jobs as jobs, servers};
+    use time::{Duration as Span, OffsetDateTime};
+    let c = setup().await;
+    let state = c.s.state().clone();
+    let server = Uuid::parse_str(&c.server_id).unwrap();
+    let pool = &c.db.pool;
+    let path = format!("/api/v1/servers/{server}/github-runners");
+    let settings = json!({"enabled":true,"slots":2,"cache_enabled":true,
+        "repositories":[{"installation_id":c.installation,"repository_id":501}]});
+    expect(&c.api.put(&path, settings).await, 200);
+    for n in [71, 72] {
+        assert_eq!(workflow_job(&c, n, "queued", "kubeify").await, "processed");
+    }
+    let session = Uuid::now_v7();
+    sqlx::query(
+        "UPDATE servers SET status='online',session_id=$1,session_instance=$2,last_seen_at=now(),
+        agent_capabilities='{github_runner,github_runner_maintenance}' WHERE id=$3",
+    )
+    .bind(session)
+    .bind(state.instance_id.as_uuid())
+    .bind(server)
+    .execute(pool)
+    .await
+    .unwrap();
+    wait_for("two queued runners", Duration::from_secs(35), || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM github_runner_leases WHERE command_id IS NOT NULL",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+            == 2
+    })
+    .await;
+    let commands =
+        sqlx::query_scalar::<_, Uuid>("SELECT command_id FROM github_runner_leases ORDER BY slot")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let active = AgentCommandId::from_uuid(commands[0]);
+    assert!(
+        servers::claim_command(pool, active, state.instance_id, session)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    expect(&c.api.put(&path, json!({"enabled":false})).await, 200);
+    assert!(
+        servers::claim_command(
+            pool,
+            AgentCommandId::from_uuid(commands[1]),
+            state.instance_id,
+            session
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM agent_commands WHERE id=$1")
+            .bind(commands[1])
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        "cancelled"
+    );
+    let clear = expect(
+        &c.api.post(&format!("{path}/clear-caches"), json!({})).await,
+        202,
+    );
+    assert_eq!(clear["cleanup_pending"], true);
+    c.s.shutdown().await;
+    // Server shutdown closes its pool. Drive the reconcilers manually
+    // against the same database without racing their background timers.
+    let state = kubeify_server::state::AppState::new(
+        state.config.clone(),
+        pool.clone(),
+        state.metrics.clone(),
+        state.events.clone(),
+        state.instance_id,
+        Default::default(),
+        state.keyring.clone(),
+        state.mail.clone(),
+        None,
+    );
+    sqlx::query("UPDATE agent_commands SET started_at=now()-interval '5 minutes',detached_at=now()-interval '4 minutes',holder_instance=NULL WHERE id=$1")
+        .bind(commands[0]).execute(pool).await.unwrap();
+    let now = OffsetDateTime::now_utc();
+    let expired = servers::expire_commands(pool, Span::ZERO, Span::seconds(90), now, Span::ZERO)
+        .await
+        .unwrap();
+    assert!(!expired.contains(&active));
+    jobs::reap(pool).await.unwrap();
+    assert_eq!(
+        kubeify_db::dedication::orgs_building_on_server(pool, ServerId::from_uuid(server))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    let (reattached, _) = servers::reattach_commands(
+        &mut conn,
+        ServerId::from_uuid(server),
+        state.instance_id,
+        Uuid::now_v7(),
+        &[commands[0]],
+    )
+    .await
+    .unwrap();
+    assert_eq!(reattached.len(), 1);
+    sqlx::query("INSERT INTO host_update_runs (id,server_id,group_key,kind,items,timing) VALUES (gen_random_uuid(),$1,'pool','reboot','[]','now')")
+        .bind(server).execute(pool).await.unwrap();
+    kubeify_server::hostmaint::scheduler::dispatch(&state, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM host_update_runs WHERE server_id=$1")
+            .bind(server)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        "queued"
+    );
+    sqlx::query("UPDATE agent_commands SET deadline=now()-interval '1 minute' WHERE id=$1")
+        .bind(commands[0])
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        servers::expire_commands(pool, Span::ZERO, Span::ZERO, now, Span::ZERO)
+            .await
+            .unwrap()
+            .contains(&active)
+    );
+    jobs::reap(pool).await.unwrap();
+    kubeify_server::hostmaint::scheduler::dispatch(&state, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM host_update_runs WHERE server_id=$1")
+            .bind(server)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        "running"
+    );
+    sqlx::query("UPDATE host_update_runs SET state='succeeded'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE servers SET status='online',session_id=gen_random_uuid() WHERE id=$1")
+        .bind(server)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let m = kubeify_db::github_runners::maintenance_target(&mut tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(m.purge);
+    assert!(!m.probe);
+    assert_eq!(m.server_id.as_uuid(), server);
+}
+
+/// The stream can fail after delivery and before the first progress
+/// message. The command must remain running even if the grant is revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_runner_disconnect_before_first_progress_keeps_the_lease() {
+    use kubeify_proto::agent::v1::{self as pb, envelope::Payload};
+    use pb::agent_control_client::AgentControlClient;
+    let c = setup().await;
+    let path = format!("/api/v1/servers/{}/github-runners", c.server_id);
+    expect(
+        &c.api
+            .put(
+                &path,
+                json!({"enabled":true,
+        "repositories":[{"installation_id":c.installation,"repository_id":501}]}),
+            )
+            .await,
+        200,
+    );
+    let identity = kubeify_agent::identity::Identity::load(&paths(c._dir.path())).unwrap();
+    let addr = c.s.state().agents.as_ref().unwrap().control_addr();
+    let channel = kubeify_agent::tls::connect(
+        &addr.to_string(),
+        kubeify_core::node::CONTROL_SERVER_NAME,
+        kubeify_agent::tls::control_config(&identity).unwrap(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let mut client = AgentControlClient::new(channel);
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(kubeify_agent::commands::envelope(
+        "",
+        Payload::Hello(pb::Hello {
+            agent: Some(kubeify_agent::agent_info()),
+            protocol_version: kubeify_proto::PROTOCOL_VERSION,
+            capabilities: vec!["github_runner".into(), "github_runner_maintenance".into()],
+            ..Default::default()
+        }),
+    ))
+    .await
+    .unwrap();
+    let mut inbound = client
+        .session(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    inbound.message().await.unwrap().unwrap();
+    assert_eq!(
+        workflow_job(&c, 810, "queued", "kubeify").await,
+        "processed"
+    );
+    let id = tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let frame = inbound.message().await.unwrap().unwrap();
+            if let Some(Payload::Command(command)) = frame.payload
+                && matches!(command.kind, Some(pb::command::Kind::GithubRunner(_)))
+            {
+                break Uuid::parse_str(&frame.request_id).unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    drop(inbound);
+    let pool = &c.db.pool;
+    wait_for("runner detached before progress",Duration::from_secs(15),|| async {
+        sqlx::query_scalar::<_,bool>("SELECT detached_at IS NOT NULL OR state <> 'running' FROM agent_commands WHERE id=$1")
+            .bind(id).fetch_one(pool).await.unwrap()
+    }).await;
+    expect(&c.api.put(&path, json!({"enabled":false})).await, 200);
+    kubeify_db::github_runner_jobs::reap(pool).await.unwrap();
+    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS (SELECT 1 FROM github_runner_leases l
+        JOIN agent_commands c ON c.id=l.command_id WHERE c.id=$1 AND c.state='running' AND c.detached_at IS NOT NULL)")
+        .bind(id).fetch_one(pool).await.unwrap());
+    c.s.shutdown().await;
+
+    // The server never reconnects. Keep its slot and guard, but let a
+    // healthy server recheck the same queued job after the pickup window.
+    use kubeify_db::github_runner_jobs as jobs;
+    let spare = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO servers(id,name,status,session_id,agent_capabilities)
+                VALUES ($1,'spare','online',gen_random_uuid(),'{github_runner}')",
+    )
+    .bind(spare)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO github_runner_servers (server_id,enabled) VALUES ($1,true)")
+        .bind(spare)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO github_runner_repositories (server_id,installation_ref,repository_id)
+                 VALUES ($1,$2,501)",
+    )
+    .bind(spare)
+    .bind(Uuid::parse_str(&c.installation).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(jobs::reserve(pool).await.unwrap().is_none());
+    sqlx::query("UPDATE agent_commands SET started_at=now()-interval '31 minutes' WHERE id=$1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    jobs::reap(pool).await.unwrap();
+    let replacement = jobs::reserve(pool).await.unwrap().unwrap();
+    assert_eq!(
+        (replacement.server_id.as_uuid(), replacement.job_id),
+        (spare, 810)
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT demand_expired AND NOT picked_up FROM github_runner_leases WHERE command_id=$1"
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_runner_probe_is_independent_of_regular_work_and_purge_fails_closed() {
+    use kubeify_db::{github_runner_jobs as jobs, github_runners as settings};
+    use kubeify_proto::agent::v1 as pb;
+    use kubeify_server::agents::commands::{self, AgentCommand, DispatchOptions};
+    let c = setup().await;
+    let path = format!("/api/v1/servers/{}/github-runners", c.server_id);
+    expect(
+        &c.api
+            .put(
+                &path,
+                json!({"enabled":true,"slots":2,"docker_cache_enabled":true,
+        "repositories":[{"installation_id":c.installation,"repository_id":501}]}),
+            )
+            .await,
+        200,
+    );
+    let app = Uuid::parse_str(&c.app).unwrap();
+    let pool = &c.db.pool;
+    c.s.shutdown().await;
+    // A reconnect resets the session-specific BuildKit capability.
+    sqlx::query(
+        "UPDATE servers SET status='online',session_id=gen_random_uuid(),
+        agent_capabilities='{github_runner,github_runner_maintenance}'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for id in [101, 102, 103] {
+        jobs::observe(pool, app, 77, 501, id, false, false, true, None)
+            .await
+            .unwrap();
+    }
+    let first = jobs::reserve(pool).await.unwrap().unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let probe = settings::maintenance_target(&mut tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(probe.probe && !probe.purge);
+    let (cmd, _) = commands::queue_in(
+        &mut tx,
+        first.server_id,
+        &AgentCommand::GithubRunnerMaintenance(pb::GithubRunnerMaintenance {
+            probe_buildkit: true,
+            probe_services: false,
+            keep: vec![],
+        }),
+        &DispatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    settings::attach_maintenance(&mut tx, &probe, cmd.id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let second = jobs::reserve(pool).await.unwrap().unwrap();
+    assert_eq!((first.slot, second.slot), (1, 2));
+    sqlx::query("UPDATE agent_commands SET state='failed',error_code='buildkit_unavailable',finished_at=now() WHERE id=$1")
+        .bind(cmd.id.as_uuid()).execute(pool).await.unwrap();
+    settings::finish_maintenance(pool).await.unwrap();
+    assert!(sqlx::query_scalar::<_,bool>("SELECT NOT cleanup_requested AND probe_failures=1 AND maintenance_after>now() FROM github_runner_servers").fetch_one(pool).await.unwrap());
+
+    // Retrying a failed first slot should use slot two even on one host.
+    jobs::release(pool, &first, false, None).await.unwrap();
+    jobs::release(pool, &second, true, None).await.unwrap();
+    sqlx::query("UPDATE github_runner_jobs SET retry_at=now()")
+        .execute(pool)
+        .await
+        .unwrap();
+    let retry = jobs::reserve(pool).await.unwrap().unwrap();
+    assert_eq!((retry.job_id, retry.slot), (101, 2));
+    jobs::release(pool, &retry, true, None).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    settings::clear_caches(&mut tx, first.server_id)
+        .await
+        .unwrap();
+    let purge = settings::maintenance_target(&mut tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(purge.purge && !purge.probe);
+    let (clear, _) = commands::queue_in(
+        &mut tx,
+        first.server_id,
+        &AgentCommand::GithubRunnerMaintenance(pb::GithubRunnerMaintenance::default()),
+        &DispatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    settings::attach_maintenance(&mut tx, &purge, clear.id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("UPDATE agent_commands SET state='failed',error_code='volume_failed',finished_at=now() WHERE id=$1")
+        .bind(clear.id.as_uuid()).execute(pool).await.unwrap();
+    settings::finish_maintenance(pool).await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT purge_requested AND maintenance_after>now() FROM github_runner_servers"
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    );
+    assert!(jobs::reserve(pool).await.unwrap().is_none());
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        kubeify_db::servers::mark_removed(&mut tx, first.server_id, None)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert!(
+        !jobs::observe(pool, app, 77, 501, 104, false, false, true, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS (SELECT 1 FROM github_runner_repositories)"
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_runner_disabling_then_reenabling_offline_never_revives_a_cache() {
+    use kubeify_db::github_runners as settings;
+    let c = setup().await;
+    let server = kubeify_core::ServerId::from_uuid(Uuid::parse_str(&c.server_id).unwrap());
+    let path = format!("/api/v1/servers/{server}/github-runners");
+    let mut enabled = json!({"enabled":true,"slots":2,"cache_enabled":true,"docker_cache_enabled":true,
+        "repositories":[{"installation_id":c.installation,"repository_id":501}]});
+    expect(&c.api.put(&path, enabled.clone()).await, 200);
+    let mut conn = c.db.pool.acquire().await.unwrap();
+    // Stand in for two previously occupied slots. Neither cleanup nor a
+    // probe can run between settings changes while this server is offline.
+    sqlx::query("INSERT INTO github_runner_caches (server_id,installation_ref,repository_id,slot,kind)
+                 SELECT server_id,installation_ref,repository_id,slot,kind FROM github_runner_repositories
+                 CROSS JOIN generate_series(1,2) AS slot CROSS JOIN unnest(ARRAY['package','layers']) AS kind")
+        .execute(&mut *conn).await.unwrap();
+    let keys = settings::retained_caches(&mut conn, server).await.unwrap();
+    assert_eq!(keys.len(), 4);
+    enabled["cache_enabled"] = json!(false);
+    expect(&c.api.put(&path, enabled.clone()).await, 200);
+    enabled["cache_enabled"] = json!(true);
+    let saved = expect(&c.api.put(&path, enabled.clone()).await, 200);
+    assert_eq!(saved["cleanup_pending"], true);
+    let layers = settings::retained_caches(&mut conn, server).await.unwrap();
+    assert_eq!(layers.len(), 2);
+    assert!(
+        layers
+            .iter()
+            .all(|k| k.starts_with("layers:") && keys.contains(k))
+    );
+    enabled["slots"] = json!(1);
+    expect(&c.api.put(&path, enabled.clone()).await, 200);
+    enabled["slots"] = json!(2);
+    expect(&c.api.put(&path, enabled.clone()).await, 200);
+    assert_eq!(
+        settings::retained_caches(&mut conn, server)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    enabled["docker_cache_enabled"] = json!(false);
+    expect(&c.api.put(&path, enabled.clone()).await, 200);
+    enabled["docker_cache_enabled"] = json!(true);
+    expect(&c.api.put(&path, enabled).await, 200);
+    assert!(
+        settings::retained_caches(&mut conn, server)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    c.s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_runner_incomplete_job_lookup_preserves_queued_demand() {
+    let c = setup().await;
+    let path = format!("/api/v1/servers/{}/github-runners", c.server_id);
+    expect(
+        &c.api
+            .put(
+                &path,
+                json!({"enabled":true,
+        "repositories":[{"installation_id":c.installation,"repository_id":501}]}),
+            )
+            .await,
+        200,
+    );
+    c.mock.seen.lock().unwrap().incomplete_job_once = true;
+    assert_eq!(
+        workflow_job(&c, 815, "queued", "kubeify").await,
+        "processed"
+    );
+    let pool = &c.db.pool;
+    sqlx::query(
+        "UPDATE servers SET status='online',session_id=gen_random_uuid(),session_instance=$1,
+                last_seen_at=now(),agent_capabilities='{github_runner}'",
+    )
+    .bind(c.s.state().instance_id.as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
+    wait_for("retry after an incomplete 200",Duration::from_secs(25),||async {
+        sqlx::query_scalar::<_,bool>("SELECT queued AND attempts=1 AND retry_at>now() FROM github_runner_jobs WHERE job_id=815")
+            .fetch_one(pool).await.unwrap()
+    }).await;
+    assert!(c.mock.seen.lock().unwrap().runners.is_empty());
+    assert!(
+        expect(&c.api.get(&path).await, 200)["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("incomplete job")
+    );
+    c.mock.repos.lock().unwrap()[0]["archived"] = Value::Null;
+    sqlx::query("UPDATE github_runner_jobs SET retry_at=now() WHERE job_id=815")
+        .execute(pool)
+        .await
+        .unwrap();
+    wait_for("retry after incomplete repository data",Duration::from_secs(25),||async {
+        sqlx::query_scalar::<_,bool>("SELECT queued AND attempts=2 AND retry_at>now() FROM github_runner_jobs WHERE job_id=815")
+            .fetch_one(pool).await.unwrap()
+    }).await;
+    assert!(
+        expect(&c.api.get(&path).await, 200)["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("incomplete repository")
+    );
+    assert!(c.mock.seen.lock().unwrap().runners.is_empty());
+    c.mock.repos.lock().unwrap()[0]["archived"] = json!(false);
+    sqlx::query("UPDATE github_runner_jobs SET retry_at=now() WHERE job_id=815")
+        .execute(pool)
+        .await
+        .unwrap();
+    wait_for("registration after a valid answer",Duration::from_secs(25),||async {
+        sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM github_runner_leases WHERE job_id=815 AND command_id IS NOT NULL)")
+            .fetch_one(pool).await.unwrap()
+    }).await;
+    assert_eq!(c.mock.seen.lock().unwrap().runners.len(), 1);
+    c.s.shutdown().await;
 }

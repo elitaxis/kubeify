@@ -310,6 +310,10 @@ pub async fn get_app(
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StartManifestRequest {
+    /// Request Actions read, Administration write and workflow_job events
+    /// for repository runners. Server capacity is enabled separately.
+    #[serde(default)]
+    pub runners: bool,
     /// App name on GitHub (unique on GitHub; default `Kubeify (<org slug>)`).
     #[serde(default)]
     pub name: Option<String>,
@@ -436,7 +440,7 @@ pub async fn start_manifest(
         Json(ManifestFlow {
             app: app_view(&state, &a),
             post_url: app::manifest_post_url(&ep.web_url, owner, &st),
-            manifest: app::manifest(&name, &base, id),
+            manifest: app::manifest(&name, &base, id, req.runners),
             state: st.to_string(),
             expires_at: rfc3339(expires),
         }),

@@ -57,6 +57,7 @@ pub fn payload_time(event: &str, v: &Value) -> Option<i64> {
         "push" => {
             pushed_at(&v["repository"]["pushed_at"]).map(time::OffsetDateTime::unix_timestamp)
         }
+        "workflow_job" => v["workflow_job"]["created_at"].as_str().and_then(rfc3339),
         "pull_request" => v["pull_request"]["updated_at"].as_str().and_then(rfc3339),
         _ => None,
     }

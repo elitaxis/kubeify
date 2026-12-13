@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_runner_servers SET last_assigned_at = now() WHERE server_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "005551de18db923cd391d440bdc2e9a849ba32267a761c5cec750208d7b0bfc2"
+}

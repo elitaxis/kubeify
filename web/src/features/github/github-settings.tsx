@@ -13,7 +13,7 @@ import { DestructiveConfirm, DialogDone, TaskDialog } from "@/components/ui/dial
 import { DetailList } from "@/components/ui/detail-list"
 import { Tag } from "@/components/ui/tag"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, TextInput } from "@/components/ui/forms"
+import { CheckboxField, FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -145,7 +145,7 @@ export function GithubAppsScreen() {
       </SettingsBody>
       {org && canManage ? (
         <>
-          <ConnectDialog orgId={org.id} open={dialog === "connect"} onOpenChange={(open) => setDialog(open ? "connect" : null)} />
+          <ConnectDialog key={org.id} orgId={org.id} open={dialog === "connect"} onOpenChange={(open) => setDialog(open ? "connect" : null)} />
           <ImportDialog orgId={org.id} open={dialog === "import"} onOpenChange={(open) => setDialog(open ? "import" : null)} />
         </>
       ) : null}
@@ -170,6 +170,7 @@ function postManifest(flow: ManifestFlow) {
 
 function ConnectDialog({ orgId, open, onOpenChange }: { orgId: string; open: boolean; onOpenChange: (open: boolean) => void }) {
   const [organization, setOrganization] = useState("")
+  const [runners, setRunners] = useState(false)
   const [name, setName] = useState("")
   const [webUrl, setWebUrl] = useState("")
   const [needsPublicUrl, setNeedsPublicUrl] = useState(false)
@@ -177,7 +178,10 @@ function ConnectDialog({ orgId, open, onOpenChange }: { orgId: string; open: boo
   return (
     <TaskDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(next) => {
+        if (!next) setRunners(false)
+        onOpenChange(next)
+      }}
       title="Connect GitHub"
       description="You’ll confirm the new app on GitHub, then come back here to install it."
       submitLabel="Continue on GitHub"
@@ -189,6 +193,7 @@ function ConnectDialog({ orgId, open, onOpenChange }: { orgId: string; open: boo
             organization: organization.trim() || null,
             name: name.trim() || null,
             web_url: webUrl.trim() || null,
+            ...(runners ? { runners: true } : {}),
           })
           postManifest(flow)
           return false
@@ -223,6 +228,12 @@ function ConnectDialog({ orgId, open, onOpenChange }: { orgId: string; open: boo
       <FormField label="App name" description="Must be unique on GitHub. Default: Kubeify (your organization)." error={errors.name}>
         <TextInput value={name} onValueChange={(value: string) => setName(value)} />
       </FormField>
+      <CheckboxField
+        label="Request self-hosted runner permissions"
+        description="Grants the app write access to repository administration and read access to Actions, and subscribes it to workflow job events. Enable runners separately in each server’s settings."
+        checked={runners}
+        onCheckedChange={setRunners}
+      />
       <details className={styles.disclosure}>
         <summary>GitHub Enterprise Server</summary>
         <FormField label="Server URL" error={errors.web_url}>

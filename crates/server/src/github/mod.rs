@@ -25,6 +25,7 @@ pub mod client;
 pub mod events;
 pub mod preview;
 pub mod report;
+pub mod runners;
 pub mod source;
 pub mod trigger;
 pub mod webhook;

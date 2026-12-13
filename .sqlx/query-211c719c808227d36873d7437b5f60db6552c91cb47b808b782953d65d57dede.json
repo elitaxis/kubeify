@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO github_runner_servers (server_id, enabled, slots, cache_enabled, docker_cache_enabled, allow_public, services_enabled, shared_cache_enabled)\n         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n         ON CONFLICT (server_id) DO UPDATE SET\n            enabled = EXCLUDED.enabled, slots = EXCLUDED.slots, cache_enabled = EXCLUDED.cache_enabled,\n            docker_cache_enabled = EXCLUDED.docker_cache_enabled,\n            services_enabled=EXCLUDED.services_enabled, shared_cache_enabled=EXCLUDED.shared_cache_enabled,\n            services_after=now(), services_failures=0, services_error=NULL,\n            cleanup_requested = github_runner_servers.cleanup_requested OR\n                (github_runner_servers.enabled AND (NOT EXCLUDED.enabled\n                    OR EXCLUDED.slots < github_runner_servers.slots\n                    OR (github_runner_servers.cache_enabled AND NOT EXCLUDED.cache_enabled)\n                    OR (github_runner_servers.docker_cache_enabled AND NOT EXCLUDED.docker_cache_enabled))),\n            maintenance_after=now(), maintenance_error=NULL, probe_failures=0, startup_failed_until=NULL,\n            allow_public = EXCLUDED.allow_public, last_error = NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Int4",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "211c719c808227d36873d7437b5f60db6552c91cb47b808b782953d65d57dede"
+}

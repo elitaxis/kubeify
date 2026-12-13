@@ -1,0 +1,162 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT $1::uuid AS \"id!\", t.server_id AS \"server_id!: ServerId\",\n                  free.slot AS \"slot!\", t.org_id AS \"org_id!: OrgId\", t.app_ref AS \"app_ref!\",\n                  t.installation_ref AS \"installation_ref!\", t.installation_id AS \"installation_id!\",\n                  t.repository_id AS \"repository_id!\", t.full_name AS \"full_name!\",\n                  t.allow_public AS \"allow_public!\", j.job_id, j.docker_build, j.services\n           FROM github_runner_jobs j\n           JOIN github_runner_targets_v2 t USING (installation_ref, repository_id)\n           JOIN servers s ON s.id = t.server_id\n           JOIN github_runner_servers cfg ON cfg.server_id = t.server_id\n           JOIN github_runner_repositories hint ON hint.server_id = t.server_id\n                AND hint.installation_ref = t.installation_ref AND hint.repository_id = t.repository_id\n           CROSS JOIN LATERAL (\n               SELECT count(*) AS used FROM github_runner_leases l WHERE l.server_id = t.server_id\n           ) load\n           CROSS JOIN LATERAL (\n               SELECT slot FROM generate_series(1, t.slots) slot\n               WHERE NOT EXISTS (SELECT 1 FROM github_runner_leases l\n                                 WHERE l.server_id = t.server_id AND l.slot = slot.slot)\n               ORDER BY CASE WHEN j.attempts=0 AND j.docker_build THEN slot.slot=t.last_docker_slot\n                             WHEN j.attempts=0 AND t.cache_enabled THEN slot.slot=hint.last_package_slot\n                        END DESC NULLS LAST,\n                        (slot.slot - 1 + t.slots - (CASE WHEN j.failed_server=t.server_id\n                            THEN coalesce(j.failed_slot,j.attempts) ELSE 0 END % t.slots)) % t.slots LIMIT 1\n           ) free\n           WHERE j.queued AND j.created_at > now() - interval '24 hours'\n             AND (NOT j.docker_build OR (t.docker_cache_enabled AND 'github_runner_maintenance'=ANY(s.agent_capabilities)))\n             AND (NOT j.services OR t.services_enabled)\n             AND (cfg.maintenance_command IS NULL OR cfg.maintenance_probe)\n             AND NOT cfg.purge_requested\n             AND NOT (cfg.cleanup_requested AND 'github_runner_maintenance'=ANY(s.agent_capabilities))\n             AND j.retry_at <= now() AND load.used < t.slots\n             AND NOT EXISTS (SELECT 1 FROM github_runner_leases l\n                             WHERE l.installation_ref = j.installation_ref\n                               AND l.repository_id = j.repository_id AND l.job_id = j.job_id\n                               AND NOT l.picked_up AND NOT l.demand_expired)\n             AND (SELECT count(*) FROM github_runner_leases l\n                  WHERE l.installation_ref = j.installation_ref AND l.repository_id = j.repository_id\n                    AND l.services = j.services AND l.docker_build = j.docker_build AND NOT l.picked_up AND NOT l.demand_expired)\n               < (SELECT count(*) FROM github_runner_jobs q WHERE q.queued\n                  AND q.installation_ref = j.installation_ref AND q.repository_id = j.repository_id\n                  AND q.services = j.services AND q.docker_build = j.docker_build AND q.created_at > now() - interval '24 hours')\n           ORDER BY (SELECT count(*) FROM github_runner_leases l WHERE l.org_id=t.org_id),\n                    (SELECT count(*) FROM github_runner_leases l WHERE l.installation_ref=j.installation_ref AND l.repository_id=j.repository_id),\n                    j.created_at, j.job_id,\n                    COALESCE(cfg.startup_failed_until > now(), false),\n                    j.failed_server IS NOT DISTINCT FROM t.server_id,\n                    load.used::numeric / t.slots,\n                    CASE WHEN j.docker_build AND j.attempts = 0 AND free.slot = t.last_docker_slot\n                         THEN t.last_docker_at\n                         WHEN NOT j.docker_build AND t.cache_enabled AND j.attempts = 0 AND free.slot=hint.last_package_slot\n                         THEN hint.last_package_at END DESC NULLS LAST,\n                    t.last_assigned_at NULLS FIRST, t.server_id\n           LIMIT 1 FOR UPDATE OF s, cfg, j SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "server_id!: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_runner_targets_v2",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "slot!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "org_id!: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_runner_targets_v2",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "app_ref!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_runner_targets_v2",
+            "name": "app_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "installation_ref!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_runner_targets_v2",
+            "name": "installation_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "installation_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_runner_targets_v2",
+            "name": "installation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "repository_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_runner_targets_v2",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "full_name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runner_targets_v2",
+            "name": "full_name"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "allow_public!",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_runner_targets_v2",
+            "name": "allow_public"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "job_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_runner_jobs",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "docker_build",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_runner_jobs",
+            "name": "docker_build"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "services",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_runner_jobs",
+            "name": "services"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      null,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "38946ded847b73466280c9e1f8080893cc19e328b78ab40fa7fb8414d6b2764d"
+}

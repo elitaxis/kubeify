@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH snapshot AS (\n            INSERT INTO github_runner_snapshots (installation_ref, repository_id, arch)\n            SELECT t.installation_ref, t.repository_id, s.arch\n            FROM github_runner_targets_v2 t JOIN servers s ON s.id=t.server_id\n            WHERE t.server_id=$1 AND t.installation_ref=$2 AND t.repository_id=$3\n              AND t.shared_cache_enabled\n            ON CONFLICT (installation_ref,repository_id,arch)\n                DO UPDATE SET arch=EXCLUDED.arch RETURNING id\n         )\n         UPDATE github_runner_leases SET shared_cache=true, snapshot_id=snapshot.id\n         FROM snapshot WHERE github_runner_leases.id=$4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5a418237a9fb834ea4ebbe7b2a8563eb657e3df9cd8ce6968ac29fca8c57e9a0"
+}

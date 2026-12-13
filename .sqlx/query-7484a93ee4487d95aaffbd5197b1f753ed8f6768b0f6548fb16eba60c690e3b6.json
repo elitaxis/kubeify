@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_runner_leases SET snapshot_id=NULL\n             WHERE server_id=$1 AND snapshot_id IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7484a93ee4487d95aaffbd5197b1f753ed8f6768b0f6548fb16eba60c690e3b6"
+}

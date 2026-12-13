@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.archive AS \"archive!\" FROM github_runner_snapshots d\n        JOIN github_runner_snapshot_access a ON a.snapshot_id=d.id\n        WHERE a.server_id=$1 AND a.command_id=$2 AND d.archive IS NOT NULL\n          AND d.updated_at > now()-interval '7 days'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "archive!",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "github_runner_snapshots",
+            "name": "archive"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "05ab5f1ecae4a2c76b66ef1b21f6d182ac580e2e6bb8936037394939f4771eee"
+}

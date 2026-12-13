@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM github_runner_analytics\n         WHERE (installation_ref, repository_id, job_id) IN (\n             SELECT installation_ref, repository_id, job_id FROM github_runner_analytics\n             WHERE queued_at < now() - interval '30 days'\n             ORDER BY queued_at LIMIT 2000 FOR UPDATE SKIP LOCKED)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "c6ed80b3c9bcf3ab89102b8c1d0e1ef0ae94740218012e851991e61efa463a47"
+}

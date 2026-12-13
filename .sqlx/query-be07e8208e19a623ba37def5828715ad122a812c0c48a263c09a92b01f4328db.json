@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g.server_id AS \"server_id: ServerId\", s.session_id AS \"session!\",\n               g.purge_requested AS purge, NOT g.cleanup_requested AS \"probe!\",\n               NOT g.cleanup_requested AND probe.services AS \"services!\"\n           FROM github_runner_servers g JOIN servers s ON s.id=g.server_id\n           CROSS JOIN LATERAL (SELECT g.enabled AND g.services_enabled AND g.services_after<=now()\n                  AND 'github_runner_services_probe'=ANY(s.agent_capabilities)\n                  AND NOT ('github_runner_services'=ANY(s.agent_capabilities)) AS services) probe\n           WHERE g.maintenance_command IS NULL\n             AND ((g.cleanup_requested AND g.maintenance_after<=now())\n                OR (NOT g.cleanup_requested AND (probe.services OR\n                    (g.maintenance_after<=now() AND g.enabled AND g.docker_cache_enabled\n                     AND NOT ('github_runner_buildkit'=ANY(s.agent_capabilities))))))\n             AND s.status='online' AND s.session_id IS NOT NULL AND s.removed_at IS NULL\n             AND 'github_runner_maintenance'=ANY(s.agent_capabilities)\n             AND (NOT g.cleanup_requested OR NOT EXISTS(\n                    SELECT 1 FROM github_runner_leases l WHERE l.server_id=g.server_id))\n             AND NOT EXISTS(SELECT 1 FROM host_update_runs u WHERE u.server_id=g.server_id\n                            AND u.state IN ('queued','queued_guarded','running'))\n           ORDER BY g.maintenance_after LIMIT 1 FOR UPDATE OF s,g SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_runner_servers",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "session!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "session_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "purge",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_runner_servers",
+            "name": "purge_requested"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "probe!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "services!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "be07e8208e19a623ba37def5828715ad122a812c0c48a263c09a92b01f4328db"
+}

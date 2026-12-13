@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM github_runner_caches WHERE server_id=$1 AND\n                  (NOT $2 OR slot>$3 OR (kind='package' AND NOT $4) OR (kind='layers' AND NOT $5))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Int4",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8caa7071741bcbfb7a19d150dbce6c6f3a7600aa5b521deab6978f334eeb06f8"
+}

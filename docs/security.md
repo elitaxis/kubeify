@@ -2287,7 +2287,48 @@ why.
   `provider:manage` on the org that started it. The manifest asks for the
   least privilege that works: `contents: read`, `metadata: read`,
   `pull_requests: write` (comments), `statuses: write`; events `push` and
-  `pull_request`. No `administration`, `checks` or `deployments`.
+  `pull_request`. Only the optional runner manifest adds `administration:
+  write`, `actions: read` and `workflow_job`. Administration is a broad
+  permission. Restrict the GitHub App installation to trusted repositories.
+- **Self-hosted runners.** Each server must opt in to a list of repositories.
+  Kubeify verifies signed events, checks the current job with GitHub and
+  uses a repository-ID-scoped installation token to request a single-use
+  runner configuration. Only that configuration goes to the agent, through
+  an encrypted command. The container receives it over stdin. The runner
+  has a dedicated Docker bridge, no host mounts, no host Docker socket, no
+  Linux capabilities and no privilege escalation. Container isolation still
+  shares the host kernel. On managed hosts a runner-specific firewall
+  policy denies access to the host, private networks, metadata and DNAT
+  destinations. It permits configured upstream DNS and public egress.
+  Unmanaged hosts retain the administrator's network policy. Use dedicated
+  CI hosts and require review for untrusted code.
+  Public repositories require an extra opt-in and never mount a local
+  cache. The optional local dependency and tool cache persists across
+  branches in one private repository slot. Any job there can read or
+  poison the cache. See [runner setup and cache removal](install.md#self-hosted-github-actions-runners).
+- **Docker build runners.** Only opted-in servers and private repositories
+  can use `kubeify-docker`. A separate [rootless BuildKit](https://github.com/moby/buildkit/blob/master/docs/rootless.md)
+  container owns the layer store. The worker sees its Unix socket through
+  a read-only volume mount and can control this job's builder. The
+  deployment builder and Docker Engine are inaccessible through that
+  socket. The builder runs as UID 1000 with SETUID and SETGID for user
+  namespace mapping. Its seccomp and AppArmor profiles are unconfined and
+  its system paths are unmasked to support sandboxed Dockerfile steps.
+  Any workflow step can control this builder. Use dedicated CI hosts and
+  trusted steps and Dockerfiles. Treat layers and cache mounts as shared across
+  branches. See [Docker builds and layer caching](install.md#docker-builds-and-layer-caching).
+- **Shared snapshots.** Every trusted server and branch in a participating
+  private repository can supply executable tools to later jobs. Agents
+  transfer compressed archives over mTLS. The authenticated server and
+  running command determine the repository. Kubeify stores the payload in
+  PostgreSQL, so its contents can also enter database backups. Keep secrets
+  out of caches. Only non-root, networkless helpers unpack snapshots.
+- **Service workers.** The rootless Docker sidecar uses the same user
+  namespace settings as the BuildKit sidecar, plus read and write access to
+  `/dev/net/tun` for nested networking. Its daemon socket belongs to the
+  job. Any step can control it. Services share the job’s network boundary
+  and the daemon’s CPU and memory budget. Use trusted workflows on
+  dedicated hosts. See [service limits](install.md#docker-service-containers).
 - **Webhook verification.** `POST /api/v1/github/webhooks/{app}` is public
   and unauthenticated by design. Before anything else it applies a per
   client address limit (600/min, burst 300; IPv6 by /64, `X-Forwarded-For`

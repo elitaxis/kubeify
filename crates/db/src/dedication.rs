@@ -166,14 +166,16 @@ pub async fn clear_cluster_host_access<'e>(
     Ok(())
 }
 
-/// Orgs other than `except` whose builds run on `server` now.
+/// Orgs whose builds or GitHub Actions workers run on `server` now.
+/// Include workers that are draining after the server was disabled.
 pub async fn orgs_building_on_server<'e>(
     e: impl PgExecutor<'e>,
     server: ServerId,
 ) -> Result<Vec<OrgId>, DbError> {
     Ok(sqlx::query_scalar!(
-        r#"SELECT DISTINCT org_id AS "org_id!: OrgId" FROM deployments
-           WHERE build_server_id = $1 AND state IN ('building', 'pushing')"#,
+        r#"SELECT org_id AS "org_id!: OrgId" FROM deployments
+           WHERE build_server_id = $1 AND state IN ('building', 'pushing')
+           UNION SELECT org_id FROM github_runner_leases WHERE server_id = $1"#,
         server as ServerId,
     )
     .fetch_all(e)

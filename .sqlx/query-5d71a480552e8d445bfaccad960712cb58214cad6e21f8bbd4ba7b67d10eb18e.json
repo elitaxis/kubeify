@@ -1,0 +1,151 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.job_id AS \"job_id!\", a.run_id, a.repository AS \"repository!\",\n                  a.github_host AS \"github_host!\", a.repository_id AS \"repository_id!\",\n                  a.name, a.label AS \"label!\", a.status AS \"status!\", a.conclusion, a.queued_at AS \"queued_at!\",\n                  CASE WHEN a.started_at >= a.queued_at\n                       THEN EXTRACT(EPOCH FROM a.started_at - a.queued_at)::float8 END AS \"queue_seconds?\",\n                  CASE WHEN a.completed_at >= a.started_at\n                       THEN EXTRACT(EPOCH FROM a.completed_at - a.started_at)::float8 END AS \"duration_seconds?\"\n           FROM github_runner_report_jobs a\n           WHERE a.org_id = $1 AND a.queued_at >= $2\n           ORDER BY a.queued_at DESC, a.job_id DESC, a.github_host, a.repository_id LIMIT 25",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_runner_report_jobs",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "run_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_runner_report_jobs",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "repository!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runner_report_jobs",
+            "name": "repository"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "github_host!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runner_report_jobs",
+            "name": "github_host"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "repository_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_runner_report_jobs",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runner_report_jobs",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "label!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runner_report_jobs",
+            "name": "label"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "status!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runner_report_jobs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "conclusion",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runner_report_jobs",
+            "name": "conclusion"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "queued_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_runner_report_jobs",
+            "name": "queued_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "queue_seconds?",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "duration_seconds?",
+        "type_info": "Float8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "5d71a480552e8d445bfaccad960712cb58214cad6e21f8bbd4ba7b67d10eb18e"
+}

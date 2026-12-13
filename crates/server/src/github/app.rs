@@ -197,12 +197,18 @@ pub fn redirect_url(public_base: &str) -> String {
 /// The registration manifest (GitHub "Registering a GitHub App from a
 /// manifest").
 #[must_use]
-pub fn manifest(name: &str, public_base: &str, app: Uuid) -> Value {
+pub fn manifest(name: &str, public_base: &str, app: Uuid, runners: bool) -> Value {
     let base = public_base.trim_end_matches('/');
-    let permissions: serde_json::Map<String, Value> = PERMISSIONS
+    let mut permissions: serde_json::Map<String, Value> = PERMISSIONS
         .iter()
         .map(|(k, v)| ((*k).to_owned(), json!(v)))
         .collect();
+    let mut events = EVENTS.to_vec();
+    if runners {
+        permissions.insert("actions".into(), json!("read"));
+        permissions.insert("administration".into(), json!("write"));
+        events.push("workflow_job");
+    }
     json!({
         "name": name,
         "url": base,
@@ -214,7 +220,7 @@ pub fn manifest(name: &str, public_base: &str, app: Uuid) -> Value {
         "public": false,
         "request_oauth_on_install": false,
         "default_permissions": permissions,
-        "default_events": EVENTS,
+        "default_events": events,
     })
 }
 
@@ -362,7 +368,7 @@ pub(crate) mod tests {
     #[test]
     fn manifest_shape() {
         let id = Uuid::nil();
-        let m = manifest("Kubeify (acme)", "https://panel.example.com/", id);
+        let m = manifest("Kubeify (acme)", "https://panel.example.com/", id, false);
         assert_eq!(m["name"], "Kubeify (acme)");
         assert_eq!(
             m["hook_attributes"]["url"],
@@ -380,6 +386,10 @@ pub(crate) mod tests {
         assert_eq!(m["default_permissions"]["statuses"], "write");
         assert!(m["default_permissions"].get("administration").is_none());
         assert_eq!(m["default_events"], json!(["push", "pull_request"]));
+        let runners = manifest("CI", "https://panel.example.com", id, true);
+        assert_eq!(runners["default_permissions"]["actions"], "read");
+        assert_eq!(runners["default_permissions"]["administration"], "write");
+        assert_eq!(runners["default_events"][2], "workflow_job");
         assert_eq!(
             manifest_post_url(GITHUB_WEB, Some("acme"), "s"),
             "https://github.com/organizations/acme/settings/apps/new?state=s"

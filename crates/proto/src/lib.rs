@@ -34,6 +34,21 @@ pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("kube
 /// Protocol revision implemented by this build (`Hello.protocol_version`).
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Maximum compressed dependency snapshot per repository and architecture.
+pub const RUNNER_CACHE_LIMIT: usize = 64 * 1024 * 1024;
+/// Keep bulk data well under the session message limits.
+pub const RUNNER_CACHE_CHUNK: usize = 256 * 1024;
+
+// Even a debug dump of an enclosing Command or Envelope must omit the
+// single-use registration, which includes the runner's credentials.
+impl std::fmt::Debug for agent::v1::GithubRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GithubRunner")
+            .field("runner_name", &self.runner_name)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use prost::Message;

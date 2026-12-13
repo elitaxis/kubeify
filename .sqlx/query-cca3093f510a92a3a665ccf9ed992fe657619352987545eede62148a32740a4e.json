@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.cache_enabled AND $3 AS \"cache_enabled!\"\n           FROM github_runner_leases l JOIN github_runner_targets_v2 t\n               USING (server_id, installation_ref, repository_id)\n           JOIN github_runner_jobs j USING (installation_ref, repository_id, job_id)\n           WHERE l.id = $1 AND l.command_id IS NULL AND j.queued AND l.slot <= t.slots\n             AND t.full_name = $2 AND l.org_id = t.org_id AND ($3 OR t.allow_public)\n             AND j.services = l.services AND (NOT l.services OR ($3 AND t.services_enabled))\n             AND j.docker_build = l.docker_build AND (NOT l.docker_build OR ($3 AND t.docker_cache_enabled))\n           FOR UPDATE OF l, j FOR SHARE OF t",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cache_enabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "cca3093f510a92a3a665ccf9ed992fe657619352987545eede62148a32740a4e"
+}

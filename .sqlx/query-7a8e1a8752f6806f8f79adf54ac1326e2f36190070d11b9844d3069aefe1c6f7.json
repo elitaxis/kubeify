@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_runner_servers SET cleanup_requested=false,purge_requested=false,\n                  maintenance_command=$2,maintenance_session=$3,maintenance_probe=$4,maintenance_purge=$5,maintenance_services=$6\n                  WHERE server_id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7a8e1a8752f6806f8f79adf54ac1326e2f36190070d11b9844d3069aefe1c6f7"
+}

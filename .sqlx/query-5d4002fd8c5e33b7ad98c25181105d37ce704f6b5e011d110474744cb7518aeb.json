@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH due AS (\n            SELECT r.lease_id FROM github_runner_registrations r\n            WHERE r.retry_at <= now() AND NOT EXISTS\n                (SELECT 1 FROM github_runner_leases l WHERE l.id = r.lease_id)\n            ORDER BY r.retry_at LIMIT 4 FOR UPDATE SKIP LOCKED\n         )\n         UPDATE github_runner_registrations r SET attempts = attempts + 1,\n             retry_at = now() + make_interval(secs => 60 * (1 << least(attempts, 6)))\n         FROM due WHERE r.lease_id = due.lease_id\n         RETURNING r.lease_id, r.app_ref, r.installation_id, r.repository_id, r.full_name, r.runner_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lease_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_runner_registrations",
+            "name": "lease_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "app_ref",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_runner_registrations",
+            "name": "app_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "installation_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_runner_registrations",
+            "name": "installation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_runner_registrations",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "full_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_runner_registrations",
+            "name": "full_name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "runner_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_runner_registrations",
+            "name": "runner_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "5d4002fd8c5e33b7ad98c25181105d37ce704f6b5e011d110474744cb7518aeb"
+}

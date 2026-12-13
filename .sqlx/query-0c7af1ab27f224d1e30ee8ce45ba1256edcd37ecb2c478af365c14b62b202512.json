@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO github_runner_jobs (installation_ref, repository_id, job_id, queued, docker_build, services)\n         SELECT i.id, r.repository_id, $4, $5, $6, $7\n         FROM github_installations i JOIN github_repositories r ON r.installation_ref = i.id\n         WHERE i.app_ref = $1 AND i.installation_id = $2 AND r.repository_id = $3\n           AND (NOT $5 OR (NOT r.archived AND NOT i.suspended))\n           AND ((NOT $5 AND EXISTS (\n                    SELECT 1 FROM github_runner_jobs j WHERE j.installation_ref = i.id\n                    AND j.repository_id = $3 AND j.job_id = $4))\n             OR EXISTS (SELECT 1 FROM github_runner_repositories p JOIN github_runner_servers c\n                       USING (server_id) WHERE c.enabled AND p.installation_ref = i.id\n                       AND p.repository_id = $3 AND (r.private OR c.allow_public)\n                       AND (NOT $6 OR (c.docker_cache_enabled AND r.private))\n                       AND (NOT $7 OR (c.services_enabled AND r.private))))\n         ON CONFLICT (installation_ref, repository_id, job_id)\n         DO UPDATE SET queued = github_runner_jobs.queued AND EXCLUDED.queued",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Bool",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0c7af1ab27f224d1e30ee8ce45ba1256edcd37ecb2c478af365c14b62b202512"
+}

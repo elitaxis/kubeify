@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO github_runner_caches\n         (server_id, installation_ref, repository_id, slot, kind)\n         VALUES ($1,$2,$3,$4,$5)\n         ON CONFLICT (server_id, installation_ref, repository_id, slot, kind)\n         DO UPDATE SET kind=EXCLUDED.kind RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_runner_caches",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "06eebedfa19c0c69e543c08e8e8aaade67b56215e44c16fe83ad51226bb17981"
+}

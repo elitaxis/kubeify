@@ -15,9 +15,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::Stream;
-use kubeify_core::ServerId;
 use kubeify_core::node::{CONTROL_SERVER_NAME, NodeIdentity};
+use kubeify_core::{AgentCommandId, ServerId};
 use kubeify_db::DbError;
+use kubeify_db::github_runner_jobs as snapshots;
 use kubeify_db::servers::{self as db, ServerStatus};
 use kubeify_proto::agent::v1 as pb;
 use kubeify_proto::agent::v1::envelope::Payload;
@@ -433,11 +434,145 @@ fn internal(e: impl std::fmt::Display) -> Status {
     Status::internal("internal error")
 }
 
+// Bound memory independently of the number of connected workers.
+static SNAPSHOT_TRANSFERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+// Wait briefly for matrix siblings, leaving time for the transfer within
+// the agent's 50-second RPC budget. Only authorized requests may queue.
+async fn snapshot_permit() -> Result<tokio::sync::SemaphorePermit<'static>, Status> {
+    tokio::time::timeout(Duration::from_secs(15), SNAPSHOT_TRANSFERS.acquire())
+        .await
+        .map_err(|_| Status::resource_exhausted("cache busy"))?
+        .map_err(|_| Status::unavailable("cache offline"))
+}
+
+impl ControlService {
+    async fn cache_peer<T: Sync>(&self, request: &Request<T>) -> Result<ServerId, Status> {
+        let (info, server) = peer(request)?;
+        if self.hub.is_revoked(server) {
+            return Err(Status::permission_denied("this server was removed"));
+        }
+        check_cert(&self.hub, &info, server, CertUse::Stream).await?;
+        Ok(server)
+    }
+}
+
 type SessionStream = Pin<Box<dyn Stream<Item = Result<pb::Envelope, Status>> + Send + 'static>>;
 
 #[tonic::async_trait]
 impl pb::agent_control_server::AgentControl for ControlService {
     type SessionStream = SessionStream;
+    type RestoreRunnerCacheStream =
+        Pin<Box<dyn Stream<Item = Result<pb::RunnerCacheChunk, Status>> + Send>>;
+
+    async fn restore_runner_cache(
+        &self,
+        request: Request<pb::RunnerCacheRequest>,
+    ) -> Result<Response<Self::RestoreRunnerCacheStream>, Status> {
+        let server = self.cache_peer(&request).await?;
+        let command = request
+            .get_ref()
+            .command_id
+            .parse::<AgentCommandId>()
+            .map_err(|_| Status::invalid_argument("invalid command"))?;
+        if !snapshots::snapshot_allowed(self.hub.pool(), server, command)
+            .await
+            .map_err(internal)?
+        {
+            return Err(Status::permission_denied("no active cache grant"));
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let permit = snapshot_permit().await?;
+        let bytes = snapshots::restore_snapshot(self.hub.pool(), server, command)
+            .await
+            .map_err(internal)?
+            .unwrap_or_default();
+        let (tx, rx) = mpsc::channel(2);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = tokio::time::timeout_at(deadline, async {
+                for chunk in bytes.chunks(kubeify_proto::RUNNER_CACHE_CHUNK) {
+                    if tx
+                        .send(Ok(pb::RunnerCacheChunk {
+                            data: chunk.to_vec(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = tx
+                    .send(Ok(pb::RunnerCacheChunk {
+                        complete: true,
+                        ..Default::default()
+                    }))
+                    .await;
+            })
+            .await;
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn save_runner_cache(
+        &self,
+        request: Request<Streaming<pb::RunnerCacheChunk>>,
+    ) -> Result<Response<pb::RunnerCacheSaved>, Status> {
+        let server = self.cache_peer(&request).await?;
+        let mut input = request.into_inner();
+        let header = tokio::time::timeout(Duration::from_secs(5), input.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("cache header timed out"))??
+            .ok_or_else(|| Status::invalid_argument("missing header"))?;
+        if header.complete || !header.data.is_empty() {
+            return Err(Status::invalid_argument("expected command header"));
+        }
+        let command = header
+            .command_id
+            .parse::<AgentCommandId>()
+            .map_err(|_| Status::invalid_argument("invalid command"))?;
+        if !snapshots::snapshot_allowed(self.hub.pool(), server, command)
+            .await
+            .map_err(internal)?
+        {
+            return Err(Status::permission_denied("no active cache grant"));
+        }
+        // The first payload frame must arrive before reserving any bulk
+        // memory. Hold the permit through publication, not just receipt.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(44);
+        let (_permit, data) = tokio::time::timeout_at(deadline, async {
+            let mut permit = None;
+            let mut data = Vec::new();
+            while let Some(chunk) = input.message().await? {
+                if chunk.complete && chunk.data.is_empty() && !data.is_empty() {
+                    return Ok((permit, data));
+                }
+                if chunk.complete
+                    || !chunk.command_id.is_empty()
+                    || chunk.data.is_empty()
+                    || chunk.data.len() > kubeify_proto::RUNNER_CACHE_CHUNK
+                    || data.len() + chunk.data.len() > kubeify_proto::RUNNER_CACHE_LIMIT
+                {
+                    return Err(Status::invalid_argument("invalid cache chunk"));
+                }
+                if permit.is_none() {
+                    permit = Some(snapshot_permit().await?);
+                }
+                data.extend(chunk.data);
+            }
+            Err(Status::invalid_argument("incomplete snapshot"))
+        })
+        .await
+        .map_err(|_| Status::deadline_exceeded("cache transfer timed out"))??;
+        if !snapshots::save_snapshot(self.hub.pool(), server, command, &data)
+            .await
+            .map_err(internal)?
+        {
+            return Err(Status::permission_denied("cache grant withdrawn"));
+        }
+        Ok(Response::new(pb::RunnerCacheSaved {}))
+    }
 
     async fn session(
         &self,
