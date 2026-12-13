@@ -1493,6 +1493,53 @@ fn parse_ports_label(label: &str) -> BTreeSet<(u16, String)> {
     out
 }
 
+/// Removes the replacement edge `next` a swap left, by its ID, when
+/// Kubeify made it (its labels): anything else under that name is not
+/// Kubeify's to delete, and blocks the edge until someone removes it.
+/// Returns whether there was one.
+async fn remove_leftover(docker: &Docker, next: &str) -> Result<bool, RuntimeError> {
+    let c = match docker
+        .inspect_container(
+            next,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        )
+        .await
+    {
+        Ok(c) => c,
+        Err(e) if super::docker_status(&e) == Some(404) => return Ok(false),
+        Err(e) => {
+            return Err(RuntimeError::docker(
+                "edge_failed",
+                "inspecting the edge router",
+                &e,
+            ));
+        }
+    };
+    let labels = c.config.and_then(|c| c.labels).unwrap_or_default();
+    let id = c.id.unwrap_or_default();
+    if !is_kubeify_edge(&labels) || id.is_empty() {
+        return Err(RuntimeError::new(
+            "edge_failed",
+            format!(
+                "a container named {next} that Kubeify did not create blocks the edge router: rename or remove it"
+            ),
+        ));
+    }
+    tracing::warn!(
+        container = next,
+        id = %id,
+        "removing the replacement edge router an interrupted swap left behind"
+    );
+    super::stop_and_remove(docker, &id, 0).await?;
+    Ok(true)
+}
+
+/// Whether `labels` are those [`recreate`] gives the edge.
+fn is_kubeify_edge(labels: &HashMap<String, String>) -> bool {
+    labels.get(naming::LABEL_MANAGED).map(String::as_str) == Some("true")
+        && labels.get(naming::LABEL_ROLE).map(String::as_str) == Some(naming::ROLE_EDGE)
+}
+
 /// Creates the edge for `d` under [`NEXT_CONTAINER`], then swaps it in for
 /// the running one. Removes the edge when nothing needs it.
 async fn recreate(
@@ -1502,7 +1549,7 @@ async fn recreate(
     d: &Desired,
     report: &dyn super::Report,
 ) -> Result<BTreeSet<String>, RuntimeError> {
-    super::stop_and_remove(docker, NEXT_CONTAINER, 0).await?;
+    remove_leftover(docker, NEXT_CONTAINER).await?;
     if !d.layout.needed() {
         super::stop_and_remove(docker, naming::EDGE_CONTAINER, 5).await?;
         return Ok(BTreeSet::new());
@@ -1786,6 +1833,15 @@ async fn converge(
     // A network created since the routing file was written (another
     // tenant's first deploy) re-renders it: allowlisted routes refuse it.
     let ranges_changed = refresh_internal(docker, edge_dir, &mut d).await;
+    // A replacement exists only inside `recreate`, under this lock: one
+    // found here was left by an agent killed mid-swap. It may hold the
+    // edge's host ports under its temporary name, which would fail every
+    // change on "host port ... is already in use"; without it, no
+    // `kubeify-edge` means the edge is recreated below. Until a converge
+    // runs (a routing command: the server retries an unapplied revision
+    // every few minutes; or a deploy), an interrupted swap leaves no
+    // running edge.
+    remove_leftover(docker, NEXT_CONTAINER).await?;
     let current = current_edge(docker).await;
     // Mesh ports the running edge does not hold yet must be free on the
     // mesh address. When another program holds one (a workload published
@@ -2280,12 +2336,6 @@ pub async fn front_door_check(
         "the installer's Traefik changed its HTTPS port: recreating the edge"
     );
     let result = async {
-        // A replacement started just before a restart can still hold the
-        // desired ports under its temporary name. Release them before
-        // converge checks the bindings, under the same edge lock.
-        if current.is_none() {
-            super::stop_and_remove(docker, NEXT_CONTAINER, 0).await?;
-        }
         let d = converge(docker, edge_dir, &settings, &Change::Routing, report).await?;
         apply_control_plane(d.cp.as_ref(), &spec, d.front_door())?;
         let status = routing_status(&d, &spec, Vec::new());
@@ -3122,6 +3172,292 @@ mod tests {
         save_status(path, &previous);
         assert!(!needs(Some(&started)));
         assert!(!needs(None));
+    }
+
+    /// A Docker API on a local port answering `answer(method, path)`
+    /// (`None`: never), and the requests it got (`METHOD path`).
+    async fn fake_docker(
+        answer: impl Fn(&str, &str) -> Option<(u16, &'static str)> + Send + Sync + 'static,
+    ) -> (Docker, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let answer = std::sync::Arc::new(answer);
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (answer, log) = (answer.clone(), log.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = vec![0u8; 1 << 16];
+                    let head = loop {
+                        if let Some(h) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..h]).to_lowercase();
+                            let body = &buf[h + 4..];
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            let done = if head.contains("transfer-encoding: chunked") {
+                                body.ends_with(b"0\r\n\r\n")
+                            } else {
+                                body.len() >= len
+                            };
+                            if done {
+                                break String::from_utf8_lossy(&buf[..h]).into_owned();
+                            }
+                        }
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let mut words = head.split_whitespace();
+                    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                    log.lock().unwrap().push(format!("{method} {path}"));
+                    let Some((code, body)) = answer(method, path) else {
+                        std::future::pending::<()>().await;
+                        return;
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let docker =
+            Docker::connect_with_http(&addr.to_string(), 5, bollard::API_DEFAULT_VERSION).unwrap();
+        (docker, seen)
+    }
+
+    const NO_SUCH: (u16, &str) = (404, r#"{"message":"no such object"}"#);
+    const FAILS: (u16, &str) = (500, r#"{"message":"daemon error"}"#);
+
+    const OWNED: &str = r#"{"Id":"left0id","Config":{"Labels":{"kubeify.managed":"true","kubeify.role":"edge"}},"State":{"Running":true}}"#;
+    const FOREIGN: &str = r#"{"Id":"other0id","Config":{"Labels":{}},"State":{"Running":true}}"#;
+
+    /// Only the labels `recreate` sets make a container Kubeify's edge.
+    #[test]
+    fn the_edge_is_known_by_its_labels() {
+        let l = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        assert!(is_kubeify_edge(&l(&[
+            (naming::LABEL_MANAGED, "true"),
+            (naming::LABEL_ROLE, naming::ROLE_EDGE),
+        ])));
+        assert!(!is_kubeify_edge(&l(&[(naming::LABEL_MANAGED, "true")])));
+        assert!(!is_kubeify_edge(&l(&[
+            (naming::LABEL_MANAGED, "true"),
+            (naming::LABEL_ROLE, naming::ROLE_REPLICA),
+        ])));
+        assert!(!is_kubeify_edge(&l(&[])));
+    }
+
+    /// Kubeify's leftover replacement is removed by its ID; anything else
+    /// under that name is refused and left alone.
+    #[tokio::test]
+    async fn a_leftover_replacement_is_removed_only_when_kubeifys() {
+        for (inspect, owned) in [(OWNED, true), (FOREIGN, false)] {
+            let (docker, seen) = fake_docker(move |method, path| match (method, path) {
+                ("GET", p) if p.contains("/containers/kubeify-edge-next/json") => {
+                    Some((200, inspect))
+                }
+                ("POST" | "DELETE", p) if p.contains("/containers/left0id") => Some((204, "")),
+                _ => Some(NO_SUCH),
+            })
+            .await;
+            let res = remove_leftover(&docker, NEXT_CONTAINER).await;
+            let seen = seen.lock().unwrap().clone();
+            let changes: Vec<&String> = seen.iter().filter(|r| !r.starts_with("GET ")).collect();
+            if owned {
+                assert!(res.unwrap());
+                assert_eq!(changes.len(), 2, "{changes:?}");
+                assert!(
+                    changes[0].starts_with("POST ")
+                        && changes[0].contains("/containers/left0id/stop")
+                );
+                assert!(
+                    changes[1].starts_with("DELETE ")
+                        && changes[1].contains("/containers/left0id?")
+                );
+            } else {
+                let err = res.unwrap_err();
+                assert!(err.message.contains("did not create"), "{err:?}");
+                assert!(changes.is_empty(), "{changes:?}");
+            }
+        }
+        let (docker, seen) = fake_docker(|_, _| Some(NO_SUCH)).await;
+        assert!(!remove_leftover(&docker, NEXT_CONTAINER).await.unwrap());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// Production 2026-12-13: a self-update restart left a running
+    /// `kubeify-edge-next` holding the edge's host ports and no
+    /// `kubeify-edge`; every change then failed on "host port ... is
+    /// already in use" before `recreate` could remove it. `converge` now
+    /// removes it first (here: the fake Docker frees the port when the
+    /// leftover is deleted) and goes on to recreate the edge (which then
+    /// fails on the fake image pull).
+    #[tokio::test]
+    async fn converge_removes_a_leftover_before_checking_host_ports() {
+        let held = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let held = std::sync::Mutex::new(Some(held));
+        let removed = std::sync::atomic::AtomicBool::new(false);
+        let (docker, seen) = fake_docker(move |method, path| {
+            use std::sync::atomic::Ordering::SeqCst;
+            match (method, path) {
+                ("GET", p)
+                    if p.contains("/containers/kubeify-edge-next/json")
+                        && !removed.load(SeqCst) =>
+                {
+                    Some((200, OWNED))
+                }
+                ("POST", p) if p.contains("/containers/left0id/stop") => Some((204, "")),
+                ("DELETE", p) if p.contains("/containers/left0id") => {
+                    removed.store(true, SeqCst);
+                    held.lock().unwrap().take();
+                    Some((204, ""))
+                }
+                ("GET" | "POST", p) if p.contains("/images/") => Some(FAILS),
+                _ => Some(NO_SUCH),
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        save(
+            dir.path(),
+            &ResourceRoutes {
+                ports: vec![Route {
+                    host_port: port,
+                    protocol: "tcp".into(),
+                    container_port: 80,
+                }],
+                ..routes()
+            },
+        )
+        .unwrap();
+        let settings = pb::EdgeSettings {
+            image: format!(
+                "mirror.gcr.io/library/traefik:v3.5@sha256:{}",
+                "a".repeat(64)
+            ),
+            ..Default::default()
+        };
+        let quiet = &crate::docker::ops::Quiet;
+        let err = converge(&docker, dir.path(), &settings, &Change::Routing, quiet)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "image_pull_failed", "{err:?}");
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|r| r.starts_with("DELETE") && r.contains("/containers/left0id")),
+            "{seen:?}"
+        );
+    }
+
+    /// The real containers, under names of the test's own: Kubeify's
+    /// leftover goes, a foreign container is kept. Skipped without Docker
+    /// unless `KUBEIFY_REQUIRE_DOCKER=1`.
+    #[tokio::test]
+    #[allow(clippy::print_stderr)]
+    async fn removes_only_kubeifys_leftover_in_docker() {
+        use futures::FutureExt as _;
+        const IMAGE: &str = "mirror.gcr.io/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
+        let docker = match Docker::connect_with_defaults() {
+            Ok(d) if d.ping().await.is_ok() => d,
+            _ => {
+                assert!(
+                    std::env::var("KUBEIFY_REQUIRE_DOCKER").as_deref() != Ok("1"),
+                    "Docker is required"
+                );
+                eprintln!("docker unavailable; skipping");
+                return;
+            }
+        };
+        crate::docker::pull(&docker, IMAGE, None, &crate::docker::ops::Quiet)
+            .await
+            .unwrap();
+        let tag = &uuid::Uuid::now_v7().simple().to_string()[20..];
+        let name = format!("kubeify-edgetest-{tag}-next");
+        let created = std::sync::Mutex::new(Vec::new());
+        let body = async {
+            let (name, docker) = (name.as_str(), &docker);
+            let exists = || async {
+                docker
+                    .inspect_container(
+                        name,
+                        None::<bollard::query_parameters::InspectContainerOptions>,
+                    )
+                    .await
+                    .is_ok()
+            };
+            let create = |owned: bool| {
+                let created = &created;
+                async move {
+                    let labels = owned.then(|| {
+                        HashMap::from([
+                            (naming::LABEL_MANAGED.to_owned(), "true".to_owned()),
+                            (naming::LABEL_ROLE.to_owned(), naming::ROLE_EDGE.to_owned()),
+                        ])
+                    });
+                    let id = docker
+                        .create_container(
+                            Some(bollard::query_parameters::CreateContainerOptions {
+                                name: Some(name.to_owned()),
+                                platform: String::new(),
+                            }),
+                            bollard::models::ContainerCreateBody {
+                                image: Some(IMAGE.into()),
+                                cmd: Some(vec!["sleep".into(), "300".into()]),
+                                labels,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap()
+                        .id;
+                    created.lock().unwrap().push(id.clone());
+                    docker
+                        .start_container(
+                            &id,
+                            None::<bollard::query_parameters::StartContainerOptions>,
+                        )
+                        .await
+                        .unwrap();
+                }
+            };
+            assert!(!remove_leftover(docker, name).await.unwrap());
+            create(false).await;
+            assert!(remove_leftover(docker, name).await.is_err());
+            assert!(exists().await);
+            let foreign = created.lock().unwrap()[0].clone();
+            crate::docker::stop_and_remove(docker, &foreign, 0)
+                .await
+                .unwrap();
+            create(true).await;
+            assert!(remove_leftover(docker, name).await.unwrap());
+            assert!(!exists().await);
+        };
+        let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+        // Only what this test created, through the same client.
+        for id in created.into_inner().unwrap() {
+            let _ = crate::docker::stop_and_remove(&docker, &id, 0).await;
+        }
+        if let Err(p) = outcome {
+            std::panic::resume_unwind(p);
+        }
     }
 
     #[test]
