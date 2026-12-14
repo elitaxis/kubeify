@@ -2120,6 +2120,126 @@ async fn chat_mixed_versions_logs_backups_and_retries() {
         assert!(!found.to_string().contains("-xq"));
     }
 
+    // A search that fills `lines` with matches left in the page says so.
+    let one = ask(
+        &admin,
+        format!(
+            "tool get_resource_logs {}",
+            json!({"resource_id":multi,"search":"token","lines":1})
+        ),
+    )
+    .await
+    .expect(200);
+    let result: Value =
+        serde_json::from_str(tools_of(&one)[0]["result"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        result["log"].as_str().unwrap().lines().count(),
+        1,
+        "{result}"
+    );
+    assert_eq!(result["truncated"], true, "{result}");
+
+    // A secret file printed a line at a time: short lines are masked too.
+    let files = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec, server_id)
+         VALUES ($1, $2, $3, $4, 'app', 'files', 'files', '{}', $5)",
+    )
+    .bind(files)
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(server_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut bundle = kubeify_server::deploy::snapshot::SecretBundle::default();
+    bundle
+        .files
+        .push(kubeify_server::deploy::snapshot::BundleFile {
+            path: "/run/secrets/codes".into(),
+            content: b"q7z9k1\nm4w8p2\n".to_vec(),
+            mode: 0o400,
+            uid: 0,
+            gid: 0,
+            secret: true,
+        });
+    let sealed = kubeify_server::deploy::snapshot::seal_bundle(
+        &server.state().keyring,
+        org_id,
+        kubeify_core::ResourceId::from_uuid(files),
+        &bundle,
+    )
+    .await
+    .unwrap();
+    let files_release = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id, number, trigger, state, secrets_ciphertext)
+         SELECT $1, org_id, project_id, environment_id, id, $2, 1, 'deploy', 'succeeded', $3 FROM resources WHERE id = $4",
+    )
+    .bind(files_release)
+    .bind(server_id)
+    .bind(&sealed)
+    .bind(files)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE resources SET current_deployment_id = $1 WHERE id = $2")
+        .bind(files_release)
+        .bind(files)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for (seq, line) in [(1, "q7z9k1"), (2, "m4w8p2")] {
+        sqlx::query(
+            "INSERT INTO log_lines (at, resource_id, server_id, container, replica, deployment_id, stream, line)
+             VALUES (now(), $1, $2, 'files-0', 0, $3, 1, $4)",
+        )
+        .bind(files)
+        .bind(server_id)
+        .bind(files_release)
+        .bind(line)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO deployment_logs (deployment_id, seq, stream, line) VALUES ($1, $2, 'stdout', $3)",
+        )
+        .bind(files_release)
+        .bind(seq)
+        .bind(line)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let before = seen.lock().unwrap().len();
+    let mut stored = String::new();
+    for args in [
+        format!("tool get_resource_logs {}", json!({"resource_id":files})),
+        format!(
+            "tool get_deployment_log {}",
+            json!({"deployment_id":files_release})
+        ),
+    ] {
+        let reply = ask(&admin, args).await.expect(200);
+        assert_eq!(tools_of(&reply)[0]["status"], "ok", "{reply}");
+        let chat = reply["chat"]["id"].as_str().unwrap().to_owned();
+        stored.push_str(
+            &admin
+                .get(&format!("{path}/{chat}"))
+                .await
+                .expect(200)
+                .to_string(),
+        );
+    }
+    let sent = format!("{:?}", &seen.lock().unwrap()[before..]);
+    for text in [&sent, &stored] {
+        assert!(
+            !text.contains("q7z9k1") && !text.contains("m4w8p2"),
+            "a short line of a secret file went out"
+        );
+    }
+
     // Lines without a release (none of Kubeify's containers lack one) are
     // left out: an old line could hold a rotated secret, and with no
     // current release nothing would mask it.

@@ -113,7 +113,8 @@ pub fn scrub<'a>(line: &'a str, secrets: &[String]) -> Cow<'a, str> {
 }
 
 /// Orders secrets for [`scrub`]: unique, longest first, short ones dropped,
-/// multi-line values split into their lines as well.
+/// multi-line values split into their lines as well (with the same minimum:
+/// output arrives a line at a time, so each line must be masked on its own).
 #[must_use]
 pub fn prepare_secrets(values: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -122,7 +123,7 @@ pub fn prepare_secrets(values: impl IntoIterator<Item = String>) -> Vec<String> 
         if v.contains('\n') {
             for l in v.lines() {
                 let l = l.trim();
-                if l.len() >= 8 {
+                if l.len() >= MIN_SECRET_LEN {
                     out.push(l.to_owned());
                 }
             }
@@ -193,6 +194,16 @@ mod tests {
             "key line [redacted]"
         );
         assert!(matches!(scrub("nothing", &secrets), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn short_lines_of_multiline_secrets_are_scrubbed() {
+        // A secret file whose lines are short, printed one line at a time.
+        let secrets = prepare_secrets(vec!["q7z9k1\nm4w8p2\nab\n".into()]);
+        assert_eq!(scrub("q7z9k1", &secrets), REDACTED);
+        assert_eq!(scrub("line m4w8p2 end", &secrets), "line [redacted] end");
+        // Below the minimum stays (as for single-line values).
+        assert_eq!(scrub("ab", &secrets), "ab");
     }
 
     #[test]

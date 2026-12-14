@@ -973,6 +973,7 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
     let mut omitted = 0;
     let mut before: Option<String> = None;
     let mut more = false;
+    let mut cut = false;
     for _ in 0..pages {
         let query: logs::LogQuery = serde_json::from_value(json!({
             "level": a.level, "stream": a.stream, "deployment_id": a.deployment_id,
@@ -982,7 +983,9 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
         let Json(page) =
             logs::search_logs(c.st(), c.who(), ApiPath(a.resource_id), ApiQuery(query)).await?;
         for l in page.items {
+            // Full with lines left unread in this page: the answer is cut.
             if kept.len() == max {
+                cut = true;
                 break;
             }
             let Some(release) = l.deployment_id.map(DeploymentId::from_uuid) else {
@@ -1032,7 +1035,7 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
     let (log, truncated) = tail(kept, max, c.log_bytes());
     let mut out = json!({
         "resource": r.name, "log": log,
-        "truncated": truncated || omitted > 0 || more
+        "truncated": truncated || omitted > 0 || more || cut
     });
     if omitted > 0 {
         out["omitted_lines"] = json!(omitted);
