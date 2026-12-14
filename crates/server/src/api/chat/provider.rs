@@ -424,7 +424,8 @@ fn assistant(content: String, thinking: &str, trace: Trace) -> ChatMessage {
         content,
         created_at: OffsetDateTime::now_utc(),
         action: None,
-        thinking: (!thinking.trim().is_empty()).then(|| clipped(thinking.trim(), MAX_THINKING)),
+        // Within 16 KiB, the cut marker included.
+        thinking: (!thinking.trim().is_empty()).then(|| fit(thinking.trim(), MAX_THINKING)),
         tools: trace.calls,
     }
 }
@@ -694,6 +695,15 @@ mod tests {
         let v = r.value(&json!({"x\0k3y-value": ["n\0ul", 1], "t": "k3y-value"}));
         assert_eq!(v, json!({"x[redacted]": ["nul", 1], "t": "[redacted]"}));
         assert!(!v.to_string().contains("\\u0000"));
+    }
+
+    #[test]
+    fn stored_reasoning_stays_within_its_cap() {
+        let long = "é".repeat(super::MAX_THINKING);
+        let message = super::assistant("answer".into(), &long, super::Trace::default());
+        let thinking = message.thinking.unwrap();
+        assert!(thinking.len() <= super::MAX_THINKING, "{}", thinking.len());
+        assert!(thinking.ends_with("[truncated]"));
     }
 
     #[test]

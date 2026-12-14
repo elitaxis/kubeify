@@ -2240,6 +2240,149 @@ async fn chat_mixed_versions_logs_backups_and_retries() {
         );
     }
 
+    // A compose build seals its snapshot again (with interpolated service
+    // secrets) under the same release: the cached earlier set is not used.
+    let stack = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec, server_id)
+         VALUES ($1, $2, $3, $4, 'app', 'stack', 'stack', '{}', $5)",
+    )
+    .bind(stack)
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(server_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let seal = |bundle: kubeify_server::deploy::snapshot::SecretBundle| {
+        let keyring = server.state().keyring.clone();
+        async move {
+            kubeify_server::deploy::snapshot::seal_bundle(
+                &keyring,
+                org_id,
+                kubeify_core::ResourceId::from_uuid(stack),
+                &bundle,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    // Before the build: two 3-byte parts, each too short to mask.
+    let mut early = kubeify_server::deploy::snapshot::SecretBundle::default();
+    for (k, v) in [("A_PART", "q1w"), ("B_PART", "e2r")] {
+        early.env.insert(k.into(), v.into());
+        early.secret_env.push(k.into());
+    }
+    let stack_release = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id, number, trigger, state, secrets_ciphertext)
+         SELECT $1, org_id, project_id, environment_id, id, $2, 1, 'deploy', 'building', $3 FROM resources WHERE id = $4",
+    )
+    .bind(stack_release)
+    .bind(server_id)
+    .bind(seal(early.clone()).await)
+    .bind(stack)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let release_id = kubeify_core::DeploymentId::from_uuid(stack_release);
+    let keyring = server.state().keyring.clone();
+    // Warm the cache (as reading the log during the build does).
+    let warm = kubeify_server::ops::logs::release_secrets(&db.pool, &keyring, release_id).await;
+    assert!(!warm.iter().any(|s| s == "q1we2r"));
+    let mut built = early.clone();
+    let mut service = kubeify_server::deploy::snapshot::ServiceEnv::default();
+    service.env.insert("TOKEN".into(), "q1we2r".into());
+    service.secret_env.push("TOKEN".into());
+    built.services.insert("web".into(), service);
+    sqlx::query(
+        "UPDATE deployments SET secrets_ciphertext = $1, state = 'succeeded' WHERE id = $2",
+    )
+    .bind(seal(built).await)
+    .bind(stack_release)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE resources SET current_deployment_id = $1 WHERE id = $2")
+        .bind(stack_release)
+        .bind(stack)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // What ingestion scrubs with now.
+    let fresh = kubeify_server::ops::logs::release_secrets(&db.pool, &keyring, release_id).await;
+    assert_eq!(
+        kubeify_core::ops::logs::scrub("token q1we2r", &fresh),
+        "token [redacted]"
+    );
+    sqlx::query("INSERT INTO deployment_logs (deployment_id, seq, stream, line) VALUES ($1, 1, 'stdout', 'token q1we2r')")
+        .bind(stack_release)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let before = seen.lock().unwrap().len();
+    let reply = ask(
+        &admin,
+        format!(
+            "tool get_deployment_log {}",
+            json!({"deployment_id":stack_release})
+        ),
+    )
+    .await
+    .expect(200);
+    assert_eq!(tools_of(&reply)[0]["status"], "ok", "{reply}");
+    let chat = reply["chat"]["id"].as_str().unwrap().to_owned();
+    let stored = admin
+        .get(&format!("{path}/{chat}"))
+        .await
+        .expect(200)
+        .to_string();
+    let sent = format!("{:?}", &seen.lock().unwrap()[before..]);
+    for text in [&sent, &stored] {
+        assert!(
+            !text.contains("q1we2r"),
+            "the resealed compose secret went out"
+        );
+    }
+
+    // A tool that takes no arguments refuses an invented one.
+    let invented = ask(&admin, "tool list_projects {\"filter\":\"shop\"}".into())
+        .await
+        .expect(200);
+    assert_eq!(tools_of(&invented)[0]["status"], "refused", "{invented}");
+
+    // Build settings as stored: the build server, and the Dockerfile builder
+    // an omitted one means.
+    let built_app = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec, server_id)
+         VALUES ($1, $2, $3, $4, 'app', 'built', 'built', $5, $6)",
+    )
+    .bind(built_app)
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(json!({
+        "source": {"type":"git","url":"https://github.com/acme/api.git"},
+        "build": {"server_id": server_id, "cache_mb": 512}
+    }))
+    .bind(server_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let detail = ask(
+        &admin,
+        format!("tool get_resource {}", json!({"resource_id":built_app})),
+    )
+    .await
+    .expect(200);
+    let result: Value =
+        serde_json::from_str(tools_of(&detail)[0]["result"].as_str().unwrap()).unwrap();
+    assert_eq!(result["source"]["builder"], "dockerfile", "{result}");
+    assert_eq!(result["build"]["server_id"], json!(server_id), "{result}");
+    assert_eq!(result["build"]["cache_mb"], 512, "{result}");
+
     // Lines without a release (none of Kubeify's containers lack one) are
     // left out: an old line could hold a rotated secret, and with no
     // current release nothing would mask it.

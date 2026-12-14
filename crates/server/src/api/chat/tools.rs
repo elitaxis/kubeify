@@ -605,6 +605,11 @@ fn source_summary(spec: &Value) -> Value {
             ],
         );
     }
+    // An omitted builder of a repository build means the Dockerfile.
+    if matches!(source["type"].as_str(), Some("dockerfile" | "git")) && out.get("builder").is_none()
+    {
+        out["builder"] = json!("dockerfile");
+    }
     if let Some(services) = source.get("services").and_then(Value::as_object) {
         out["services"] = json!(services.keys().take(50).collect::<Vec<_>>());
     }
@@ -708,7 +713,8 @@ async fn get_resource(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
         // Placement labels are free text (never returned): only a pinned server.
         "placement": pick(&v["placement"], &["server_id"]), "desired_state": v["desired_state"],
         "source": source_summary(spec),
-        "build": pick(&spec["build"], &["builder", "server", "location"]),
+        // `BuildSettings` (the builder is the source's, above).
+        "build": pick(&spec["build"], &["server_id", "cache_mb", "timeout_seconds", "platforms"]),
         "replicas": spec["replicas"], "limits": spec["limits"], "restart": spec["restart"],
         "health_check": health, "container_ports": ports, "published_ports": v["ports"],
         "exposure": exposure, "volumes": volumes, "files": files,
@@ -1631,6 +1637,12 @@ async fn propose(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Result<Out
     }))
 }
 
+/// The arguments of a tool that takes none: an invented filter is refused,
+/// not silently ignored.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArgs {}
+
 /// Every tool name, for traces: anything else is stored as `unknown_tool`.
 const NAMES: [&str; 12] = [
     "list_projects",
@@ -1665,7 +1677,10 @@ pub(super) async fn run(
 ) -> Result<Outcome, Fail> {
     let pool = authz::authorize_pool_read(c.actor()).is_ok();
     let data = match name {
-        "list_projects" => list_projects(c, scope).await,
+        "list_projects" => match parse::<NoArgs>(args) {
+            Ok(NoArgs {}) => list_projects(c, scope).await,
+            Err(e) => Err(e),
+        },
         "list_resources" => list_resources(c, scope, args).await,
         "get_resource" => get_resource(c, scope, args).await,
         "list_deployments" => list_deployments(c, scope, args).await,
@@ -1673,8 +1688,14 @@ pub(super) async fn run(
         "get_resource_logs" => get_resource_logs(c, scope, args).await,
         "list_domains" => list_domains(c, scope, args).await,
         "list_backups" => list_backups(c, scope, args).await,
-        "list_attention" => list_attention(c, scope).await,
-        "list_servers" if pool => list_servers(c, scope).await,
+        "list_attention" => match parse::<NoArgs>(args) {
+            Ok(NoArgs {}) => list_attention(c, scope).await,
+            Err(e) => Err(e),
+        },
+        "list_servers" if pool => match parse::<NoArgs>(args) {
+            Ok(NoArgs {}) => list_servers(c, scope).await,
+            Err(e) => Err(e),
+        },
         "get_server" if pool => get_server(c, scope, args).await,
         "propose_action" => return propose(c, scope, args).await,
         _ => refuse("Unknown or unavailable tool."),
