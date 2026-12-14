@@ -7,6 +7,30 @@ import http from "node:http"
 import net from "node:net"
 
 const port = Number(process.env.PORT ?? 3100)
+
+// A reply that exercises the dashboard's Markdown: what the chat spec checks.
+const FORMATTED = [
+  "## Deployment summary",
+  "",
+  "- [x] Build passed",
+  "- [ ] Health check pending",
+  "",
+  "| Resource | State |",
+  "| --- | --- |",
+  "| api | running |",
+  "",
+  "Restart it with `kubeify restart api`. <b>raw html stays text</b> [docs](https://example.com/docs) [bad](javascript:alert(1))",
+  "",
+  "![tracking pixel](https://example.com/pixel.png)",
+  "",
+  "```bash",
+  "echo \"hello\"",
+  "```",
+  "",
+  "```html",
+  "<h1 style=\"color: teal\">Preview works</h1><script>parent.postMessage(\"escaped\", \"*\")</script><img src=\"https://example.com/x.png\">",
+  "```",
+].join("\n")
 const apiPort = Number(process.env.E2E_API_PORT ?? 18080)
 
 function forwarded(request) {
@@ -26,14 +50,19 @@ const server = http.createServer((request, response) => {
     request.on("data", (chunk) => { body += chunk })
     request.on("end", () => {
       try {
-        const { model, messages, tools } = JSON.parse(body)
+        const { model, messages, tools = [], reasoning_effort: effort } = JSON.parse(body)
         if (request.method !== "POST" || request.headers.authorization !== "Bearer test-provider-key" ||
             request.headers.cookie || model !== "test-model") {
           return response.writeHead(401).end()
         }
         const last = messages.at(-1)
         const message = { role: "assistant" }
-        if (last.role === "user" && tools.some((tool) => tool.function.name === "list_resources")) {
+        if (last.role === "user" && last.content === "Show me some formatting") {
+          message.reasoning = "The user wants formatting. I will use a heading, a table and code."
+          message.content = FORMATTED
+        } else if (last.role === "user" && last.content === "Which thinking level?") {
+          message.content = `Thinking level: **${effort ?? "off"}**`
+        } else if (last.role === "user" && tools.some((tool) => tool.function.name === "list_resources")) {
           message.tool_calls = [{ id: "resources", type: "function", function: { name: "list_resources", arguments: "{}" } }]
         } else if (last.role === "tool" && last.tool_call_id === "resources" && Array.isArray(JSON.parse(last.content).resources)) {
           message.content = "The deployment looks healthy."
