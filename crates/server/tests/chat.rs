@@ -324,13 +324,24 @@ async fn chat_permissions_persistence_and_provider_isolation() {
 
 type Seen = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
 
+/// Fired by the scripted model while it is about to refuse `revoke-retry`.
+static RETRY_REFUSING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// A scripted model for tools, limits and reasoning. The last user message
 /// picks the script; every request body is recorded.
 async fn scripted(
     axum::extract::State(seen): axum::extract::State<Seen>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, StatusCode> {
     seen.lock().unwrap().push(body.clone());
+    // The provider key this request carried, for models that leak it.
+    let key = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_owned();
     let messages = body["messages"].as_array().unwrap();
     let user = messages.iter().rev().find(|m| m["role"] == "user").unwrap()["content"]
         .as_str()
@@ -376,8 +387,20 @@ async fn scripted(
     } else if word == "big" && fresh {
         json!({"content":"","tool_calls":calls("list_resources", json!({}), 8)})
     } else if word == "leak" && fresh {
-        json!({"content":"","reasoning_content":"The key is provider-only.",
-               "tool_calls":calls("list_resources", json!({"name":"provider-only"}), 1)})
+        json!({"content":"","reasoning_content":format!("The key is {key}."),
+               "tool_calls":calls("list_resources", {
+                   let mut args = serde_json::Map::new();
+                   args.insert("name".into(), json!(key));
+                   args.insert(key.clone(), json!(1));
+                   Value::Object(args)
+               }, 1)})
+    } else if word == "leak" && last["role"] == "tool" {
+        json!({"content":format!("Done {key}"),"reasoning_content":format!("Again {key}")})
+    } else if word == "revoke-retry" && fresh && effort.is_some() {
+        // Refuse the reasoning effort slowly, so access can change before the retry.
+        RETRY_REFUSING.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        return Err(StatusCode::BAD_REQUEST);
     } else if user == "fail-late" && fresh {
         call("list_projects", json!({}))
     } else if user == "slow" {
@@ -1141,19 +1164,30 @@ async fn chat_scope_edges_secrets_and_budgets() {
         .await
         .unwrap();
     let sending = tokio::spawn(ask(&logger, format!("batch {deployment} {resource}")));
-    loop {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
-             AND wait_event_type = 'Lock' AND query ILIKE '%deployment_logs%'",
-        )
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        if waiting > 0 {
-            break;
+    let blocked = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            assert!(
+                !sending.is_finished(),
+                "the send ended before its log query blocked"
+            );
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+                 AND wait_event_type = 'Lock' AND query ILIKE '%deployment_logs%'",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    })
+    .await;
+    assert!(
+        blocked.is_ok(),
+        "the log query never blocked on the table lock"
+    );
     tenancy::delete_membership(&db.pool, membership)
         .await
         .unwrap();
@@ -1224,6 +1258,437 @@ async fn chat_scope_edges_secrets_and_budgets() {
     let before = seen.lock().unwrap().len();
     ask(&admin, "fail-late".into()).await.expect(503);
     assert_eq!(seen.lock().unwrap().len() - before, 2);
+
+    provider.abort();
+    server.shutdown().await;
+}
+
+/// `ReadScope` as releases up to 1.4.4 read and write it, with their check.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OldScope {
+    resources: std::collections::HashSet<kubeify_core::authz::Target>,
+    servers: bool,
+}
+
+fn old_allowed(scope: &OldScope, actor: &kubeify_core::authz::Actor, org: OrgId) -> bool {
+    use kubeify_core::authz::{self, Permission};
+    actor.is_member_of(org)
+        && (!scope.servers || authz::authorize_pool_read(actor).is_ok())
+        && scope.resources.iter().all(|target| {
+            target.org_id() == org
+                && authz::visible(actor, target)
+                && authz::authorize(actor, Permission::ResourceRead, target).is_ok()
+        })
+}
+
+async fn actor_of(db: &TestDatabase, user: UserId) -> kubeify_core::authz::Actor {
+    let (admin, grants) = tenancy::live_principal(&db.pool, user, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    kubeify_core::authz::Actor::new(
+        kubeify_core::authz::Identity::User { user_id: user },
+        admin,
+        grants,
+    )
+}
+
+async fn stored_scope(db: &TestDatabase, chat: &str) -> Value {
+    sqlx::query_scalar("SELECT read_scope FROM ai_chats WHERE id = $1::uuid")
+        .bind(chat)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn chat_mixed_versions_logs_backups_and_retries() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let org_id = OrgId::from_uuid(org);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen: Seen = Seen::default();
+    let recorded = seen.clone();
+    let provider = tokio::spawn(async move {
+        let app = Router::new()
+            .route("/v1/chat/completions", post(scripted))
+            .with_state(recorded);
+        axum::serve(listener, app).await.unwrap();
+    });
+    let server = common::start(&db, &[("KUBEIFY_SERVER_TRUSTED_AI_BASE_URL", &endpoint)]).await;
+    let admin = browser(&db, &server, owner.id).await;
+    let path = format!("/api/v1/orgs/{org}/chats");
+    let settings = json!({"provider":"openai_compatible","model":"local-llm","base_url":endpoint,"api_key":"provider-only"});
+    admin.put(SETTINGS, settings.clone()).await.expect(200);
+    let ask = |b: &Browser, text: String| {
+        let b = b.clone();
+        let path = path.clone();
+        async move { b.post(&path, json!({ "content": text })).await }
+    };
+    let grant = |user: UserId, scope: Scope, role: kubeify_core::RoleId| {
+        let pool = db.pool.clone();
+        async move {
+            tenancy::create_membership(&pool, user, &scope, role, Some(owner.id))
+                .await
+                .unwrap()
+        }
+    };
+
+    let server_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO servers (id, name, status) VALUES ($1, 'fra-1', 'online')")
+        .bind(server_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let project = admin
+        .post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name":"Shop","environments":["production"]}),
+        )
+        .await
+        .expect(201);
+    let project_id: ProjectId = serde_json::from_value(project["project"]["id"].clone()).unwrap();
+    let production: EnvironmentId =
+        serde_json::from_value(project["environments"][0]["id"].clone()).unwrap();
+    let mut ids = Vec::new();
+    for (name, kind) in [
+        ("api", "app"),
+        ("orders", "database"),
+        ("events", "database"),
+    ] {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec, server_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $6, '{}', $7)",
+        )
+        .bind(id)
+        .bind(org)
+        .bind(project_id.as_uuid())
+        .bind(production.as_uuid())
+        .bind(kind)
+        .bind(name)
+        .bind(server_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let (api, orders, events) = (ids[0], ids[1], ids[2]);
+
+    // 1. Mixed versions. A pool reader (server:read in another org) with
+    // no log access in this one: 1.4.4's own check refuses the sealed
+    // log transcript, and so does this release, also after an old writer.
+    let logs = ask(
+        &admin,
+        format!("tool get_resource_logs {}", json!({"resource_id":api})),
+    )
+    .await
+    .expect(200);
+    let logs_chat = logs["chat"]["id"].as_str().unwrap().to_owned();
+    let detail = ask(
+        &admin,
+        format!("tool get_resource {}", json!({"resource_id":api})),
+    )
+    .await
+    .expect(200);
+    let detail_chat = detail["chat"]["id"].as_str().unwrap().to_owned();
+    let browse = admin
+        .post(
+            &format!("/api/v1/orgs/{org}/roles"),
+            json!({"name":"Browse","permissions":["org:read","member:read"]}),
+        )
+        .await
+        .expect(201);
+    let browse: kubeify_core::RoleId = serde_json::from_value(browse["id"].clone()).unwrap();
+    let second = admin
+        .post("/api/v1/orgs", json!({"name":"Second"}))
+        .await
+        .expect(201);
+    let second_org = OrgId::from_uuid(second["id"].as_str().unwrap().parse().unwrap());
+    let pool_reader = common::user(&db, "pool-reader@example.com").await;
+    grant(pool_reader.id, Scope::Org { org_id }, browse).await;
+    grant(
+        pool_reader.id,
+        Scope::Org { org_id: second_org },
+        BuiltinRole::Viewer.id(),
+    )
+    .await;
+    let viewer = common::user(&db, "viewer3@example.com").await;
+    grant(viewer.id, Scope::Org { org_id }, BuiltinRole::Viewer.id()).await;
+    let reader_actor = actor_of(&db, pool_reader.id).await;
+    assert!(kubeify_core::authz::authorize_pool_read(&reader_actor).is_ok());
+    let sealed: OldScope = serde_json::from_value(stored_scope(&db, &logs_chat).await).unwrap();
+    assert!(
+        !old_allowed(&sealed, &reader_actor, org_id),
+        "1.4.4 would show the logs"
+    );
+    assert!(!old_allowed(
+        &sealed,
+        &actor_of(&db, owner.id).await,
+        org_id
+    ));
+    let plain: OldScope = serde_json::from_value(stored_scope(&db, &detail_chat).await).unwrap();
+    assert!(old_allowed(&plain, &actor_of(&db, viewer.id).await, org_id));
+    let pool_reader = browser(&db, &server, pool_reader.id).await;
+    let viewer = browser(&db, &server, viewer.id).await;
+    pool_reader
+        .get(&format!("{path}/{logs_chat}"))
+        .await
+        .expect(404);
+    assert!(
+        !pool_reader
+            .get(&path)
+            .await
+            .expect(200)
+            .to_string()
+            .contains(&logs_chat)
+    );
+    viewer.get(&format!("{path}/{logs_chat}")).await.expect(200);
+    // An old writer's round trip (which 1.4.4 cannot even reach for a
+    // sealed scope) leaves it unreadable for everyone, list included.
+    for (chat, scope) in [(&logs_chat, &sealed), (&detail_chat, &plain)] {
+        sqlx::query("UPDATE ai_chats SET read_scope = $2 WHERE id = $1::uuid")
+            .bind(chat)
+            .bind(serde_json::to_value(scope).unwrap())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    admin.get(&format!("{path}/{logs_chat}")).await.expect(404);
+    viewer.get(&format!("{path}/{logs_chat}")).await.expect(404);
+    assert!(
+        !admin
+            .get(&path)
+            .await
+            .expect(200)
+            .to_string()
+            .contains(&logs_chat)
+    );
+    // A resources-only chat written back by 1.4.4 is not over-locked.
+    viewer
+        .get(&format!("{path}/{detail_chat}"))
+        .await
+        .expect(200);
+    assert!(
+        viewer
+            .get(&path)
+            .await
+            .expect(200)
+            .to_string()
+            .contains(&detail_chat)
+    );
+
+    // 2 and 4. A visible log-only reader gets lines, not deployment
+    // metadata; the tail keeps the newest (escaped) lines and says so.
+    let deployment = Uuid::now_v7();
+    let short = Uuid::now_v7();
+    for (id, n, number) in [(deployment, 12_000, 7), (short, 3, 8)] {
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id, number, trigger, state)
+             SELECT $1, org_id, project_id, environment_id, id, $2, $4, 'deploy', 'failed' FROM resources WHERE id = $3",
+        )
+        .bind(id)
+        .bind(server_id)
+        .bind(api)
+        .bind(number)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO deployment_logs (deployment_id, seq, stream, line)
+             SELECT $1, i, 'stdout',
+                    CASE WHEN i = $2 THEN '{\"level\":\"error\",\"msg\":\"FINAL-ERROR-LINE\"}'
+                         ELSE '{\"level\":\"info\",\"msg\":\"' || repeat('\"', 60) || '\",\"n\":' || i || '}' END
+             FROM generate_series(1, $2) AS i",
+        )
+        .bind(id)
+        .bind(n)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let log_role = admin
+        .post(
+            &format!("/api/v1/orgs/{org}/roles"),
+            json!({"name":"Log reader","permissions":["member:read","project:read","log:read"]}),
+        )
+        .await
+        .expect(201);
+    let log_reader = common::user(&db, "log-reader@example.com").await;
+    grant(
+        log_reader.id,
+        Scope::Org { org_id },
+        serde_json::from_value(log_role["id"].clone()).unwrap(),
+    )
+    .await;
+    let log_reader = browser(&db, &server, log_reader.id).await;
+    log_reader.put(SETTINGS, settings.clone()).await.expect(200);
+    let tail = ask(
+        &log_reader,
+        format!(
+            "tool get_deployment_log {}",
+            json!({"deployment_id":deployment,"lines":200})
+        ),
+    )
+    .await
+    .expect(200);
+    let trace = tools_of(&tail);
+    assert_eq!(trace[0]["status"], "ok", "{tail}");
+    let result: Value = serde_json::from_str(trace[0]["result"].as_str().unwrap()).unwrap();
+    assert!(
+        result.get("number").is_none() && result.get("state").is_none(),
+        "{result}"
+    );
+    assert_eq!(result["truncated"], true);
+    assert!(
+        result["log"]
+            .as_str()
+            .unwrap()
+            .ends_with("FINAL-ERROR-LINE\"}")
+    );
+    let sent = tool_messages(seen.lock().unwrap().last().unwrap());
+    let to_model: Value = serde_json::from_str(&sent[0]).expect("valid JSON for the model");
+    assert!(
+        to_model["log"]
+            .as_str()
+            .unwrap()
+            .contains("FINAL-ERROR-LINE")
+    );
+    assert!(sent[0].len() <= 16 * 1024);
+    let whole = ask(
+        &log_reader,
+        format!(
+            "tool get_deployment_log {}",
+            json!({"deployment_id":short,"lines":200})
+        ),
+    )
+    .await
+    .expect(200);
+    let result: Value =
+        serde_json::from_str(tools_of(&whole)[0]["result"].as_str().unwrap()).unwrap();
+    assert_eq!(result["truncated"], false, "{result}");
+    assert_eq!(result["log"].as_str().unwrap().lines().count(), 3);
+
+    // 3. A key with quotes and a backslash is redacted in every stored field.
+    let odd_key = "esc\"aped\\key-0123";
+    let mut odd = settings.clone();
+    odd["api_key"] = json!(odd_key);
+    let keyholder = common::user(&db, "keyholder@example.com").await;
+    grant(
+        keyholder.id,
+        Scope::Org { org_id },
+        BuiltinRole::Viewer.id(),
+    )
+    .await;
+    let keyholder = browser(&db, &server, keyholder.id).await;
+    keyholder.put(SETTINGS, odd).await.expect(200);
+    let leak = ask(&keyholder, "leak".into()).await.expect(200);
+    let text = leak.to_string();
+    let escaped = serde_json::to_string(odd_key).unwrap();
+    assert!(!text.contains(&escaped[1..escaped.len() - 1]), "{text}");
+    for field in [
+        leak["messages"][1]["content"].as_str().unwrap(),
+        leak["messages"][1]["thinking"].as_str().unwrap(),
+        tools_of(&leak)[0]["arguments"].as_str().unwrap(),
+        tools_of(&leak)[0]["result"].as_str().unwrap(),
+    ] {
+        assert!(
+            !field.contains(odd_key) && !field.contains("esc"),
+            "{field}"
+        );
+    }
+    assert!(
+        tools_of(&leak)[0]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("[redacted]")
+    );
+
+    // 5. One resource's backups come from its own pages, not the org's newest.
+    sqlx::query(
+        "INSERT INTO backups (id, org_id, project_id, environment_id, resource_id, resource_name, trigger, source_kind, engine, status, dir, created_at, finished_at)
+         VALUES ($1, $2, $3, $4, $5, 'orders', 'manual', 'database', 'postgres', 'succeeded', 'old', now() - interval '30 days', now() - interval '30 days')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(orders)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO backups (id, org_id, project_id, environment_id, resource_id, resource_name, trigger, source_kind, engine, status, dir, created_at, finished_at)
+         SELECT gen_random_uuid(), $1, $2, $3, $4, 'events', 'manual', 'database', 'postgres', 'succeeded', 'n' || i, now() - i * interval '1 minute', now()
+         FROM generate_series(1, 120) AS i",
+    )
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(events)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let backups = ask(
+        &admin,
+        format!("tool list_backups {}", json!({"resource_id":orders})),
+    )
+    .await
+    .expect(200);
+    let result: Value =
+        serde_json::from_str(tools_of(&backups)[0]["result"].as_str().unwrap()).unwrap();
+    let recent = result["recent_backups"].as_array().unwrap();
+    assert_eq!(recent.len(), 1, "{result}");
+    assert_eq!(recent[0]["resource_name"], "orders");
+    let other_org = ask(
+        &admin,
+        format!(
+            "tool list_backups {}",
+            json!({"resource_id":Uuid::now_v7()})
+        ),
+    )
+    .await
+    .expect(200);
+    assert_eq!(tools_of(&other_org)[0]["status"], "refused");
+
+    // 6. A refused request is retried only after access is checked again.
+    let retry_role = admin
+        .post(
+            &format!("/api/v1/orgs/{org}/roles"),
+            json!({"name":"Retry","permissions":["org:read","member:read","project:read","resource:read"]}),
+        )
+        .await
+        .expect(201);
+    let retrier = common::user(&db, "retrier@example.com").await;
+    let membership = grant(
+        retrier.id,
+        Scope::Org { org_id },
+        serde_json::from_value(retry_role["id"].clone()).unwrap(),
+    )
+    .await;
+    let retrier = browser(&db, &server, retrier.id).await;
+    let mut thinking = settings.clone();
+    thinking["thinking"] = json!("high");
+    retrier.put(SETTINGS, thinking).await.expect(200);
+    let before = seen.lock().unwrap().len();
+    let sending = tokio::spawn(ask(&retrier, "revoke-retry".into()));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        RETRY_REFUSING.notified(),
+    )
+    .await
+    .expect("the provider never saw the first attempt");
+    tenancy::delete_membership(&db.pool, membership)
+        .await
+        .unwrap();
+    let refused = sending.await.unwrap();
+    assert!(
+        refused.status == StatusCode::FORBIDDEN || refused.status == StatusCode::UNAUTHORIZED,
+        "{:?}",
+        refused.status
+    );
+    assert_eq!(seen.lock().unwrap().len() - before, 1, "the retry went out");
 
     provider.abort();
     server.shutdown().await;

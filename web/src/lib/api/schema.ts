@@ -8584,7 +8584,7 @@ export interface components {
         /**
          * @description One tool call the assistant made for a reply, as stored: read-only
          *     projections that never contain secrets, capped (arguments 2 KiB, result
-         *     8 KiB, 64 KiB and 32 calls per reply).
+         *     16 KiB, 64 KiB and 32 calls per reply).
          */
         ChatToolCall: {
             /** @description Arguments as compact JSON (empty when over the cap). */

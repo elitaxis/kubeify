@@ -1851,6 +1851,19 @@ pub async fn append_logs(
     Ok(())
 }
 
+/// How many lines a deployment's log has (its last sequence number).
+pub async fn deployment_log_len<'e>(
+    e: impl PgExecutor<'e>,
+    deployment: DeploymentId,
+) -> Result<i32, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT COALESCE(MAX(seq), 0) AS "n!" FROM deployment_logs WHERE deployment_id = $1"#,
+        deployment as DeploymentId,
+    )
+    .fetch_one(e)
+    .await?)
+}
+
 /// Lines after `after` (sequence), at most `limit`.
 pub async fn logs_after<'e>(
     e: impl PgExecutor<'e>,

@@ -105,7 +105,7 @@ const MAX_TOOL_OUTPUT: usize = 96 * 1024;
 const NOTE_RESERVE: usize = 1024;
 /// Stored per traced call: arguments and result.
 const MAX_TRACE_ARGS: usize = 2 * 1024;
-const MAX_TRACE_RESULT: usize = 8 * 1024;
+const MAX_TRACE_RESULT: usize = 16 * 1024;
 /// Stored per reply: traced calls and their results in total.
 const MAX_TRACE_CALLS: usize = 32;
 const MAX_TRACE_TOTAL: usize = 64 * 1024;
@@ -202,7 +202,8 @@ struct Function {
     arguments: Option<String>,
 }
 
-/// One provider answer, with the assistant message to send back.
+/// One provider answer, with the assistant message to send back. `None`
+/// from [`complete`]: refused, and `Features` changed for another attempt.
 struct Reply {
     content: String,
     reasoning: String,
@@ -227,11 +228,11 @@ async fn complete(
     request: (&Value, &Value),
     (last, fallback): (bool, bool),
     timeout: Duration,
-) -> Result<Reply, ApiError> {
+) -> Result<Option<Reply>, ApiError> {
     // A request cut short by the reply's own deadline is the reply running out of time.
     let deadline_bound = timeout < Duration::from_secs(90);
     let (base, tools) = request;
-    loop {
+    {
         let mut body = base.clone();
         let object = body
             .as_object_mut()
@@ -267,12 +268,13 @@ async fn complete(
                 StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
             )
         {
+            // Try again without it (the caller rechecks access first).
             if features.reasoning.take().is_some() {
-                continue;
+                return Ok(None);
             }
             if features.tools {
                 features.tools = false;
-                continue;
+                return Ok(None);
             }
         }
         if !status.is_success() {
@@ -323,12 +325,12 @@ async fn complete(
         if !echo.contains_key("content") || echo["content"].as_str() == Some("") {
             echo.insert("content".into(), Value::Null);
         }
-        return Ok(Reply {
+        Ok(Some(Reply {
             content: text(message.get("content")),
             reasoning: reasoning(&message),
             calls,
             echo: Value::Object(echo),
-        });
+        }))
     }
 }
 
@@ -340,6 +342,21 @@ impl Redactor {
         match &self.0 {
             Some(key) if !key.expose().is_empty() => s.replace(key.expose(), "[redacted]"),
             _ => s.to_owned(),
+        }
+    }
+
+    /// Every string and object key, before serialization: once escaped
+    /// (`"` → `\"`), a key with quotes or backslashes would no longer match.
+    fn value(&self, v: &Value) -> Value {
+        match v {
+            Value::String(s) => Value::String(self.apply(s)),
+            Value::Array(items) => Value::Array(items.iter().map(|x| self.value(x)).collect()),
+            Value::Object(o) => Value::Object(
+                o.iter()
+                    .map(|(k, x)| (self.apply(k), self.value(x)))
+                    .collect(),
+            ),
+            other => other.clone(),
         }
     }
 }
@@ -361,9 +378,10 @@ impl Trace {
         result: &str,
         started: Instant,
     ) {
-        // Arguments and result share what is left of the reply's budget.
+        // Arguments and result share what is left of the reply's budget;
+        // once it is spent, a call is still listed (name, status, time).
         let room = MAX_TRACE_TOTAL.saturating_sub(self.bytes);
-        if self.calls.len() >= MAX_TRACE_CALLS || room == 0 {
+        if self.calls.len() >= MAX_TRACE_CALLS {
             return;
         }
         let args = redact.apply(&args.to_string());
@@ -466,23 +484,31 @@ pub(super) async fn reply(
         if remaining < Duration::from_secs(3) {
             return Err(too_slow());
         }
-        // Tool results go to the provider only while the caller may still read them.
-        if round > 0 {
-            recheck(state, auth, &mut caller, scope, org).await?;
-        }
         // Leave time for an answer once tools have run.
         let last = round + 1 == MAX_ROUNDS || (round > 0 && remaining < Duration::from_secs(30));
         let body = json!({"model":settings.model,"messages":messages});
-        let response = complete(
-            &client,
-            &url,
-            key.as_ref(),
-            &mut features,
-            (&body, &tools::definitions(&caller.actor)),
-            (last, round == 0),
-            remaining.min(Duration::from_secs(90)),
-        )
-        .await?;
+        let response = loop {
+            // Every request (retries too) goes out only while the caller
+            // may still read the transcript and what tools found so far.
+            recheck(state, auth, &mut caller, scope, org).await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining < Duration::from_secs(3) {
+                return Err(too_slow());
+            }
+            if let Some(reply) = complete(
+                &client,
+                &url,
+                key.as_ref(),
+                &mut features,
+                (&body, &tools::definitions(&caller.actor)),
+                (last, round == 0),
+                remaining.min(Duration::from_secs(90)),
+            )
+            .await?
+            {
+                break reply;
+            }
+        };
         recheck(state, auth, &mut caller, scope, org).await?;
         if !response.reasoning.trim().is_empty() && thinking.len() < MAX_THINKING {
             if !thinking.is_empty() {
@@ -519,7 +545,7 @@ pub(super) async fn reply(
                 serde_json::from_str(raw).ok().filter(Value::is_object)
             };
             let name = c.function.name.as_str();
-            let shown_args = args.clone().unwrap_or(Value::Null);
+            let shown_args = redact.value(args.as_ref().unwrap_or(&Value::Null));
             let room = MAX_TOOL_OUTPUT.saturating_sub(output);
             let (status, result) = if i >= MAX_CALLS_PER_ROUND {
                 (
@@ -538,6 +564,7 @@ pub(super) async fn reply(
                     state,
                     caller: &caller,
                     org,
+                    budget: MAX_TOOL_RESULT.min(room.saturating_sub(NOTE_RESERVE)),
                 };
                 match tools::run(&call, scope, name, args).await {
                     Ok(Outcome::Data(data)) => (ChatToolStatus::Ok, data),
@@ -548,7 +575,8 @@ pub(super) async fn reply(
                             name,
                             &shown_args,
                             ChatToolStatus::Ok,
-                            &serde_json::to_string_pretty(&action).unwrap_or_default(),
+                            &serde_json::to_string_pretty(&redact.value(&json!(action)))
+                                .unwrap_or_default(),
                             started,
                         );
                         let mut message = assistant(
@@ -578,10 +606,11 @@ pub(super) async fn reply(
                     json!({"error":"Arguments must be a JSON object."}),
                 )
             };
+            let result = redact.value(&result);
             let pretty = serde_json::to_string_pretty(&result).unwrap_or_default();
             trace.push(&redact, name, &shown_args, status, &pretty, started);
             // The model's share is cut to what is left of the reply's budget.
-            let compact = redact.apply(&result.to_string());
+            let compact = result.to_string();
             let room = MAX_TOOL_OUTPUT.saturating_sub(output);
             let cap = if status == ChatToolStatus::Ok {
                 room.saturating_sub(NOTE_RESERVE)

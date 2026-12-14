@@ -30,7 +30,7 @@ use crate::state::AppState;
 /// Most log lines a log tool returns.
 const MAX_LOG_LINES: usize = 200;
 /// Most bytes of log text a log tool returns.
-const MAX_LOG_BYTES: usize = 16 * 1024;
+const MAX_LOG_BYTES: usize = 14 * 1024;
 /// Longest log line kept.
 const MAX_LOG_LINE: usize = 500;
 /// Most items of any list.
@@ -44,10 +44,13 @@ pub(super) struct Grant {
 }
 
 /// A scope as stored. Releases up to 1.4.4 know only `resources` and
-/// `servers` (and write back only those): `servers` is therefore also true
-/// whenever anything else is needed, so an older binary asks for server pool
-/// read instead of showing data it cannot check. `pool` is the real pool
-/// requirement; a scope without it was written by an older binary.
+/// `servers` (and write back only those), and their check cannot express a
+/// log, backup or visibility requirement (even `servers` would let anyone
+/// with `server:read` in *some* org through). So whenever a scope needs more
+/// than resources and the pool, [`sealed`] is added to `resources`: a target
+/// in no organization, which an older binary can never authorize, so it
+/// refuses the thread to everyone (and so never writes it back). This
+/// release removes it before checking. `pool` is the real pool requirement.
 #[derive(Serialize, Deserialize)]
 struct Stored {
     resources: HashSet<Target>,
@@ -58,8 +61,16 @@ struct Stored {
     visible: HashSet<Target>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     grants: HashSet<Grant>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    org_wide: bool,
+}
+
+/// The reserved target that keeps older binaries out (see [`Stored`]).
+fn sealed() -> Target {
+    Target::Resource {
+        org_id: OrgId::from_uuid(Uuid::nil()),
+        project_id: ProjectId::from_uuid(Uuid::nil()),
+        environment_id: kubeify_core::EnvironmentId::from_uuid(Uuid::nil()),
+        resource_id: ResourceId::from_uuid(Uuid::max()),
+    }
 }
 
 /// What a reader needs to see the *whole* conversation, including results
@@ -76,70 +87,51 @@ pub(super) struct ReadScope {
     /// Any other permission at a target (`log:read`, `backup:read`, ...);
     /// resource targets must also be visible, as the dashboard requires.
     grants: HashSet<Grant>,
-    /// Written back by an older binary over a transcript with tool calls:
-    /// what those calls needed is lost, so readers need org-wide read
-    /// access to everything a tool can return.
-    org_wide: bool,
-    /// Parsed from a scope without the `pool` marker.
-    legacy: bool,
+    /// Sealed but without this release's fields: its requirements are
+    /// unknown, so nobody may read it. (Older binaries cannot read a sealed
+    /// scope, so they cannot write one back; this is a safety net.)
+    closed: bool,
 }
 
 impl From<Stored> for ReadScope {
-    fn from(s: Stored) -> Self {
+    fn from(mut s: Stored) -> Self {
+        let sealed = s.resources.remove(&sealed());
         Self {
             resources: s.resources,
+            // A scope from before this release: its `servers` is exact.
             pool: s.pool.unwrap_or(s.servers),
             visible: s.visible,
             grants: s.grants,
-            org_wide: s.org_wide,
-            legacy: s.pool.is_none(),
+            closed: sealed && s.pool.is_none(),
         }
     }
 }
 
 impl From<ReadScope> for Stored {
     fn from(s: ReadScope) -> Self {
+        let mut resources = s.resources;
+        if s.closed || !s.visible.is_empty() || !s.grants.is_empty() {
+            resources.insert(sealed());
+        }
         Self {
-            servers: s.pool || s.org_wide || !s.visible.is_empty() || !s.grants.is_empty(),
+            resources,
+            servers: s.pool,
             pool: Some(s.pool),
-            resources: s.resources,
             visible: s.visible,
             grants: s.grants,
-            org_wide: s.org_wide,
         }
     }
 }
-
-/// Everything an org-wide reader of tool data holds.
-const ORG_WIDE: [Permission; 5] = [
-    Permission::OrgRead,
-    Permission::ProjectRead,
-    Permission::ResourceRead,
-    Permission::LogRead,
-    Permission::BackupRead,
-];
 
 impl ReadScope {
     pub(super) fn parse(value: &Value) -> Result<Self, ApiError> {
         Self::deserialize(value).map_err(ApiError::internal)
     }
 
-    /// A scope an older binary wrote over a transcript that has tool calls
-    /// no longer says what they needed: fail closed to org-wide readers.
-    pub(super) fn check_transcript(&mut self, has_tool_calls: bool) {
-        if self.legacy && has_tool_calls {
-            self.org_wide = true;
-        }
-    }
-
     pub(super) fn allowed(&self, actor: &Actor, org: OrgId) -> bool {
-        let org_target = Target::Org { org_id: org };
-        actor.is_member_of(org)
+        !self.closed
+            && actor.is_member_of(org)
             && (!self.pool || authz::authorize_pool_read(actor).is_ok())
-            && (!self.org_wide
-                || ORG_WIDE
-                    .iter()
-                    .all(|p| authz::authorize(actor, *p, &org_target).is_ok()))
             && self.resources.iter().all(|target| {
                 target.org_id() == org
                     && authz::visible(actor, target)
@@ -270,7 +262,7 @@ pub(super) fn definitions(actor: &Actor) -> Value {
         ));
         tools.push(function(
             "get_server",
-            "Show one server: status, host facts, latest metrics and disk, labels, pending updates and the visible resources placed on it.",
+            "Show one server: status, host facts, latest metrics and disk, pending updates and the visible resources placed on it.",
             json!({"server_id": id_param("Server")}),
             &["server_id"],
         ));
@@ -412,6 +404,8 @@ pub(super) struct Call<'a> {
     pub state: &'a AppState,
     pub caller: &'a Caller,
     pub org: OrgId,
+    /// Bytes of serialized result the model will receive.
+    pub budget: usize,
 }
 
 impl Call<'_> {
@@ -425,6 +419,11 @@ impl Call<'_> {
 
     fn actor(&self) -> &Actor {
         &self.caller.actor
+    }
+
+    /// Log text that keeps a log tool's whole result within the budget.
+    fn log_bytes(&self) -> usize {
+        self.budget.saturating_sub(1024).min(MAX_LOG_BYTES)
     }
 
     /// Loads a resource of this org with `permission` (404 otherwise).
@@ -779,10 +778,12 @@ async fn list_deployments(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> A
     Ok(json!({"resource": r.name, "deployments": items}))
 }
 
-/// Joins the newest lines that fit, oldest first.
-fn tail(lines: Vec<String>, max: usize) -> (String, bool) {
+/// Joins the newest lines that fit, oldest first: at most `max` lines whose
+/// JSON-escaped size stays within `bytes` (what the model receives).
+/// Whether anything was left out.
+fn tail(lines: Vec<String>, max: usize, bytes: usize) -> (String, bool) {
     let mut kept = Vec::new();
-    let mut bytes = 0;
+    let mut used = 0;
     let total = lines.len();
     for line in lines.into_iter().rev().take(max) {
         let line: String = if line.chars().count() > MAX_LOG_LINE {
@@ -790,10 +791,12 @@ fn tail(lines: Vec<String>, max: usize) -> (String, bool) {
         } else {
             line
         };
-        if bytes + line.len() + 1 > MAX_LOG_BYTES {
+        // The escaped line (without its quotes) plus an escaped newline.
+        let size = serde_json::to_string(&line).map_or(line.len() + 2, |s| s.len());
+        if used + size > bytes {
             break;
         }
-        bytes += line.len() + 1;
+        used += size;
         kept.push(line);
     }
     let truncated = kept.len() < total;
@@ -827,10 +830,15 @@ async fn get_deployment_log(c: &Call<'_>, scope: &mut ReadScope, args: Value) ->
     let r = c
         .resource(d.resource_id.as_uuid(), Permission::LogRead)
         .await?;
-    // Page through the log as the dashboard does, keeping only the tail.
-    let mut kept: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    let mut after = 0;
-    for _ in 0..20 {
+    // The real tail: start `max` lines before the end, then page as the
+    // dashboard does (the endpoint returns at most 5000 lines a page).
+    let len = deploy_db::deployment_log_len(&c.state.pool, d.id).await?;
+    let start = len
+        .saturating_sub(i32::try_from(max).unwrap_or(i32::MAX))
+        .max(0);
+    let mut lines = Vec::new();
+    let mut after = start;
+    loop {
         let Json(page) = deployments::deployment_logs(
             c.st(),
             c.who(),
@@ -841,23 +849,23 @@ async fn get_deployment_log(c: &Call<'_>, scope: &mut ReadScope, args: Value) ->
             }),
         )
         .await?;
-        let full = page.items.len() == 5000;
-        for l in page.items {
-            kept.push_back(format!("{} {}", l.stream, l.line));
-            if kept.len() > max {
-                kept.pop_front();
-            }
-        }
-        if !full || page.next_after == after {
+        let stalled = page.items.is_empty() || page.next_after == after;
+        lines.extend(
+            page.items
+                .into_iter()
+                .map(|l| format!("{} {}", l.stream, l.line)),
+        );
+        if stalled || page.next_after >= len || lines.len() >= max {
             break;
         }
         after = page.next_after;
     }
     scope.need(resources::resource_target(&r), Permission::LogRead);
-    let (log, truncated) = tail(kept.into(), max);
+    // Only what the dashboard's log endpoint shows a log reader: the lines.
+    let (log, cut) = tail(lines, max, c.log_bytes());
     Ok(json!({
-        "deployment_id": a.deployment_id, "number": d.number, "state": d.state,
-        "resource": r.name, "log": log, "truncated": truncated
+        "deployment_id": a.deployment_id, "resource": r.name, "log": log,
+        "truncated": cut || start > 0
     }))
 }
 
@@ -905,7 +913,7 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
             )
         })
         .collect();
-    let (log, truncated) = tail(lines, max);
+    let (log, truncated) = tail(lines, max, c.log_bytes());
     Ok(json!({
         "resource": r.name, "log": log,
         "truncated": truncated || page.next_before.is_some()
@@ -1200,17 +1208,26 @@ async fn get_server(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer 
 
 async fn list_backups(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
     let a = parse::<OptionalResource>(args)?;
-    let org_target = Target::Org { org_id: c.org };
-    let Json(policies) =
-        backups::list_org_policies(c.st(), c.who(), ApiPath(c.org.as_uuid())).await?;
-    let query: backups::BackupsQuery = serde_json::from_value(json!({
-        "limit": if a.resource_id.is_some() { 100 } else { 20 }
-    }))
-    .map_err(|e| Fail::Error(ApiError::internal(e)))?;
-    let Json(runs) =
-        backups::list_org_backups(c.st(), c.who(), ApiPath(c.org.as_uuid()), ApiQuery(query))
-            .await?;
-    scope.need(org_target, Permission::OrgRead);
+    let recent: backups::BackupsQuery = serde_json::from_value(json!({"limit": 20}))
+        .map_err(|e| Fail::Error(ApiError::internal(e)))?;
+    let (policies, runs) = if let Some(id) = a.resource_id {
+        // One resource: its own pages (this org only), never a slice of the org's.
+        let r = c.resource(id, Permission::BackupRead).await?;
+        let Json(policies) = backups::list_policies(c.st(), c.who(), ApiPath(id)).await?;
+        let Json(runs) =
+            backups::list_resource_backups(c.st(), c.who(), ApiPath(id), ApiQuery(recent)).await?;
+        scope.need(resources::resource_target(&r), Permission::BackupRead);
+        (policies, runs)
+    } else {
+        let org_target = Target::Org { org_id: c.org };
+        let Json(policies) =
+            backups::list_org_policies(c.st(), c.who(), ApiPath(c.org.as_uuid())).await?;
+        let Json(runs) =
+            backups::list_org_backups(c.st(), c.who(), ApiPath(c.org.as_uuid()), ApiQuery(recent))
+                .await?;
+        scope.need(org_target, Permission::OrgRead);
+        (policies, runs)
+    };
     let targets: HashMap<Uuid, Target> = tenancy::project_resource_states(&c.state.pool, c.org)
         .await?
         .iter()
@@ -1489,11 +1506,20 @@ mod tests {
         let lines: Vec<String> = (0..1000)
             .map(|i| format!("{i} {}", "x".repeat(900)))
             .collect();
-        let (log, truncated) = tail(lines, 200);
+        let (log, truncated) = tail(lines, 200, super::MAX_LOG_BYTES);
         assert!(truncated);
-        assert!(log.len() <= super::MAX_LOG_BYTES);
+        assert!(serde_json::to_string(&log).unwrap().len() <= super::MAX_LOG_BYTES);
         assert!(log.ends_with('…'));
         assert!(log.lines().last().unwrap().starts_with("999 "));
+        // Escaping counts: quotes in structured logs double in size.
+        let quoted: Vec<String> = (0..400)
+            .map(|i| format!("{{\"n\":{i},\"msg\":\"{}\"}}", "\"".repeat(40)))
+            .collect();
+        let (log, truncated) = tail(quoted, 400, 4096);
+        assert!(truncated && serde_json::to_string(&log).unwrap().len() <= 4096);
+        assert!(log.lines().last().unwrap().starts_with("{\"n\":399"));
+        let (_, truncated) = tail(vec!["a".into(), "b".into()], 5, 4096);
+        assert!(!truncated);
     }
 
     #[test]
@@ -1524,34 +1550,32 @@ mod tests {
     }
 
     #[test]
-    fn older_binaries_fail_closed() {
-        // A transcript that used logs but no server tool: an older reader
-        // ignores the log grant, so the stored scope asks it for pool read.
+    fn older_binaries_cannot_read_sealed_scopes() {
+        // A transcript that used logs: an older binary sees the reserved
+        // target in `resources`, which belongs to no organization.
         let mut scope = ReadScope::default();
         scope.need(resource(), Permission::LogRead);
         let stored = serde_json::to_value(&scope).unwrap();
         let old: Old = serde_json::from_value(stored.clone()).unwrap();
-        assert!(old.servers, "{stored}");
-        assert!(!ReadScope::parse(&stored).unwrap().pool);
-        assert!(!ReadScope::parse(&stored).unwrap().legacy);
+        assert!(old.resources.contains(&super::sealed()), "{stored}");
+        assert!(old.resources.iter().any(|t| t.org_id().as_uuid().is_nil()));
+        let back = ReadScope::parse(&stored).unwrap();
+        assert!(!back.closed && !back.resources.contains(&super::sealed()));
+        assert_eq!(back.grants.len(), 1);
 
-        // Written back by an older binary: the grants are gone, pool read
-        // stays required, and a transcript with tool calls needs org-wide
-        // access from then on (persisted with the next turn).
+        // Written back by an older binary anyway: nobody may read it.
         let rewritten = serde_json::to_value(&old).unwrap();
-        let mut back = ReadScope::parse(&rewritten).unwrap();
-        assert!(back.pool && back.legacy && back.grants.is_empty());
-        back.check_transcript(false);
-        assert!(!back.org_wide);
-        back.check_transcript(true);
-        assert!(back.org_wide);
-        let again = ReadScope::parse(&serde_json::to_value(&back).unwrap()).unwrap();
-        assert!(again.org_wide && !again.legacy);
+        assert!(ReadScope::parse(&rewritten).unwrap().closed);
 
-        // A scope from before tools other than resources and servers.
-        let mut plain = ReadScope::parse(&json!({"resources": [], "servers": false})).unwrap();
-        plain.check_transcript(false);
-        assert!(!plain.org_wide && !plain.pool);
+        // Resources and pool only: not sealed, exact for older binaries,
+        // and their write-back keeps `servers` as it was.
+        let mut plain = ReadScope::default();
+        plain.need(resource(), Permission::ResourceRead);
+        let stored = serde_json::to_value(&plain).unwrap();
+        let old: Old = serde_json::from_value(stored).unwrap();
+        assert!(!old.servers && !old.resources.contains(&super::sealed()));
+        let back = ReadScope::parse(&serde_json::to_value(&old).unwrap()).unwrap();
+        assert!(!back.closed && !back.pool && back.resources.len() == 1);
     }
 
     #[test]

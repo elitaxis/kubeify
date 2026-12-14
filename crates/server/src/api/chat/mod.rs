@@ -321,7 +321,7 @@ pub enum ChatToolStatus {
 
 /// One tool call the assistant made for a reply, as stored: read-only
 /// projections that never contain secrets, capped (arguments 2 KiB, result
-/// 8 KiB, 64 KiB and 32 calls per reply).
+/// 16 KiB, 64 KiB and 32 calls per reply).
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ChatToolCall {
     /// Tool name.
@@ -426,15 +426,14 @@ async fn load_thread(
         .await?
         .pop()
         .ok_or_else(|| missing(id))?;
-    let mut scope = tools::ReadScope::parse(&row.read_scope)?;
-    let messages: Vec<ChatMessage> =
-        serde_json::from_value(row.messages.take().ok_or_else(|| missing(id))?)
-            .map_err(ApiError::internal)?;
-    scope.check_transcript(messages.iter().any(|m| !m.tools.is_empty()));
+    let scope = tools::ReadScope::parse(&row.read_scope)?;
     let actor = &auth.caller.actor;
     if (row.owner_id != user && !may_browse(actor, org)) || !scope.allowed(actor, org) {
         return Err(missing(id));
     }
+    let messages: Vec<ChatMessage> =
+        serde_json::from_value(row.messages.take().ok_or_else(|| missing(id))?)
+            .map_err(ApiError::internal)?;
     Ok((
         ChatThread {
             chat: summary(row, user),

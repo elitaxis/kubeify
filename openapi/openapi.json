@@ -29739,7 +29739,7 @@
       },
       "ChatToolCall": {
         "type": "object",
-        "description": "One tool call the assistant made for a reply, as stored: read-only\nprojections that never contain secrets, capped (arguments 2 KiB, result\n8 KiB, 64 KiB and 32 calls per reply).",
+        "description": "One tool call the assistant made for a reply, as stored: read-only\nprojections that never contain secrets, capped (arguments 2 KiB, result\n16 KiB, 64 KiB and 32 calls per reply).",
         "required": [
           "name",
           "arguments",
