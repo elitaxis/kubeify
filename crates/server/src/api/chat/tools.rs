@@ -1,27 +1,64 @@
-//! Narrow, read-only projections. Tool arguments are untrusted, including
-//! IDs, organization claims, labels and any proposed operation.
+//! Read-only projections for the assistant. Each tool calls the dashboard's
+//! own API handler (or the authorization helper it uses) with the caller's
+//! live grants, then keeps an allow-list of fields: never variable values,
+//! file contents, commands, labels of containers, request headers,
+//! credentials, keys or tokens. Tool arguments are untrusted, including IDs,
+//! names, limits and any proposed operation.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
+use axum::Json;
+use axum::extract::{Path, Query, State};
 use kubeify_core::authz::{self, Actor, Permission, Target};
-use kubeify_core::{OrgId, ResourceId};
-use kubeify_db::{attention, servers, tenancy};
+use kubeify_core::{OrgId, ProjectId, ResourceId, ServerId};
+use kubeify_db::{attention as attention_db, deploy as deploy_db, tenancy};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{ChatAction, ChatOperation};
 use crate::actor::Caller;
-use crate::api::{projects, resources};
-use crate::error::ApiError;
+use crate::api::attention::{AttentionKind, AttentionSection};
+use crate::api::{
+    attention, backups, certs, deployments, hostmaint, logs, projects, resources, routing, servers,
+};
+use crate::error::{ApiError, ApiPath, ApiQuery};
 use crate::state::AppState;
 
-/// Keep the grants needed to read the *whole* conversation, including
-/// results no longer present in the model's context window.
+/// Most log lines a log tool returns.
+const MAX_LOG_LINES: usize = 200;
+/// Most bytes of log text a log tool returns.
+const MAX_LOG_BYTES: usize = 16 * 1024;
+/// Longest log line kept.
+const MAX_LOG_LINE: usize = 500;
+/// Most items of any list.
+const MAX_ITEMS: usize = 100;
+
+/// One permission at one target that some tool result needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(super) struct Grant {
+    target: Target,
+    permission: Permission,
+}
+
+/// What a reader needs to see the *whole* conversation, including results
+/// no longer in the model's context window and the stored tool traces.
+/// `resources` and `servers` are the original format; `visible` and
+/// `grants` default to empty, so older scopes still parse.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct ReadScope {
+    /// `resource:read` on each.
     resources: HashSet<Target>,
+    /// Server pool read (`instance:servers` or an org-wide `server:read`).
     servers: bool,
+    /// Visible to the reader (any grant at, above or inside it).
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    visible: HashSet<Target>,
+    /// Any other permission at a target (`log:read`, `backup:read`, ...).
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    grants: HashSet<Grant>,
 }
 
 impl ReadScope {
@@ -37,31 +74,132 @@ impl ReadScope {
                     && authz::visible(actor, target)
                     && authz::authorize(actor, Permission::ResourceRead, target).is_ok()
             })
+            && self
+                .visible
+                .iter()
+                .all(|target| target.org_id() == org && authz::visible(actor, target))
+            && self.grants.iter().all(|g| {
+                g.target.org_id() == org && authz::authorize(actor, g.permission, &g.target).is_ok()
+            })
+    }
+
+    fn need(&mut self, target: Target, permission: Permission) {
+        if permission == Permission::ResourceRead && matches!(target, Target::Resource { .. }) {
+            self.resources.insert(target);
+        } else {
+            self.grants.insert(Grant { target, permission });
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn needs(&self) -> usize {
+        self.resources.len() + self.visible.len() + self.grants.len() + usize::from(self.servers)
     }
 }
 
+fn function(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"type":"function","function":{
+        "name": name, "description": description,
+        "parameters": {"type":"object","properties":properties,"required":required,"additionalProperties":false}
+    }})
+}
+
+fn id_param(what: &str) -> Value {
+    json!({"type":"string","description":format!("{what} ID (UUID) from an earlier tool result.")})
+}
+
+/// The tools offered to this caller. Every tool still re-checks access.
 pub(super) fn definitions(actor: &Actor) -> Value {
+    let lines = json!({"type":"integer","minimum":1,"maximum":MAX_LOG_LINES,"description":"Newest lines to return (default 100)."});
     let mut tools = vec![
-        json!({"type":"function","function":{
-            "name":"list_resources",
-            "description":"List up to 100 visible resources in this organization, with project, environment, live status and available operations. Filter by name when needed.",
-            "parameters":{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}
-        }}),
-        json!({"type":"function","function":{
-            "name":"propose_action",
-            "description":"Propose one requested operation for the user's confirmation. Does not execute it. Use list_resources first to identify the right ID.",
-            "parameters":{"type":"object","properties":{
+        function(
+            "list_projects",
+            "List visible projects with their environments and a count of resources by state.",
+            json!({}),
+            &[],
+        ),
+        function(
+            "list_resources",
+            "List up to 100 visible resources (apps, databases, services, crons, volumes) with project, environment, live state, latest deploy state and the operations the user may request. Filters are case-insensitive substrings.",
+            json!({
+                "name":{"type":"string","description":"Resource name filter."},
+                "project":{"type":"string","description":"Project name filter."},
+                "environment":{"type":"string","description":"Environment name filter."}
+            }),
+            &[],
+        ),
+        function(
+            "get_resource",
+            "Show one resource: source (image or repository), builder, replicas and each container's state, health, restarts, CPU and memory, published ports, public address, health check and current release. Never includes variable values or secrets.",
+            json!({"resource_id": id_param("Resource")}),
+            &["resource_id"],
+        ),
+        function(
+            "list_deployments",
+            "Recent deployments of a resource, newest first: number, trigger, state, commit, image, stages with timing, and the failure reason of failed ones.",
+            json!({"resource_id": id_param("Resource"), "limit":{"type":"integer","minimum":1,"maximum":10,"description":"How many (default 5)."}}),
+            &["resource_id"],
+        ),
+        function(
+            "get_deployment_log",
+            "The last lines of a deployment's build and rollout log (secret values already redacted). Needs log access.",
+            json!({"deployment_id": id_param("Deployment"), "lines": lines}),
+            &["deployment_id"],
+        ),
+        function(
+            "get_resource_logs",
+            "Recent container log lines of a resource, oldest to newest (secret values already redacted). Needs log access.",
+            json!({
+                "resource_id": id_param("Resource"),
+                "lines": lines,
+                "search":{"type":"string","description":"Case-insensitive text to find."},
+                "level":{"type":"string","enum":["debug","info","warn","error"],"description":"Minimum level."},
+                "stream":{"type":"string","enum":["stdout","stderr"]},
+                "deployment_id":{"type":"string","description":"Only lines of this release."}
+            }),
+            &["resource_id"],
+        ),
+        function(
+            "list_domains",
+            "List visible domains with their resource, generated or custom kind, URL and certificate state. With resource_id, only that resource's domains, also checking where DNS points.",
+            json!({"resource_id": id_param("Resource")}),
+            &[],
+        ),
+        function(
+            "list_backups",
+            "Backup schedules and recent backup runs (status, timing, size, error) of visible resources.",
+            json!({"resource_id": id_param("Resource")}),
+            &[],
+        ),
+        function(
+            "list_attention",
+            "What needs attention: failed or degraded resources, failed deploys, failed backups, certificate problems and, with server access, offline servers and pending host updates.",
+            json!({}),
+            &[],
+        ),
+        function(
+            "propose_action",
+            "Propose one requested operation for the user's confirmation. Does not execute it. Use list_resources first to identify the right ID.",
+            json!({
                 "resource_id":{"type":"string"},
                 "operation":{"type":"string","enum":["deploy","restart","stop","start"]}
-            },"required":["resource_id","operation"],"additionalProperties":false}
-        }}),
+            }),
+            &["resource_id", "operation"],
+        ),
     ];
     if authz::authorize_pool_read(actor).is_ok() {
-        tools.push(json!({"type":"function","function":{
-            "name":"list_servers",
-            "description":"Show server availability and last detected package, security and reboot updates.",
-            "parameters":{"type":"object","properties":{},"additionalProperties":false}
-        }}));
+        tools.push(function(
+            "list_servers",
+            "List servers with status, purpose, OS, last heartbeat, CPU, memory and disk usage, and pending package, security and reboot updates.",
+            json!({}),
+            &[],
+        ));
+        tools.push(function(
+            "get_server",
+            "Show one server: status, host facts, latest metrics and disk, labels, pending updates and the visible resources placed on it.",
+            json!({"server_id": id_param("Server")}),
+            &["server_id"],
+        ));
     }
     Value::Array(tools)
 }
@@ -76,36 +214,243 @@ fn lifecycle_operations(desired_state: &str) -> &'static [ChatOperation] {
     }
 }
 
-async fn list_resources(
+/// A tool that could not answer.
+pub(super) enum Fail {
+    /// Not found, not permitted or invalid arguments: told to the model.
+    Refused(String),
+    /// Something broke on our side.
+    Error(ApiError),
+}
+
+impl From<ApiError> for Fail {
+    fn from(e: ApiError) -> Self {
+        let status = e.status();
+        if status.is_client_error() {
+            let detail = match status.as_u16() {
+                422 | 400 => format!(
+                    "Invalid argument: {}",
+                    e.to_problem().detail.unwrap_or_default()
+                ),
+                409 => "Not available right now.".into(),
+                _ => "Unknown or unavailable resource, or not permitted.".into(),
+            };
+            Self::Refused(detail)
+        } else {
+            Self::Error(e)
+        }
+    }
+}
+
+impl From<kubeify_db::DbError> for Fail {
+    fn from(e: kubeify_db::DbError) -> Self {
+        Self::Error(e.into())
+    }
+}
+
+type Answer = Result<Value, Fail>;
+
+fn refuse<T>(why: &str) -> Result<T, Fail> {
+    Err(Fail::Refused(why.into()))
+}
+
+fn parse<T: DeserializeOwned>(value: Value) -> Result<T, Fail> {
+    serde_json::from_value(value).map_err(|_| {
+        Fail::Refused("Invalid arguments: use only the documented fields and types.".into())
+    })
+}
+
+fn as_value<T: Serialize>(v: &T) -> Result<Value, Fail> {
+    serde_json::to_value(v).map_err(|e| Fail::Error(ApiError::internal(e)))
+}
+
+/// The listed fields of `v` that are present and not null.
+fn pick(v: &Value, keys: &[&str]) -> Value {
+    let mut out = Map::new();
+    for key in keys {
+        if let Some(x) = v.get(*key).filter(|x| !x.is_null()) {
+            out.insert((*key).to_owned(), x.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// A repository or image URL without credentials, query or fragment.
+fn clean_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut url) if url.has_host() => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        // scp-like `git@host:org/repo.git` or a plain image reference.
+        _ => raw.split(['?', '#']).next().unwrap_or_default().to_owned(),
+    }
+}
+
+fn clean_urls(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o.iter_mut() {
+                if k == "url" {
+                    if let Some(s) = x.as_str() {
+                        *x = Value::String(clean_url(s));
+                    }
+                } else {
+                    clean_urls(x);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(clean_urls),
+        _ => {}
+    }
+}
+
+fn resource_target(org: OrgId, r: &tenancy::ProjectResourceState) -> Target {
+    Target::Resource {
+        org_id: org,
+        project_id: r.project_id,
+        environment_id: r.environment_id,
+        resource_id: r.resource_id,
+    }
+}
+
+/// The resources a reader of the Projects pages sees, by ID.
+async fn readable(
     state: &AppState,
     actor: &Actor,
     org: OrgId,
-    scope: &mut ReadScope,
-    query: &str,
-) -> Result<Value, ApiError> {
-    let names: HashMap<_, _> = tenancy::list_projects(&state.pool, org, false)
+) -> Result<Vec<tenancy::ProjectResourceState>, Fail> {
+    Ok(tenancy::project_resource_states(&state.pool, org)
+        .await?
+        .into_iter()
+        .filter(|r| {
+            let target = resource_target(org, r);
+            authz::visible(actor, &target)
+                && authz::authorize(actor, Permission::ResourceRead, &target).is_ok()
+        })
+        .collect())
+}
+
+/// A tool call with what it needs.
+pub(super) struct Call<'a> {
+    pub state: &'a AppState,
+    pub caller: &'a Caller,
+    pub org: OrgId,
+}
+
+impl Call<'_> {
+    fn st(&self) -> State<AppState> {
+        State(self.state.clone())
+    }
+
+    fn who(&self) -> Caller {
+        self.caller.clone()
+    }
+
+    fn actor(&self) -> &Actor {
+        &self.caller.actor
+    }
+
+    /// Loads a resource of this org with `permission` (404 otherwise).
+    async fn resource(
+        &self,
+        id: Uuid,
+        permission: Permission,
+    ) -> Result<deploy_db::Resource, Fail> {
+        let r = resources::load_authorized(
+            self.state,
+            self.caller,
+            ResourceId::from_uuid(id),
+            permission,
+        )
+        .await?;
+        if r.org_id != self.org {
+            return refuse("Unknown or unavailable resource, or not permitted.");
+        }
+        Ok(r)
+    }
+}
+
+async fn list_projects(c: &Call<'_>, scope: &mut ReadScope) -> Answer {
+    let Json(list) = projects::list_projects(
+        c.st(),
+        c.who(),
+        ApiPath(c.org.as_uuid()),
+        ApiQuery(projects::DeletedQuery { deleted: false }),
+    )
+    .await?;
+    let mut items = Vec::new();
+    for p in list.items.iter().take(50) {
+        let project = Target::Project {
+            org_id: c.org,
+            project_id: ProjectId::from_uuid(p.id),
+        };
+        let Ok(Json(detail)) = projects::get_project(c.st(), c.who(), ApiPath(p.id)).await else {
+            continue;
+        };
+        scope.visible.insert(project);
+        let mut environments = Vec::new();
+        for e in &detail.environments {
+            scope.need(
+                Target::Environment {
+                    org_id: c.org,
+                    project_id: ProjectId::from_uuid(p.id),
+                    environment_id: kubeify_core::EnvironmentId::from_uuid(e.id),
+                },
+                Permission::ProjectRead,
+            );
+            environments.push(json!({
+                "environment_id": e.id, "name": e.name, "protected": e.protected, "preview": e.preview
+            }));
+        }
+        items.push(json!({
+            "project_id": p.id, "name": p.name, "description": p.description,
+            "resources_by_state": p.summary, "environments": environments
+        }));
+    }
+    Ok(json!({"projects": items, "truncated": list.items.len() > 50}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourceFilter {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    environment: Option<String>,
+}
+
+fn contains(haystack: &str, needle: Option<&String>) -> bool {
+    needle.is_none_or(|n| haystack.to_lowercase().contains(&n.trim().to_lowercase()))
+}
+
+async fn list_resources(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
+    let f: ResourceFilter = parse::<ResourceFilter>(args)?;
+    let actor = c.actor();
+    let names: HashMap<_, _> = tenancy::list_projects(&c.state.pool, c.org, false)
         .await?
         .into_iter()
         .map(|p| (p.id, p.name))
         .collect();
-    let filter = query.to_lowercase();
     let mut items = Vec::new();
-    for r in tenancy::project_resource_states(&state.pool, org).await? {
-        let target = Target::Resource {
-            org_id: org,
-            project_id: r.project_id,
-            environment_id: r.environment_id,
-            resource_id: r.resource_id,
-        };
-        if !authz::visible(actor, &target)
-            || authz::authorize(actor, Permission::ResourceRead, &target).is_err()
-            || !r.resource_name.to_lowercase().contains(&filter)
+    let mut truncated = false;
+    for r in readable(c.state, actor, c.org).await? {
+        let project = names.get(&r.project_id).map_or("", String::as_str);
+        if !contains(&r.resource_name, f.name.as_ref())
+            || !contains(project, f.project.as_ref())
+            || !contains(&r.environment_name, f.environment.as_ref())
         {
             continue;
         }
-        if items.len() == 100 {
-            return Ok(json!({"resources":items,"truncated":true}));
+        if items.len() == MAX_ITEMS {
+            truncated = true;
+            break;
         }
+        let target = resource_target(c.org, &r);
         let mut operations = Vec::new();
         if !matches!(r.kind.as_str(), "volume" | "cron") {
             if authz::authorize(actor, Permission::DeployCreate, &target).is_ok() {
@@ -115,37 +460,794 @@ async fn list_resources(
                 operations.extend_from_slice(lifecycle_operations(&r.desired_state));
             }
         }
-        scope.resources.insert(target);
+        scope.need(target, Permission::ResourceRead);
         items.push(json!({
-            "resource_id":r.resource_id, "name":r.resource_name, "kind":r.kind,
-            "project":names.get(&r.project_id), "environment":r.environment_name,
-            "state":projects::summary_state(&r), "operations":operations
+            "resource_id": r.resource_id, "name": r.resource_name, "kind": r.kind,
+            "project": project, "project_id": r.project_id,
+            "environment": r.environment_name, "environment_id": r.environment_id,
+            "state": projects::summary_state(&r), "desired_state": r.desired_state,
+            "latest_deploy_state": r.latest_state, "server_reachable": r.reachable,
+            "operations": operations
         }));
     }
-    Ok(json!({"resources":items,"truncated":false}))
+    Ok(json!({"resources": items, "truncated": truncated}))
 }
 
-async fn list_servers(state: &AppState) -> Result<Value, ApiError> {
-    let scans: HashMap<_, _> = attention::host_update_summaries(&state.pool)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourceArg {
+    resource_id: Uuid,
+}
+
+fn source_summary(spec: &Value) -> Value {
+    let Some(source) = spec.get("source") else {
+        return Value::Null;
+    };
+    let mut out = pick(
+        source,
+        &[
+            "type",
+            "image",
+            "url",
+            "ref",
+            "dockerfile",
+            "context",
+            "target",
+            "builder",
+            "path",
+        ],
+    );
+    if let Some(repo) = source.get("repository") {
+        out["repository"] = pick(
+            repo,
+            &[
+                "type",
+                "url",
+                "ref",
+                "owner",
+                "name",
+                "repo",
+                "full_name",
+                "branch",
+            ],
+        );
+    }
+    if let Some(services) = source.get("services").and_then(Value::as_object) {
+        out["services"] = json!(services.keys().take(50).collect::<Vec<_>>());
+    }
+    clean_urls(&mut out);
+    out
+}
+
+async fn get_resource(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
+    let ResourceArg { resource_id } = parse::<ResourceArg>(args)?;
+    let r = c.resource(resource_id, Permission::ResourceRead).await?;
+    let Json(view) = resources::get_resource(c.st(), c.who(), ApiPath(resource_id)).await?;
+    scope.need(resources::resource_target(&r), Permission::ResourceRead);
+    let v = as_value(&view)?;
+    let spec = &v["spec"];
+    let status = v.get("status").filter(|s| !s.is_null()).map(|s| {
+        let mut out = pick(
+            s,
+            &[
+                "state", "summary", "desired", "running", "healthy", "draining", "starting",
+            ],
+        );
+        out["containers"] = s["containers"]
+            .as_array()
+            .map(|cs| {
+                cs.iter()
+                    .take(50)
+                    .map(|c| {
+                        pick(
+                            c,
+                            &[
+                                "name",
+                                "replica",
+                                "state",
+                                "health",
+                                "restart_count",
+                                "started_at",
+                                "cpu_percent",
+                                "memory_bytes",
+                                "memory_limit_bytes",
+                                "image",
+                                "exit_code",
+                            ],
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .into();
+        out
+    });
+    let health = spec.get("health_check").filter(|h| !h.is_null()).map(|h| {
+        let mut out = pick(
+            h,
+            &[
+                "interval_seconds",
+                "timeout_seconds",
+                "retries",
+                "start_period_seconds",
+            ],
+        );
+        out["probe"] = pick(&h["probe"], &["type", "path", "port", "scheme"]);
+        out
+    });
+    let mut exposure = pick(&v["exposure"], &["kind", "ports", "services"]);
+    if let Some(d) = v["exposure"].get("domain").filter(|d| !d.is_null()) {
+        exposure["domain"] = pick(d, &["hostname", "path_prefix", "kind", "url"]);
+    }
+    let files: Vec<_> = v["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(50)
+        .map(|f| pick(f, &["path", "secret"]))
+        .collect();
+    let volumes: Vec<_> = spec["volumes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(50)
+        .map(|m| pick(m, &["name", "path", "mount_path", "read_only"]))
+        .collect();
+    let ports: Vec<_> = spec["ports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(50)
+        .map(|p| {
+            pick(
+                p,
+                &["container_port", "protocol", "publish", "host_port", "name"],
+            )
+        })
+        .collect();
+    Ok(json!({
+        "resource_id": v["id"], "name": v["name"], "kind": v["kind"], "slug": v["slug"],
+        "description": v["description"], "project_id": v["project_id"],
+        "environment_id": v["environment_id"], "server_id": v["server_id"],
+        "placement": v["placement"], "desired_state": v["desired_state"],
+        "source": source_summary(spec),
+        "build": pick(&spec["build"], &["builder", "server", "location"]),
+        "replicas": spec["replicas"], "limits": spec["limits"], "restart": spec["restart"],
+        "health_check": health, "container_ports": ports, "published_ports": v["ports"],
+        "exposure": exposure, "volumes": volumes, "files": files,
+        "privileged": spec["privileged"], "host_network": spec["host_network"],
+        "registry": v["registry"].get("server"),
+        "release": v["release"], "status": status, "status_reported_at": v["status_at"],
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeploymentsArg {
+    resource_id: Uuid,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+async fn list_deployments(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
+    let a = parse::<DeploymentsArg>(args)?;
+    let r = c.resource(a.resource_id, Permission::ResourceRead).await?;
+    let Json(list) = deployments::list_deployments(
+        c.st(),
+        c.who(),
+        ApiPath(a.resource_id),
+        ApiQuery(deployments::DeploymentListQuery {
+            before: None,
+            limit: Some(a.limit.unwrap_or(5).clamp(1, 10)),
+        }),
+    )
+    .await?;
+    scope.need(resources::resource_target(&r), Permission::ResourceRead);
+    let items: Vec<_> = as_value(&list.items)?
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| {
+            let mut out = pick(
+                d,
+                &[
+                    "id",
+                    "number",
+                    "trigger",
+                    "state",
+                    "commit",
+                    "image",
+                    "image_digest",
+                    "source_type",
+                    "builder",
+                    "replicas",
+                    "current",
+                    "rollback_available",
+                    "error_code",
+                    "error_message",
+                    "kept_previous",
+                    "requested_label",
+                    "created_at",
+                    "started_at",
+                    "finished_at",
+                    "duration_seconds",
+                ],
+            );
+            if let Some(o) = d.get("origin").filter(|o| !o.is_null()) {
+                out["origin"] = o.clone();
+                clean_urls(&mut out["origin"]);
+            }
+            out["stages"] = d["stages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|s| {
+                    pick(
+                        s,
+                        &["stage", "state", "started_at", "finished_at", "message"],
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into();
+            out
+        })
+        .collect();
+    Ok(json!({"resource": r.name, "deployments": items}))
+}
+
+/// Joins the newest lines that fit, oldest first.
+fn tail(lines: Vec<String>, max: usize) -> (String, bool) {
+    let mut kept = Vec::new();
+    let mut bytes = 0;
+    let total = lines.len();
+    for line in lines.into_iter().rev().take(max) {
+        let line: String = if line.chars().count() > MAX_LOG_LINE {
+            line.chars().take(MAX_LOG_LINE).chain("…".chars()).collect()
+        } else {
+            line
+        };
+        if bytes + line.len() + 1 > MAX_LOG_BYTES {
+            break;
+        }
+        bytes += line.len() + 1;
+        kept.push(line);
+    }
+    let truncated = kept.len() < total;
+    kept.reverse();
+    (kept.join("\n"), truncated)
+}
+
+fn line_count(lines: Option<i64>) -> usize {
+    usize::try_from(lines.unwrap_or(100).clamp(1, MAX_LOG_LINES as i64)).unwrap_or(100)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeploymentLogArg {
+    deployment_id: Uuid,
+    #[serde(default)]
+    lines: Option<i64>,
+}
+
+async fn get_deployment_log(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
+    let a = parse::<DeploymentLogArg>(args)?;
+    let max = line_count(a.lines);
+    let Some(d) = deploy_db::get_deployment(
+        &c.state.pool,
+        kubeify_core::DeploymentId::from_uuid(a.deployment_id),
+    )
+    .await?
+    else {
+        return refuse("Unknown or unavailable deployment, or not permitted.");
+    };
+    let r = c
+        .resource(d.resource_id.as_uuid(), Permission::LogRead)
+        .await?;
+    // Page through the log as the dashboard does, keeping only the tail.
+    let mut kept: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut after = 0;
+    for _ in 0..20 {
+        let Json(page) = deployments::deployment_logs(
+            c.st(),
+            c.who(),
+            ApiPath(a.deployment_id),
+            ApiQuery(deployments::LogQuery {
+                after: Some(after),
+                limit: Some(5000),
+            }),
+        )
+        .await?;
+        let full = page.items.len() == 5000;
+        for l in page.items {
+            kept.push_back(format!("{} {}", l.stream, l.line));
+            if kept.len() > max {
+                kept.pop_front();
+            }
+        }
+        if !full || page.next_after == after {
+            break;
+        }
+        after = page.next_after;
+    }
+    scope.need(resources::resource_target(&r), Permission::LogRead);
+    let (log, truncated) = tail(kept.into(), max);
+    Ok(json!({
+        "deployment_id": a.deployment_id, "number": d.number, "state": d.state,
+        "resource": r.name, "log": log, "truncated": truncated
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogsArg {
+    resource_id: Uuid,
+    #[serde(default)]
+    lines: Option<i64>,
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    level: Option<String>,
+    #[serde(default)]
+    stream: Option<String>,
+    #[serde(default)]
+    deployment_id: Option<Uuid>,
+}
+
+async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
+    let a = parse::<LogsArg>(args)?;
+    let max = line_count(a.lines);
+    let r = c.resource(a.resource_id, Permission::LogRead).await?;
+    // The same validation as the Logs page's query string.
+    let query: logs::LogQuery = serde_json::from_value(json!({
+        "q": a.search.filter(|s| !s.trim().is_empty()),
+        "level": a.level, "stream": a.stream, "deployment_id": a.deployment_id,
+        "limit": max,
+    }))
+    .map_err(|_| Fail::Refused("Invalid level or stream.".into()))?;
+    let Json(page) =
+        logs::search_logs(c.st(), c.who(), ApiPath(a.resource_id), ApiQuery(query)).await?;
+    scope.need(resources::resource_target(&r), Permission::LogRead);
+    let lines: Vec<String> = page
+        .items
+        .iter()
+        .rev()
+        .map(|l| {
+            let at =
+                l.at.format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_default();
+            format!(
+                "{at} {}#{} {}: {}",
+                l.container, l.replica, l.stream, l.line
+            )
+        })
+        .collect();
+    let (log, truncated) = tail(lines, max);
+    Ok(json!({
+        "resource": r.name, "log": log,
+        "truncated": truncated || page.next_before.is_some()
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct OptionalResource {
+    #[serde(default)]
+    resource_id: Option<Uuid>,
+}
+
+async fn list_domains(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
+    let a = parse::<OptionalResource>(args)?;
+    let mut rows = readable(c.state, c.actor(), c.org).await?;
+    if let Some(id) = a.resource_id {
+        rows.retain(|r| r.resource_id.as_uuid() == id);
+        if rows.is_empty() {
+            return refuse("Unknown or unavailable resource, or not permitted.");
+        }
+    }
+    let by_id: HashMap<ResourceId, &tenancy::ProjectResourceState> =
+        rows.iter().map(|r| (r.resource_id, r)).collect();
+    let ids: Vec<ResourceId> = by_id.keys().copied().collect();
+    let domains = kubeify_db::routing::list_for_resources(&c.state.pool, &ids).await?;
+    let truncated = domains.len() > MAX_ITEMS;
+    let mut items = Vec::new();
+    for d in domains.iter().take(MAX_ITEMS) {
+        let Some(r) = by_id.get(&d.resource_id) else {
+            continue;
+        };
+        scope.need(resource_target(c.org, r), Permission::ResourceRead);
+        let view = as_value(&crate::routing::domains::DomainView::from(d))?;
+        let mut item = pick(
+            &view,
+            &[
+                "id",
+                "hostname",
+                "path_prefix",
+                "kind",
+                "url",
+                "component",
+                "target_port",
+                "https_redirect",
+                "www_redirect",
+                "www_alias",
+                "cloudflare_proxy",
+            ],
+        );
+        item["resource"] = json!(r.resource_name);
+        item["resource_id"] = json!(r.resource_id);
+        item["environment"] = json!(r.environment_name);
+        items.push(item);
+    }
+    // Certificate state, as the domain pages show it to org readers.
+    let org_target = Target::Org { org_id: c.org };
+    let names: Vec<String> = items
+        .iter()
+        .filter_map(|i| i["hostname"].as_str().map(str::to_owned))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if !names.is_empty()
+        && authz::authorize(c.actor(), Permission::OrgRead, &org_target).is_ok()
+        && let Ok(Json(status)) = certs::org_status(
+            c.st(),
+            c.who(),
+            ApiPath(c.org.as_uuid()),
+            ApiQuery(certs::StatusQuery {
+                hostnames: names.join(","),
+            }),
+        )
+        .await
+    {
+        scope.need(org_target, Permission::OrgRead);
+        let by_name: HashMap<String, Value> = as_value(&status.items)?
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                let mut v = pick(s, &["state", "reason", "next_attempt_at"]);
+                if let Some(cert) = s.get("certificate").filter(|c| !c.is_null()) {
+                    v["certificate"] =
+                        pick(cert, &["name", "source", "issuer", "not_after", "kind"]);
+                }
+                Some((s["hostname"].as_str()?.to_owned(), v))
+            })
+            .collect();
+        for item in &mut items {
+            if let Some(s) = item["hostname"].as_str().and_then(|h| by_name.get(h)) {
+                item["certificate"] = s.clone();
+            }
+        }
+    }
+    // One resource: also where DNS points (bounded lookups).
+    if a.resource_id.is_some() {
+        for item in items.iter_mut().take(10) {
+            let Some(id) = item["id"].as_str().and_then(|s| s.parse().ok()) else {
+                continue;
+            };
+            let check = tokio::time::timeout(
+                Duration::from_secs(5),
+                routing::check_domain_dns(c.st(), c.who(), ApiPath(id)),
+            )
+            .await;
+            if let Ok(Ok(Json(dns))) = check {
+                item["dns"] = pick(
+                    &as_value(&dns)?,
+                    &["status", "message", "resolved", "expected"],
+                );
+            }
+        }
+    }
+    Ok(json!({"domains": items, "truncated": truncated}))
+}
+
+fn metrics_summary(m: &Value) -> Value {
+    if m.is_null() {
+        return Value::Null;
+    }
+    pick(
+        m,
+        &[
+            "at",
+            "cpu_percent",
+            "load_1",
+            "memory_total_bytes",
+            "memory_available_bytes",
+            "disk_total_bytes",
+            "disk_available_bytes",
+            "docker_disk_bytes",
+            "docker_reclaimable_bytes",
+        ],
+    )
+}
+
+fn server_summary(s: &Value) -> Value {
+    let mut out = pick(
+        s,
+        &[
+            "id",
+            "name",
+            "status",
+            "purpose",
+            "is_control_plane",
+            "hostname",
+            "os_id",
+            "os_version",
+            "arch",
+            "agent_version",
+            "last_seen_at",
+            "connected_since",
+        ],
+    );
+    out["metrics"] = metrics_summary(&s["metrics"]);
+    out["cluster"] = s["cluster"].get("name").cloned().unwrap_or(Value::Null);
+    out["dedicated"] = json!(!s["dedicated_org_id"].is_null());
+    out
+}
+
+async fn list_servers(c: &Call<'_>, scope: &mut ReadScope) -> Answer {
+    let Json(list) = servers::list_servers(
+        c.st(),
+        c.who(),
+        Query(servers::ListServersQuery {
+            include_removed: false,
+        }),
+    )
+    .await?;
+    scope.servers = true;
+    let scans: HashMap<_, _> = attention_db::host_update_summaries(&c.state.pool)
         .await?
         .into_iter()
         .map(|s| (s.server_id, s))
         .collect();
-    let servers = servers::list_servers(&state.pool, false).await?;
-    let items: Vec<_> = servers
-        .iter()
-        .take(100)
+    let items: Vec<_> = as_value(&list)?
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_ITEMS)
         .map(|s| {
-            let updates = scans.get(&s.id.as_uuid()).map(|scan| {
+            let mut out = server_summary(s);
+            let id = s["id"].as_str().and_then(|id| id.parse::<Uuid>().ok());
+            out["updates"] = id.and_then(|id| scans.get(&id)).map_or(Value::Null, |u| {
                 json!({
-                    "scanned_at": scan.scanned_at.to_string(), "packages": scan.packages,
-                    "security": scan.security, "reboot_required":scan.reboot_required
+                    "scanned_at": u.scanned_at.to_string(), "packages": u.packages,
+                    "security": u.security, "reboot_required": u.reboot_required
                 })
             });
-            json!({"name":s.name,"status":s.status.as_str(),"updates":updates})
+            out
         })
         .collect();
-    Ok(json!({"servers":items,"truncated":servers.len()>100}))
+    Ok(json!({"servers": items, "truncated": list.len() > MAX_ITEMS}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerArg {
+    server_id: Uuid,
+}
+
+async fn get_server(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
+    let ServerArg { server_id } = parse::<ServerArg>(args)?;
+    let Json(server) = servers::get_server(c.st(), c.who(), Path(server_id)).await?;
+    scope.servers = true;
+    let s = as_value(&server)?;
+    let mut out = server_summary(&s);
+    out["labels"] = s["labels"].clone();
+    out["facts"] = pick(
+        &s["facts"],
+        &[
+            "cpus",
+            "cpu_count",
+            "cpu_model",
+            "memory_bytes",
+            "memory_total_bytes",
+            "disk_total_bytes",
+            "kernel",
+            "docker_version",
+            "uptime_seconds",
+            "public_ipv4",
+        ],
+    );
+    if let Ok(Json(updates)) = hostmaint::get_updates(c.st(), c.who(), Path(server_id)).await {
+        let u = as_value(&updates)?;
+        let mut summary = pick(
+            &u,
+            &[
+                "scanned_at",
+                "scan_error",
+                "package_manager",
+                "reboot_required",
+                "reboot_reasons",
+                "running_kernel",
+                "newest_kernel",
+                "security_updates",
+            ],
+        );
+        let items = u["items"].as_array().cloned().unwrap_or_default();
+        summary["pending"] = json!(items.len());
+        summary["items"] = items
+            .iter()
+            .take(30)
+            .map(|i| pick(i, &["name", "kind", "current", "latest", "security"]))
+            .collect::<Vec<_>>()
+            .into();
+        out["updates"] = summary;
+    }
+    let mut placed = Vec::new();
+    for r in deploy_db::list_server_resources(&c.state.pool, ServerId::from_uuid(server_id))
+        .await?
+        .into_iter()
+        .filter(|r| r.org_id == c.org)
+        .take(MAX_ITEMS)
+    {
+        let target = resources::resource_target(&r);
+        if !authz::visible(c.actor(), &target)
+            || authz::authorize(c.actor(), Permission::ResourceRead, &target).is_err()
+        {
+            continue;
+        }
+        scope.need(target, Permission::ResourceRead);
+        let state = r
+            .status
+            .as_ref()
+            .and_then(|s| s.get("summary"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        placed.push(json!({
+            "resource_id": r.id, "name": r.name, "kind": r.kind,
+            "desired_state": r.desired_state, "status": state
+        }));
+    }
+    out["resources"] = json!(placed);
+    Ok(out)
+}
+
+async fn list_backups(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
+    let a = parse::<OptionalResource>(args)?;
+    let org_target = Target::Org { org_id: c.org };
+    let Json(policies) =
+        backups::list_org_policies(c.st(), c.who(), ApiPath(c.org.as_uuid())).await?;
+    let query: backups::BackupsQuery = serde_json::from_value(json!({
+        "limit": if a.resource_id.is_some() { 100 } else { 20 }
+    }))
+    .map_err(|e| Fail::Error(ApiError::internal(e)))?;
+    let Json(runs) =
+        backups::list_org_backups(c.st(), c.who(), ApiPath(c.org.as_uuid()), ApiQuery(query))
+            .await?;
+    scope.need(org_target, Permission::OrgRead);
+    let targets: HashMap<Uuid, Target> = tenancy::project_resource_states(&c.state.pool, c.org)
+        .await?
+        .iter()
+        .map(|r| (r.resource_id.as_uuid(), resource_target(c.org, r)))
+        .collect();
+    let wanted = |id: Option<Uuid>| a.resource_id.is_none() || id == a.resource_id;
+    let mut schedules = Vec::new();
+    for p in as_value(&policies.items)?.as_array().into_iter().flatten() {
+        let id = p["resource_id"].as_str().and_then(|s| s.parse().ok());
+        let Some(target) = id.and_then(|id| targets.get(&id)) else {
+            continue;
+        };
+        if !wanted(id) {
+            continue;
+        }
+        scope.need(*target, Permission::BackupRead);
+        schedules.push(pick(
+            p,
+            &[
+                "id",
+                "resource_id",
+                "resource_name",
+                "name",
+                "source",
+                "volume",
+                "method",
+                "schedule",
+                "timezone",
+                "enabled",
+                "retention",
+                "next_run_at",
+                "last_backup",
+            ],
+        ));
+    }
+    let mut recent = Vec::new();
+    for b in as_value(&runs.items)?.as_array().into_iter().flatten() {
+        let uuid = |k: &str| b[k].as_str().and_then(|s| s.parse::<Uuid>().ok());
+        let resource = uuid("resource_id");
+        if !wanted(resource) || recent.len() == 20 {
+            continue;
+        }
+        let (Some(project), Some(environment)) = (uuid("project_id"), uuid("environment_id"))
+        else {
+            continue;
+        };
+        let project_id = ProjectId::from_uuid(project);
+        let environment_id = kubeify_core::EnvironmentId::from_uuid(environment);
+        let target = match resource {
+            Some(r) => Target::Resource {
+                org_id: c.org,
+                project_id,
+                environment_id,
+                resource_id: ResourceId::from_uuid(r),
+            },
+            None => Target::Environment {
+                org_id: c.org,
+                project_id,
+                environment_id,
+            },
+        };
+        scope.need(target, Permission::BackupRead);
+        recent.push(pick(
+            b,
+            &[
+                "id",
+                "resource_id",
+                "resource_name",
+                "policy_name",
+                "trigger",
+                "source",
+                "engine",
+                "volume",
+                "method",
+                "status",
+                "scheduled_for",
+                "started_at",
+                "finished_at",
+                "duration_ms",
+                "stored_size",
+                "error",
+                "restore_test_status",
+                "restore_test_message",
+            ],
+        ));
+    }
+    Ok(json!({"schedules": schedules, "recent_backups": recent}))
+}
+
+async fn list_attention(c: &Call<'_>, scope: &mut ReadScope) -> Answer {
+    let Json(list) = attention::list_attention(c.st(), c.who(), ApiPath(c.org.as_uuid())).await?;
+    let mut items = Vec::new();
+    for item in &list.items {
+        let target = |item: &attention::AttentionItem| -> Option<Target> {
+            Some(Target::Resource {
+                org_id: c.org,
+                project_id: ProjectId::from_uuid(item.project.as_ref()?.id),
+                environment_id: kubeify_core::EnvironmentId::from_uuid(
+                    item.environment.as_ref()?.id,
+                ),
+                resource_id: ResourceId::from_uuid(item.subject.as_ref()?.id),
+            })
+        };
+        // Keep only items whose read requirement can be recorded exactly.
+        let certificate = matches!(
+            item.kind,
+            AttentionKind::CertificateExpired
+                | AttentionKind::CertificateFailed
+                | AttentionKind::CertificateExpiring
+                | AttentionKind::CertificateRenewalFailing
+        );
+        match item.section {
+            AttentionSection::Servers => {
+                if authz::authorize_pool_read(c.actor()).is_err() {
+                    continue;
+                }
+                scope.servers = true;
+            }
+            _ if item.instance || item.kind == AttentionKind::ApprovalsWaiting => continue,
+            AttentionSection::Projects => {
+                let Some(t) = target(item) else { continue };
+                scope.need(t, Permission::ResourceRead);
+            }
+            AttentionSection::Backups => {
+                let Some(t) = target(item) else { continue };
+                scope.need(t, Permission::ResourceRead);
+                scope.need(t, Permission::BackupRead);
+            }
+            AttentionSection::Settings if certificate => {
+                scope.need(Target::Org { org_id: c.org }, Permission::OrgRead);
+            }
+            AttentionSection::Settings => continue,
+        }
+        items.push(as_value(item)?);
+    }
+    Ok(json!({"items": items}))
 }
 
 #[derive(Deserialize)]
@@ -160,75 +1262,105 @@ pub(super) enum Outcome {
     Proposal(ChatAction),
 }
 
+async fn propose(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Result<Outcome, Fail> {
+    let unavailable = || Fail::Refused("Unknown or unavailable resource or operation.".into());
+    let Proposal {
+        resource_id,
+        operation,
+    } = serde_json::from_value(args).map_err(|_| unavailable())?;
+    let r = c
+        .resource(resource_id, Permission::ResourceRead)
+        .await
+        .map_err(|_| unavailable())?;
+    let target = resources::resource_target(&r);
+    let required = match operation {
+        ChatOperation::Deploy => Permission::DeployCreate,
+        _ if r.current_deployment_id.is_some()
+            && lifecycle_operations(&r.desired_state).contains(&operation) =>
+        {
+            Permission::ResourceOperate
+        }
+        _ => return Err(unavailable()),
+    };
+    if matches!(r.kind.as_str(), "volume" | "cron")
+        || c.caller.authorize(required, &target).is_err()
+    {
+        return Err(unavailable());
+    }
+    scope.need(target, Permission::ResourceRead);
+    Ok(Outcome::Proposal(ChatAction {
+        resource_id,
+        operation,
+        resource_name: r.name,
+    }))
+}
+
+/// Runs one tool. A refusal is an answer for the model, not an error.
 pub(super) async fn run(
-    state: &AppState,
-    caller: &Caller,
-    org: OrgId,
+    c: &Call<'_>,
     scope: &mut ReadScope,
     name: &str,
     args: Value,
-) -> Result<Outcome, ApiError> {
-    let refused =
-        || Outcome::Data(json!({"error":"Unknown or unavailable tool, resource or operation."}));
-    match name {
-        "list_resources" => {
-            let query = args["name"].as_str().unwrap_or_default();
-            Ok(Outcome::Data(
-                list_resources(state, &caller.actor, org, scope, query).await?,
-            ))
-        }
-        "list_servers" if authz::authorize_pool_read(&caller.actor).is_ok() => {
-            scope.servers = true;
-            Ok(Outcome::Data(list_servers(state).await?))
-        }
-        "propose_action" => {
-            let Ok(Proposal {
-                resource_id,
-                operation,
-            }) = serde_json::from_value(args)
-            else {
-                return Ok(refused());
-            };
-            let id = ResourceId::from_uuid(resource_id);
-            let Ok(r) =
-                resources::load_authorized(state, caller, id, Permission::ResourceRead).await
-            else {
-                return Ok(refused());
-            };
-            let target = resources::resource_target(&r);
-            let required = match operation {
-                ChatOperation::Deploy => Permission::DeployCreate,
-                _ if r.current_deployment_id.is_some()
-                    && lifecycle_operations(&r.desired_state).contains(&operation) =>
-                {
-                    Permission::ResourceOperate
-                }
-                _ => return Ok(refused()),
-            };
-            if r.org_id != org
-                || matches!(r.kind.as_str(), "volume" | "cron")
-                || caller.authorize(required, &target).is_err()
-            {
-                return Ok(refused());
-            }
-            scope.resources.insert(target);
-            Ok(Outcome::Proposal(ChatAction {
-                resource_id,
-                operation,
-                resource_name: r.name,
-            }))
-        }
-        _ => Ok(refused()),
-    }
+) -> Result<Outcome, Fail> {
+    let pool = authz::authorize_pool_read(c.actor()).is_ok();
+    let data = match name {
+        "list_projects" => list_projects(c, scope).await,
+        "list_resources" => list_resources(c, scope, args).await,
+        "get_resource" => get_resource(c, scope, args).await,
+        "list_deployments" => list_deployments(c, scope, args).await,
+        "get_deployment_log" => get_deployment_log(c, scope, args).await,
+        "get_resource_logs" => get_resource_logs(c, scope, args).await,
+        "list_domains" => list_domains(c, scope, args).await,
+        "list_backups" => list_backups(c, scope, args).await,
+        "list_attention" => list_attention(c, scope).await,
+        "list_servers" if pool => list_servers(c, scope).await,
+        "get_server" if pool => get_server(c, scope, args).await,
+        "propose_action" => return propose(c, scope, args).await,
+        _ => refuse("Unknown or unavailable tool."),
+    };
+    data.map(Outcome::Data)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatOperation, lifecycle_operations};
+    use super::{ChatOperation, ReadScope, clean_url, lifecycle_operations, tail};
+    use serde_json::json;
 
     #[test]
     fn stopped_releases_can_start_but_cannot_restart() {
         assert_eq!(lifecycle_operations("stopped"), &[ChatOperation::Start]);
         assert!(lifecycle_operations("running").contains(&ChatOperation::Restart));
+    }
+
+    #[test]
+    fn repository_urls_lose_credentials() {
+        assert_eq!(
+            clean_url("https://user:token@github.com/acme/api.git?x=1#y"),
+            "https://github.com/acme/api.git"
+        );
+        assert_eq!(
+            clean_url("git@github.com:acme/api.git"),
+            "git@github.com:acme/api.git"
+        );
+    }
+
+    #[test]
+    fn log_tails_are_bounded() {
+        let lines: Vec<String> = (0..1000)
+            .map(|i| format!("{i} {}", "x".repeat(900)))
+            .collect();
+        let (log, truncated) = tail(lines, 200);
+        assert!(truncated);
+        assert!(log.len() <= super::MAX_LOG_BYTES);
+        assert!(log.ends_with('…'));
+        assert!(log.lines().last().unwrap().starts_with("999 "));
+    }
+
+    #[test]
+    fn older_scopes_still_parse() {
+        let old = json!({"resources": [], "servers": true});
+        let scope = ReadScope::parse(&old).unwrap();
+        assert_eq!(scope.needs(), 1);
+        assert_eq!(serde_json::to_value(&scope).unwrap(), old);
     }
 }

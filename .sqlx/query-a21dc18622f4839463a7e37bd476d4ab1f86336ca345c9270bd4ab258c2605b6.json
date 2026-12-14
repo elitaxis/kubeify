@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT provider, base_url, model, api_key FROM ai_settings WHERE user_id = $1",
+  "query": "SELECT provider, base_url, model, api_key, thinking FROM ai_settings WHERE user_id = $1",
   "describe": {
     "columns": [
       {
@@ -46,6 +46,17 @@
             "name": "api_key"
           }
         }
+      },
+      {
+        "ordinal": 4,
+        "name": "thinking",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ai_settings",
+            "name": "thinking"
+          }
+        }
       }
     ],
     "parameters": {
@@ -57,8 +68,9 @@
       false,
       true,
       false,
-      true
+      true,
+      false
     ]
   },
-  "hash": "f3efec24bb9693ae09f5d05ed97aca504fddfbd48d5298f49ab91d944e29a06c"
+  "hash": "a21dc18622f4839463a7e37bd476d4ab1f86336ca345c9270bd4ab258c2605b6"
 }

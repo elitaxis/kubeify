@@ -390,6 +390,10 @@ pub const DOCKER_PRUNE_REQUEST_TIMEOUT: Duration = Duration::from_secs(220);
 /// within this; see `api::detect::MAX_DETECT_TIME`).
 pub const DETECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
 
+/// How long an AI chat message may take to answer: every model call and
+/// tool call of the reply (`api::chat::REPLY_DEADLINE`) plus saving it.
+pub const CHAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// The timeout of one request: `server.request_timeout`, or longer for
 /// Docker prune, AI tool calls and source detection (never shorter).
 fn request_limit(method: &http::Method, path: &str, default: Duration) -> Duration {
@@ -407,7 +411,7 @@ fn request_limit(method: &http::Method, path: &str, default: Duration) -> Durati
         && path.ends_with("/chats")
         && path.matches('/').count() == 5
     {
-        default.max(Duration::from_secs(125))
+        default.max(CHAT_REQUEST_TIMEOUT)
     } else if prune {
         default.max(DOCKER_PRUNE_REQUEST_TIMEOUT)
     } else if detect {
