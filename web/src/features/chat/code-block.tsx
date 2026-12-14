@@ -14,8 +14,29 @@ const PREVIEWABLE = new Set(["html", "htm", "xhtml", "svg"])
 const PREVIEW_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; form-action 'none'; base-uri 'none'"
 
+const XLINK = "http://www.w3.org/1999/xlink"
+
+// A sandboxed frame may still navigate itself, and the dashboard's policy lets frames load its own
+// pages. So nothing in a preview may lead anywhere: links and form targets lose their URLs (in-page
+// `#anchors` stay), and refreshes, `<base>` and nested frames are removed. Parsed in an inert
+// document, where nothing runs or loads.
+export function neutralizedMarkup(code: string): { head: string; body: string } {
+  const doc = new DOMParser().parseFromString(code, "text/html")
+  doc.querySelectorAll("meta[http-equiv], base, iframe, frame, frameset, object, embed, portal").forEach((el) => el.remove())
+  for (const el of doc.querySelectorAll("*")) {
+    for (const name of ["href", "action", "formaction", "ping"]) {
+      const value = el.getAttribute(name)
+      if (value !== null && !(name === "href" && value.startsWith("#"))) el.removeAttribute(name)
+    }
+    const link = el.getAttributeNS(XLINK, "href")
+    if (link !== null && !link.startsWith("#")) el.removeAttributeNS(XLINK, "href")
+  }
+  return { head: doc.head.innerHTML, body: doc.body.innerHTML }
+}
+
 export function previewDocument(code: string) {
-  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}"><meta charset="utf-8"><meta name="color-scheme" content="light dark"><style>body{margin:16px;font:14px/1.5 system-ui,sans-serif}</style></head><body>${code}</body></html>`
+  const { head, body } = neutralizedMarkup(code)
+  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}"><meta charset="utf-8"><meta name="color-scheme" content="light dark"><style>body{margin:16px;font:14px/1.5 system-ui,sans-serif}</style>${head}</head><body>${body}</body></html>`
 }
 
 // A fenced block: language, Copy, and for HTML and SVG a Code/Preview switch like ChatGPT's.

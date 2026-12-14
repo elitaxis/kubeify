@@ -1,7 +1,7 @@
 "use client"
 
 import { ArrowUp, Lock, Plus, Settings2 } from "lucide-react"
-import { type ComponentProps, memo, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { type ComponentProps, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { SelectInput } from "@/components/ui/forms"
@@ -69,6 +69,14 @@ function OrganizationChat({ org }: { org: Org }) {
   const model = settings.data && hasModel(settings.data) ? settings.data : undefined
   const ready = mine && model && !thread.error && (!id || (!thread.loading && thread.data?.chat.mine))
   const composer = useRef<HTMLTextAreaElement>(null)
+  // The sticky composer's height, so the newest message scrolls into view above it, not under it.
+  const conversationRef = useRef<HTMLDivElement>(null)
+  const dockRef = useCallback((dock: HTMLDivElement | null) => {
+    if (!dock) return
+    const observer = new ResizeObserver(() => conversationRef.current?.style.setProperty("--dock-height", `${dock.offsetHeight}px`))
+    observer.observe(dock)
+    return () => observer.disconnect()
+  }, [])
 
   function selectChat(next: string | null) {
     if (next === id) return
@@ -129,7 +137,7 @@ function OrganizationChat({ org }: { org: Org }) {
     return (
       <div className={styles.layout}>
         {chats.length ? <History chats={chats} id={id} select={selectChat} disabled={mine && sending} /> : null}
-        <div className={styles.conversation}>
+        <div className={styles.conversation} ref={conversationRef}>
           {thread.error ? (
             <LoadError error={thread.error} onRetry={thread.reload} what="this chat" />
           ) : id && (!thread.data || thread.loading) ? (
@@ -152,7 +160,7 @@ function OrganizationChat({ org }: { org: Org }) {
                   <p className={styles.detail}>Ask about resources, deployments, logs, domains, servers and backups. You’ll review any proposed change before it runs.</p>
                 </Section>
               ) : null}
-              <div className={styles.dock}>
+              <div className={styles.dock} ref={dockRef}>
                 {error ? <Notice live tone="danger" title="Couldn’t send your message">{error}</Notice> : null}
                 <form
                   className={styles.composer}
@@ -293,14 +301,35 @@ function PendingReply() {
 // `pending` is set only while sending), so replies are not parsed and highlighted again per keystroke.
 const Transcript = memo(function Transcript({ thread, mine, pending }: { thread?: ChatThread; mine: boolean; pending?: string }) {
   const end = useRef<HTMLDivElement>(null)
+  const log = useRef<HTMLDivElement>(null)
   const writable = mine && thread?.chat.mine
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" })
   }, [thread?.chat.id, thread?.messages.length, pending])
+  // Replies grow after they arrive (Markdown and highlighting load lazily, previews open): stay at the
+  // newest message while the reader is there, never pull them back once they scroll up.
+  useEffect(() => {
+    const element = log.current
+    if (!element) return
+    let pinned = true
+    const onScroll = () => {
+      const bottom = end.current?.getBoundingClientRect().bottom ?? 0
+      pinned = bottom <= window.innerHeight + 4
+    }
+    const observer = new ResizeObserver(() => {
+      if (pinned) end.current?.scrollIntoView({ block: "end" })
+    })
+    observer.observe(element)
+    window.addEventListener("scroll", onScroll, { passive: true })
+    return () => {
+      observer.disconnect()
+      window.removeEventListener("scroll", onScroll)
+    }
+  }, [thread?.chat.id])
   return (
     <>
       {thread && !writable ? <p className={styles.readOnly}><Lock aria-hidden="true" />Read only · {thread.chat.owner_name}</p> : null}
-      <div role="log" aria-label="Conversation" className={styles.log}>
+      <div role="log" aria-label="Conversation" className={styles.log} ref={log}>
         {thread?.messages.map((message, index) => message.role === "user" ? (
           <div key={`${thread.chat.id}:${index}`} className={styles.user}>
             <div className={styles.author}>
@@ -342,7 +371,7 @@ const Transcript = memo(function Transcript({ thread, mine, pending }: { thread?
             <PendingReply />
           </>
         ) : null}
-        <div ref={end} />
+        <div ref={end} className={styles.end} />
       </div>
     </>
   )

@@ -305,6 +305,11 @@ details[open] > summary > .chevron {
   align-self: center;
 }
 
+/* Scrolled into view after each message: it stops above the sticky composer. */
+.end {
+  scroll-margin-bottom: calc(var(--dock-height, 0px) + var(--space-4));
+}
+
 /* The composer stays at the bottom of the window while the conversation scrolls under it. */
 .dock {
   position: sticky;
@@ -470,6 +475,10 @@ details[open] > summary > .chevron {
 @media (max-width: 56.25rem) {
   .dock {
     bottom: var(--tabbar-height);
+  }
+
+  .end {
+    scroll-margin-bottom: calc(var(--dock-height, 0px) + var(--tabbar-height) + var(--space-4));
   }
 
   .user {

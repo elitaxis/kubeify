@@ -28,7 +28,7 @@ const FORMATTED = [
   "```",
   "",
   "```html",
-  "<h1 style=\"color: teal\">Preview works</h1><script>parent.postMessage(\"escaped\", \"*\")</script><img src=\"https://example.com/x.png\">",
+  "<meta http-equiv=\"refresh\" content=\"0;url=/settings\"><h1 style=\"color: teal\">Preview works</h1><a href=\"/settings\">Leave the preview</a> <a href=\"#top\">Top</a><script>parent.postMessage(\"escaped\", \"*\")</script><img src=\"https://example.com/x.png\">",
   "```",
 ].join("\n")
 const apiPort = Number(process.env.E2E_API_PORT ?? 18080)

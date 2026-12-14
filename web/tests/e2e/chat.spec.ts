@@ -162,6 +162,10 @@ test("replies render as safe Markdown with code, an HTML preview, thinking and t
     await composer.fill("Show me some formatting")
     await composer.press("Enter")
     await expect(author.getByRole("heading", { name: "Deployment summary", level: 2 })).toBeVisible()
+    // The newest reply ends above the sticky composer, not under it.
+    const replyBox = await log.locator(":scope > div:not(:empty)").last().boundingBox()
+    const dockBox = await author.locator("form").filter({ has: composer }).boundingBox()
+    expect(replyBox!.y + replyBox!.height).toBeLessThanOrEqual(dockBox!.y + 1)
     await expect(log.getByRole("table")).toContainText("running")
     await expect(log.getByRole("checkbox", { name: "Done", exact: true })).toBeChecked()
     // Raw HTML stays text, unsafe links are dropped and images never load.
@@ -185,7 +189,16 @@ test("replies render as safe Markdown with code, an HTML preview, thinking and t
     const frame = html.locator("iframe")
     await expect(frame).toHaveAttribute("sandbox", "")
     expect(await frame.getAttribute("srcdoc")).toMatch(/^<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'/)
-    await expect(author.frameLocator("figure[data-language=html] iframe").getByRole("heading", { name: "Preview works" })).toBeVisible()
+    const preview = author.frameLocator("figure[data-language=html] iframe")
+    await expect(preview.getByRole("heading", { name: "Preview works" })).toBeVisible()
+    // Nothing in a preview leads anywhere: the link lost its URL, the refresh is gone, and following
+    // the link leaves the preview where it is.
+    expect(await preview.locator("a", { hasText: "Leave the preview" }).getAttribute("href")).toBeNull()
+    expect(await preview.locator("a", { hasText: "Top" }).getAttribute("href")).toBe("#top")
+    expect(await frame.getAttribute("srcdoc")).not.toContain("refresh")
+    await preview.locator("a", { hasText: "Leave the preview" }).click()
+    await author.waitForTimeout(500)
+    await expect(preview.getByRole("heading", { name: "Preview works" })).toBeVisible()
     await expect(html).toContainText("scripts, forms, links and network requests are blocked")
     // Reasoning folds above the answer.
     const thinking = log.getByText("Thinking", { exact: true }).last()
