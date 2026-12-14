@@ -741,17 +741,21 @@ read-only projections ([n80](decisions.md#n80)): projects and environments
 resources (source image or repository without credentials, builder,
 placement, replicas and each container's state, health, restarts, CPU and
 memory, ports, health check, current release), recent deployments with
-their failure reasons, the last 200 lines (14 KiB, newest kept) of a resource's
-container logs or a deployment's log (masked like the Logs page: every
-secret of the release — runtime and build variables, secret files and
-Compose services' variables — of 4 bytes or more is `[redacted]` when
-written, and so is each line of 4 bytes or more of a multi-line secret such
-as a secret file, since output is stored a line at a time; the chat masks the lines again with the same set before they go
-out, and leaves out lines it cannot mask: lines without a release (none of
-Kubeify's containers lack one), an unreadable snapshot, or more releases
-than one call loads. A text search the model asks for runs on the masked
-lines over at most 5,000 recent lines, never on the stored text, so it
-cannot probe for a secret's contents),
+their failure reasons, the last 200 lines (14 KiB, newest kept) of a
+resource's container logs or a deployment's log (masked like the Logs
+page: every secret of the release — runtime and build variables, secret
+files and Compose services' variables — of 4 bytes or more is
+`[redacted]` when written, overlapping secrets as one masked span, and so
+is each line of 4 bytes or more of a multi-line secret such as a secret
+file, since output is stored a line at a time; the secrets are read from
+the release's current sealed snapshot, so a snapshot a Compose build
+seals again with interpolated service secrets is never masked with the
+earlier set. The chat masks the lines again with the same set before
+they go out, and leaves out lines it cannot mask: lines without a release
+(none of Kubeify's containers lack one), an unreadable snapshot, or more
+releases than one call loads. A text search the model asks for runs on
+the masked lines over at most 5,000 recent lines, never on the stored
+text, so it cannot probe for a secret's contents),
 domains with their certificate state and, for one resource, where DNS
 points, backup schedules and runs, the "needs attention" items and, with
 server pool access, servers with metrics, pending updates and the
@@ -805,7 +809,8 @@ document and loses link, form and ping targets (links lose even
 SVG `xlink:href` included), refreshes, `<base>`, nested frames, SVG
 animation elements (which could set a link) and templates (declarative
 shadow roots), so no link in it leads to another page. Markup that cannot
-be cleaned up is shown as code instead.
+be cleaned up, or whose cleaned form changes when it is parsed again, is
+shown as code instead.
 
 ## Audit log (Phase 1)
 
