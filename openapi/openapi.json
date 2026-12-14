@@ -73,6 +73,47 @@
         }
       }
     },
+    "/api/v1/account/ai/thinking": {
+      "put": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Change only the thinking level (the composer's quick switch), so it\nnever overwrites a provider, model or key saved elsewhere meanwhile.",
+        "operationId": "saveChatThinking",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatThinkingInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSettings"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No provider and model saved yet.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/email/resend": {
       "post": {
         "tags": [
@@ -29665,6 +29706,18 @@
           "high",
           "max"
         ]
+      },
+      "ChatThinkingInput": {
+        "type": "object",
+        "required": [
+          "thinking"
+        ],
+        "properties": {
+          "thinking": {
+            "$ref": "#/components/schemas/ChatThinking"
+          }
+        },
+        "additionalProperties": false
       },
       "ChatThread": {
         "type": "object",

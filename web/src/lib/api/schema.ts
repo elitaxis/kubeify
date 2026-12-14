@@ -22,6 +22,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/account/ai/thinking": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Change only the thinking level (the composer's quick switch), so it
+         *     never overwrites a provider, model or key saved elsewhere meanwhile.
+         */
+        put: operations["saveChatThinking"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/email/resend": {
         parameters: {
             query?: never;
@@ -8554,6 +8574,9 @@ export interface components {
          * @enum {string}
          */
         ChatThinking: "off" | "low" | "medium" | "high" | "max";
+        ChatThinkingInput: {
+            thinking: components["schemas"]["ChatThinking"];
+        };
         ChatThread: {
             chat: components["schemas"]["ChatSummary"];
             messages: components["schemas"]["ChatMessage"][];
@@ -20057,6 +20080,7 @@ export type SchemaChatSettings = components['schemas']['ChatSettings'];
 export type SchemaChatSettingsInput = components['schemas']['ChatSettingsInput'];
 export type SchemaChatSummary = components['schemas']['ChatSummary'];
 export type SchemaChatThinking = components['schemas']['ChatThinking'];
+export type SchemaChatThinkingInput = components['schemas']['ChatThinkingInput'];
 export type SchemaChatThread = components['schemas']['ChatThread'];
 export type SchemaChatToolCall = components['schemas']['ChatToolCall'];
 export type SchemaChatToolStatus = components['schemas']['ChatToolStatus'];
@@ -20722,6 +20746,39 @@ export interface operations {
                 };
             };
             /** @description Invalid provider, model or key. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    saveChatThinking: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChatThinkingInput"];
+            };
+        };
+        responses: {
+            /** @description Saved settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatSettings"];
+                };
+            };
+            /** @description No provider and model saved yet. */
             422: {
                 headers: {
                     [name: string]: unknown;

@@ -150,7 +150,7 @@ test("replies render as safe Markdown with code, an HTML preview, thinking and t
     await expect(log.getByText("Thinking level:")).toContainText("medium")
     const picker = author.getByRole("button", { name: "Thinking: Medium" })
     await picker.click()
-    const saved = author.waitForResponse((res) => res.url().endsWith("/account/ai") && res.request().method() === "PUT")
+    const saved = author.waitForResponse((res) => res.url().endsWith("/account/ai/thinking") && res.request().method() === "PUT")
     await author.getByRole("menuitemradio", { name: "High" }).click()
     expect((await saved).ok()).toBe(true)
     await expect(author.getByRole("button", { name: "Thinking: High" })).toBeVisible()

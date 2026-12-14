@@ -13,7 +13,7 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
-import { api, type ChatList, type ChatSettings, type ChatSettingsInput, type ChatSummary, type ChatThinking, type ChatThread, type Org, type SendChatMessage } from "@/lib/api"
+import { api, type ChatList, type ChatSettings, type ChatSummary, type ChatThinking, type ChatThinkingInput, type ChatThread, type Org, type SendChatMessage } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import { invalidate, setCached, useApi, usePolling } from "@/lib/data"
 import { formatDateTime } from "@/lib/format"
@@ -55,6 +55,7 @@ function OrganizationChat({ org }: { org: Org }) {
   const [other, setOther] = useState<string>()
   const [draft, setDraft] = useState("")
   const [sending, setSending] = useState(false)
+  const [savingThinking, setSavingThinking] = useState(false)
   const [error, setError] = useState<string>()
   const chats = list.data?.chats.filter((item) => item.mine === mine) ?? []
   // Keep the open conversation steady when new messages move a different chat to the top.
@@ -83,22 +84,26 @@ function OrganizationChat({ org }: { org: Org }) {
     if (!next) composer.current?.focus()
   }
 
-  // The composer's quick switch saves the same personal settings as the dialog (the key stays as it is).
+  // The composer's quick switch changes only the thinking level, one save at a time; the next message
+  // waits for it, so it always goes out with the level the picker shows.
   async function saveThinking(thinking: ChatThinking) {
     const current = settings.data
-    if (!current) return
+    if (!current || savingThinking) return
+    setSavingThinking(true)
     setCached(settingsKey, { ...current, thinking })
     try {
-      const body: ChatSettingsInput = { provider: current.provider, base_url: current.base_url ?? null, model: current.model, thinking }
-      setCached(settingsKey, await api.put<ChatSettings>(settingsKey, body))
+      const body: ChatThinkingInput = { thinking }
+      setCached(settingsKey, await api.put<ChatSettings>(`${settingsKey}/thinking`, body))
     } catch (caught) {
       setCached(settingsKey, current)
       notify.error("Couldn’t change the thinking level", { description: errorMessage(caught) })
+    } finally {
+      setSavingThinking(false)
     }
   }
 
   async function send() {
-    if (!ready || !draft.trim() || sending) return
+    if (!ready || !draft.trim() || sending || savingThinking) return
     setSending(true)
     setError(undefined)
     try {
@@ -130,7 +135,7 @@ function OrganizationChat({ org }: { org: Org }) {
           ) : id && (!thread.data || thread.loading) ? (
             <SkeletonLines lines={4} label="Loading conversation…" />
           ) : thread.data || (mine && sending) ? (
-            <Transcript thread={thread.data} mine={mine} pending={mine && sending ? draft : undefined} thinking={model?.thinking ?? "off"} />
+            <Transcript thread={thread.data} mine={mine} pending={mine && sending ? draft : undefined} />
           ) : null}
           {mine && settings.error ? (
             <LoadError error={settings.error} onRetry={settings.reload} what="model settings" />
@@ -173,8 +178,8 @@ function OrganizationChat({ org }: { org: Org }) {
                     }}
                   />
                   <div className={styles.footer}>
-                    <ThinkingPicker value={model.thinking ?? "off"} onChange={(level) => void saveThinking(level)} disabled={sending} />
-                    <Button type="submit" variant="primary" data-agent-confirm="Send this message to your model" disabled={sending || !draft.trim()}><ArrowUp aria-hidden="true" />Send</Button>
+                    <ThinkingPicker value={model.thinking ?? "off"} onChange={(level) => void saveThinking(level)} disabled={sending || savingThinking} />
+                    <Button type="submit" variant="primary" data-agent-confirm="Send this message to your model" disabled={sending || savingThinking || !draft.trim()}><ArrowUp aria-hidden="true" />Send</Button>
                   </div>
                 </form>
                 <p id="sharing" className={styles.sharing}>Members with access can read this chat. Keep secrets out of messages.</p>
@@ -264,16 +269,16 @@ function AutoGrowTextarea({ ref, value, ...props }: ComponentProps<"textarea">) 
   )
 }
 
-// Without streaming, say what a long wait usually is: reasoning first, then tool calls.
-function PendingReply({ thinking }: { thinking: ChatThinking }) {
+// Without streaming the wait can't be described, only acknowledged.
+function PendingReply() {
   const [seconds, setSeconds] = useState(0)
   useEffect(() => {
     const started = Date.now()
     const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000)
     return () => window.clearInterval(timer)
   }, [])
-  const label = seconds < 4 ? (thinking === "off" ? "Working…" : "Thinking…") : seconds < 45 ? "Running tools…" : "Still working…"
-  const detail = seconds >= 45 ? "replies that read a lot of data can take a few minutes" : undefined
+  const label = seconds < 20 ? "Working…" : "Still working…"
+  const detail = seconds >= 20 ? "replies that read a lot of data can take a few minutes" : undefined
   return (
     <div className={styles.assistant} aria-busy="true">
       <div className={styles.author}>
@@ -284,7 +289,7 @@ function PendingReply({ thinking }: { thinking: ChatThinking }) {
   )
 }
 
-function Transcript({ thread, mine, pending, thinking }: { thread?: ChatThread; mine: boolean; pending?: string; thinking: ChatThinking }) {
+function Transcript({ thread, mine, pending }: { thread?: ChatThread; mine: boolean; pending?: string }) {
   const end = useRef<HTMLDivElement>(null)
   const writable = mine && thread?.chat.mine
   useEffect(() => {
@@ -332,7 +337,7 @@ function Transcript({ thread, mine, pending, thinking }: { thread?: ChatThread; 
               </div>
               <p className={styles.bubble}>{pending}</p>
             </div>
-            <PendingReply thinking={thinking} />
+            <PendingReply />
           </>
         ) : null}
         <div ref={end} />
