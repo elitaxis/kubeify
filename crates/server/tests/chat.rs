@@ -348,7 +348,39 @@ async fn scripted(
         return Err(StatusCode::BAD_REQUEST);
     }
     let (word, arg) = user.split_once(' ').unwrap_or((user.as_str(), ""));
-    let message = if user == "slow" {
+    let fresh = tools_after_user == 0 && last["role"] == "user";
+    let calls = |name: &str, args: Value, n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({"id":format!("c{i}"),"type":"function","function":{"name":name,"arguments":args.to_string()}}))
+            .collect()
+    };
+    let message = if user == "fail-late" && last["role"] == "tool" {
+        // A provider error after tools ran is reported, not retried without them.
+        return Err(StatusCode::BAD_REQUEST);
+    } else if word == "batch" && fresh {
+        let (deployment, resource) = arg.split_once(' ').unwrap();
+        let mut both = calls(
+            "get_deployment_log",
+            json!({"deployment_id": deployment}),
+            1,
+        );
+        both.extend(calls(
+            "get_resource_logs",
+            json!({"resource_id": resource}),
+            1,
+        ));
+        both[1]["id"] = json!("c1");
+        json!({"content":"","tool_calls":both})
+    } else if word == "calls40" && fresh {
+        json!({"content":"","tool_calls":calls("list_projects", json!({}), 40)})
+    } else if word == "big" && fresh {
+        json!({"content":"","tool_calls":calls("list_resources", json!({}), 8)})
+    } else if word == "leak" && fresh {
+        json!({"content":"","reasoning_content":"The key is provider-only.",
+               "tool_calls":calls("list_resources", json!({"name":"provider-only"}), 1)})
+    } else if user == "fail-late" && fresh {
+        call("list_projects", json!({}))
+    } else if user == "slow" {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         json!({"content":"done"})
     } else if user == "loop" {
@@ -360,7 +392,9 @@ async fn scripted(
             .filter(|m| m["role"] == "tool")
             .map(|m| m["content"].as_str().unwrap())
             .collect();
-        json!({"content": format!("Answer from {} results: {}", results.len(), results.join(" | ")),
+        let mut joined = results.join(" | ");
+        joined.truncate(joined.floor_char_boundary(20_000));
+        json!({"content": format!("Answer from {} results: {joined}", results.len()),
                "reasoning": "I looked at the tool results."})
     } else if word == "many" {
         let calls: Vec<Value> = (0..12)
@@ -442,6 +476,39 @@ async fn chat_tools_scopes_thinking_and_limits() {
         .expect(200);
     assert_eq!(kept["thinking"], "high");
     assert_eq!(kept["has_api_key"], true);
+    // The composer's switch changes only the level.
+    const THINKING: &str = "/api/v1/account/ai/thinking";
+    let mut no_csrf = admin.clone();
+    no_csrf.csrf = false;
+    no_csrf
+        .put(THINKING, json!({"thinking":"low"}))
+        .await
+        .expect(403);
+    bearer
+        .put(THINKING, json!({"thinking":"low"}))
+        .await
+        .expect(403);
+    admin
+        .put(THINKING, json!({"thinking":"low","model":"other"}))
+        .await
+        .expect(422);
+    let low = admin
+        .put(THINKING, json!({"thinking":"low"}))
+        .await
+        .expect(200);
+    assert_eq!(low["thinking"], "low");
+    assert_eq!(low["model"], "local-llm");
+    assert_eq!(low["has_api_key"], true);
+    let newcomer = common::user(&db, "newcomer@example.com").await;
+    browser(&db, &server, newcomer.id)
+        .await
+        .put(THINKING, json!({"thinking":"high"}))
+        .await
+        .expect(422);
+    admin
+        .put(THINKING, json!({"thinking":"high"}))
+        .await
+        .expect(200);
     let think = admin
         .post(&path, json!({"content":"think"}))
         .await
@@ -702,6 +769,462 @@ async fn chat_tools_scopes_thinking_and_limits() {
         .post(&path, json!({"content":"x".repeat(8001)}))
         .await
         .expect(422);
+    provider.abort();
+    server.shutdown().await;
+}
+
+/// The tool messages of the request that continued after `calls` tool calls.
+fn tool_messages(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn role(
+    admin: &Browser,
+    org: Uuid,
+    name: &str,
+    permissions: &[&str],
+) -> kubeify_core::RoleId {
+    let role = admin
+        .post(
+            &format!("/api/v1/orgs/{org}/roles"),
+            json!({"name": name, "permissions": permissions}),
+        )
+        .await
+        .expect(201);
+    serde_json::from_value(role["id"].clone()).unwrap()
+}
+
+#[tokio::test]
+async fn chat_scope_edges_secrets_and_budgets() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let org_id = OrgId::from_uuid(org);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen: Seen = Seen::default();
+    let recorded = seen.clone();
+    let provider = tokio::spawn(async move {
+        let app = Router::new()
+            .route("/v1/chat/completions", post(scripted))
+            .with_state(recorded);
+        axum::serve(listener, app).await.unwrap();
+    });
+    let server = common::start(&db, &[("KUBEIFY_SERVER_TRUSTED_AI_BASE_URL", &endpoint)]).await;
+    let admin = browser(&db, &server, owner.id).await;
+    let path = format!("/api/v1/orgs/{org}/chats");
+    let settings = json!({"provider":"openai_compatible","model":"local-llm","base_url":endpoint,"api_key":"provider-only"});
+    admin.put(SETTINGS, settings.clone()).await.expect(200);
+    let ask = |b: &Browser, text: String| {
+        let b = b.clone();
+        let path = path.clone();
+        async move { b.post(&path, json!({ "content": text })).await }
+    };
+
+    // A server with full host facts and labels, and an app on it whose
+    // placement labels and probe query must never reach the model.
+    let server_id = Uuid::now_v7();
+    let facts = json!({
+        "hostname":"fra-1","agent_version":"1.4.4",
+        "os":{"id":"debian","version":"13","pretty_name":"Debian GNU/Linux 13","kernel":"6.12.0-test","arch":"x86_64","cgroup_version":2},
+        "cpu_model":"EPYC","cpu_cores":4,"memory_total_bytes":8,"memory_available_bytes":4,
+        "disk_total_bytes":80,"disk_available_bytes":20,"uptime_seconds":99,
+        "docker":{"state":"running","version":"29.1.2","api_version":"1.51","storage_driver":"overlay2","root_dir":"/var/lib/docker",
+                  "containers_running":3,"containers_total":4,"images":9,"containerd_version":"2.1","error":""},
+        "time_sync":"synchronized","time_sync_service":"chrony"
+    });
+    sqlx::query(
+        "INSERT INTO servers (id, name, status, labels, facts, facts_at, last_seen_at)
+         VALUES ($1, 'fra-1', 'online', '{\"owner\":\"sentinel-server-label\"}', $2, now(), now())",
+    )
+    .bind(server_id)
+    .bind(&facts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let project = admin
+        .post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name":"Shop","environments":["production","staging"]}),
+        )
+        .await
+        .expect(201);
+    let project_id: ProjectId = serde_json::from_value(project["project"]["id"].clone()).unwrap();
+    let production: EnvironmentId =
+        serde_json::from_value(project["environments"][0]["id"].clone()).unwrap();
+    let resource = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec, placement, server_id)
+         VALUES ($1, $2, $3, $4, 'app', 'api', 'api', $5, $6, $7)",
+    )
+    .bind(resource)
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(json!({
+        "source": {"type":"image","image":"ghcr.io/acme/api:1"},
+        "health_check": {"probe": {"type":"http","path":"/healthz?token=sentinel-query#frag","port":8080}}
+    }))
+    .bind(json!({"labels": {"zone": "sentinel-placement"}}))
+    .bind(server_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO backups (id, org_id, project_id, environment_id, resource_id, resource_name, trigger, source_kind, status, dir, finished_at)
+         VALUES ($1, $2, $3, $4, $5, 'api', 'manual', 'volume', 'failed', 'b', now())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(resource)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Secrets and free text stay out of results, traces and provider requests.
+    let detail = ask(
+        &admin,
+        format!("tool get_resource {}", json!({"resource_id":resource})),
+    )
+    .await
+    .expect(200);
+    let trace = tools_of(&detail);
+    assert_eq!(trace[0]["status"], "ok", "{detail}");
+    assert!(trace[0]["result"].as_str().unwrap().contains("/healthz"));
+    let host = ask(
+        &admin,
+        format!("tool get_server {}", json!({"server_id":server_id})),
+    )
+    .await
+    .expect(200);
+    let result = tools_of(&host)[0]["result"].as_str().unwrap().to_owned();
+    for fact in [
+        "\"cpu_cores\": 4",
+        "6.12.0-test",
+        "29.1.2",
+        "Debian GNU/Linux 13",
+    ] {
+        assert!(result.contains(fact), "{fact}: {result}");
+    }
+    let unknown = ask(&admin, "tool <img_src=x> {}".into()).await.expect(200);
+    assert_eq!(tools_of(&unknown)[0]["name"], "unknown_tool");
+    assert_eq!(tools_of(&unknown)[0]["status"], "refused");
+    let leak = ask(&admin, "leak".into()).await.expect(200);
+    let everything = format!("{detail}{host}{unknown}{leak}{:?}", seen.lock().unwrap());
+    assert!(
+        !everything.contains("sentinel"),
+        "a label or probe query leaked"
+    );
+    assert!(!leak.to_string().contains("provider-only"), "{leak}");
+    assert!(
+        leak["messages"][1]["thinking"]
+            .as_str()
+            .unwrap()
+            .contains("[redacted]")
+    );
+    assert!(
+        tools_of(&leak)[0]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("[redacted]")
+    );
+
+    // Real IDs from another organization are refused by every tool.
+    let second = admin
+        .post("/api/v1/orgs", json!({"name":"Second"}))
+        .await
+        .expect(201);
+    let second_org = second["id"].as_str().unwrap();
+    let foreign_project = admin
+        .post(
+            &format!("/api/v1/orgs/{second_org}/projects"),
+            json!({"name":"Other","environments":["production"]}),
+        )
+        .await
+        .expect(201);
+    let foreign = Uuid::now_v7();
+    let foreign_deployment = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec)
+         VALUES ($1, $2::uuid, $3::uuid, $4::uuid, 'app', 'secret-app', 'secret-app', '{}')",
+    )
+    .bind(foreign)
+    .bind(second_org)
+    .bind(foreign_project["project"]["id"].as_str().unwrap())
+    .bind(foreign_project["environments"][0]["id"].as_str().unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id, number, trigger, state)
+         SELECT $1, org_id, project_id, environment_id, id, $2, 1, 'deploy', 'failed' FROM resources WHERE id = $3",
+    )
+    .bind(foreign_deployment)
+    .bind(server_id)
+    .bind(foreign)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO deployment_logs (deployment_id, seq, stream, line) VALUES ($1, 1, 'stdout', 'foreign-log-line')")
+        .bind(foreign_deployment)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for (tool, args) in [
+        ("get_resource", json!({"resource_id":foreign})),
+        ("list_deployments", json!({"resource_id":foreign})),
+        ("get_resource_logs", json!({"resource_id":foreign})),
+        (
+            "get_deployment_log",
+            json!({"deployment_id":foreign_deployment}),
+        ),
+    ] {
+        let reply = ask(&admin, format!("tool {tool} {args}")).await.expect(200);
+        let trace = tools_of(&reply);
+        assert_eq!(trace[0]["status"], "refused", "{tool}: {reply}");
+        assert!(
+            !reply.to_string().contains("secret-app")
+                && !reply.to_string().contains("foreign-log-line")
+        );
+    }
+
+    // What each transcript needs follows it: backups, logs (with
+    // visibility) and environment access.
+    let backups = ask(&admin, "tool list_attention {}".into())
+        .await
+        .expect(200);
+    assert!(
+        tools_of(&backups)[0]["result"]
+            .as_str()
+            .unwrap()
+            .contains("backup_failed"),
+        "{backups}"
+    );
+    let backups_chat = backups["chat"]["id"].as_str().unwrap().to_owned();
+    let logs = ask(
+        &admin,
+        format!("tool get_resource_logs {}", json!({"resource_id":resource})),
+    )
+    .await
+    .expect(200);
+    assert_eq!(tools_of(&logs)[0]["status"], "ok");
+    let logs_chat = logs["chat"]["id"].as_str().unwrap().to_owned();
+    let projects = ask(&admin, "tool list_projects {}".into())
+        .await
+        .expect(200);
+    let projects_chat = projects["chat"]["id"].as_str().unwrap().to_owned();
+    let detail_chat = detail["chat"]["id"].as_str().unwrap().to_owned();
+
+    let member = |email: &'static str| {
+        let db = &db;
+        async move { common::user(db, email).await }
+    };
+    let grant = |user: UserId, scope: Scope, role: kubeify_core::RoleId| {
+        let pool = db.pool.clone();
+        async move {
+            tenancy::create_membership(&pool, user, &scope, role, Some(owner.id))
+                .await
+                .unwrap()
+        }
+    };
+    let org_scope = Scope::Org { org_id };
+    let no_backups = role(
+        &admin,
+        org,
+        "No backups",
+        &[
+            "org:read",
+            "member:read",
+            "project:read",
+            "resource:read",
+            "log:read",
+        ],
+    )
+    .await;
+    let u = member("no-backups@example.com").await;
+    grant(u.id, org_scope, no_backups).await;
+    let no_backups = browser(&db, &server, u.id).await;
+    no_backups
+        .get(&format!("{path}/{detail_chat}"))
+        .await
+        .expect(200);
+    no_backups
+        .get(&format!("{path}/{logs_chat}"))
+        .await
+        .expect(200);
+    no_backups
+        .get(&format!("{path}/{backups_chat}"))
+        .await
+        .expect(404);
+
+    let logs_only = role(&admin, org, "Logs only", &["member:read", "log:read"]).await;
+    let u = member("logs-only@example.com").await;
+    grant(u.id, org_scope, logs_only).await;
+    let logs_only = browser(&db, &server, u.id).await;
+    logs_only
+        .get(&format!("{path}/{logs_chat}"))
+        .await
+        .expect(404);
+
+    let browse = role(&admin, org, "Browse", &["org:read", "member:read"]).await;
+    let u = member("production-only@example.com").await;
+    grant(u.id, org_scope, browse).await;
+    grant(
+        u.id,
+        Scope::Environment {
+            org_id,
+            project_id,
+            environment_id: production,
+        },
+        BuiltinRole::Viewer.id(),
+    )
+    .await;
+    let production_only = browser(&db, &server, u.id).await;
+    production_only
+        .get(&format!("{path}/{detail_chat}"))
+        .await
+        .expect(200);
+    production_only
+        .get(&format!("{path}/{projects_chat}"))
+        .await
+        .expect(404);
+
+    // Access revoked while a batch of tool calls runs: the next call sees
+    // it, and nothing more goes to the provider or is stored. The first
+    // call is held inside its log query by a table lock while access changes.
+    let deployment = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id, number, trigger, state)
+         SELECT $1, org_id, project_id, environment_id, id, $2, 1, 'deploy', 'failed' FROM resources WHERE id = $3",
+    )
+    .bind(deployment)
+    .bind(server_id)
+    .bind(resource)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let with_logs = role(
+        &admin,
+        org,
+        "With logs",
+        &[
+            "org:read",
+            "member:read",
+            "project:read",
+            "resource:read",
+            "log:read",
+        ],
+    )
+    .await;
+    let without_logs = role(
+        &admin,
+        org,
+        "Without logs",
+        &["org:read", "member:read", "project:read", "resource:read"],
+    )
+    .await;
+    let u = member("logger@example.com").await;
+    let membership = grant(u.id, org_scope, with_logs).await;
+    let logger = browser(&db, &server, u.id).await;
+    logger.put(SETTINGS, settings.clone()).await.expect(200);
+    let before = seen.lock().unwrap().len();
+    let mut lock = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE deployment_logs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let sending = tokio::spawn(ask(&logger, format!("batch {deployment} {resource}")));
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+             AND wait_event_type = 'Lock' AND query ILIKE '%deployment_logs%'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tenancy::delete_membership(&db.pool, membership)
+        .await
+        .unwrap();
+    grant(u.id, org_scope, without_logs).await;
+    lock.rollback().await.unwrap();
+    sending.await.unwrap().expect(403);
+    assert_eq!(
+        seen.lock().unwrap().len() - before,
+        1,
+        "tool results reached the provider"
+    );
+    let chats = logger.get(&path).await.expect(200)["chats"].clone();
+    assert!(
+        !chats.as_array().unwrap().iter().any(|c| c["mine"] == true),
+        "{chats}"
+    );
+
+    // Budgets: at most 16 call envelopes per answer, 96 KiB of results.
+    let forty = ask(&admin, "calls40".into()).await.expect(200);
+    assert_eq!(tools_of(&forty).len(), 16);
+    {
+        let bodies = seen.lock().unwrap();
+        let follow_up = bodies.last().unwrap();
+        assert_eq!(tool_messages(follow_up).len(), 16);
+        let echoed = follow_up["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        assert_eq!(echoed["tool_calls"].as_array().unwrap().len(), 16);
+    }
+    for i in 0..120 {
+        let name = format!("worker-with-a-rather-long-descriptive-name-{i:03}");
+        sqlx::query(
+            "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec)
+             VALUES ($1, $2, $3, $4, 'app', $5, $5, '{}')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(org)
+        .bind(project_id.as_uuid())
+        .bind(production.as_uuid())
+        .bind(&name)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let big = ask(&admin, "big".into()).await.expect(200);
+    assert_eq!(tools_of(&big).len(), 8);
+    {
+        let bodies = seen.lock().unwrap();
+        let sent = tool_messages(bodies.last().unwrap());
+        let total: usize = sent.iter().map(String::len).sum();
+        assert!(total <= 96 * 1024, "{total} bytes of tool output");
+        assert!(
+            sent.iter().any(|m| m.contains("budget")),
+            "no call hit the budget"
+        );
+    }
+    let trace_bytes: usize = tools_of(&big)
+        .iter()
+        .map(|t| t["result"].as_str().unwrap().len() + t["arguments"].as_str().unwrap().len())
+        .sum();
+    assert!(trace_bytes <= 64 * 1024, "{trace_bytes} bytes of trace");
+
+    // After tools ran, a provider error is an error (no retry without tools).
+    let before = seen.lock().unwrap().len();
+    ask(&admin, "fail-late".into()).await.expect(503);
+    assert_eq!(seen.lock().unwrap().len() - before, 2);
+
     provider.abort();
     server.shutdown().await;
 }

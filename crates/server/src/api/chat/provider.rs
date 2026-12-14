@@ -15,7 +15,10 @@ use time::OffsetDateTime;
 use url::Url;
 
 use super::tools::{self, Fail, Outcome, ReadScope};
-use super::{ChatMessage, ChatRole, ChatToolCall, ChatToolStatus, current_actor, key_context};
+use super::{
+    ChatMessage, ChatRole, ChatToolCall, ChatToolStatus, current_actor, key_context, too_slow,
+};
+use crate::actor::Caller;
 use crate::auth::session::SessionCaller;
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -91,10 +94,15 @@ async fn client(state: &AppState, base: &str) -> Result<Client, ApiError> {
 const MAX_ROUNDS: usize = 8;
 /// Tool calls executed per model call; extra calls are answered as skipped.
 const MAX_CALLS_PER_ROUND: usize = 8;
+/// Tool calls accepted from one model answer (executed or skipped); the rest
+/// are dropped from the assistant message sent back.
+const MAX_CALL_ENVELOPES: usize = 2 * MAX_CALLS_PER_ROUND;
 /// Most bytes of one tool result the model receives.
 const MAX_TOOL_RESULT: usize = 16 * 1024;
 /// Most bytes of all tool results the model receives in one reply.
 const MAX_TOOL_OUTPUT: usize = 96 * 1024;
+/// Kept out of results for the short notes that answer refused calls.
+const NOTE_RESERVE: usize = 1024;
 /// Stored per traced call: arguments and result.
 const MAX_TRACE_ARGS: usize = 2 * 1024;
 const MAX_TRACE_RESULT: usize = 8 * 1024;
@@ -126,6 +134,18 @@ fn clipped(s: &str, max: usize) -> String {
     match clip(s, max) {
         (all, false) => all.to_owned(),
         (part, true) => format!("{part}…[truncated]"),
+    }
+}
+
+const CUT: &str = "…[truncated]";
+
+/// `s` within exactly `cap` bytes, the cut marker included (empty when
+/// not even the marker fits).
+fn fit(s: &str, cap: usize) -> String {
+    match clip(s, cap) {
+        (all, false) => all.to_owned(),
+        _ if cap < CUT.len() => String::new(),
+        _ => format!("{}{CUT}", clip(s, cap - CUT.len()).0),
     }
 }
 
@@ -191,8 +211,9 @@ struct Reply {
     echo: Value,
 }
 
-/// What the endpoint accepted so far. A 400 or 422 first drops the
-/// reasoning effort, then tools, and they stay off for this reply.
+/// What the endpoint accepted so far. On the first call of a reply (before
+/// any tool ran), a 400 or 422 first drops the reasoning effort, then tools,
+/// and they stay off for this reply. Later calls report the error.
 struct Features {
     tools: bool,
     reasoning: Option<Value>,
@@ -204,9 +225,11 @@ async fn complete(
     key: Option<&SecretString>,
     features: &mut Features,
     request: (&Value, &Value),
-    last: bool,
+    (last, fallback): (bool, bool),
     timeout: Duration,
 ) -> Result<Reply, ApiError> {
+    // A request cut short by the reply's own deadline is the reply running out of time.
+    let deadline_bound = timeout < Duration::from_secs(90);
     let (base, tools) = request;
     loop {
         let mut body = base.clone();
@@ -229,19 +252,21 @@ async fn complete(
         if let Some(key) = key {
             request = request.bearer_auth(key.expose());
         }
-        let response = request.send().await.map_err(|e| {
-            unavailable(if e.is_timeout() {
-                "The AI provider did not answer in time. Try again, or choose a faster model or a lower thinking level."
-            } else {
-                "Cannot reach the AI provider. Check the endpoint and try again."
-            })
+        let response = request.send().await.map_err(|e| match () {
+            () if e.is_timeout() && deadline_bound => too_slow(),
+            () if e.is_timeout() => unavailable(
+                "The AI provider did not answer in time. Try again, or choose a faster model or a lower thinking level.",
+            ),
+            () => unavailable("Cannot reach the AI provider. Check the endpoint and try again."),
         })?;
         let status = response.status();
         // Some compatible endpoints accept neither a reasoning effort nor tools.
-        if matches!(
-            status,
-            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-        ) {
+        if fallback
+            && matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            )
+        {
             if features.reasoning.take().is_some() {
                 continue;
             }
@@ -266,10 +291,15 @@ async fn complete(
             .filter(|m| m.is_object())
             .ok_or_else(invalid)?
             .take();
-        let calls: Vec<Call> = match message.get("tool_calls") {
+        // Accept a bounded number of calls; the rest never happened.
+        let mut listed = match message.get("tool_calls") {
             None | Some(Value::Null) => Vec::new(),
-            Some(calls) => serde_json::from_value(calls.clone()).map_err(|_| invalid())?,
+            Some(Value::Array(calls)) => calls.clone(),
+            Some(_) => return Err(invalid()),
         };
+        listed.truncate(MAX_CALL_ENVELOPES);
+        let calls: Vec<Call> =
+            serde_json::from_value(Value::Array(listed.clone())).map_err(|_| invalid())?;
         // A model that was offered no tools gets no data either.
         if !calls.is_empty() && !offered {
             return Err(invalid());
@@ -286,6 +316,9 @@ async fn complete(
             if let Some(v) = message.get(k).filter(|v| !v.is_null()) {
                 echo.insert(k.into(), v.clone());
             }
+        }
+        if !listed.is_empty() {
+            echo.insert("tool_calls".into(), Value::Array(listed));
         }
         if !echo.contains_key("content") || echo["content"].as_str() == Some("") {
             echo.insert("content".into(), Value::Null);
@@ -328,22 +361,20 @@ impl Trace {
         result: &str,
         started: Instant,
     ) {
-        if self.calls.len() >= MAX_TRACE_CALLS {
+        // Arguments and result share what is left of the reply's budget.
+        let room = MAX_TRACE_TOTAL.saturating_sub(self.bytes);
+        if self.calls.len() >= MAX_TRACE_CALLS || room == 0 {
             return;
         }
         let args = redact.apply(&args.to_string());
-        let (args, args_cut) = clip(&args, MAX_TRACE_ARGS);
-        let budget = MAX_TRACE_RESULT.min(MAX_TRACE_TOTAL.saturating_sub(self.bytes));
+        let (args, args_cut) = clip(&args, MAX_TRACE_ARGS.min(room));
+        let args = if args_cut { "" } else { args };
         let result = redact.apply(result);
-        let (kept, cut) = clip(&result, budget);
+        let (kept, cut) = clip(&result, MAX_TRACE_RESULT.min(room - args.len()));
         self.bytes += kept.len() + args.len();
         self.calls.push(ChatToolCall {
-            name: name.chars().take(64).collect(),
-            arguments: if args_cut {
-                String::new()
-            } else {
-                args.to_owned()
-            },
+            name: tools::trace_name(name).to_owned(),
+            arguments: args.to_owned(),
             status,
             result: kept.to_owned(),
             truncated: cut || args_cut,
@@ -433,7 +464,11 @@ pub(super) async fn reply(
     for round in 0..MAX_ROUNDS {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining < Duration::from_secs(3) {
-            return Err(CoreError::Timeout.into());
+            return Err(too_slow());
+        }
+        // Tool results go to the provider only while the caller may still read them.
+        if round > 0 {
+            recheck(state, auth, &mut caller, scope, org).await?;
         }
         // Leave time for an answer once tools have run.
         let last = round + 1 == MAX_ROUNDS || (round > 0 && remaining < Duration::from_secs(30));
@@ -444,17 +479,11 @@ pub(super) async fn reply(
             key.as_ref(),
             &mut features,
             (&body, &tools::definitions(&caller.actor)),
-            last,
+            (last, round == 0),
             remaining.min(Duration::from_secs(90)),
         )
         .await?;
-        caller.actor = current_actor(state, auth).await?;
-        if !scope.allowed(&caller.actor, org) {
-            return Err(ApiError::new(
-                ErrorCode::PermissionDenied,
-                "Your access to this chat has changed.",
-            ));
-        }
+        recheck(state, auth, &mut caller, scope, org).await?;
         if !response.reasoning.trim().is_empty() && thinking.len() < MAX_THINKING {
             if !thinking.is_empty() {
                 thinking.push_str("\n\n");
@@ -481,11 +510,6 @@ pub(super) async fn reply(
             return Ok(assistant(content, &redact.apply(&thinking), trace));
         }
         messages.push(response.echo);
-        let call = tools::Call {
-            state,
-            caller: &caller,
-            org,
-        };
         for (i, c) in response.calls.into_iter().enumerate() {
             let started = Instant::now();
             let raw = c.function.arguments.as_deref().unwrap_or_default().trim();
@@ -496,20 +520,29 @@ pub(super) async fn reply(
             };
             let name = c.function.name.as_str();
             let shown_args = args.clone().unwrap_or(Value::Null);
+            let room = MAX_TOOL_OUTPUT.saturating_sub(output);
             let (status, result) = if i >= MAX_CALLS_PER_ROUND {
                 (
                     ChatToolStatus::Refused,
                     json!({"error": format!("Skipped: at most {MAX_CALLS_PER_ROUND} tool calls per step. Call it again if still needed.")}),
                 )
-            } else if output >= MAX_TOOL_OUTPUT {
+            } else if room < 2 * NOTE_RESERVE {
                 (
                     ChatToolStatus::Refused,
                     json!({"error":"The tool output budget for this reply is used up. Answer with what you have."}),
                 )
             } else if let Some(args) = args {
+                // Each call sees the caller's access as it is now.
+                recheck(state, auth, &mut caller, scope, org).await?;
+                let call = tools::Call {
+                    state,
+                    caller: &caller,
+                    org,
+                };
                 match tools::run(&call, scope, name, args).await {
                     Ok(Outcome::Data(data)) => (ChatToolStatus::Ok, data),
                     Ok(Outcome::Proposal(action)) => {
+                        recheck(state, auth, &mut caller, scope, org).await?;
                         trace.push(
                             &redact,
                             name,
@@ -532,7 +565,7 @@ pub(super) async fn reply(
                     }
                     Err(Fail::Refused(why)) => (ChatToolStatus::Refused, json!({"error": why})),
                     Err(Fail::Error(e)) => {
-                        tracing::warn!(tool = name, error = %e.to_problem().title, "chat tool failed");
+                        tracing::warn!(tool = tools::trace_name(name), error = %e.to_problem().title, "chat tool failed");
                         (
                             ChatToolStatus::Error,
                             json!({"error":"The tool failed. Try again later."}),
@@ -547,8 +580,15 @@ pub(super) async fn reply(
             };
             let pretty = serde_json::to_string_pretty(&result).unwrap_or_default();
             trace.push(&redact, name, &shown_args, status, &pretty, started);
+            // The model's share is cut to what is left of the reply's budget.
             let compact = redact.apply(&result.to_string());
-            let sent = clipped(&compact, MAX_TOOL_RESULT);
+            let room = MAX_TOOL_OUTPUT.saturating_sub(output);
+            let cap = if status == ChatToolStatus::Ok {
+                room.saturating_sub(NOTE_RESERVE)
+            } else {
+                room
+            };
+            let sent = fit(&compact, MAX_TOOL_RESULT.min(cap));
             output += sent.len();
             messages.push(json!({"role":"tool","tool_call_id":c.id,"content":sent}));
         }
@@ -558,6 +598,25 @@ pub(super) async fn reply(
         &redact.apply(&thinking),
         trace,
     ))
+}
+
+/// Reloads the session's roles and checks the transcript is still readable.
+async fn recheck(
+    state: &AppState,
+    auth: &SessionCaller,
+    caller: &mut Caller,
+    scope: &ReadScope,
+    org: OrgId,
+) -> Result<(), ApiError> {
+    caller.actor = current_actor(state, auth).await?;
+    if scope.allowed(&caller.actor, org) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            ErrorCode::PermissionDenied,
+            "Your access to this chat has changed.",
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -592,6 +651,16 @@ mod tests {
             "c\nd"
         );
         assert_eq!(reasoning(&json!({"content": "x"})), "");
+    }
+
+    #[test]
+    fn fitting_counts_the_marker() {
+        let long = "x".repeat(100);
+        assert_eq!(super::fit(&long, 100), long);
+        let cut = super::fit(&long, 40);
+        assert_eq!(cut.len(), 40);
+        assert!(cut.ends_with("[truncated]"));
+        assert_eq!(super::fit(&long, 5), "");
     }
 
     #[test]

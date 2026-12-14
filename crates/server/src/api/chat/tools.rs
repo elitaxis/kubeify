@@ -43,32 +43,103 @@ pub(super) struct Grant {
     permission: Permission,
 }
 
-/// What a reader needs to see the *whole* conversation, including results
-/// no longer in the model's context window and the stored tool traces.
-/// `resources` and `servers` are the original format; `visible` and
-/// `grants` default to empty, so older scopes still parse.
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub(super) struct ReadScope {
-    /// `resource:read` on each.
+/// A scope as stored. Releases up to 1.4.4 know only `resources` and
+/// `servers` (and write back only those): `servers` is therefore also true
+/// whenever anything else is needed, so an older binary asks for server pool
+/// read instead of showing data it cannot check. `pool` is the real pool
+/// requirement; a scope without it was written by an older binary.
+#[derive(Serialize, Deserialize)]
+struct Stored {
     resources: HashSet<Target>,
-    /// Server pool read (`instance:servers` or an org-wide `server:read`).
     servers: bool,
-    /// Visible to the reader (any grant at, above or inside it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pool: Option<bool>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     visible: HashSet<Target>,
-    /// Any other permission at a target (`log:read`, `backup:read`, ...).
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     grants: HashSet<Grant>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    org_wide: bool,
 }
+
+/// What a reader needs to see the *whole* conversation, including results
+/// no longer in the model's context window and the stored tool traces.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(from = "Stored", into = "Stored")]
+pub(super) struct ReadScope {
+    /// `resource:read` on each (and visibility).
+    resources: HashSet<Target>,
+    /// Server pool read (`instance:servers` or an org-wide `server:read`).
+    pool: bool,
+    /// Visible to the reader (`project:read` at, above or inside it).
+    visible: HashSet<Target>,
+    /// Any other permission at a target (`log:read`, `backup:read`, ...);
+    /// resource targets must also be visible, as the dashboard requires.
+    grants: HashSet<Grant>,
+    /// Written back by an older binary over a transcript with tool calls:
+    /// what those calls needed is lost, so readers need org-wide read
+    /// access to everything a tool can return.
+    org_wide: bool,
+    /// Parsed from a scope without the `pool` marker.
+    legacy: bool,
+}
+
+impl From<Stored> for ReadScope {
+    fn from(s: Stored) -> Self {
+        Self {
+            resources: s.resources,
+            pool: s.pool.unwrap_or(s.servers),
+            visible: s.visible,
+            grants: s.grants,
+            org_wide: s.org_wide,
+            legacy: s.pool.is_none(),
+        }
+    }
+}
+
+impl From<ReadScope> for Stored {
+    fn from(s: ReadScope) -> Self {
+        Self {
+            servers: s.pool || s.org_wide || !s.visible.is_empty() || !s.grants.is_empty(),
+            pool: Some(s.pool),
+            resources: s.resources,
+            visible: s.visible,
+            grants: s.grants,
+            org_wide: s.org_wide,
+        }
+    }
+}
+
+/// Everything an org-wide reader of tool data holds.
+const ORG_WIDE: [Permission; 5] = [
+    Permission::OrgRead,
+    Permission::ProjectRead,
+    Permission::ResourceRead,
+    Permission::LogRead,
+    Permission::BackupRead,
+];
 
 impl ReadScope {
     pub(super) fn parse(value: &Value) -> Result<Self, ApiError> {
         Self::deserialize(value).map_err(ApiError::internal)
     }
 
+    /// A scope an older binary wrote over a transcript that has tool calls
+    /// no longer says what they needed: fail closed to org-wide readers.
+    pub(super) fn check_transcript(&mut self, has_tool_calls: bool) {
+        if self.legacy && has_tool_calls {
+            self.org_wide = true;
+        }
+    }
+
     pub(super) fn allowed(&self, actor: &Actor, org: OrgId) -> bool {
+        let org_target = Target::Org { org_id: org };
         actor.is_member_of(org)
-            && (!self.servers || authz::authorize_pool_read(actor).is_ok())
+            && (!self.pool || authz::authorize_pool_read(actor).is_ok())
+            && (!self.org_wide
+                || ORG_WIDE
+                    .iter()
+                    .all(|p| authz::authorize(actor, *p, &org_target).is_ok()))
             && self.resources.iter().all(|target| {
                 target.org_id() == org
                     && authz::visible(actor, target)
@@ -79,7 +150,10 @@ impl ReadScope {
                 .iter()
                 .all(|target| target.org_id() == org && authz::visible(actor, target))
             && self.grants.iter().all(|g| {
-                g.target.org_id() == org && authz::authorize(actor, g.permission, &g.target).is_ok()
+                g.target.org_id() == org
+                    && (!matches!(g.target, Target::Resource { .. })
+                        || authz::visible(actor, &g.target))
+                    && authz::authorize(actor, g.permission, &g.target).is_ok()
             })
     }
 
@@ -93,7 +167,7 @@ impl ReadScope {
 
     #[cfg(test)]
     pub(super) fn needs(&self) -> usize {
-        self.resources.len() + self.visible.len() + self.grants.len() + usize::from(self.servers)
+        self.resources.len() + self.visible.len() + self.grants.len() + usize::from(self.pool)
     }
 }
 
@@ -114,7 +188,7 @@ pub(super) fn definitions(actor: &Actor) -> Value {
     let mut tools = vec![
         function(
             "list_projects",
-            "List visible projects with their environments and a count of resources by state.",
+            "List visible projects with their environments. Use list_resources for what runs in them.",
             json!({}),
             &[],
         ),
@@ -387,8 +461,11 @@ async fn list_projects(c: &Call<'_>, scope: &mut ReadScope) -> Answer {
             org_id: c.org,
             project_id: ProjectId::from_uuid(p.id),
         };
-        let Ok(Json(detail)) = projects::get_project(c.st(), c.who(), ApiPath(p.id)).await else {
-            continue;
+        // Gone or hidden since the list was read: skip it. Anything else is a failure.
+        let detail = match projects::get_project(c.st(), c.who(), ApiPath(p.id)).await {
+            Ok(Json(detail)) => detail,
+            Err(e) if e.status().is_client_error() => continue,
+            Err(e) => return Err(Fail::Error(e)),
         };
         scope.visible.insert(project);
         let mut environments = Vec::new();
@@ -405,9 +482,12 @@ async fn list_projects(c: &Call<'_>, scope: &mut ReadScope) -> Answer {
                 "environment_id": e.id, "name": e.name, "protected": e.protected, "preview": e.preview
             }));
         }
+        // No resource summary: it names resources and counts what this
+        // caller may read, which the scope above would not cover.
+        // `list_resources` answers that with each resource recorded.
         items.push(json!({
             "project_id": p.id, "name": p.name, "description": p.description,
-            "resources_by_state": p.summary, "environments": environments
+            "environments": environments
         }));
     }
     Ok(json!({"projects": items, "truncated": list.items.len() > 50}))
@@ -572,6 +652,10 @@ async fn get_resource(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
             ],
         );
         out["probe"] = pick(&h["probe"], &["type", "path", "port", "scheme"]);
+        // A probe path may carry a token in its query string.
+        if let Some(path) = out["probe"].get("path").and_then(Value::as_str) {
+            out["probe"]["path"] = json!(path.split(['?', '#']).next().unwrap_or_default());
+        }
         out
     });
     let mut exposure = pick(&v["exposure"], &["kind", "ports", "services"]);
@@ -608,7 +692,8 @@ async fn get_resource(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
         "resource_id": v["id"], "name": v["name"], "kind": v["kind"], "slug": v["slug"],
         "description": v["description"], "project_id": v["project_id"],
         "environment_id": v["environment_id"], "server_id": v["server_id"],
-        "placement": v["placement"], "desired_state": v["desired_state"],
+        // Placement labels are free text (never returned): only a pinned server.
+        "placement": pick(&v["placement"], &["server_id"]), "desired_state": v["desired_state"],
         "source": source_summary(spec),
         "build": pick(&spec["build"], &["builder", "server", "location"]),
         "replicas": spec["replicas"], "limits": spec["limits"], "restart": spec["restart"],
@@ -991,7 +1076,7 @@ async fn list_servers(c: &Call<'_>, scope: &mut ReadScope) -> Answer {
         }),
     )
     .await?;
-    scope.servers = true;
+    scope.pool = true;
     let scans: HashMap<_, _> = attention_db::host_update_summaries(&c.state.pool)
         .await?
         .into_iter()
@@ -1026,25 +1111,39 @@ struct ServerArg {
 async fn get_server(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
     let ServerArg { server_id } = parse::<ServerArg>(args)?;
     let Json(server) = servers::get_server(c.st(), c.who(), Path(server_id)).await?;
-    scope.servers = true;
+    scope.pool = true;
     let s = as_value(&server)?;
     let mut out = server_summary(&s);
-    out["labels"] = s["labels"].clone();
-    out["facts"] = pick(
-        &s["facts"],
-        &[
-            "cpus",
-            "cpu_count",
-            "cpu_model",
-            "memory_bytes",
-            "memory_total_bytes",
-            "disk_total_bytes",
-            "kernel",
-            "docker_version",
-            "uptime_seconds",
-            "public_ipv4",
-        ],
-    );
+    // `HostFactsView` (agents::facts), without listening ports.
+    let facts = &s["facts"];
+    if !facts.is_null() {
+        let mut f = pick(
+            facts,
+            &[
+                "cpu_model",
+                "cpu_cores",
+                "memory_total_bytes",
+                "memory_available_bytes",
+                "disk_total_bytes",
+                "disk_available_bytes",
+                "uptime_seconds",
+                "time_sync",
+            ],
+        );
+        f["os"] = pick(&facts["os"], &["pretty_name", "kernel", "arch"]);
+        f["docker"] = pick(
+            &facts["docker"],
+            &[
+                "state",
+                "version",
+                "containers_running",
+                "containers_total",
+                "images",
+            ],
+        );
+        out["facts"] = f;
+        out["facts_at"] = s["facts_at"].clone();
+    }
     if let Ok(Json(updates)) = hostmaint::get_updates(c.st(), c.who(), Path(server_id)).await {
         let u = as_value(&updates)?;
         let mut summary = pick(
@@ -1203,6 +1302,12 @@ async fn list_backups(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
 
 async fn list_attention(c: &Call<'_>, scope: &mut ReadScope) -> Answer {
     let Json(list) = attention::list_attention(c.st(), c.who(), ApiPath(c.org.as_uuid())).await?;
+    // Backup items name only their resource: find its project and environment.
+    let resources: HashMap<Uuid, Target> = tenancy::project_resource_states(&c.state.pool, c.org)
+        .await?
+        .iter()
+        .map(|r| (r.resource_id.as_uuid(), resource_target(c.org, r)))
+        .collect();
     let mut items = Vec::new();
     for item in &list.items {
         let target = |item: &attention::AttentionItem| -> Option<Target> {
@@ -1228,7 +1333,7 @@ async fn list_attention(c: &Call<'_>, scope: &mut ReadScope) -> Answer {
                 if authz::authorize_pool_read(c.actor()).is_err() {
                     continue;
                 }
-                scope.servers = true;
+                scope.pool = true;
             }
             _ if item.instance || item.kind == AttentionKind::ApprovalsWaiting => continue,
             AttentionSection::Projects => {
@@ -1236,8 +1341,12 @@ async fn list_attention(c: &Call<'_>, scope: &mut ReadScope) -> Answer {
                 scope.need(t, Permission::ResourceRead);
             }
             AttentionSection::Backups => {
-                let Some(t) = target(item) else { continue };
-                scope.need(t, Permission::ResourceRead);
+                let Some(t) =
+                    target(item).or_else(|| resources.get(&item.subject.as_ref()?.id).copied())
+                else {
+                    continue;
+                };
+                // What the Backups page checks (the grant also needs visibility).
                 scope.need(t, Permission::BackupRead);
             }
             AttentionSection::Settings if certificate => {
@@ -1295,6 +1404,31 @@ async fn propose(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Result<Out
     }))
 }
 
+/// Every tool name, for traces: anything else is stored as `unknown_tool`.
+const NAMES: [&str; 12] = [
+    "list_projects",
+    "list_resources",
+    "get_resource",
+    "list_deployments",
+    "get_deployment_log",
+    "get_resource_logs",
+    "list_domains",
+    "list_backups",
+    "list_attention",
+    "list_servers",
+    "get_server",
+    "propose_action",
+];
+
+/// The name to store for a requested tool (never the model's free text).
+pub(super) fn trace_name(name: &str) -> &'static str {
+    NAMES
+        .iter()
+        .find(|known| **known == name)
+        .copied()
+        .unwrap_or("unknown_tool")
+}
+
 /// Runs one tool. A refusal is an answer for the model, not an error.
 pub(super) async fn run(
     c: &Call<'_>,
@@ -1323,8 +1457,14 @@ pub(super) async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatOperation, ReadScope, clean_url, lifecycle_operations, tail};
+    use std::collections::HashSet;
+
+    use kubeify_core::authz::{Permission, Target};
+    use kubeify_core::{OrgId, ProjectId, ResourceId};
     use serde_json::json;
+    use uuid::Uuid;
+
+    use super::{ChatOperation, ReadScope, clean_url, lifecycle_operations, tail};
 
     #[test]
     fn stopped_releases_can_start_but_cannot_restart() {
@@ -1361,6 +1501,62 @@ mod tests {
         let old = json!({"resources": [], "servers": true});
         let scope = ReadScope::parse(&old).unwrap();
         assert_eq!(scope.needs(), 1);
-        assert_eq!(serde_json::to_value(&scope).unwrap(), old);
+        assert_eq!(
+            serde_json::to_value(&scope).unwrap(),
+            json!({"resources": [], "servers": true, "pool": true})
+        );
+    }
+
+    /// The shape releases up to 1.4.4 read and write back.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Old {
+        resources: HashSet<Target>,
+        servers: bool,
+    }
+
+    fn resource() -> Target {
+        Target::Resource {
+            org_id: OrgId::from_uuid(Uuid::now_v7()),
+            project_id: ProjectId::from_uuid(Uuid::now_v7()),
+            environment_id: kubeify_core::EnvironmentId::from_uuid(Uuid::now_v7()),
+            resource_id: ResourceId::from_uuid(Uuid::now_v7()),
+        }
+    }
+
+    #[test]
+    fn older_binaries_fail_closed() {
+        // A transcript that used logs but no server tool: an older reader
+        // ignores the log grant, so the stored scope asks it for pool read.
+        let mut scope = ReadScope::default();
+        scope.need(resource(), Permission::LogRead);
+        let stored = serde_json::to_value(&scope).unwrap();
+        let old: Old = serde_json::from_value(stored.clone()).unwrap();
+        assert!(old.servers, "{stored}");
+        assert!(!ReadScope::parse(&stored).unwrap().pool);
+        assert!(!ReadScope::parse(&stored).unwrap().legacy);
+
+        // Written back by an older binary: the grants are gone, pool read
+        // stays required, and a transcript with tool calls needs org-wide
+        // access from then on (persisted with the next turn).
+        let rewritten = serde_json::to_value(&old).unwrap();
+        let mut back = ReadScope::parse(&rewritten).unwrap();
+        assert!(back.pool && back.legacy && back.grants.is_empty());
+        back.check_transcript(false);
+        assert!(!back.org_wide);
+        back.check_transcript(true);
+        assert!(back.org_wide);
+        let again = ReadScope::parse(&serde_json::to_value(&back).unwrap()).unwrap();
+        assert!(again.org_wide && !again.legacy);
+
+        // A scope from before tools other than resources and servers.
+        let mut plain = ReadScope::parse(&json!({"resources": [], "servers": false})).unwrap();
+        plain.check_transcript(false);
+        assert!(!plain.org_wide && !plain.pool);
+    }
+
+    #[test]
+    fn unknown_tool_names_are_not_stored() {
+        assert_eq!(super::trace_name("get_resource"), "get_resource");
+        assert_eq!(super::trace_name("<img src=x>"), "unknown_tool");
     }
 }

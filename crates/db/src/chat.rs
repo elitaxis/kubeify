@@ -143,3 +143,20 @@ pub async fn append(
     .fetch_optional(conn)
     .await?)
 }
+
+/// Changes only the reasoning effort of saved settings (`None`: nothing saved).
+pub async fn set_thinking(
+    conn: &mut PgConnection,
+    user: UserId,
+    thinking: &str,
+) -> Result<Option<Settings>, DbError> {
+    Ok(sqlx::query_as!(
+        Settings,
+        "UPDATE ai_settings SET thinking = $2 WHERE user_id = $1
+         RETURNING provider, base_url, model, api_key, thinking",
+        user as UserId,
+        thinking
+    )
+    .fetch_optional(conn)
+    .await?)
+}

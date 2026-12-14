@@ -196,6 +196,7 @@ fn account_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(jobs::get_job))
         .routes(routes!(chat::get_settings, chat::save_settings))
+        .routes(routes!(chat::save_thinking))
         .routes(routes!(chat::list_chats, chat::send_message))
         .routes(routes!(chat::get_chat))
         .routes(routes!(account::get_account, account::update_account))
@@ -989,6 +990,7 @@ mod tests {
             "/api/v1/dev/jobs/demo",
             "/api/v1/me/permissions",
             "/api/v1/account/ai",
+            "/api/v1/account/ai/thinking",
             "/api/v1/orgs/{org_id}/chats",
             "/api/v1/orgs/{org_id}/chats/{id}",
             "/api/v1/permissions",

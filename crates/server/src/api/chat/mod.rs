@@ -224,6 +224,49 @@ pub async fn save_settings(
     Ok(Json(saved.into()))
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChatThinkingInput {
+    thinking: ChatThinking,
+}
+
+/// Change only the thinking level (the composer's quick switch), so it
+/// never overwrites a provider, model or key saved elsewhere meanwhile.
+#[utoipa::path(
+    put, path = "/api/v1/account/ai/thinking", tag = "chat", operation_id = "saveChatThinking",
+    request_body = ChatThinkingInput,
+    responses(
+        (status = 200, description = "Saved settings.", body = ChatSettings),
+        (status = 422, description = "No provider and model saved yet.", body = Problem, content_type = "application/problem+json")
+    ),
+)]
+pub async fn save_thinking(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+    ApiJson(input): ApiJson<ChatThinkingInput>,
+) -> Result<Json<ChatSettings>, ApiError> {
+    let user = session.user_id;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let saved = db::set_thinking(m.conn(), user, input.thinking.as_str())
+        .await?
+        .ok_or_else(|| {
+            ApiError::invalid_field(
+                "thinking",
+                "required",
+                "Configure an AI provider and model first.",
+            )
+        })?;
+    m.commit(
+        AuditEntry::new(
+            "ai.settings",
+            AuditTarget::instance("user", Some(user.to_string()), &caller.label),
+        )
+        .metadata(json!({"thinking": input.thinking})),
+    )
+    .await?;
+    Ok(Json(saved.into()))
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ChatSummary {
     id: Uuid,
@@ -265,7 +308,7 @@ pub enum ChatRole {
     Assistant,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatToolStatus {
     /// The tool answered.
@@ -383,14 +426,15 @@ async fn load_thread(
         .await?
         .pop()
         .ok_or_else(|| missing(id))?;
-    let scope = tools::ReadScope::parse(&row.read_scope)?;
+    let mut scope = tools::ReadScope::parse(&row.read_scope)?;
+    let messages: Vec<ChatMessage> =
+        serde_json::from_value(row.messages.take().ok_or_else(|| missing(id))?)
+            .map_err(ApiError::internal)?;
+    scope.check_transcript(messages.iter().any(|m| !m.tools.is_empty()));
     let actor = &auth.caller.actor;
     if (row.owner_id != user && !may_browse(actor, org)) || !scope.allowed(actor, org) {
         return Err(missing(id));
     }
-    let messages: Vec<ChatMessage> =
-        serde_json::from_value(row.messages.take().ok_or_else(|| missing(id))?)
-            .map_err(ApiError::internal)?;
     Ok((
         ChatThread {
             chat: summary(row, user),
@@ -469,6 +513,14 @@ impl Drop for Busy {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.0);
     }
+}
+
+/// The one answer for a reply that ran out of time, wherever it stopped.
+fn too_slow() -> ApiError {
+    CoreError::Unavailable(
+        "The reply took too long. Try a narrower question or a lower thinking level.".into(),
+    )
+    .into()
 }
 
 /// Recheck this browser session after each potentially slow provider call.
@@ -579,11 +631,7 @@ pub async fn send_message(
         ),
     )
     .await
-    .map_err(|_| {
-        CoreError::Unavailable(
-            "The reply took too long. Try a narrower question or a lower thinking level.".into(),
-        )
-    })??;
+    .map_err(|_| too_slow())??;
     thread.messages.push(reply);
     let chat = &mut thread.chat;
     let mut m = Mutation::begin(&state.pool, &auth.caller).await?;
