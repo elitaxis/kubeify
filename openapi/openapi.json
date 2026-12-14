@@ -15685,7 +15685,7 @@
             }
           },
           "409": {
-            "description": "Concurrent modification or full transcript.",
+            "description": "Another reply in progress, concurrent modification or full transcript.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -15704,8 +15704,18 @@
               }
             }
           },
+          "429": {
+            "description": "Too many messages; retry later.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "503": {
-            "description": "Provider unavailable.",
+            "description": "Provider unavailable or too slow.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -29488,7 +29498,8 @@
             ]
           },
           "content": {
-            "type": "string"
+            "type": "string",
+            "description": "Markdown for the assistant, plain text for the user."
           },
           "created_at": {
             "type": "string",
@@ -29496,6 +29507,20 @@
           },
           "role": {
             "$ref": "#/components/schemas/ChatRole"
+          },
+          "thinking": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model's reasoning text, when the provider returned it (16 KiB at most)."
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChatToolCall"
+            },
+            "description": "Tool calls made for this reply."
           }
         }
       },
@@ -29527,7 +29552,8 @@
         "required": [
           "provider",
           "model",
-          "has_api_key"
+          "has_api_key",
+          "thinking"
         ],
         "properties": {
           "base_url": {
@@ -29544,6 +29570,9 @@
           },
           "provider": {
             "$ref": "#/components/schemas/ChatProvider"
+          },
+          "thinking": {
+            "$ref": "#/components/schemas/ChatThinking"
           }
         }
       },
@@ -29577,6 +29606,17 @@
           },
           "provider": {
             "$ref": "#/components/schemas/ChatProvider"
+          },
+          "thinking": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChatThinking",
+                "description": "Omit to keep the current level (`off` for new settings)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -29615,6 +29655,17 @@
           }
         }
       },
+      "ChatThinking": {
+        "type": "string",
+        "description": "How much the model reasons before answering. `off` sends no effort;\nthe others are sent as `reasoning.effort` (OpenRouter, `max` as\n`xhigh`) or `reasoning_effort` (compatible endpoints). An endpoint that\nrejects it gets the request again without it.",
+        "enum": [
+          "off",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ]
+      },
       "ChatThread": {
         "type": "object",
         "required": [
@@ -29632,6 +29683,52 @@
             }
           }
         }
+      },
+      "ChatToolCall": {
+        "type": "object",
+        "description": "One tool call the assistant made for a reply, as stored: read-only\nprojections that never contain secrets, capped (arguments 2 KiB, result\n8 KiB, 64 KiB and 32 calls per reply).",
+        "required": [
+          "name",
+          "arguments",
+          "status",
+          "result",
+          "truncated",
+          "duration_ms"
+        ],
+        "properties": {
+          "arguments": {
+            "type": "string",
+            "description": "Arguments as compact JSON (empty when over the cap)."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Tool name."
+          },
+          "result": {
+            "type": "string",
+            "description": "Result as pretty-printed JSON, possibly cut short."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ChatToolStatus"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Arguments or result were cut short."
+          }
+        }
+      },
+      "ChatToolStatus": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "refused",
+          "error"
+        ]
       },
       "CheckStatus": {
         "type": "string",

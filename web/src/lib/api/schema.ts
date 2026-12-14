@@ -8499,10 +8499,15 @@ export interface components {
         };
         ChatMessage: {
             action?: components["schemas"]["ChatAction"] | null;
+            /** @description Markdown for the assistant, plain text for the user. */
             content: string;
             /** Format: date-time */
             created_at: string;
             role: components["schemas"]["ChatRole"];
+            /** @description The model's reasoning text, when the provider returned it (16 KiB at most). */
+            thinking?: string | null;
+            /** @description Tool calls made for this reply. */
+            tools?: components["schemas"]["ChatToolCall"][];
         };
         /** @enum {string} */
         ChatOperation: "restart" | "start" | "stop" | "deploy";
@@ -8515,6 +8520,7 @@ export interface components {
             has_api_key: boolean;
             model: string;
             provider: components["schemas"]["ChatProvider"];
+            thinking: components["schemas"]["ChatThinking"];
         };
         ChatSettingsInput: {
             /**
@@ -8527,6 +8533,7 @@ export interface components {
             clear_api_key?: boolean;
             model: string;
             provider: components["schemas"]["ChatProvider"];
+            thinking?: components["schemas"]["ChatThinking"] | null;
         };
         ChatSummary: {
             /** Format: uuid */
@@ -8539,10 +8546,38 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        /**
+         * @description How much the model reasons before answering. `off` sends no effort;
+         *     the others are sent as `reasoning.effort` (OpenRouter, `max` as
+         *     `xhigh`) or `reasoning_effort` (compatible endpoints). An endpoint that
+         *     rejects it gets the request again without it.
+         * @enum {string}
+         */
+        ChatThinking: "off" | "low" | "medium" | "high" | "max";
         ChatThread: {
             chat: components["schemas"]["ChatSummary"];
             messages: components["schemas"]["ChatMessage"][];
         };
+        /**
+         * @description One tool call the assistant made for a reply, as stored: read-only
+         *     projections that never contain secrets, capped (arguments 2 KiB, result
+         *     8 KiB, 64 KiB and 32 calls per reply).
+         */
+        ChatToolCall: {
+            /** @description Arguments as compact JSON (empty when over the cap). */
+            arguments: string;
+            /** Format: int32 */
+            duration_ms: number;
+            /** @description Tool name. */
+            name: string;
+            /** @description Result as pretty-printed JSON, possibly cut short. */
+            result: string;
+            status: components["schemas"]["ChatToolStatus"];
+            /** @description Arguments or result were cut short. */
+            truncated: boolean;
+        };
+        /** @enum {string} */
+        ChatToolStatus: "ok" | "refused" | "error";
         /**
          * @description Outcome of one readiness check.
          * @enum {string}
@@ -20021,7 +20056,10 @@ export type SchemaChatRole = components['schemas']['ChatRole'];
 export type SchemaChatSettings = components['schemas']['ChatSettings'];
 export type SchemaChatSettingsInput = components['schemas']['ChatSettingsInput'];
 export type SchemaChatSummary = components['schemas']['ChatSummary'];
+export type SchemaChatThinking = components['schemas']['ChatThinking'];
 export type SchemaChatThread = components['schemas']['ChatThread'];
+export type SchemaChatToolCall = components['schemas']['ChatToolCall'];
+export type SchemaChatToolStatus = components['schemas']['ChatToolStatus'];
 export type SchemaCheckStatus = components['schemas']['CheckStatus'];
 export type SchemaClaimMapping = components['schemas']['ClaimMapping'];
 export type SchemaCloudflareAccount = components['schemas']['CloudflareAccount'];
@@ -32631,7 +32669,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Concurrent modification or full transcript. */
+            /** @description Another reply in progress, concurrent modification or full transcript. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -32649,7 +32687,16 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Provider unavailable. */
+            /** @description Too many messages; retry later. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Provider unavailable or too slow. */
             503: {
                 headers: {
                     [name: string]: unknown;
