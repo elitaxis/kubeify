@@ -116,7 +116,8 @@ impl From<ReadScope> for Stored {
         Self {
             resources,
             servers: s.pool,
-            pool: Some(s.pool),
+            // A closed scope stays closed: sealed and without `pool`.
+            pool: (!s.closed).then_some(s.pool),
             visible: s.visible,
             grants: s.grants,
         }
@@ -133,20 +134,33 @@ impl ReadScope {
             && actor.is_member_of(org)
             && (!self.pool || authz::authorize_pool_read(actor).is_ok())
             && self.resources.iter().all(|target| {
-                target.org_id() == org
-                    && authz::visible(actor, target)
-                    && authz::authorize(actor, Permission::ResourceRead, target).is_ok()
+                target.org_id() == org && Self::satisfied(actor, target, Permission::ResourceRead)
             })
             && self
                 .visible
                 .iter()
                 .all(|target| target.org_id() == org && authz::visible(actor, target))
             && self.grants.iter().all(|g| {
-                g.target.org_id() == org
-                    && (!matches!(g.target, Target::Resource { .. })
-                        || authz::visible(actor, &g.target))
-                    && authz::authorize(actor, g.permission, &g.target).is_ok()
+                g.target.org_id() == org && Self::satisfied(actor, &g.target, g.permission)
             })
+    }
+
+    /// Whether `actor` holds one recorded requirement: `permission` at
+    /// `target`, and for a resource also its visibility (as the dashboard's
+    /// resource pages require).
+    pub(super) fn satisfied(actor: &Actor, target: &Target, permission: Permission) -> bool {
+        (!matches!(target, Target::Resource { .. }) || authz::visible(actor, target))
+            && authz::authorize(actor, permission, target).is_ok()
+    }
+
+    /// Records a requirement only if the caller meets it now; a tool skips
+    /// what it could not record, so a later recheck cannot fail on it.
+    fn need_if(&mut self, actor: &Actor, target: Target, permission: Permission) -> bool {
+        let ok = Self::satisfied(actor, &target, permission);
+        if ok {
+            self.need(target, permission);
+        }
+        ok
     }
 
     fn need(&mut self, target: Target, permission: Permission) {
@@ -784,9 +798,11 @@ async fn list_deployments(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> A
 fn tail(lines: Vec<String>, max: usize, bytes: usize) -> (String, bool) {
     let mut kept = Vec::new();
     let mut used = 0;
+    let mut clipped = false;
     let total = lines.len();
     for line in lines.into_iter().rev().take(max) {
         let line: String = if line.chars().count() > MAX_LOG_LINE {
+            clipped = true;
             line.chars().take(MAX_LOG_LINE).chain("…".chars()).collect()
         } else {
             line
@@ -799,7 +815,7 @@ fn tail(lines: Vec<String>, max: usize, bytes: usize) -> (String, bool) {
         used += size;
         kept.push(line);
     }
-    let truncated = kept.len() < total;
+    let truncated = clipped || kept.len() < total;
     kept.reverse();
     (kept.join("\n"), truncated)
 }
@@ -819,17 +835,24 @@ struct DeploymentLogArg {
 async fn get_deployment_log(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
     let a = parse::<DeploymentLogArg>(args)?;
     let max = line_count(a.lines);
+    // A missing deployment and one the caller may not read look the same.
+    const UNAVAILABLE: &str = "Unknown or unavailable deployment, or not permitted.";
     let Some(d) = deploy_db::get_deployment(
         &c.state.pool,
         kubeify_core::DeploymentId::from_uuid(a.deployment_id),
     )
     .await?
     else {
-        return refuse("Unknown or unavailable deployment, or not permitted.");
+        return refuse(UNAVAILABLE);
     };
-    let r = c
+    let r = match c
         .resource(d.resource_id.as_uuid(), Permission::LogRead)
-        .await?;
+        .await
+    {
+        Ok(r) => r,
+        Err(Fail::Refused(_)) => return refuse(UNAVAILABLE),
+        Err(e) => return Err(e),
+    };
     // The real tail: start `max` lines before the end, then page as the
     // dashboard does (the endpoint returns at most 5000 lines a page).
     let len = deploy_db::deployment_log_len(&c.state.pool, d.id).await?;
@@ -932,22 +955,40 @@ async fn list_domains(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
     let mut rows = readable(c.state, c.actor(), c.org).await?;
     if let Some(id) = a.resource_id {
         rows.retain(|r| r.resource_id.as_uuid() == id);
-        if rows.is_empty() {
+        let Some(r) = rows.first() else {
             return refuse("Unknown or unavailable resource, or not permitted.");
-        }
+        };
+        // Even "no domains" says the resource exists.
+        scope.need(resource_target(c.org, r), Permission::ResourceRead);
     }
     let by_id: HashMap<ResourceId, &tenancy::ProjectResourceState> =
         rows.iter().map(|r| (r.resource_id, r)).collect();
     let ids: Vec<ResourceId> = by_id.keys().copied().collect();
     let domains = kubeify_db::routing::list_for_resources(&c.state.pool, &ids).await?;
     let truncated = domains.len() > MAX_ITEMS;
+    let shown: Vec<_> = domains
+        .iter()
+        .take(MAX_ITEMS)
+        .filter_map(|d| Some((by_id.get(&d.resource_id)?, d)))
+        .collect();
+    // The saved Cloudflare proxy choice, as the Domains tab loads it.
+    let mut views: Vec<crate::routing::domains::DomainView> = shown
+        .iter()
+        .map(|(_, d)| crate::routing::domains::DomainView::from(*d))
+        .collect();
+    {
+        let mut conn = c
+            .state
+            .pool
+            .acquire()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        crate::routing::domains::with_cloudflare(&mut conn, &mut views).await?;
+    }
     let mut items = Vec::new();
-    for d in domains.iter().take(MAX_ITEMS) {
-        let Some(r) = by_id.get(&d.resource_id) else {
-            continue;
-        };
+    for ((r, _), view) in shown.iter().zip(&views) {
         scope.need(resource_target(c.org, r), Permission::ResourceRead);
-        let view = as_value(&crate::routing::domains::DomainView::from(d))?;
+        let view = as_value(view)?;
         let mut item = pick(
             &view,
             &[
@@ -1167,30 +1208,45 @@ async fn get_server(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer 
                 "security_updates",
             ],
         );
-        let items = u["items"].as_array().cloned().unwrap_or_default();
-        summary["pending"] = json!(items.len());
-        summary["items"] = items
-            .iter()
-            .take(30)
-            .map(|i| pick(i, &["name", "kind", "current", "latest", "security"]))
-            .collect::<Vec<_>>()
-            .into();
+        // `UpdateItemView` (hostmaint::items): only what can be updated.
+        let pending: Vec<Value> = u["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| i["update_available"] == true)
+            .map(|i| {
+                pick(
+                    i,
+                    &[
+                        "component",
+                        "label",
+                        "current",
+                        "latest",
+                        "security_updates",
+                        "affects_workloads",
+                    ],
+                )
+            })
+            .collect();
+        summary["pending"] = json!(pending.len());
+        summary["items"] = pending.into_iter().take(30).collect::<Vec<_>>().into();
         out["updates"] = summary;
     }
+    // What the Projects pages show this caller (live parents, visible,
+    // readable), checked before the limit.
+    let shown: HashSet<ResourceId> = readable(c.state, c.actor(), c.org)
+        .await?
+        .iter()
+        .map(|r| r.resource_id)
+        .collect();
     let mut placed = Vec::new();
     for r in deploy_db::list_server_resources(&c.state.pool, ServerId::from_uuid(server_id))
         .await?
         .into_iter()
-        .filter(|r| r.org_id == c.org)
+        .filter(|r| r.org_id == c.org && shown.contains(&r.id))
         .take(MAX_ITEMS)
     {
-        let target = resources::resource_target(&r);
-        if !authz::visible(c.actor(), &target)
-            || authz::authorize(c.actor(), Permission::ResourceRead, &target).is_err()
-        {
-            continue;
-        }
-        scope.need(target, Permission::ResourceRead);
+        scope.need(resources::resource_target(&r), Permission::ResourceRead);
         let state = r
             .status
             .as_ref()
@@ -1240,10 +1296,9 @@ async fn list_backups(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
         let Some(target) = id.and_then(|id| targets.get(&id)) else {
             continue;
         };
-        if !wanted(id) {
+        if !wanted(id) || !scope.need_if(c.actor(), *target, Permission::BackupRead) {
             continue;
         }
-        scope.need(*target, Permission::BackupRead);
         schedules.push(pick(
             p,
             &[
@@ -1289,7 +1344,9 @@ async fn list_backups(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
                 environment_id,
             },
         };
-        scope.need(target, Permission::BackupRead);
+        if !scope.need_if(c.actor(), target, Permission::BackupRead) {
+            continue;
+        }
         recent.push(pick(
             b,
             &[
@@ -1355,7 +1412,9 @@ async fn list_attention(c: &Call<'_>, scope: &mut ReadScope) -> Answer {
             _ if item.instance || item.kind == AttentionKind::ApprovalsWaiting => continue,
             AttentionSection::Projects => {
                 let Some(t) = target(item) else { continue };
-                scope.need(t, Permission::ResourceRead);
+                if !scope.need_if(c.actor(), t, Permission::ResourceRead) {
+                    continue;
+                }
             }
             AttentionSection::Backups => {
                 let Some(t) =
@@ -1363,11 +1422,19 @@ async fn list_attention(c: &Call<'_>, scope: &mut ReadScope) -> Answer {
                 else {
                     continue;
                 };
-                // What the Backups page checks (the grant also needs visibility).
-                scope.need(t, Permission::BackupRead);
+                // What the Backups page checks, plus the resource's visibility.
+                if !scope.need_if(c.actor(), t, Permission::BackupRead) {
+                    continue;
+                }
             }
             AttentionSection::Settings if certificate => {
-                scope.need(Target::Org { org_id: c.org }, Permission::OrgRead);
+                if !scope.need_if(
+                    c.actor(),
+                    Target::Org { org_id: c.org },
+                    Permission::OrgRead,
+                ) {
+                    continue;
+                }
             }
             AttentionSection::Settings => continue,
         }
@@ -1520,6 +1587,9 @@ mod tests {
         assert!(log.lines().last().unwrap().starts_with("{\"n\":399"));
         let (_, truncated) = tail(vec!["a".into(), "b".into()], 5, 4096);
         assert!(!truncated);
+        // One line, cut to its maximum length, is a truncated log too.
+        let (log, truncated) = tail(vec!["y".repeat(2000)], 5, 16 * 1024);
+        assert!(truncated && log.ends_with('…'));
     }
 
     #[test]
@@ -1563,9 +1633,13 @@ mod tests {
         assert!(!back.closed && !back.resources.contains(&super::sealed()));
         assert_eq!(back.grants.len(), 1);
 
-        // Written back by an older binary anyway: nobody may read it.
+        // Written back by an older binary anyway: nobody may read it, and
+        // it stays that way when this release writes it again.
         let rewritten = serde_json::to_value(&old).unwrap();
-        assert!(ReadScope::parse(&rewritten).unwrap().closed);
+        let closed = ReadScope::parse(&rewritten).unwrap();
+        assert!(closed.closed);
+        let again = ReadScope::parse(&serde_json::to_value(&closed).unwrap()).unwrap();
+        assert!(again.closed);
 
         // Resources and pool only: not sealed, exact for older binaries,
         // and their write-back keeps `servers` as it was.

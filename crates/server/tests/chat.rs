@@ -921,6 +921,46 @@ async fn chat_scope_edges_secrets_and_budgets() {
     let trace = tools_of(&detail);
     assert_eq!(trace[0]["status"], "ok", "{detail}");
     assert!(trace[0]["result"].as_str().unwrap().contains("/healthz"));
+    // Placed on the server too: an app in a project deleted since (the
+    // dashboard hides it), and a domain whose Cloudflare proxy is off.
+    let old = admin
+        .post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name":"Old","environments":["production"]}),
+        )
+        .await
+        .expect(201);
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec, server_id)
+         VALUES ($1, $2, $3::uuid, $4::uuid, 'app', 'ghost-app', 'ghost-app', '{}', $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .bind(old["project"]["id"].as_str().unwrap())
+    .bind(old["environments"][0]["id"].as_str().unwrap())
+    .bind(server_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE projects SET deleted_at = now(), purge_after = now() + interval '7 days' WHERE id = $1::uuid",
+    )
+    .bind(old["project"]["id"].as_str().unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO domains (id, org_id, project_id, environment_id, resource_id, hostname, target_port, kind, cloudflare_proxied)
+         VALUES ($1, $2, $3, $4, $5, 'shop.example.com', 8080, 'custom', false)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(resource)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let host = ask(
         &admin,
         format!("tool get_server {}", json!({"server_id":server_id})),
@@ -928,6 +968,13 @@ async fn chat_scope_edges_secrets_and_budgets() {
     .await
     .expect(200);
     let result = tools_of(&host)[0]["result"].as_str().unwrap().to_owned();
+    assert!(!result.contains("ghost-app"), "{result}");
+    assert!(result.contains("\"api\""), "{result}");
+    // No scan has found anything to update: nothing is pending.
+    assert!(result.contains("\"pending\": 0"), "{result}");
+    let domains = ask(&admin, "tool list_domains {}".into()).await.expect(200);
+    let listed = tools_of(&domains)[0]["result"].as_str().unwrap().to_owned();
+    assert!(listed.contains("\"cloudflare_proxy\": \"off\""), "{listed}");
     for fact in [
         "\"cpu_cores\": 4",
         "6.12.0-test",
@@ -1017,6 +1064,18 @@ async fn chat_scope_edges_secrets_and_budgets() {
                 && !reply.to_string().contains("foreign-log-line")
         );
     }
+    // Another org's deployment and a made-up ID get the same answer.
+    let mut answers = Vec::new();
+    for id in [foreign_deployment, Uuid::now_v7()] {
+        let reply = ask(
+            &admin,
+            format!("tool get_deployment_log {}", json!({"deployment_id":id})),
+        )
+        .await
+        .expect(200);
+        answers.push(tools_of(&reply)[0]["result"].clone());
+    }
+    assert_eq!(answers[0], answers[1]);
 
     // What each transcript needs follows it: backups, logs (with
     // visibility) and environment access.
@@ -1478,6 +1537,86 @@ async fn chat_mixed_versions_logs_backups_and_retries() {
             .to_string()
             .contains(&detail_chat)
     );
+
+    // An empty domain list still says the resource exists: it is recorded.
+    let no_domains = ask(
+        &admin,
+        format!("tool list_domains {}", json!({"resource_id":events})),
+    )
+    .await
+    .expect(200);
+    assert_eq!(tools_of(&no_domains)[0]["status"], "ok", "{no_domains}");
+    let no_domains_chat = no_domains["chat"]["id"].as_str().unwrap().to_owned();
+    let watcher = common::user(&db, "watcher@example.com").await;
+    let watching = grant(watcher.id, Scope::Org { org_id }, BuiltinRole::Viewer.id()).await;
+    let watcher_id = watcher.id;
+    let watcher = browser(&db, &server, watcher.id).await;
+    watcher
+        .get(&format!("{path}/{no_domains_chat}"))
+        .await
+        .expect(200);
+    tenancy::delete_membership(&db.pool, watching)
+        .await
+        .unwrap();
+    grant(watcher_id, Scope::Org { org_id }, browse).await;
+    watcher
+        .get(&format!("{path}/{no_domains_chat}"))
+        .await
+        .expect(404);
+    assert!(
+        !watcher
+            .get(&path)
+            .await
+            .expect(200)
+            .to_string()
+            .contains(&no_domains_chat)
+    );
+
+    // A backup reader who cannot see projects: backups and attention answer
+    // without the items they could not record (no false "access changed").
+    sqlx::query(
+        "INSERT INTO backups (id, org_id, project_id, environment_id, resource_id, resource_name, trigger, source_kind, status, dir, finished_at)
+         VALUES ($1, $2, $3, $4, $5, 'api', 'manual', 'volume', 'failed', 'f', now())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(api)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let backup_role = admin
+        .post(
+            &format!("/api/v1/orgs/{org}/roles"),
+            json!({"name":"Backup reader","permissions":["org:read","member:read","backup:read"]}),
+        )
+        .await
+        .expect(201);
+    let backup_reader = common::user(&db, "backup-reader@example.com").await;
+    grant(
+        backup_reader.id,
+        Scope::Org { org_id },
+        serde_json::from_value(backup_role["id"].clone()).unwrap(),
+    )
+    .await;
+    let backup_reader = browser(&db, &server, backup_reader.id).await;
+    backup_reader
+        .put(SETTINGS, settings.clone())
+        .await
+        .expect(200);
+    for tool in ["list_backups", "list_attention"] {
+        let reply = ask(&backup_reader, format!("tool {tool} {{}}"))
+            .await
+            .expect(200);
+        let trace = tools_of(&reply);
+        assert_eq!(trace[0]["status"], "ok", "{tool}: {reply}");
+        let result = trace[0]["result"].as_str().unwrap();
+        assert!(
+            !result.contains("orders") && !result.contains("backup_failed"),
+            "{result}"
+        );
+    }
 
     // 2 and 4. A visible log-only reader gets lines, not deployment
     // metadata; the tail keeps the newest (escaped) lines and says so.
