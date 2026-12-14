@@ -16,13 +16,19 @@ const PREVIEW_CSP =
 
 const XLINK = "http://www.w3.org/1999/xlink"
 
+// Elements that could navigate or bring a URL back: refreshes, `<base>`, nested frames, SVG animation
+// (which can set `href` after the fact) and templates (declarative shadow roots, whose content the
+// sweep below would not reach).
+const REMOVED =
+  "meta[http-equiv], base, iframe, frame, frameset, noframes, object, embed, portal, template, set, animate, animateMotion, animateTransform, discard"
+
 // A sandboxed frame may still navigate itself, and the dashboard's policy lets frames load its own
 // pages. So nothing in a preview may lead anywhere: links and form targets lose their URLs (in-page
-// `#anchors` stay), and refreshes, `<base>` and nested frames are removed. Parsed in an inert
-// document, where nothing runs or loads.
+// `#anchors` stay) and the elements above are removed. Parsed in an inert document, where nothing
+// runs or loads.
 export function neutralizedMarkup(code: string): { head: string; body: string } {
   const doc = new DOMParser().parseFromString(code, "text/html")
-  doc.querySelectorAll("meta[http-equiv], base, iframe, frame, frameset, object, embed, portal").forEach((el) => el.remove())
+  doc.querySelectorAll(REMOVED).forEach((el) => el.remove())
   for (const el of doc.querySelectorAll("*")) {
     for (const name of ["href", "action", "formaction", "ping"]) {
       const value = el.getAttribute(name)
@@ -31,7 +37,8 @@ export function neutralizedMarkup(code: string): { head: string; body: string } 
     const link = el.getAttributeNS(XLINK, "href")
     if (link !== null && !link.startsWith("#")) el.removeAttributeNS(XLINK, "href")
   }
-  return { head: doc.head.innerHTML, body: doc.body.innerHTML }
+  // A frameset document has no body once its frames are gone.
+  return { head: doc.head?.innerHTML ?? "", body: doc.body?.innerHTML ?? "" }
 }
 
 export function previewDocument(code: string) {

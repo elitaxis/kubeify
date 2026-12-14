@@ -29,6 +29,12 @@ const FORMATTED = [
   "",
   "```html",
   "<meta http-equiv=\"refresh\" content=\"0;url=/settings\"><h1 style=\"color: teal\">Preview works</h1><a href=\"/settings\">Leave the preview</a> <a href=\"#top\">Top</a><script>parent.postMessage(\"escaped\", \"*\")</script><img src=\"https://example.com/x.png\">",
+  "<svg width=\"120\" height=\"30\"><a><set attributeName=\"href\" to=\"/settings\"/><text x=\"0\" y=\"20\">SVG link</text></a><a xlink:href=\"/settings\"><text x=\"60\" y=\"20\">Old link</text></a></svg>",
+  "<div><template shadowrootmode=\"open\"><a href=\"/settings\">Shadow link</a></template></div>",
+  "```",
+  "",
+  "```html",
+  "<frameset><frame src=\"/settings\"></frameset>",
   "```",
 ].join("\n")
 const apiPort = Number(process.env.E2E_API_PORT ?? 18080)

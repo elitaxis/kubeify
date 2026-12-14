@@ -303,29 +303,38 @@ const Transcript = memo(function Transcript({ thread, mine, pending }: { thread?
   const end = useRef<HTMLDivElement>(null)
   const log = useRef<HTMLDivElement>(null)
   const writable = mine && thread?.chat.mine
+  // Until when growth of the transcript keeps the newest message in view: briefly after a message
+  // arrives (Markdown and highlighting load lazily) or while one is pending, never for a reader's own
+  // actions such as opening a tool trace or Thinking.
+  const followUntil = useRef(0)
   useEffect(() => {
+    followUntil.current = Date.now() + 2000
     end.current?.scrollIntoView({ block: "end" })
   }, [thread?.chat.id, thread?.messages.length, pending])
-  // Replies grow after they arrive (Markdown and highlighting load lazily, previews open): stay at the
-  // newest message while the reader is there, never pull them back once they scroll up.
   useEffect(() => {
     const element = log.current
     if (!element) return
-    let pinned = true
-    const onScroll = () => {
-      const bottom = end.current?.getBoundingClientRect().bottom ?? 0
-      pinned = bottom <= window.innerHeight + 4
+    // At the newest message: the end marker is within the area above the sticky composer.
+    const pinned = () => {
+      const marker = end.current
+      if (!marker) return false
+      const margin = parseFloat(getComputedStyle(marker).scrollMarginBottom) || 0
+      return marker.getBoundingClientRect().bottom <= window.innerHeight - margin + 8
     }
     const observer = new ResizeObserver(() => {
-      if (pinned) end.current?.scrollIntoView({ block: "end" })
+      if ((pending || Date.now() < followUntil.current) && pinned()) end.current?.scrollIntoView({ block: "end" })
     })
+    const stop = () => {
+      followUntil.current = 0
+    }
     observer.observe(element)
-    window.addEventListener("scroll", onScroll, { passive: true })
+    // `toggle` does not bubble; a capturing listener still sees every disclosure the reader opens.
+    element.addEventListener("toggle", stop, true)
     return () => {
       observer.disconnect()
-      window.removeEventListener("scroll", onScroll)
+      element.removeEventListener("toggle", stop, true)
     }
-  }, [thread?.chat.id])
+  }, [thread?.chat.id, pending])
   return (
     <>
       {thread && !writable ? <p className={styles.readOnly}><Lock aria-hidden="true" />Read only · {thread.chat.owner_name}</p> : null}

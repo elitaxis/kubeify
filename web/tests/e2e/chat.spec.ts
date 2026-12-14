@@ -184,12 +184,12 @@ test("replies render as safe Markdown with code, an HTML preview, thinking and t
     await expect(bash.getByRole("button", { name: "Copied" })).toBeVisible()
     expect(await author.evaluate(() => navigator.clipboard.readText())).toBe('echo "hello"')
     // HTML previews in a sandboxed frame with a no-network policy.
-    const html = log.locator("figure[data-language=html]")
+    const html = log.locator("figure[data-language=html]").first()
     await html.getByRole("radio", { name: "Preview" }).click()
     const frame = html.locator("iframe")
     await expect(frame).toHaveAttribute("sandbox", "")
     expect(await frame.getAttribute("srcdoc")).toMatch(/^<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'/)
-    const preview = author.frameLocator("figure[data-language=html] iframe")
+    const preview = html.frameLocator("iframe")
     await expect(preview.getByRole("heading", { name: "Preview works" })).toBeVisible()
     // Nothing in a preview leads anywhere: the link lost its URL, the refresh is gone, and following
     // the link leaves the preview where it is.
@@ -200,6 +200,21 @@ test("replies render as safe Markdown with code, an HTML preview, thinking and t
     await author.waitForTimeout(500)
     await expect(preview.getByRole("heading", { name: "Preview works" })).toBeVisible()
     await expect(html).toContainText("scripts, forms, links and network requests are blocked")
+    // Not even SVG animation, an SVG link or a declarative shadow root brings a URL back.
+    const content = await (await frame.elementHandle())!.contentFrame()
+    expect(await content!.evaluate(() => {
+      const all = [...document.querySelectorAll("*")]
+      const leads = all.filter((el) => {
+        const href = el.getAttribute("href") ?? el.getAttributeNS("http://www.w3.org/1999/xlink", "href")
+        return href !== null && !href.startsWith("#")
+      })
+      return { leads: leads.length, animations: document.querySelectorAll("set, animate, template").length, shadows: all.filter((el) => el.shadowRoot).length }
+    })).toEqual({ leads: 0, animations: 0, shadows: 0 })
+    // A frameset document previews as an empty page instead of breaking the chat.
+    const frameset = log.locator("figure[data-language=html]").nth(1)
+    await frameset.getByRole("radio", { name: "Preview" }).click()
+    await expect(frameset.locator("iframe")).toBeVisible()
+    await expect(log.getByRole("heading", { name: "Deployment summary" })).toBeVisible()
     // Reasoning folds above the answer.
     const thinking = log.getByText("Thinking", { exact: true }).last()
     await thinking.click()
@@ -209,8 +224,18 @@ test("replies render as safe Markdown with code, an HTML preview, thinking and t
     await composer.fill("How is my deployment?")
     await composer.press("Enter")
     await expect(log.getByText("The deployment looks healthy.")).toBeVisible()
-    await log.getByText("Used 1 tool").click()
-    await log.getByText("Listed resources").click()
+    // Opening the newest reply's steps keeps them where the reader clicked.
+    const steps = log.getByText("Used 1 tool")
+    const stepsAt = (await steps.boundingBox())!.y
+    await steps.click()
+    await expect(steps).toBeInViewport()
+    expect(Math.abs((await steps.boundingBox())!.y - stepsAt)).toBeLessThan(8)
+    const call = log.getByText("Listed resources")
+    const callAt = (await call.boundingBox())!.y
+    await call.click()
+    await author.waitForTimeout(300)
+    await expect(call).toBeInViewport()
+    expect(Math.abs((await call.boundingBox())!.y - callAt)).toBeLessThan(8)
     await expect(log.getByText('"resources"')).toBeVisible()
     await expect(log).not.toContainText("test-provider-key")
     await review(author, "ai-chat-markdown")
