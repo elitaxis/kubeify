@@ -1396,8 +1396,10 @@ fn backup_target(org: OrgId, b: &Value) -> Option<Target> {
 
 async fn list_backups(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
     let a = parse::<OptionalResource>(args)?;
-    let recent: backups::BackupsQuery = serde_json::from_value(json!({"limit": 20}))
-        .map_err(|e| Fail::Error(ApiError::internal(e)))?;
+    // One more than is returned: a run left out makes the answer truncated.
+    let recent: backups::BackupsQuery =
+        serde_json::from_value(json!({"limit": MAX_RECENT_BACKUPS + 1}))
+            .map_err(|e| Fail::Error(ApiError::internal(e)))?;
     let mut runs_truncated = false;
     let (policies, runs) = if let Some(id) = a.resource_id {
         // One resource: its own pages (this org only), never a slice of the org's.
@@ -1441,11 +1443,12 @@ async fn list_backups(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
                 t.format(&time::format_description::well_known::Rfc3339)
                     .ok()
             });
-            if before.is_none() || readable_runs >= MAX_RECENT_BACKUPS {
+            if before.is_none() || readable_runs > MAX_RECENT_BACKUPS {
                 break;
             }
         }
-        runs_truncated = before.is_some() && readable_runs < MAX_RECENT_BACKUPS;
+        // The scan stopped at its bound with pages left: more may exist.
+        runs_truncated = before.is_some() && readable_runs <= MAX_RECENT_BACKUPS;
         (policies, Value::Array(items))
     };
     let targets: HashMap<Uuid, Target> = tenancy::project_resource_states(&c.state.pool, c.org)
@@ -1487,12 +1490,19 @@ async fn list_backups(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
         let resource = b["resource_id"]
             .as_str()
             .and_then(|s| s.parse::<Uuid>().ok());
-        if !wanted(resource) || recent.len() == MAX_RECENT_BACKUPS {
+        if !wanted(resource) {
             continue;
         }
         let Some(target) = backup_target(c.org, b) else {
             continue;
         };
+        if recent.len() == MAX_RECENT_BACKUPS {
+            // A readable run that is not returned.
+            if ReadScope::satisfied(c.actor(), &target, Permission::BackupRead) {
+                runs_truncated = true;
+            }
+            continue;
+        }
         if !scope.need_if(c.actor(), target, Permission::BackupRead) {
             continue;
         }

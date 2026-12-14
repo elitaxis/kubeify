@@ -1864,7 +1864,48 @@ async fn chat_mixed_versions_logs_backups_and_retries() {
         !names.contains(&"hidden-db") && names.contains(&"events"),
         "{names:?}"
     );
-    assert_eq!(result["truncated"], false);
+    // Far more than 20 readable runs exist: the answer says it is not all.
+    assert_eq!(result["truncated"], true);
+
+    // Exactly 21 runs of one resource: 20 returned, and truncated.
+    let many = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec)
+         VALUES ($1, $2, $3, $4, 'database', 'many-runs', 'many-runs', '{}')",
+    )
+    .bind(many)
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO backups (id, org_id, project_id, environment_id, resource_id, resource_name, trigger, source_kind, engine, status, dir, created_at, finished_at)
+         SELECT gen_random_uuid(), $1, $2, $3, $4, 'many-runs', 'manual', 'database', 'postgres', 'succeeded', 'm' || i, now() - make_interval(days => 60 + i), now()
+         FROM generate_series(1, 21) AS i",
+    )
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(many)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let runs = ask(
+        &admin,
+        format!("tool list_backups {}", json!({"resource_id":many})),
+    )
+    .await
+    .expect(200);
+    let result: Value =
+        serde_json::from_str(tools_of(&runs)[0]["result"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        result["recent_backups"].as_array().unwrap().len(),
+        20,
+        "{result}"
+    );
+    assert_eq!(result["truncated"], true, "{result}");
 
     // Item: a refusal after authorization (an invalid level, a cron's
     // backups) still records what the answer revealed.
