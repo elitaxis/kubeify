@@ -960,7 +960,7 @@ with the permissions filled in:
 | Zone → Zone → Read | Finding the zones |
 | Zone → DNS → Edit | DNS-01 certificates; DNS records Kubeify manages |
 | Zone → SSL and Certificates → Edit | Cloudflare Origin CA certificates; customer domains |
-| Zone → Config Rules → Edit (**add by hand**: Cloudflare's form has no pre-fill for it) | SSL "Full (strict)" per host name, leaving the zone's own SSL mode alone; SSL "Full" for customer domains when Cloudflare refuses strict for them (526) |
+| Zone → Config Rules → Edit | SSL "Full (strict)" per host name, leaving the zone's own SSL mode alone; SSL "Full" for customer domains when Cloudflare refuses strict for them (526) |
 | Zone → Zone Settings → Edit | Authenticated origin pulls |
 
 Under *Zone Resources* pick *All zones* or the zones Kubeify may manage,
