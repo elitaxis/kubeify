@@ -156,7 +156,8 @@ async fn placement(pool: &PgPool, resource: Uuid) -> Result<Option<Placement>, D
     Ok(Some(p))
 }
 
-/// Secret values of a release (runtime environment and secret files).
+/// Secret values of a release (every secret its sealed snapshot holds),
+/// prepared for [`scrub`], cached briefly.
 pub async fn release_secrets(
     pool: &PgPool,
     keyring: &Keyring,
@@ -179,18 +180,12 @@ pub async fn release_secrets(
         let b = snapshot::open_bundle(keyring, d.org_id, d.resource_id, ct)
             .await
             .ok()?;
-        let mut v: Vec<String> = b
-            .secret_env
-            .iter()
-            .filter_map(|k| b.env.get(k).cloned())
-            .collect();
-        v.extend(
-            b.files
-                .iter()
-                .filter(|f| f.secret)
-                .map(|f| String::from_utf8_lossy(&f.content).into_owned()),
-        );
-        Some(prepare_secrets(v))
+        // Every secret of the release: runtime and build variables, secret
+        // files and compose services' variables (which may interpolate
+        // build-only secrets), as deployment logs are scrubbed.
+        Some(prepare_secrets(
+            b.secret_values().iter().map(|v| v.as_str().to_owned()),
+        ))
     }
     .await
     .unwrap_or_default();

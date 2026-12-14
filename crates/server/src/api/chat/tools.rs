@@ -615,8 +615,8 @@ fn source_summary(spec: &Value) -> Value {
 async fn get_resource(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
     let ResourceArg { resource_id } = parse::<ResourceArg>(args)?;
     let r = c.resource(resource_id, Permission::ResourceRead).await?;
-    let Json(view) = resources::get_resource(c.st(), c.who(), ApiPath(resource_id)).await?;
     scope.need(resources::resource_target(&r), Permission::ResourceRead);
+    let Json(view) = resources::get_resource(c.st(), c.who(), ApiPath(resource_id)).await?;
     let v = as_value(&view)?;
     let spec = &v["spec"];
     let status = v.get("status").filter(|s| !s.is_null()).map(|s| {
@@ -729,6 +729,7 @@ struct DeploymentsArg {
 async fn list_deployments(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
     let a = parse::<DeploymentsArg>(args)?;
     let r = c.resource(a.resource_id, Permission::ResourceRead).await?;
+    scope.need(resources::resource_target(&r), Permission::ResourceRead);
     let Json(list) = deployments::list_deployments(
         c.st(),
         c.who(),
@@ -739,7 +740,6 @@ async fn list_deployments(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> A
         }),
     )
     .await?;
-    scope.need(resources::resource_target(&r), Permission::ResourceRead);
     let items: Vec<_> = as_value(&list.items)?
         .as_array()
         .into_iter()
@@ -820,6 +820,26 @@ fn tail(lines: Vec<String>, max: usize, bytes: usize) -> (String, bool) {
     (kept.join("\n"), truncated)
 }
 
+/// Most releases whose secrets one log call masks.
+const MAX_MASKED_RELEASES: usize = 8;
+
+/// Every secret value of these releases, prepared for masking (the same
+/// set and routine as the storage-time scrubber, cached by it). Lines
+/// stored before that scrubber knew every secret are masked again here.
+async fn release_secrets(c: &Call<'_>, releases: Vec<kubeify_core::DeploymentId>) -> Vec<String> {
+    let mut done = HashSet::new();
+    let mut all = Vec::new();
+    for d in releases {
+        if done.len() == MAX_MASKED_RELEASES {
+            break;
+        }
+        if done.insert(d) {
+            all.extend(crate::ops::logs::release_secrets(&c.state.pool, &c.state.keyring, d).await);
+        }
+    }
+    kubeify_core::ops::logs::prepare_secrets(all)
+}
+
 fn line_count(lines: Option<i64>) -> usize {
     usize::try_from(lines.unwrap_or(100).clamp(1, MAX_LOG_LINES as i64)).unwrap_or(100)
 }
@@ -853,6 +873,8 @@ async fn get_deployment_log(c: &Call<'_>, scope: &mut ReadScope, args: Value) ->
         Err(Fail::Refused(_)) => return refuse(UNAVAILABLE),
         Err(e) => return Err(e),
     };
+    scope.need(resources::resource_target(&r), Permission::LogRead);
+    let secrets = release_secrets(c, vec![d.id]).await;
     // The real tail: start `max` lines before the end, then page as the
     // dashboard does (the endpoint returns at most 5000 lines a page).
     let len = deploy_db::deployment_log_len(&c.state.pool, d.id).await?;
@@ -873,17 +895,18 @@ async fn get_deployment_log(c: &Call<'_>, scope: &mut ReadScope, args: Value) ->
         )
         .await?;
         let stalled = page.items.is_empty() || page.next_after == after;
-        lines.extend(
-            page.items
-                .into_iter()
-                .map(|l| format!("{} {}", l.stream, l.line)),
-        );
+        lines.extend(page.items.into_iter().map(|l| {
+            format!(
+                "{} {}",
+                l.stream,
+                kubeify_core::ops::logs::scrub(&l.line, &secrets)
+            )
+        }));
         if stalled || page.next_after >= len || lines.len() >= max {
             break;
         }
         after = page.next_after;
     }
-    scope.need(resources::resource_target(&r), Permission::LogRead);
     // Only what the dashboard's log endpoint shows a log reader: the lines.
     let (log, cut) = tail(lines, max, c.log_bytes());
     Ok(json!({
@@ -912,6 +935,8 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
     let a = parse::<LogsArg>(args)?;
     let max = line_count(a.lines);
     let r = c.resource(a.resource_id, Permission::LogRead).await?;
+    // Recorded before anything else can answer differently for it.
+    scope.need(resources::resource_target(&r), Permission::LogRead);
     // The same validation as the Logs page's query string.
     let query: logs::LogQuery = serde_json::from_value(json!({
         "q": a.search.filter(|s| !s.trim().is_empty()),
@@ -921,7 +946,14 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
     .map_err(|_| Fail::Refused("Invalid level or stream.".into()))?;
     let Json(page) =
         logs::search_logs(c.st(), c.who(), ApiPath(a.resource_id), ApiQuery(query)).await?;
-    scope.need(resources::resource_target(&r), Permission::LogRead);
+    let releases: Vec<kubeify_core::DeploymentId> = page
+        .items
+        .iter()
+        .filter_map(|l| l.deployment_id)
+        .map(kubeify_core::DeploymentId::from_uuid)
+        .chain(r.current_deployment_id)
+        .collect();
+    let secrets = release_secrets(c, releases).await;
     let lines: Vec<String> = page
         .items
         .iter()
@@ -930,10 +962,8 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
             let at =
                 l.at.format(&time::format_description::well_known::Rfc3339)
                     .unwrap_or_default();
-            format!(
-                "{at} {}#{} {}: {}",
-                l.container, l.replica, l.stream, l.line
-            )
+            let line = kubeify_core::ops::logs::scrub(&l.line, &secrets);
+            format!("{at} {}#{} {}: {line}", l.container, l.replica, l.stream)
         })
         .collect();
     let (log, truncated) = tail(lines, max, c.log_bytes());
@@ -1262,27 +1292,84 @@ async fn get_server(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer 
     Ok(out)
 }
 
+/// Recent backup runs a tool returns, and org pages it reads to find them.
+const MAX_RECENT_BACKUPS: usize = 20;
+const MAX_BACKUP_PAGES: usize = 10;
+
+/// What reading a backup run needs, as the Backups pages check it: its
+/// resource, or its environment once the resource is gone.
+fn backup_target(org: OrgId, b: &Value) -> Option<Target> {
+    let uuid = |k: &str| b[k].as_str().and_then(|s| s.parse::<Uuid>().ok());
+    let project_id = ProjectId::from_uuid(uuid("project_id")?);
+    let environment_id = kubeify_core::EnvironmentId::from_uuid(uuid("environment_id")?);
+    Some(match uuid("resource_id") {
+        Some(r) => Target::Resource {
+            org_id: org,
+            project_id,
+            environment_id,
+            resource_id: ResourceId::from_uuid(r),
+        },
+        None => Target::Environment {
+            org_id: org,
+            project_id,
+            environment_id,
+        },
+    })
+}
+
 async fn list_backups(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
     let a = parse::<OptionalResource>(args)?;
     let recent: backups::BackupsQuery = serde_json::from_value(json!({"limit": 20}))
         .map_err(|e| Fail::Error(ApiError::internal(e)))?;
+    let mut runs_truncated = false;
     let (policies, runs) = if let Some(id) = a.resource_id {
         // One resource: its own pages (this org only), never a slice of the org's.
         let r = c.resource(id, Permission::BackupRead).await?;
+        // Recorded before a kind check (a cron has no backups) can answer.
+        scope.need(resources::resource_target(&r), Permission::BackupRead);
         let Json(policies) = backups::list_policies(c.st(), c.who(), ApiPath(id)).await?;
         let Json(runs) =
             backups::list_resource_backups(c.st(), c.who(), ApiPath(id), ApiQuery(recent)).await?;
-        scope.need(resources::resource_target(&r), Permission::BackupRead);
-        (policies, runs)
+        (policies, as_value(&runs.items)?)
     } else {
         let org_target = Target::Org { org_id: c.org };
         let Json(policies) =
             backups::list_org_policies(c.st(), c.who(), ApiPath(c.org.as_uuid())).await?;
-        let Json(runs) =
-            backups::list_org_backups(c.st(), c.who(), ApiPath(c.org.as_uuid()), ApiQuery(recent))
-                .await?;
         scope.need(org_target, Permission::OrgRead);
-        (policies, runs)
+        // The org's pages are filtered after the limit: follow the cursor
+        // until enough runs this caller may read turn up, or a bound.
+        let mut items = Vec::new();
+        let mut before: Option<String> = None;
+        let mut readable_runs = 0;
+        for _ in 0..MAX_BACKUP_PAGES {
+            let query: backups::BackupsQuery =
+                serde_json::from_value(json!({"limit": 50, "before": before}))
+                    .map_err(|e| Fail::Error(ApiError::internal(e)))?;
+            let Json(page) = backups::list_org_backups(
+                c.st(),
+                c.who(),
+                ApiPath(c.org.as_uuid()),
+                ApiQuery(query),
+            )
+            .await?;
+            for b in as_value(&page.items)?.as_array().into_iter().flatten() {
+                if backup_target(c.org, b)
+                    .is_some_and(|t| ReadScope::satisfied(c.actor(), &t, Permission::BackupRead))
+                {
+                    readable_runs += 1;
+                }
+                items.push(b.clone());
+            }
+            before = page.next_before.and_then(|t| {
+                t.format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            });
+            if before.is_none() || readable_runs >= MAX_RECENT_BACKUPS {
+                break;
+            }
+        }
+        runs_truncated = before.is_some() && readable_runs < MAX_RECENT_BACKUPS;
+        (policies, Value::Array(items))
     };
     let targets: HashMap<Uuid, Target> = tenancy::project_resource_states(&c.state.pool, c.org)
         .await?
@@ -1319,30 +1406,15 @@ async fn list_backups(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
         ));
     }
     let mut recent = Vec::new();
-    for b in as_value(&runs.items)?.as_array().into_iter().flatten() {
-        let uuid = |k: &str| b[k].as_str().and_then(|s| s.parse::<Uuid>().ok());
-        let resource = uuid("resource_id");
-        if !wanted(resource) || recent.len() == 20 {
+    for b in runs.as_array().into_iter().flatten() {
+        let resource = b["resource_id"]
+            .as_str()
+            .and_then(|s| s.parse::<Uuid>().ok());
+        if !wanted(resource) || recent.len() == MAX_RECENT_BACKUPS {
             continue;
         }
-        let (Some(project), Some(environment)) = (uuid("project_id"), uuid("environment_id"))
-        else {
+        let Some(target) = backup_target(c.org, b) else {
             continue;
-        };
-        let project_id = ProjectId::from_uuid(project);
-        let environment_id = kubeify_core::EnvironmentId::from_uuid(environment);
-        let target = match resource {
-            Some(r) => Target::Resource {
-                org_id: c.org,
-                project_id,
-                environment_id,
-                resource_id: ResourceId::from_uuid(r),
-            },
-            None => Target::Environment {
-                org_id: c.org,
-                project_id,
-                environment_id,
-            },
         };
         if !scope.need_if(c.actor(), target, Permission::BackupRead) {
             continue;
@@ -1371,7 +1443,7 @@ async fn list_backups(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
             ],
         ));
     }
-    Ok(json!({"schedules": schedules, "recent_backups": recent}))
+    Ok(json!({"schedules": schedules, "recent_backups": recent, "truncated": runs_truncated}))
 }
 
 async fn list_attention(c: &Call<'_>, scope: &mut ReadScope) -> Answer {

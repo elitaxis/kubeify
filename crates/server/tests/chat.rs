@@ -1611,11 +1611,13 @@ async fn chat_mixed_versions_logs_backups_and_retries() {
             .expect(200);
         let trace = tools_of(&reply);
         assert_eq!(trace[0]["status"], "ok", "{tool}: {reply}");
-        let result = trace[0]["result"].as_str().unwrap();
-        assert!(
-            !result.contains("orders") && !result.contains("backup_failed"),
-            "{result}"
-        );
+        let result: Value = serde_json::from_str(trace[0]["result"].as_str().unwrap()).unwrap();
+        if tool == "list_backups" {
+            assert_eq!(result["schedules"], json!([]), "{result}");
+            assert_eq!(result["recent_backups"], json!([]), "{result}");
+        } else {
+            assert_eq!(result["items"], json!([]), "{result}");
+        }
     }
 
     // 2 and 4. A visible log-only reader gets lines, not deployment
@@ -1790,6 +1792,213 @@ async fn chat_mixed_versions_logs_backups_and_retries() {
     .await
     .expect(200);
     assert_eq!(tools_of(&other_org)[0]["status"], "refused");
+
+    // Item: org backup history follows the cursor past runs this reader
+    // cannot see (60 newer ones in a hidden project) to the readable ones.
+    let hidden = admin
+        .post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name":"Hidden","environments":["production"]}),
+        )
+        .await
+        .expect(201);
+    let hidden_db = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec)
+         VALUES ($1, $2, $3::uuid, $4::uuid, 'database', 'hidden-db', 'hidden-db', '{}')",
+    )
+    .bind(hidden_db)
+    .bind(org)
+    .bind(hidden["project"]["id"].as_str().unwrap())
+    .bind(hidden["environments"][0]["id"].as_str().unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO backups (id, org_id, project_id, environment_id, resource_id, resource_name, trigger, source_kind, engine, status, dir, created_at, finished_at)
+         SELECT gen_random_uuid(), $1, $2::uuid, $3::uuid, $4, 'hidden-db', 'manual', 'database', 'postgres', 'succeeded', 'h' || i, now() + i * interval '1 second', now()
+         FROM generate_series(1, 60) AS i",
+    )
+    .bind(org)
+    .bind(hidden["project"]["id"].as_str().unwrap())
+    .bind(hidden["environments"][0]["id"].as_str().unwrap())
+    .bind(hidden_db)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let shop_reader = common::user(&db, "shop-reader@example.com").await;
+    grant(shop_reader.id, Scope::Org { org_id }, browse).await;
+    grant(
+        shop_reader.id,
+        Scope::Environment {
+            org_id,
+            project_id,
+            environment_id: production,
+        },
+        BuiltinRole::Viewer.id(),
+    )
+    .await;
+    let shop_reader = browser(&db, &server, shop_reader.id).await;
+    shop_reader
+        .put(SETTINGS, settings.clone())
+        .await
+        .expect(200);
+    let history = ask(&shop_reader, "tool list_backups {}".into())
+        .await
+        .expect(200);
+    let result: Value =
+        serde_json::from_str(tools_of(&history)[0]["result"].as_str().unwrap()).unwrap();
+    let names: Vec<&str> = result["recent_backups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["resource_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 20, "{result}");
+    assert!(
+        !names.contains(&"hidden-db") && names.contains(&"events"),
+        "{names:?}"
+    );
+    assert_eq!(result["truncated"], false);
+
+    // Item: a refusal after authorization (an invalid level, a cron's
+    // backups) still records what the answer revealed.
+    let cron = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec)
+         VALUES ($1, $2, $3, $4, 'cron', 'nightly', 'nightly', '{}')",
+    )
+    .bind(cron)
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let bad_level = ask(
+        &admin,
+        format!(
+            "tool get_resource_logs {}",
+            json!({"resource_id":api,"level":"bogus"})
+        ),
+    )
+    .await
+    .expect(200);
+    let cron_backups = ask(
+        &admin,
+        format!("tool list_backups {}", json!({"resource_id":cron})),
+    )
+    .await
+    .expect(200);
+    for reply in [&bad_level, &cron_backups] {
+        assert_eq!(tools_of(reply)[0]["status"], "refused", "{reply}");
+    }
+    let onlooker = common::user(&db, "onlooker@example.com").await;
+    let looking = grant(onlooker.id, Scope::Org { org_id }, BuiltinRole::Viewer.id()).await;
+    let onlooker_id = onlooker.id;
+    let onlooker = browser(&db, &server, onlooker.id).await;
+    let refusal_chats: Vec<String> = [&bad_level, &cron_backups]
+        .iter()
+        .map(|r| r["chat"]["id"].as_str().unwrap().to_owned())
+        .collect();
+    for chat in &refusal_chats {
+        onlooker.get(&format!("{path}/{chat}")).await.expect(200);
+    }
+    tenancy::delete_membership(&db.pool, looking).await.unwrap();
+    grant(onlooker_id, Scope::Org { org_id }, browse).await;
+    for chat in &refusal_chats {
+        onlooker.get(&format!("{path}/{chat}")).await.expect(404);
+    }
+
+    // Item: build and compose secrets printed in logs never reach the
+    // model or the trace, also in lines stored before the scrubber knew them.
+    let mut bundle = kubeify_server::deploy::snapshot::SecretBundle::default();
+    bundle
+        .build_env
+        .insert("NPM_TOKEN".into(), "build-secret-zz9-npm".into());
+    bundle.build_secret.push("NPM_TOKEN".into());
+    let mut service = kubeify_server::deploy::snapshot::ServiceEnv::default();
+    service
+        .env
+        .insert("DB_PASSWORD".into(), "compose-secret-zz9-db".into());
+    service.secret_env.push("DB_PASSWORD".into());
+    bundle.services.insert("web".into(), service);
+    let sealed_bundle = kubeify_server::deploy::snapshot::seal_bundle(
+        &server.state().keyring,
+        org_id,
+        kubeify_core::ResourceId::from_uuid(api),
+        &bundle,
+    )
+    .await
+    .unwrap();
+    let release = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id, number, trigger, state, secrets_ciphertext)
+         SELECT $1, org_id, project_id, environment_id, id, $2, 9, 'deploy', 'succeeded', $3 FROM resources WHERE id = $4",
+    )
+    .bind(release)
+    .bind(server_id)
+    .bind(&sealed_bundle)
+    .bind(api)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE resources SET current_deployment_id = $1 WHERE id = $2")
+        .bind(release)
+        .bind(api)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO deployment_logs (deployment_id, seq, stream, line) VALUES
+         ($1, 1, 'stdout', 'npm token build-secret-zz9-npm'),
+         ($1, 2, 'stdout', 'db password compose-secret-zz9-db')",
+    )
+    .bind(release)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut conn = db.pool.acquire().await.unwrap();
+    kubeify_db::ops::ensure_log_partition(&mut conn, time::OffsetDateTime::now_utc().date())
+        .await
+        .unwrap();
+    drop(conn);
+    sqlx::query(
+        "INSERT INTO log_lines (at, resource_id, server_id, container, replica, deployment_id, stream, line)
+         VALUES (now(), $1, $2, 'api-0', 0, $3, 1, 'connecting with compose-secret-zz9-db'),
+                (now(), $1, $2, 'api-0', 0, $3, 2, 'auth build-secret-zz9-npm')",
+    )
+    .bind(api)
+    .bind(server_id)
+    .bind(release)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let before = seen.lock().unwrap().len();
+    let mut replies = Vec::new();
+    for args in [
+        format!(
+            "tool get_deployment_log {}",
+            json!({"deployment_id":release})
+        ),
+        format!("tool get_resource_logs {}", json!({"resource_id":api})),
+    ] {
+        let reply = ask(&admin, args).await.expect(200);
+        assert_eq!(tools_of(&reply)[0]["status"], "ok", "{reply}");
+        assert!(
+            tools_of(&reply)[0]["result"]
+                .as_str()
+                .unwrap()
+                .contains("[redacted]"),
+            "{reply}"
+        );
+        replies.push(reply);
+    }
+    let sent = format!("{:?}", &seen.lock().unwrap()[before..]);
+    let stored = format!("{replies:?}");
+    for text in [&sent, &stored] {
+        assert!(!text.contains("zz9"), "a build or compose secret leaked");
+    }
 
     // 6. A refused request is retried only after access is checked again.
     let retry_role = admin
