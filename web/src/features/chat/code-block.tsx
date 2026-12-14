@@ -60,6 +60,10 @@ export function neutralizedMarkup(code: string): { head: string; body: string } 
 
 export function previewDocument(code: string) {
   const { head, body } = neutralizedMarkup(code)
+  // What the frame will parse must already be clean: markup whose meaning changes when its cleaned
+  // form is parsed again (mutation tricks) gets the code view instead.
+  const again = neutralizedMarkup(`<!doctype html><html><head>${head}</head><body>${body}</body></html>`)
+  if (again.head !== head || again.body !== body) throw new Error("preview markup is not stable")
   return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}"><meta charset="utf-8"><meta name="color-scheme" content="light dark"><style>body{margin:16px;font:14px/1.5 system-ui,sans-serif}</style>${head}</head><body>${body}</body></html>`
 }
 

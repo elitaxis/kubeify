@@ -279,9 +279,27 @@ test("the first reply on a fresh page stays above the composer as it grows", asy
     await expect(log.getByRole("table")).toBeVisible()
     await author.waitForTimeout(400)
     await expect(log.getByText("End of the table.")).toBeInViewport()
-    const reply = await log.locator(":scope > div:not(:empty)").last().boundingBox()
-    const dock = await author.locator("form").filter({ has: composer }).boundingBox()
-    expect(reply!.y + reply!.height).toBeLessThanOrEqual(dock!.y + 1)
+    const ends = async () => {
+      const reply = await log.locator(":scope > div:not(:empty)").last().boundingBox()
+      const dock = await author.locator("form").filter({ has: composer }).boundingBox()
+      expect(reply!.y + reply!.height).toBeLessThanOrEqual(dock!.y + 1)
+    }
+    await ends()
+    // Switching the reply's last block to Preview, at the newest message, keeps the switch where the
+    // reader pressed it (the reader's own action, not growth to follow).
+    const toggle = log.locator("figure[data-language=html]").getByRole("radio", { name: "Preview" })
+    await expect(toggle).toBeInViewport()
+    const switchAt = (await toggle.boundingBox())!.y
+    await toggle.click()
+    await author.waitForTimeout(300)
+    expect(Math.abs((await toggle.boundingBox())!.y - switchAt)).toBeLessThan(8)
+    await log.locator("figure[data-language=html]").getByRole("radio", { name: "Code" }).click()
+    await author.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight))
+    await author.waitForTimeout(200)
+    // A taller composer (several lines) does not cover it either.
+    await composer.fill("one\ntwo\nthree\nfour\nfive\nsix")
+    await author.waitForTimeout(300)
+    await ends()
   } finally {
     await context.close()
   }

@@ -26,6 +26,10 @@ import { ThinkingPicker } from "./thinking-picker"
 import styles from "./chat.module.css"
 
 const tabs = [{ label: "My chats", value: "mine" }, { label: "Other chats", value: "others" }]
+// Sent by the composer when its height changes (see `Transcript`).
+const DOCK_RESIZE = "chat-dock-resize"
+// The reader's own controls in the transcript: pressing one leaves the newest message.
+const READER_CONTROLS = "summary, figcaption, button, a, [role=radio], [role=button]"
 
 export function ChatScreen() {
   const { org, orgsLoading, orgsError } = useWorkspace()
@@ -73,7 +77,12 @@ function OrganizationChat({ org }: { org: Org }) {
   const conversationRef = useRef<HTMLDivElement>(null)
   const dockRef = useCallback((dock: HTMLDivElement | null) => {
     if (!dock) return
-    const observer = new ResizeObserver(() => conversationRef.current?.style.setProperty("--dock-height", `${dock.offsetHeight}px`))
+    const observer = new ResizeObserver(() => {
+      const conversation = conversationRef.current
+      conversation?.style.setProperty("--dock-height", `${dock.offsetHeight}px`)
+      // A taller composer (more lines, an error notice) must not cover the newest reply.
+      conversation?.dispatchEvent(new Event(DOCK_RESIZE))
+    })
     observer.observe(dock)
     return () => observer.disconnect()
   }, [])
@@ -330,15 +339,18 @@ const Transcript = memo(function Transcript({ thread, mine, pending }: { thread?
       lastY = window.scrollY
     }
     const unpin = (event: Event) => {
-      if (event.target instanceof Element && event.target.closest("summary")) pinned.current = false
+      if (event.target instanceof Element && event.target.closest(READER_CONTROLS)) pinned.current = false
     }
     const unpinAll = () => {
       pinned.current = false
     }
-    const observer = new ResizeObserver(() => {
+    const follow = () => {
       if (pinned.current) end.current?.scrollIntoView({ block: "end" })
-    })
+    }
+    const observer = new ResizeObserver(follow)
     observer.observe(element)
+    const conversation = element.parentElement
+    conversation?.addEventListener(DOCK_RESIZE, follow)
     window.addEventListener("scroll", onScroll, { passive: true })
     // Opening a step is the reader's own action: stop following before the step grows. `toggle` does
     // not bubble and may come after the growth is observed, so the press itself unpins as well.
@@ -347,6 +359,7 @@ const Transcript = memo(function Transcript({ thread, mine, pending }: { thread?
     element.addEventListener("toggle", unpinAll, true)
     return () => {
       observer.disconnect()
+      conversation?.removeEventListener(DOCK_RESIZE, follow)
       window.removeEventListener("scroll", onScroll)
       element.removeEventListener("pointerdown", unpin, true)
       element.removeEventListener("click", unpin, true)

@@ -69,7 +69,7 @@ const server = http.createServer((request, response) => {
           message.content = FORMATTED
         } else if (last.role === "user" && last.content === "Show me a long table") {
           // Taller once rendered (a table row is taller than its line of Markdown).
-          message.content = ["| Resource | State |", "| --- | --- |", ...Array.from({ length: 30 }, (_, i) => `| worker-${i} | running |`), "", "End of the table."].join("\n")
+          message.content = ["| Resource | State |", "| --- | --- |", ...Array.from({ length: 30 }, (_, i) => `| worker-${i} | running |`), "", "End of the table.", "", "```html", "<h1>Status card</h1>", "```"].join("\n")
         } else if (last.role === "user" && last.content === "Which thinking level?") {
           message.content = `Thinking level: **${effort ?? "off"}**`
         } else if (last.role === "user" && tools.some((tool) => tool.function.name === "list_resources")) {
