@@ -746,8 +746,11 @@ container logs or a deployment's log (masked like the Logs page: every
 secret of the release — runtime and build variables, secret files and
 Compose services' variables — of 4 bytes or more is `[redacted]` when
 written; the chat masks the lines again with the same set before they go
-out, and leaves out lines whose release secrets it cannot load, such as an
-unreadable snapshot or more releases than one call loads),
+out, and leaves out lines it cannot mask: lines without a release (none of
+Kubeify's containers lack one), an unreadable snapshot, or more releases
+than one call loads. A text search the model asks for runs on the masked
+lines over at most 5,000 recent lines, never on the stored text, so it
+cannot probe for a secret's contents),
 domains with their certificate state and, for one resource, where DNS
 points, backup schedules and runs, the "needs attention" items and, with
 server pool access, servers with metrics, pending updates and the
@@ -796,8 +799,10 @@ allowance (no scripts, same origin, forms, popups or top navigation) from
 `srcdoc` with a `default-src 'none'` policy first, and the iframe inherits
 the dashboard's own policy as well. A sandboxed frame may still navigate
 itself, so before the preview is built its markup is parsed in an inert
-document and loses link, form and ping targets (in-page `#anchors` stay),
-refreshes, `<base>` and nested frames: nothing in it leads anywhere.
+document and loses link, form and ping targets (in-page `#anchors` stay,
+SVG `xlink:href` included), refreshes, `<base>`, nested frames, SVG
+animation elements (which could set a link) and templates (declarative
+shadow roots), so no link in it leads to another page.
 
 ## Audit log (Phase 1)
 
