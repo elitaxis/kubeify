@@ -322,7 +322,9 @@ own provider and model in **AI chat → Model settings**.
   and `thinking` (`off`, `low`, `medium`, `high` or `max`).
   `PUT /account/ai` accepts `openrouter` or `openai_compatible`, a model ID,
   the compatible service's base URL, an optional write-only `api_key` and an
-  optional `thinking` (omitted: unchanged).
+  optional `thinking` (omitted: unchanged). `PUT /account/ai/thinking`
+  takes only `{"thinking": ...}` and changes nothing else (`422` before any
+  provider is saved).
   Omit the key to keep it for the same provider and URL. Switching providers
   or URLs clears it. To remove it directly, send `clear_api_key: true`.
 - `GET /orgs/{org_id}/chats` returns recent summaries with `mine` marking

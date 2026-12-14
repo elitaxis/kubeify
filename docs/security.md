@@ -736,7 +736,8 @@ are stored in Postgres as shared organization records. Keep secrets out of
 messages. When you send a message, the provider you currently selected gets
 that text and up to six prior turns (text only, not traces or reasoning),
 including when you change providers. A model requesting live data gets
-read-only projections ([n80](decisions.md#n80)): projects and environments,
+read-only projections ([n80](decisions.md#n80)): projects and environments
+(without resource counts),
 resources (source image or repository without credentials, builder,
 placement, replicas and each container's state, health, restarts, CPU and
 memory, ports, health check, current release), recent deployments with
@@ -749,12 +750,15 @@ server pool access, servers with metrics, pending updates and the
 resources placed on them. Each tool calls the dashboard's own API handler
 with the caller's live grants, so it sees exactly what the person could
 open in the dashboard, and keeps an allow-list of fields: never variable
-values, file contents, commands, labels, request headers, registry user
-names or passwords, keys or tokens. Tool arguments are untrusted: unknown
-fields, bad IDs and objects in other orgs are refused.
+values, file contents, commands, labels (resource, placement and server),
+probe query strings, request headers, registry user names or passwords,
+keys or tokens. Tool arguments are untrusted: unknown fields, bad IDs and
+objects in other orgs are refused, and a trace stores a tool's name only
+when it is a known tool (`unknown_tool` otherwise).
 
 One reply makes at most 8 model calls (the last may not call tools) and runs
-at most 8 tool calls per model call (extra calls are answered as skipped).
+at most 8 tool calls per model call (up to 8 more are answered as skipped,
+and further calls are dropped from the assistant message sent back).
 The model gets at most 16 KiB per tool result and 96 KiB per reply. The
 stored trace keeps at most 32 calls, 2 KiB of arguments and 8 KiB of result
 each, 64 KiB per reply. A reply has 170 s in total (the route's timeout is
@@ -763,14 +767,18 @@ each, 64 KiB per reply. A reply has 170 s in total (the route's timeout is
 in a burst, then 10 a minute (per control-plane instance). The audit log
 records settings changes and message sends without transcripts or keys.
 
-The server reloads the session and roles after each provider call. Only the
+The server reloads the session and roles after each provider call, before
+each tool call and before tool results go back to the provider. Only the
 author can continue a thread. Other readers need `member:read` at org
 scope. Access to thread titles and messages, including their stored tool
 calls, also depends on current access to everything the tools read for the
-thread: `resource:read` on each resource, `log:read` for logs,
+thread: `resource:read` on each resource, `log:read` for logs (and the
+resource's visibility),
 `backup:read` for backups, `org:read` for certificates and backups, project
 and environment visibility, and server pool read. This applies to the
-author too. Models cannot execute changes. The dashboard asks the author to
+author too. Scopes are stored so that a 1.4.4 server (during a rolling
+update or after a rollback) asks for pool read rather than showing what
+it cannot check ([n80](decisions.md#n80)). Models cannot execute changes. The dashboard asks the author to
 review a proposal and uses the normal resource endpoint with its permission
 checks, audit and deploy controls.
 

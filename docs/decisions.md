@@ -4462,23 +4462,38 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   - **The read scope records each requirement.** Besides `resource:read`
     targets and server pool read, a thread records (target, permission)
     pairs (`log:read`, `backup:read`, `org:read`, `project:read` on
-    environments) and the projects it had to see. Older scopes still
-    parse (the new fields default to empty). A previous release reading a
-    newer thread ignores the new fields and checks only resource and pool
-    access; that window is a rollback only.
+    environments; a resource target also needs visibility, as on the
+    dashboard) and the projects it had to see. Older scopes still parse.
+  - **Mixed versions fail closed.** During a rolling update or after a
+    rollback, a 1.4.4 server reads and rewrites scopes knowing only
+    `resources` and `servers`. The stored `servers` is therefore true
+    whenever the scope needs anything else (the real pool requirement is
+    in `pool`), so an older reader asks for pool read instead of showing
+    logs or backups it cannot check. A scope without `pool` was written
+    by an older binary: when its transcript has tool calls (whose
+    requirements were dropped), readers need org-wide `org:read`,
+    `project:read`, `resource:read`, `log:read` and `backup:read` (plus
+    pool read), and the next turn stores that requirement.
   - **Limits degrade instead of failing.** 8 model calls per reply, 8 tool
     calls per model call (extras answered as skipped), 16 KiB per tool
     result and 96 KiB per reply to the model; the last call offers tools
     with `tool_choice: "none"`, and a model that still asks for tools gets
-    a short "tool limit" reply instead of an error. 170 s per reply
+    a short "tool limit" reply instead of an error. At most 16 call
+    envelopes per answer are accepted (the rest are dropped from the
+    assistant message sent back); the trace budget is shared by arguments
+    and results. The session's roles are reloaded before every tool call
+    and before tool results go back to the provider. 170 s per reply
     (route timeout 180 s), one reply in progress per user, 30 sends in a
     burst then 10 a minute per instance (in memory: several control-plane
     instances each allow that much).
   - **Thinking level** is a personal setting (`off`, `low`, `medium`,
     `high`, `max`), also changed from the composer. It is sent as
     `reasoning.effort` to OpenRouter (`max` as `xhigh`) and
-    `reasoning_effort` to compatible endpoints; a 400 or 422 drops it for
-    the rest of that reply before tools are dropped. Reasoning text the
+    `reasoning_effort` to compatible endpoints; on the first request of a
+    reply only, a 400 or 422 drops it for the rest of that reply before
+    tools are dropped (later errors are reported). The composer saves it
+    through `PUT /account/ai/thinking`, which changes nothing else, one
+    save at a time, and Send waits for it. Reasoning text the
     provider returns is stored on the reply (16 KiB) and the assistant
     message is sent back with its reasoning fields on tool continuations,
     which some providers require.
