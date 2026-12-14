@@ -102,10 +102,16 @@ struct Placement {
 /// Process-wide caches (keys are globally unique IDs). Expired entries are
 /// swept whenever a new one is inserted, so the maps hold only what was
 /// used within the TTL; cached secret values are zeroized when dropped.
+/// A release and a fingerprint of its sealed snapshot.
+type SnapshotKey = (Uuid, u64);
+
 #[derive(Default)]
 struct Caches {
     placement: HashMap<Uuid, Placement>,
-    secrets: HashMap<Uuid, (Instant, Zeroizing<Vec<String>>)>,
+    /// By release and a fingerprint of its sealed snapshot: a compose build
+    /// seals the snapshot again (with interpolated service secrets) under
+    /// the same release, which must not keep the earlier set.
+    secrets: HashMap<SnapshotKey, (Instant, Zeroizing<Vec<String>>)>,
     partitions: BTreeSet<(String, Date)>,
 }
 
@@ -115,7 +121,7 @@ impl Caches {
         self.placement.insert(resource, p);
     }
 
-    fn insert_secrets(&mut self, deployment: Uuid, values: Zeroizing<Vec<String>>) {
+    fn insert_secrets(&mut self, deployment: SnapshotKey, values: Zeroizing<Vec<String>>) {
         self.secrets.retain(|_, (at, _)| at.elapsed() < SECRETS_TTL);
         self.secrets.insert(deployment, (Instant::now(), values));
     }
@@ -177,16 +183,34 @@ pub async fn release_secrets(
         .unwrap_or_default()
 }
 
+/// Identifies one sealed snapshot of a release (fresh nonces make every
+/// sealing different), so a resealed snapshot is never served from the
+/// cache of the one it replaced.
+fn snapshot_fingerprint(ciphertext: Option<&[u8]>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ciphertext.hash(&mut h);
+    h.finish()
+}
+
 /// Secret values of a release, or `None` when they cannot be loaded (an
 /// unknown deployment, a database or key error): callers that must not
 /// show unmasked lines fail closed on `None`. A release without a sealed
-/// snapshot has no secrets (`Some(vec![])`). Only successes are cached.
+/// snapshot has no secrets (`Some(vec![])`). Only successes are cached,
+/// per sealed snapshot (the release's row is read each time; the costly
+/// part, opening the snapshot, is what the cache saves).
 pub async fn release_secrets_checked(
     pool: &PgPool,
     keyring: &Keyring,
     deployment: DeploymentId,
 ) -> Option<Vec<String>> {
-    let key = deployment.as_uuid();
+    let d = kubeify_db::deploy::get_deployment(pool, deployment)
+        .await
+        .ok()??;
+    let key = (
+        deployment.as_uuid(),
+        snapshot_fingerprint(d.secrets_ciphertext.as_deref()),
+    );
     if let Some(s) = caches().lock().ok().and_then(|c| {
         c.secrets
             .get(&key)
@@ -195,9 +219,6 @@ pub async fn release_secrets_checked(
     }) {
         return Some(s);
     }
-    let d = kubeify_db::deploy::get_deployment(pool, deployment)
-        .await
-        .ok()??;
     let values = match d.secrets_ciphertext.as_ref() {
         None => Vec::new(),
         Some(ct) => bundle_secrets(

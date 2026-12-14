@@ -99,17 +99,44 @@ pub fn level_of(line: &str) -> Level {
 }
 
 /// Replaces every occurrence of a secret value (at least
-/// [`MIN_SECRET_LEN`] bytes) with [`REDACTED`]. Longer secrets are applied
-/// first so a secret containing another is fully masked.
+/// [`MIN_SECRET_LEN`] bytes) with [`REDACTED`]. Occurrences that overlap
+/// (one secret's end inside another's) become one masked span, as in the
+/// build scrubber, so no part of either is left in clear.
 #[must_use]
 pub fn scrub<'a>(line: &'a str, secrets: &[String]) -> Cow<'a, str> {
-    let mut out: Cow<'a, str> = Cow::Borrowed(line);
+    let mut spans: Vec<(usize, usize)> = Vec::new();
     for s in secrets {
-        if s.len() >= MIN_SECRET_LEN && out.contains(s.as_str()) {
-            out = Cow::Owned(out.replace(s.as_str(), REDACTED));
+        if s.len() < MIN_SECRET_LEN {
+            continue;
+        }
+        // Every start, overlapping ones included.
+        let mut from = 0;
+        while let Some(i) = line[from..].find(s.as_str()) {
+            let start = from + i;
+            spans.push((start, start + s.len()));
+            from = start + line[start..].chars().next().map_or(1, char::len_utf8);
         }
     }
-    out
+    if spans.is_empty() {
+        return Cow::Borrowed(line);
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    let mut i = 0;
+    while i < spans.len() {
+        let (start, mut end) = spans[i];
+        i += 1;
+        while i < spans.len() && spans[i].0 < end {
+            end = end.max(spans[i].1);
+            i += 1;
+        }
+        out.push_str(&line[at..start]);
+        out.push_str(REDACTED);
+        at = end;
+    }
+    out.push_str(&line[at..]);
+    Cow::Owned(out)
 }
 
 /// Orders secrets for [`scrub`]: unique, longest first, short ones dropped,
@@ -194,6 +221,15 @@ mod tests {
             "key line [redacted]"
         );
         assert!(matches!(scrub("nothing", &secrets), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn overlapping_secrets_are_masked_as_one_span() {
+        let secrets = prepare_secrets(vec!["abcdefgh".into(), "efgh1234".into()]);
+        assert_eq!(scrub("x abcdefgh1234 y", &secrets), "x [redacted] y");
+        assert_eq!(scrub("efgh1234abcdefgh", &secrets), "[redacted][redacted]");
+        assert_eq!(scrub("ééabcdefgh", &secrets), "éé[redacted]");
+        assert!(matches!(scrub("nothing here", &secrets), Cow::Borrowed(_)));
     }
 
     #[test]
