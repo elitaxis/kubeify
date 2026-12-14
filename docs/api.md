@@ -318,21 +318,30 @@ stable `code` and, for auth flows, a machine-readable `reason`.
 These routes require a signed-in browser session. Each person chooses their
 own provider and model in **AI chat → Model settings**.
 
-- `GET /account/ai` returns `provider`, `model`, `base_url` and `has_api_key`.
+- `GET /account/ai` returns `provider`, `model`, `base_url`, `has_api_key`
+  and `thinking` (`off`, `low`, `medium`, `high` or `max`).
   `PUT /account/ai` accepts `openrouter` or `openai_compatible`, a model ID,
-  the compatible service's base URL and an optional write-only `api_key`.
+  the compatible service's base URL, an optional write-only `api_key` and an
+  optional `thinking` (omitted: unchanged).
   Omit the key to keep it for the same provider and URL. Switching providers
   or URLs clears it. To remove it directly, send `clear_api_key: true`.
 - `GET /orgs/{org_id}/chats` returns recent summaries with `mine` marking
   the author's own threads. `GET /orgs/{org_id}/chats/{id}` returns the
   transcript. Reading other members' threads requires org-wide `member:read`.
-  Every reader must still have access to the resources and server pool
-  consulted in the conversation.
+  Every reader must still have access to everything the assistant's tools
+  read for the conversation (resources, logs, backups, certificates, the
+  server pool). Assistant messages carry Markdown `content`, an optional
+  `thinking` (the model's reasoning text) and `tools`: each tool call's
+  `name`, `arguments` (JSON text), `status` (`ok`, `refused`, `error`),
+  `result` (JSON text, possibly shortened, then `truncated`) and
+  `duration_ms`.
 - `POST /orgs/{org_id}/chats` takes `content` (1–8000 characters) and
   optional `chat_id`. Omit the ID to start a chat. Only the author can
   continue one. The reply includes the full updated transcript. After 50
-  turns, start a new chat. Concurrent replies to the same version return
-  `409` for the second writer. Allow up to 125 seconds for a provider turn.
+  turns (or about 1.5 MB), start a new chat. Concurrent replies to the same
+  version return `409` for the second writer, and so does a second message
+  while the same person's previous reply is still running. Too many sends
+  return `429` with `Retry-After`. Allow up to 180 seconds for a reply.
 - The assistant can propose a deploy, start, stop or restart. Show the
   actual resource and environment to the author for confirmation and call
   the normal [deployment endpoints](../openapi/openapi.json) only after

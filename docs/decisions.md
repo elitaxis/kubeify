@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n79`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n80`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -4443,3 +4443,54 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     in the zone (`own_zone`) nor a domain (exact names are exclusive), so
     no host is in both. Both name a connection by the same tag
     (`plan::connection_tag`, the last 8 hex digits of its ID).
+- <a id="n80"></a>**2026-12-14, AI chat (no spec section; spec §12 dashboard):
+  read-only tools, reasoning effort, tool traces and Markdown replies.**
+  The chat ([security](security.md#ai-chat)) grows from two listing tools
+  to the dashboard's read surface, and keeps a record of how each answer
+  was found.
+  - **Tools reuse the API handlers.** Every tool (projects, resources,
+    resource detail, deployments, deployment and container logs, domains
+    with certificate state and DNS, backups, needs attention, servers and
+    server detail) calls the existing handler with the caller's live grants
+    (or the same `resources::load_authorized` check), then keeps an
+    allow-list of fields. Why: one authorization path, so the assistant can
+    never see more than the dashboard would show the same person, and a
+    new field in a view never leaks by default. Values that are never
+    projected: variable values, file contents, commands, labels, request
+    headers, credentials, keys, tokens. `propose_action` stays the only
+    path to a change, confirmed in the dashboard through the normal API.
+  - **The read scope records each requirement.** Besides `resource:read`
+    targets and server pool read, a thread records (target, permission)
+    pairs (`log:read`, `backup:read`, `org:read`, `project:read` on
+    environments) and the projects it had to see. Older scopes still
+    parse (the new fields default to empty). A previous release reading a
+    newer thread ignores the new fields and checks only resource and pool
+    access; that window is a rollback only.
+  - **Limits degrade instead of failing.** 8 model calls per reply, 8 tool
+    calls per model call (extras answered as skipped), 16 KiB per tool
+    result and 96 KiB per reply to the model; the last call offers tools
+    with `tool_choice: "none"`, and a model that still asks for tools gets
+    a short "tool limit" reply instead of an error. 170 s per reply
+    (route timeout 180 s), one reply in progress per user, 30 sends in a
+    burst then 10 a minute per instance (in memory: several control-plane
+    instances each allow that much).
+  - **Thinking level** is a personal setting (`off`, `low`, `medium`,
+    `high`, `max`), also changed from the composer. It is sent as
+    `reasoning.effort` to OpenRouter (`max` as `xhigh`) and
+    `reasoning_effort` to compatible endpoints; a 400 or 422 drops it for
+    the rest of that reply before tools are dropped. Reasoning text the
+    provider returns is stored on the reply (16 KiB) and the assistant
+    message is sent back with its reasoning fields on tool continuations,
+    which some providers require.
+  - **Traces are part of the transcript.** Each reply stores its tool calls
+    (name, arguments, ok/refused/error, result, duration; 32 calls, 2 KiB
+    arguments, 8 KiB result, 64 KiB per reply), covered by the same read
+    scope. A thread stops at 100 messages or about 1.5 MB.
+  - **Rendering.** Replies are GitHub-flavored Markdown without raw HTML,
+    with a small highlight.js language set loaded on demand; links only
+    `http`, `https` and `mailto`; images shown as links (a reply must not
+    make the browser fetch a URL that could carry data out). HTML and SVG
+    blocks get a Code/Preview switch: an `<iframe sandbox="">` from
+    `srcdoc` with a `default-src 'none'` policy, which also inherits the
+    dashboard's policy, so scripts never run there (the preview says so).
+    Syntax colors are tone and weight, not hue (ink is the only accent).

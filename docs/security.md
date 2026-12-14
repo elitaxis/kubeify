@@ -723,27 +723,65 @@ encrypted with the instance data key and bound to the account, provider
 and base URL. The API returns only whether a key exists. The control
 plane forwards no browser cookies or Kubeify tokens to the provider.
 It pins connections to checked addresses, disables proxies and redirects,
-and caps the response and number of tool calls. An operator can approve
-[one private base URL](install.md#choosing-an-ai-provider).
+caps the response size and replaces the key with `[redacted]` in replies,
+reasoning text and stored tool calls. An operator can approve
+[one private base URL](install.md#choosing-an-ai-provider). Every chat
+route needs a signed-in browser session: API tokens are refused
+(`session_required`) and writes need the CSRF header, like every other
+session write.
 
-Messages and validated action proposals are stored in Postgres as shared
-organization records. Keep secrets out of messages. When you send a
-message, the provider you currently selected gets that text and up to six
-prior turns, including when you change providers. A model requesting live
-data receives only authorized resource names, IDs, status and available
-operations or server names, availability and update counts. Tools exclude
-logs, configuration and credentials. Only the conversation, validated
-proposals and the access requirements for tool data are retained. Model
-replies can repeat what the tools returned. The audit log records settings
-changes and message sends without transcripts or keys.
+Messages, validated action proposals, the model's reasoning text (when the
+provider returns it, at most 16 KiB) and a trace of each reply's tool calls
+are stored in Postgres as shared organization records. Keep secrets out of
+messages. When you send a message, the provider you currently selected gets
+that text and up to six prior turns (text only, not traces or reasoning),
+including when you change providers. A model requesting live data gets
+read-only projections ([n80](decisions.md#n80)): projects and environments,
+resources (source image or repository without credentials, builder,
+placement, replicas and each container's state, health, restarts, CPU and
+memory, ports, health check, current release), recent deployments with
+their failure reasons, the last 200 lines (16 KiB) of a resource's
+container logs or a deployment's log (already masked like the Logs page:
+secret variable values of 4 bytes or more are `[redacted]` when written),
+domains with their certificate state and, for one resource, where DNS
+points, backup schedules and runs, the "needs attention" items and, with
+server pool access, servers with metrics, pending updates and the
+resources placed on them. Each tool calls the dashboard's own API handler
+with the caller's live grants, so it sees exactly what the person could
+open in the dashboard, and keeps an allow-list of fields: never variable
+values, file contents, commands, labels, request headers, registry user
+names or passwords, keys or tokens. Tool arguments are untrusted: unknown
+fields, bad IDs and objects in other orgs are refused.
 
-The server reloads the session and roles after provider calls. Only the
+One reply makes at most 8 model calls (the last may not call tools) and runs
+at most 8 tool calls per model call (extra calls are answered as skipped).
+The model gets at most 16 KiB per tool result and 96 KiB per reply. The
+stored trace keeps at most 32 calls, 2 KiB of arguments and 8 KiB of result
+each, 64 KiB per reply. A reply has 170 s in total (the route's timeout is
+180 s). A thread takes 100 messages and stops accepting new ones at about
+1.5 MB. Each user has one reply in progress at a time and at most 30 sends
+in a burst, then 10 a minute (per control-plane instance). The audit log
+records settings changes and message sends without transcripts or keys.
+
+The server reloads the session and roles after each provider call. Only the
 author can continue a thread. Other readers need `member:read` at org
-scope. Access to thread titles and messages also depends on current read
-permission for every resource and the server pool consulted through tools,
-including for the author. Models cannot execute changes. The dashboard
-asks the author to review a proposal and uses the normal resource endpoint
-with its permission checks, audit and deploy controls.
+scope. Access to thread titles and messages, including their stored tool
+calls, also depends on current access to everything the tools read for the
+thread: `resource:read` on each resource, `log:read` for logs,
+`backup:read` for backups, `org:read` for certificates and backups, project
+and environment visibility, and server pool read. This applies to the
+author too. Models cannot execute changes. The dashboard asks the author to
+review a proposal and uses the normal resource endpoint with its permission
+checks, audit and deploy controls.
+
+Assistant replies are rendered as Markdown without raw HTML: HTML in a
+reply shows as text, links are limited to `http`, `https` and `mailto` and
+open with `rel="noopener noreferrer nofollow"`, and images are shown as
+links, never loaded, so a reply cannot fetch a URL that carries data out.
+An HTML or SVG block's Preview renders in an `<iframe sandbox>` without any
+allowance (no scripts, same origin, forms, popups or top navigation) from
+`srcdoc` with a `default-src 'none'` policy first, and the iframe inherits
+the dashboard's own policy as well.
 
 ## Audit log (Phase 1)
 
