@@ -723,8 +723,8 @@ encrypted with the instance data key and bound to the account, provider
 and base URL. The API returns only whether a key exists. The control
 plane forwards no browser cookies or Kubeify tokens to the provider.
 It pins connections to checked addresses, disables proxies and redirects,
-caps the response size and replaces the key with `[redacted]` in replies,
-reasoning text and stored tool calls. An operator can approve
+caps the response size and replaces the key with `[redacted]` (and drops
+NUL characters) in replies, reasoning text and stored tool calls. An operator can approve
 [one private base URL](install.md#choosing-an-ai-provider). Every chat
 route needs a signed-in browser session: API tokens are refused
 (`session_required`) and writes need the CSRF header, like every other
@@ -742,8 +742,12 @@ resources (source image or repository without credentials, builder,
 placement, replicas and each container's state, health, restarts, CPU and
 memory, ports, health check, current release), recent deployments with
 their failure reasons, the last 200 lines (14 KiB, newest kept) of a resource's
-container logs or a deployment's log (already masked like the Logs page:
-secret variable values of 4 bytes or more are `[redacted]` when written),
+container logs or a deployment's log (masked like the Logs page: every
+secret of the release — runtime and build variables, secret files and
+Compose services' variables — of 4 bytes or more is `[redacted]` when
+written; the chat masks the lines again with the same set before they go
+out, and leaves out lines whose release secrets it cannot load, such as an
+unreadable snapshot or more releases than one call loads),
 domains with their certificate state and, for one resource, where DNS
 points, backup schedules and runs, the "needs attention" items and, with
 server pool access, servers with metrics, pending updates and the
@@ -790,7 +794,10 @@ links, never loaded, so a reply cannot fetch a URL that carries data out.
 An HTML or SVG block's Preview renders in an `<iframe sandbox>` without any
 allowance (no scripts, same origin, forms, popups or top navigation) from
 `srcdoc` with a `default-src 'none'` policy first, and the iframe inherits
-the dashboard's own policy as well.
+the dashboard's own policy as well. A sandboxed frame may still navigate
+itself, so before the preview is built its markup is parsed in an inert
+document and loses link, form and ping targets (in-page `#anchors` stay),
+refreshes, `<base>` and nested frames: nothing in it leads anywhere.
 
 ## Audit log (Phase 1)
 
