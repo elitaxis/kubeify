@@ -2,10 +2,11 @@
 
 import { useState } from "react"
 import { TaskDialog } from "@/components/ui/dialog"
-import { FormField, RadioField, TextInput } from "@/components/ui/forms"
+import { FormField, RadioField, Segmented, TextInput } from "@/components/ui/forms"
 import { WriteOnly } from "@/features/instance/write-only"
 import { api, type ChatSettings, type ChatSettingsInput } from "@/lib/api"
 import { setCached } from "@/lib/data"
+import { thinkingLevels } from "./thinking-picker"
 
 export const settingsKey = "/account/ai"
 
@@ -17,6 +18,7 @@ export function ModelSettings({ settings, close }: { settings: ChatSettings; clo
   const [provider, setProvider] = useState(settings.provider)
   const [baseUrl, setBaseUrl] = useState(settings.base_url ?? "")
   const [model, setModel] = useState(settings.model)
+  const [thinking, setThinking] = useState(settings.thinking ?? "off")
   const [apiKey, setApiKey] = useState("")
   const [keyAction, setKeyAction] = useState<"keep" | "replace" | "remove">("keep")
   const compatible = provider === "openai_compatible"
@@ -47,6 +49,7 @@ export function ModelSettings({ settings, close }: { settings: ChatSettings; clo
           base_url: compatible ? baseUrl.trim() : null,
           api_key: apiKey.trim() || undefined,
           clear_api_key: removing,
+          thinking,
         }
         setCached(settingsKey, await api.put<ChatSettings>(settingsKey, body))
       }}
@@ -73,6 +76,17 @@ export function ModelSettings({ settings, close }: { settings: ChatSettings; clo
       ) : null}
       <FormField label="Model ID" description="Enter the exact model ID from your provider.">
         <TextInput mono required maxLength={200} value={model} onValueChange={setModel} spellCheck={false} placeholder={compatible ? "model-id" : "provider/model-id"} />
+      </FormField>
+      <FormField label="Thinking" description="How long the model reasons before answering. Higher levels are slower and cost more; models that don’t support it answer without. You can also change it next to Send.">
+        <Segmented
+          aria-label="Thinking"
+          value={thinking}
+          onValueChange={(next) => {
+            const level = thinkingLevels.find((item) => item.value === next)
+            if (level) setThinking(level.value)
+          }}
+          options={thinkingLevels.map(({ value, label }) => ({ value, label }))}
+        />
       </FormField>
       {settings.has_api_key && !sameEndpoint ? <p>Saving a different endpoint discards the previous key.</p> : null}
       {removing ? (

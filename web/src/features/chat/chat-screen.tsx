@@ -1,7 +1,7 @@
 "use client"
 
 import { ArrowUp, Lock, Plus, Settings2 } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { type ComponentProps, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { SelectInput } from "@/components/ui/forms"
@@ -11,15 +11,18 @@ import { ResourceTabs } from "@/components/ui/resource-tabs"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
-import { api, type ChatList, type ChatSummary, type ChatThread, type ChatSettings, type Org, type SendChatMessage } from "@/lib/api"
+import { api, type ChatList, type ChatSettings, type ChatSettingsInput, type ChatSummary, type ChatThinking, type ChatThread, type Org, type SendChatMessage } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import { invalidate, setCached, useApi, usePolling } from "@/lib/data"
 import { formatDateTime } from "@/lib/format"
 import { useIsPhone } from "@/lib/media"
 import { useWorkspace } from "@/lib/workspace"
 import { ActionReview } from "./action-review"
+import { AssistantText, Thinking, ToolTrace } from "./message"
 import { hasModel, ModelSettings, settingsKey } from "./model-settings"
+import { ThinkingPicker } from "./thinking-picker"
 import styles from "./chat.module.css"
 
 const tabs = [{ label: "My chats", value: "mine" }, { label: "Other chats", value: "others" }]
@@ -80,6 +83,20 @@ function OrganizationChat({ org }: { org: Org }) {
     if (!next) composer.current?.focus()
   }
 
+  // The composer's quick switch saves the same personal settings as the dialog (the key stays as it is).
+  async function saveThinking(thinking: ChatThinking) {
+    const current = settings.data
+    if (!current) return
+    setCached(settingsKey, { ...current, thinking })
+    try {
+      const body: ChatSettingsInput = { provider: current.provider, base_url: current.base_url ?? null, model: current.model, thinking }
+      setCached(settingsKey, await api.put<ChatSettings>(settingsKey, body))
+    } catch (caught) {
+      setCached(settingsKey, current)
+      notify.error("Couldn’t change the thinking level", { description: errorMessage(caught) })
+    }
+  }
+
   async function send() {
     if (!ready || !draft.trim() || sending) return
     setSending(true)
@@ -113,7 +130,7 @@ function OrganizationChat({ org }: { org: Org }) {
           ) : id && (!thread.data || thread.loading) ? (
             <SkeletonLines lines={4} label="Loading conversation…" />
           ) : thread.data || (mine && sending) ? (
-            <Transcript thread={thread.data} mine={mine} pending={mine && sending ? draft : undefined} />
+            <Transcript thread={thread.data} mine={mine} pending={mine && sending ? draft : undefined} thinking={model?.thinking ?? "off"} />
           ) : null}
           {mine && settings.error ? (
             <LoadError error={settings.error} onRetry={settings.reload} what="model settings" />
@@ -127,38 +144,41 @@ function OrganizationChat({ org }: { org: Org }) {
             <>
               {!id && !sending ? (
                 <Section id="new-chat" title={`Ask about ${org.name}`}>
-                  <p className={styles.detail}>Check resource health or server updates. You’ll review any proposed change before it runs.</p>
+                  <p className={styles.detail}>Ask about resources, deployments, logs, domains, servers and backups. You’ll review any proposed change before it runs.</p>
                 </Section>
               ) : null}
-              {error ? <Notice live tone="danger" title="Couldn’t send your message">{error}</Notice> : null}
-              <form
-                className={styles.composer}
-                onSubmit={(event) => {
-                  event.preventDefault()
-                  void send()
-                }}
-              >
-                <textarea
-                  ref={composer}
-                  aria-label="Message"
-                  aria-describedby="sharing"
-                  placeholder="Ask about a resource or server…"
-                  rows={3}
-                  maxLength={8000}
-                  readOnly={sending}
-                  value={sending ? "" : draft}
-                  onChange={(event) => setDraft(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return
+              <div className={styles.dock}>
+                {error ? <Notice live tone="danger" title="Couldn’t send your message">{error}</Notice> : null}
+                <form
+                  className={styles.composer}
+                  onSubmit={(event) => {
                     event.preventDefault()
-                    event.currentTarget.form?.requestSubmit()
+                    void send()
                   }}
-                />
-                <div className={styles.footer}>
-                  <p id="sharing">Members with access can read this chat. Keep secrets out of messages.</p>
-                  <Button type="submit" variant="primary" data-agent-confirm="Send this message to your model" disabled={sending || !draft.trim()}><ArrowUp aria-hidden="true" />Send</Button>
-                </div>
-              </form>
+                >
+                  <AutoGrowTextarea
+                    ref={composer}
+                    aria-label="Message"
+                    aria-describedby="sharing"
+                    placeholder="Ask about your resources, servers, domains or deployments…"
+                    rows={1}
+                    maxLength={8000}
+                    readOnly={sending}
+                    value={sending ? "" : draft}
+                    onChange={(event) => setDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return
+                      event.preventDefault()
+                      event.currentTarget.form?.requestSubmit()
+                    }}
+                  />
+                  <div className={styles.footer}>
+                    <ThinkingPicker value={model.thinking ?? "off"} onChange={(level) => void saveThinking(level)} disabled={sending} />
+                    <Button type="submit" variant="primary" data-agent-confirm="Send this message to your model" disabled={sending || !draft.trim()}><ArrowUp aria-hidden="true" />Send</Button>
+                  </div>
+                </form>
+                <p id="sharing" className={styles.sharing}>Members with access can read this chat. Keep secrets out of messages.</p>
+              </div>
             </>
           ) : null}
         </div>
@@ -222,24 +242,80 @@ function History({ chats, id, select, disabled }: { chats: ChatSummary[]; id?: s
   )
 }
 
-function Transcript({ thread, mine, pending }: { thread?: ChatThread; mine: boolean; pending?: string }) {
-  const log = useRef<HTMLDivElement>(null)
+// Grows with its text up to a cap (then scrolls), like ChatGPT's composer.
+function AutoGrowTextarea({ ref, value, ...props }: ComponentProps<"textarea">) {
+  const inner = useRef<HTMLTextAreaElement>(null)
+  useLayoutEffect(() => {
+    const element = inner.current
+    if (!element) return
+    element.style.height = "auto"
+    element.style.height = `${element.scrollHeight}px`
+  }, [value])
+  return (
+    <textarea
+      {...props}
+      value={value}
+      ref={(element) => {
+        inner.current = element
+        if (typeof ref === "function") ref(element)
+        else if (ref) ref.current = element
+      }}
+    />
+  )
+}
+
+// Without streaming, say what a long wait usually is: reasoning first, then tool calls.
+function PendingReply({ thinking }: { thinking: ChatThinking }) {
+  const [seconds, setSeconds] = useState(0)
+  useEffect(() => {
+    const started = Date.now()
+    const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  const label = seconds < 4 ? (thinking === "off" ? "Working…" : "Thinking…") : seconds < 45 ? "Running tools…" : "Still working…"
+  const detail = seconds >= 45 ? "replies that read a lot of data can take a few minutes" : undefined
+  return (
+    <div className={styles.assistant} aria-busy="true">
+      <div className={styles.author}>
+        <strong>Assistant</strong>
+      </div>
+      <Status live tone="progress" label={label} detail={detail} />
+    </div>
+  )
+}
+
+function Transcript({ thread, mine, pending, thinking }: { thread?: ChatThread; mine: boolean; pending?: string; thinking: ChatThinking }) {
+  const end = useRef<HTMLDivElement>(null)
   const writable = mine && thread?.chat.mine
   useEffect(() => {
-    if (log.current) log.current.scrollTop = log.current.scrollHeight
+    end.current?.scrollIntoView({ block: "end" })
   }, [thread?.chat.id, thread?.messages.length, pending])
   return (
     <>
       {thread && !writable ? <p className={styles.readOnly}><Lock aria-hidden="true" />Read only · {thread.chat.owner_name}</p> : null}
-      <div role="log" tabIndex={0} aria-label="Conversation" className={styles.log} ref={log}>
-        {thread?.messages.map((message, index) => (
-          <div key={`${thread.chat.id}:${index}`} className={styles.message}>
+      <div role="log" aria-label="Conversation" className={styles.log}>
+        {thread?.messages.map((message, index) => message.role === "user" ? (
+          <div key={`${thread.chat.id}:${index}`} className={styles.user}>
             <div className={styles.author}>
-              <strong>{message.role === "assistant" ? "Assistant" : writable ? "You" : thread.chat.owner_name}</strong>
+              <strong>{writable ? "You" : thread.chat.owner_name}</strong>
               <time dateTime={message.created_at}>{formatDateTime(message.created_at)}</time>
             </div>
-            <p>{message.content}</p>
-            {message.role === "assistant" && message.action ? (
+            <p className={styles.bubble}>{message.content}</p>
+          </div>
+        ) : (
+          <div key={`${thread.chat.id}:${index}`} className={styles.assistant}>
+            <div className={styles.author}>
+              <strong>Assistant</strong>
+              <time dateTime={message.created_at}>{formatDateTime(message.created_at)}</time>
+            </div>
+            {message.thinking || message.tools?.length ? (
+              <div className={styles.steps}>
+                {message.thinking ? <Thinking text={message.thinking} /> : null}
+                <ToolTrace calls={message.tools ?? []} />
+              </div>
+            ) : null}
+            <AssistantText content={message.content} />
+            {message.action ? (
               writable && index === thread.messages.length - 1 && !pending ? (
                 <ActionReview action={message.action} proposalId={`chat:${thread.chat.id}:${index}`} />
               ) : (
@@ -249,12 +325,17 @@ function Transcript({ thread, mine, pending }: { thread?: ChatThread; mine: bool
           </div>
         ))}
         {pending ? (
-          <div className={styles.message}>
-            <strong>You</strong>
-            <p>{pending}</p>
-            <Status tone="progress" label="Waiting for a reply…" />
-          </div>
+          <>
+            <div className={styles.user}>
+              <div className={styles.author}>
+                <strong>You</strong>
+              </div>
+              <p className={styles.bubble}>{pending}</p>
+            </div>
+            <PendingReply thinking={thinking} />
+          </>
         ) : null}
+        <div ref={end} />
       </div>
     </>
   )
