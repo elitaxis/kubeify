@@ -130,6 +130,11 @@
   padding-right: 0;
 }
 
+/* Names and IDs in a cell stay whole; the table scrolls sideways instead. */
+.tableScroll td code {
+  white-space: nowrap;
+}
+
 .tableScroll th {
   color: var(--color-text-3);
   font-size: var(--text-xs);
