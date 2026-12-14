@@ -99,12 +99,12 @@ struct Placement {
     at: Instant,
 }
 
+/// A release and the fingerprint of its sealed snapshot.
+type SnapshotKey = (Uuid, String);
+
 /// Process-wide caches (keys are globally unique IDs). Expired entries are
 /// swept whenever a new one is inserted, so the maps hold only what was
 /// used within the TTL; cached secret values are zeroized when dropped.
-/// A release and a fingerprint of its sealed snapshot.
-type SnapshotKey = (Uuid, u64);
-
 #[derive(Default)]
 struct Caches {
     placement: HashMap<Uuid, Placement>,
@@ -183,34 +183,22 @@ pub async fn release_secrets(
         .unwrap_or_default()
 }
 
-/// Identifies one sealed snapshot of a release (fresh nonces make every
-/// sealing different), so a resealed snapshot is never served from the
-/// cache of the one it replaced.
-fn snapshot_fingerprint(ciphertext: Option<&[u8]>) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    ciphertext.hash(&mut h);
-    h.finish()
-}
-
 /// Secret values of a release, or `None` when they cannot be loaded (an
 /// unknown deployment, a database or key error): callers that must not
 /// show unmasked lines fail closed on `None`. A release without a sealed
 /// snapshot has no secrets (`Some(vec![])`). Only successes are cached,
-/// per sealed snapshot (the release's row is read each time; the costly
-/// part, opening the snapshot, is what the cache saves).
+/// per sealed snapshot: each call reads only the snapshot's fingerprint, so
+/// one a compose build seals again (fresh nonce, interpolated service
+/// secrets) is never served from the cache of the one it replaced.
 pub async fn release_secrets_checked(
     pool: &PgPool,
     keyring: &Keyring,
     deployment: DeploymentId,
 ) -> Option<Vec<String>> {
-    let d = kubeify_db::deploy::get_deployment(pool, deployment)
+    let fingerprint = kubeify_db::deploy::snapshot_fingerprint(pool, deployment)
         .await
         .ok()??;
-    let key = (
-        deployment.as_uuid(),
-        snapshot_fingerprint(d.secrets_ciphertext.as_deref()),
-    );
+    let key = (deployment.as_uuid(), fingerprint);
     if let Some(s) = caches().lock().ok().and_then(|c| {
         c.secrets
             .get(&key)
@@ -219,6 +207,10 @@ pub async fn release_secrets_checked(
     }) {
         return Some(s);
     }
+    // Not cached for this snapshot: read and open it.
+    let d = kubeify_db::deploy::get_deployment(pool, deployment)
+        .await
+        .ok()??;
     let values = match d.secrets_ciphertext.as_ref() {
         None => Vec::new(),
         Some(ct) => bundle_secrets(

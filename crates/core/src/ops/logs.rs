@@ -101,57 +101,70 @@ pub fn level_of(line: &str) -> Level {
 /// Replaces every occurrence of a secret value (at least
 /// [`MIN_SECRET_LEN`] bytes) with [`REDACTED`]. Occurrences that overlap
 /// (one secret's end inside another's) become one masked span, as in the
-/// build scrubber, so no part of either is left in clear.
+/// build scrubber, so no part of either is left in clear. Memory stays
+/// proportional to the line, whatever the number of secrets or matches:
+/// each start position keeps only the furthest end that begins there.
 #[must_use]
 pub fn scrub<'a>(line: &'a str, secrets: &[String]) -> Cow<'a, str> {
-    let mut spans: Vec<(usize, usize)> = Vec::new();
+    // reach[i]: the furthest end of a match starting at byte i (0: none).
+    let mut reach: Vec<usize> = Vec::new();
     for s in secrets {
         if s.len() < MIN_SECRET_LEN {
             continue;
         }
-        // Every start, overlapping ones included.
         let mut from = 0;
         while let Some(i) = line[from..].find(s.as_str()) {
             let start = from + i;
-            spans.push((start, start + s.len()));
+            if reach.is_empty() {
+                reach = vec![0; line.len() + 1];
+            }
+            reach[start] = reach[start].max(start + s.len());
             from = start + line[start..].chars().next().map_or(1, char::len_utf8);
         }
     }
-    if spans.is_empty() {
+    if reach.is_empty() {
         return Cow::Borrowed(line);
     }
-    spans.sort_unstable();
     let mut out = String::with_capacity(line.len());
     let mut at = 0;
     let mut i = 0;
-    while i < spans.len() {
-        let (start, mut end) = spans[i];
-        i += 1;
-        while i < spans.len() && spans[i].0 < end {
-            end = end.max(spans[i].1);
+    while i < line.len() {
+        if reach[i] == 0 {
             i += 1;
+            continue;
         }
-        out.push_str(&line[at..start]);
+        // Extend over every match that starts inside the span.
+        let mut end = reach[i];
+        let mut j = i + 1;
+        while j < end {
+            end = end.max(reach[j]);
+            j += 1;
+        }
+        out.push_str(&line[at..i]);
         out.push_str(REDACTED);
         at = end;
+        i = end;
     }
     out.push_str(&line[at..]);
     Cow::Owned(out)
 }
 
-/// Orders secrets for [`scrub`]: unique, longest first, short ones dropped,
-/// multi-line values split into their lines as well (with the same minimum:
-/// output arrives a line at a time, so each line must be masked on its own).
+/// Orders secrets for [`scrub`]: unique by value, longest first, short ones
+/// dropped, multi-line values split into their lines as well (with the same
+/// minimum: output arrives a line at a time, so each line must be masked on
+/// its own; a line padded with spaces is kept as printed and trimmed).
 #[must_use]
 pub fn prepare_secrets(values: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for v in values {
         let v = v.trim_end_matches(['\n', '\r']).to_owned();
         if v.contains('\n') {
-            for l in v.lines() {
-                let l = l.trim();
-                if l.len() >= MIN_SECRET_LEN {
-                    out.push(l.to_owned());
+            for raw in v.lines() {
+                let raw = raw.trim_end_matches('\r');
+                for l in [raw, raw.trim()] {
+                    if l.len() >= MIN_SECRET_LEN {
+                        out.push(l.to_owned());
+                    }
                 }
             }
         }
@@ -159,7 +172,8 @@ pub fn prepare_secrets(values: impl IntoIterator<Item = String>) -> Vec<String> 
             out.push(v);
         }
     }
-    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    // By length, then value: equal values end up next to each other.
+    out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     out.dedup();
     out
 }
@@ -221,6 +235,31 @@ mod tests {
             "key line [redacted]"
         );
         assert!(matches!(scrub("nothing", &secrets), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn repetitive_secrets_stay_bounded() {
+        let file: String = (0..32)
+            .map(|i| if i % 2 == 0 { "aaaa\n" } else { "bbbb\n" })
+            .collect();
+        let secrets = prepare_secrets(vec![file.clone(), file]);
+        // The file itself, then each distinct line once.
+        assert_eq!(secrets.len(), 3, "{secrets:?}");
+        let line = "a".repeat(64 * 1024);
+        let out = scrub(&line, &secrets);
+        assert_eq!(out, REDACTED);
+        let mixed = "xaaaabbbb".repeat(8 * 1024);
+        // Touching matches stay two spans, both masked.
+        assert_eq!(
+            scrub(&mixed, &secrets),
+            "x[redacted][redacted]".repeat(8 * 1024)
+        );
+    }
+
+    #[test]
+    fn padded_lines_of_multiline_secrets_are_kept() {
+        let secrets = prepare_secrets(vec!["  abc\nother-line\n".into()]);
+        assert_eq!(scrub("value:  abc", &secrets), "value:[redacted]");
     }
 
     #[test]

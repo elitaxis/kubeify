@@ -1851,6 +1851,21 @@ pub async fn append_logs(
     Ok(())
 }
 
+/// A fingerprint of a deployment's sealed secret snapshot (`Some("")` when
+/// it has none, `None` for an unknown deployment): cheap enough to check on
+/// every log batch, unlike reading the whole row.
+pub async fn snapshot_fingerprint<'e>(
+    e: impl PgExecutor<'e>,
+    deployment: DeploymentId,
+) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT COALESCE(md5(secrets_ciphertext), '') AS "fingerprint!" FROM deployments WHERE id = $1"#,
+        deployment as DeploymentId,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
 /// How many lines a deployment's log has (its last sequence number).
 pub async fn deployment_log_len<'e>(
     e: impl PgExecutor<'e>,
