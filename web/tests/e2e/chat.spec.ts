@@ -207,6 +207,10 @@ test("replies render as safe Markdown with code, an HTML preview, thinking and t
     // Form controls named like DOM methods (clobbering) don't break the clean-up.
     await expect(preview.locator('input[name="getAttribute"]')).toHaveCount(1)
     await expect(html).toContainText("scripts, forms, links and network requests are blocked")
+    // The note band spans the whole frame (not the prose measure).
+    const note = html.locator("p", { hasText: "Preview only" })
+    expect((await note.boundingBox())!.width).toBeGreaterThan((await frame.boundingBox())!.width - 2)
+    await html.screenshot({ path: testInfo.outputPath("preview-note.png") })
     // Not even SVG animation, an SVG link or a declarative shadow root brings a URL back.
     const content = await (await frame.elementHandle())!.contentFrame()
     expect(await content!.evaluate(() => {
