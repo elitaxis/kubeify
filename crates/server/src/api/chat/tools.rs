@@ -823,22 +823,15 @@ fn tail(lines: Vec<String>, max: usize, bytes: usize) -> (String, bool) {
 /// Most releases whose secrets one log call masks.
 const MAX_MASKED_RELEASES: usize = 8;
 
-/// Every secret value of these releases, prepared for masking (the same
-/// set and routine as the storage-time scrubber, cached by it). Lines
-/// stored before that scrubber knew every secret are masked again here.
-async fn release_secrets(c: &Call<'_>, releases: Vec<kubeify_core::DeploymentId>) -> Vec<String> {
-    let mut done = HashSet::new();
-    let mut all = Vec::new();
-    for d in releases {
-        if done.len() == MAX_MASKED_RELEASES {
-            break;
-        }
-        if done.insert(d) {
-            all.extend(crate::ops::logs::release_secrets(&c.state.pool, &c.state.keyring, d).await);
-        }
-    }
-    kubeify_core::ops::logs::prepare_secrets(all)
+/// A release's secret values for masking stored lines again (the same set
+/// and routine as the storage-time scrubber, which caches them), or `None`
+/// when they cannot be loaded: then its lines must not go out.
+async fn release_secrets(c: &Call<'_>, release: kubeify_core::DeploymentId) -> Option<Vec<String>> {
+    crate::ops::logs::release_secrets_checked(&c.state.pool, &c.state.keyring, release).await
 }
+
+const UNMASKABLE: &str =
+    "This log can't be shown right now: the secrets needed to mask it could not be loaded.";
 
 fn line_count(lines: Option<i64>) -> usize {
     usize::try_from(lines.unwrap_or(100).clamp(1, MAX_LOG_LINES as i64)).unwrap_or(100)
@@ -874,7 +867,9 @@ async fn get_deployment_log(c: &Call<'_>, scope: &mut ReadScope, args: Value) ->
         Err(e) => return Err(e),
     };
     scope.need(resources::resource_target(&r), Permission::LogRead);
-    let secrets = release_secrets(c, vec![d.id]).await;
+    let Some(secrets) = release_secrets(c, d.id).await else {
+        return refuse(UNMASKABLE);
+    };
     // The real tail: start `max` lines before the end, then page as the
     // dashboard does (the endpoint returns at most 5000 lines a page).
     let len = deploy_db::deployment_log_len(&c.state.pool, d.id).await?;
@@ -946,31 +941,67 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
     .map_err(|_| Fail::Refused("Invalid level or stream.".into()))?;
     let Json(page) =
         logs::search_logs(c.st(), c.who(), ApiPath(a.resource_id), ApiQuery(query)).await?;
-    let releases: Vec<kubeify_core::DeploymentId> = page
-        .items
-        .iter()
-        .filter_map(|l| l.deployment_id)
-        .map(kubeify_core::DeploymentId::from_uuid)
-        .chain(r.current_deployment_id)
-        .collect();
-    let secrets = release_secrets(c, releases).await;
+    // Lines are masked again with their release's secrets plus the current
+    // release's (as stored), loading at most a few releases, newest first.
+    // A line whose release is past that bound or cannot be loaded is left out.
+    let current = match r.current_deployment_id {
+        Some(cur) => match release_secrets(c, cur).await {
+            Some(s) => s,
+            None => return refuse(UNMASKABLE),
+        },
+        None => Vec::new(),
+    };
+    let mut releases: Vec<kubeify_core::DeploymentId> = Vec::new();
+    for l in &page.items {
+        if let Some(d) = l.deployment_id.map(kubeify_core::DeploymentId::from_uuid)
+            && !releases.contains(&d)
+        {
+            releases.push(d);
+        }
+    }
+    let mut masks: HashMap<kubeify_core::DeploymentId, Vec<String>> = HashMap::new();
+    for d in releases.into_iter().take(MAX_MASKED_RELEASES) {
+        if Some(d) == r.current_deployment_id {
+            masks.insert(d, current.clone());
+        } else if let Some(mut own) = release_secrets(c, d).await {
+            own.extend(current.iter().cloned());
+            masks.insert(d, kubeify_core::ops::logs::prepare_secrets(own));
+        }
+    }
+    let mut omitted = 0;
     let lines: Vec<String> = page
         .items
         .iter()
         .rev()
-        .map(|l| {
+        .filter_map(|l| {
+            let mask = match l.deployment_id {
+                Some(d) => masks.get(&kubeify_core::DeploymentId::from_uuid(d)),
+                None => Some(&current),
+            };
+            let Some(mask) = mask else {
+                omitted += 1;
+                return None;
+            };
             let at =
                 l.at.format(&time::format_description::well_known::Rfc3339)
                     .unwrap_or_default();
-            let line = kubeify_core::ops::logs::scrub(&l.line, &secrets);
-            format!("{at} {}#{} {}: {line}", l.container, l.replica, l.stream)
+            let line = kubeify_core::ops::logs::scrub(&l.line, mask);
+            Some(format!(
+                "{at} {}#{} {}: {line}",
+                l.container, l.replica, l.stream
+            ))
         })
         .collect();
     let (log, truncated) = tail(lines, max, c.log_bytes());
-    Ok(json!({
+    let mut out = json!({
         "resource": r.name, "log": log,
-        "truncated": truncated || page.next_before.is_some()
-    }))
+        "truncated": truncated || omitted > 0 || page.next_before.is_some()
+    });
+    if omitted > 0 {
+        out["omitted_lines"] = json!(omitted);
+        out["note"] = json!("Some older lines were left out because they could not be masked.");
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize, Default)]

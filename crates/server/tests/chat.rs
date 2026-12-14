@@ -394,6 +394,11 @@ async fn scripted(
                    args.insert(key.clone(), json!(1));
                    Value::Object(args)
                }, 1)})
+    } else if word == "nul" && fresh {
+        json!({"content":"ok\u{0}done","reasoning_content":"thin\u{0}king",
+               "tool_calls":calls("list_projects", json!({"x\u{0}": "y\u{0}"}), 1)})
+    } else if word == "nul" && last["role"] == "tool" {
+        json!({"content":"fi\u{0}nal","reasoning_content":"mo\u{0}re"})
     } else if word == "leak" && last["role"] == "tool" {
         json!({"content":format!("Done {key}"),"reasoning_content":format!("Again {key}")})
     } else if word == "revoke-retry" && fresh && effort.is_some() {
@@ -1959,9 +1964,13 @@ async fn chat_mixed_versions_logs_backups_and_retries() {
     .await
     .unwrap();
     let mut conn = db.pool.acquire().await.unwrap();
-    kubeify_db::ops::ensure_log_partition(&mut conn, time::OffsetDateTime::now_utc().date())
-        .await
-        .unwrap();
+    // Today's partition, and yesterday's for lines written just after midnight.
+    let today = time::OffsetDateTime::now_utc().date();
+    for day in [today, today.previous_day().unwrap()] {
+        kubeify_db::ops::ensure_log_partition(&mut conn, day)
+            .await
+            .unwrap();
+    }
     drop(conn);
     sqlx::query(
         "INSERT INTO log_lines (at, resource_id, server_id, container, replica, deployment_id, stream, line)
@@ -1999,6 +2008,184 @@ async fn chat_mixed_versions_logs_backups_and_retries() {
     for text in [&sent, &stored] {
         assert!(!text.contains("zz9"), "a build or compose secret leaked");
     }
+
+    // Item: lines from more releases than one call masks, and from a
+    // release whose snapshot cannot be opened, never go out unmasked.
+    let multi = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec, server_id)
+         VALUES ($1, $2, $3, $4, 'app', 'multi', 'multi', '{}', $5)",
+    )
+    .bind(multi)
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(server_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut last_release = Uuid::nil();
+    for i in 1..=9 {
+        let mut bundle = kubeify_server::deploy::snapshot::SecretBundle::default();
+        bundle
+            .env
+            .insert("TOKEN".into(), format!("nine-secret-{i}-xq"));
+        bundle.secret_env.push("TOKEN".into());
+        let sealed = kubeify_server::deploy::snapshot::seal_bundle(
+            &server.state().keyring,
+            org_id,
+            kubeify_core::ResourceId::from_uuid(multi),
+            &bundle,
+        )
+        .await
+        .unwrap();
+        last_release = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id, number, trigger, state, secrets_ciphertext)
+             SELECT $1, org_id, project_id, environment_id, id, $2, $3, 'deploy', 'succeeded', $4 FROM resources WHERE id = $5",
+        )
+        .bind(last_release)
+        .bind(server_id)
+        .bind(i)
+        .bind(&sealed)
+        .bind(multi)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        // An old line, stored before the scrubber knew this secret.
+        sqlx::query(
+            "INSERT INTO log_lines (at, resource_id, server_id, container, replica, deployment_id, stream, line)
+             VALUES (now() - make_interval(mins => 20 - $1), $2, $3, 'multi-0', 0, $4, 1, 'token nine-secret-' || $1 || '-xq')",
+        )
+        .bind(i)
+        .bind(multi)
+        .bind(server_id)
+        .bind(last_release)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE resources SET current_deployment_id = $1 WHERE id = $2")
+        .bind(last_release)
+        .bind(multi)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let before = seen.lock().unwrap().len();
+    let nine = ask(
+        &admin,
+        format!("tool get_resource_logs {}", json!({"resource_id":multi})),
+    )
+    .await
+    .expect(200);
+    let result: Value =
+        serde_json::from_str(tools_of(&nine)[0]["result"].as_str().unwrap()).unwrap();
+    assert_eq!(result["truncated"], true, "{result}");
+    assert_eq!(result["omitted_lines"], 1, "{result}");
+    assert_eq!(
+        result["log"]
+            .as_str()
+            .unwrap()
+            .matches("[redacted]")
+            .count(),
+        8
+    );
+    let nine_chat = nine["chat"]["id"].as_str().unwrap().to_owned();
+    let stored = admin.get(&format!("{path}/{nine_chat}")).await.expect(200);
+    let sent = format!("{:?}", &seen.lock().unwrap()[before..]);
+    for text in [&sent, &stored.to_string()] {
+        assert!(!text.contains("-xq"), "a release secret went out unmasked");
+    }
+
+    let broken = Uuid::now_v7();
+    let broken_release = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec, server_id)
+         VALUES ($1, $2, $3, $4, 'app', 'broken', 'broken', '{}', $5)",
+    )
+    .bind(broken)
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(server_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id, number, trigger, state, secrets_ciphertext)
+         SELECT $1, org_id, project_id, environment_id, id, $2, 1, 'deploy', 'succeeded', '\\x00deadbeef'::bytea FROM resources WHERE id = $3",
+    )
+    .bind(broken_release)
+    .bind(server_id)
+    .bind(broken)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE resources SET current_deployment_id = $1 WHERE id = $2")
+        .bind(broken_release)
+        .bind(broken)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO log_lines (at, resource_id, server_id, container, replica, deployment_id, stream, line)
+         VALUES (now(), $1, $2, 'broken-0', 0, $3, 1, 'unmaskable-line-zq')",
+    )
+    .bind(broken)
+    .bind(server_id)
+    .bind(broken_release)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO deployment_logs (deployment_id, seq, stream, line) VALUES ($1, 1, 'stdout', 'unmaskable-line-zq')")
+        .bind(broken_release)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let before = seen.lock().unwrap().len();
+    let mut chats = Vec::new();
+    for args in [
+        format!("tool get_resource_logs {}", json!({"resource_id":broken})),
+        format!(
+            "tool get_deployment_log {}",
+            json!({"deployment_id":broken_release})
+        ),
+    ] {
+        let reply = ask(&admin, args).await.expect(200);
+        assert_eq!(tools_of(&reply)[0]["status"], "refused", "{reply}");
+        chats.push(reply["chat"]["id"].as_str().unwrap().to_owned());
+    }
+    let mut stored = String::new();
+    for chat in &chats {
+        stored.push_str(
+            &admin
+                .get(&format!("{path}/{chat}"))
+                .await
+                .expect(200)
+                .to_string(),
+        );
+    }
+    let sent = format!("{:?}", &seen.lock().unwrap()[before..]);
+    for text in [&sent, &stored] {
+        assert!(
+            !text.contains("unmaskable-line"),
+            "an unmaskable line went out"
+        );
+    }
+
+    // Item: NUL in provider text (reply, reasoning, tool arguments) is
+    // dropped, not a failed insert.
+    let nul = ask(&admin, "nul".into()).await.expect(200);
+    let nul_chat = nul["chat"]["id"].as_str().unwrap().to_owned();
+    let stored = admin.get(&format!("{path}/{nul_chat}")).await.expect(200);
+    assert_eq!(stored["messages"][1]["content"], "final");
+    assert_eq!(stored["messages"][1]["thinking"], "thinking\n\nmore");
+    assert!(
+        !tools_of(&stored)[0]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains('\0')
+    );
 
     // 6. A refused request is retried only after access is checked again.
     let retry_role = admin

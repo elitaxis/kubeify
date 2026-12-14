@@ -334,14 +334,17 @@ async fn complete(
     }
 }
 
-/// Replaces the provider key wherever a model or tool might repeat it.
+/// Every provider-supplied string on its way to storage: the provider key
+/// becomes `[redacted]` and NUL is dropped (Postgres cannot store it in
+/// JSONB, so one would fail the whole reply).
 struct Redactor(Option<SecretString>);
 
 impl Redactor {
     fn apply(&self, s: &str) -> String {
+        let s = s.replace('\0', "");
         match &self.0 {
             Some(key) if !key.expose().is_empty() => s.replace(key.expose(), "[redacted]"),
-            _ => s.to_owned(),
+            _ => s,
         }
     }
 
@@ -528,7 +531,7 @@ pub(super) async fn reply(
             } else {
                 content
             };
-            if content.len() > MAX_REPLY || content.contains('\0') {
+            if content.len() > MAX_REPLY {
                 return Err(unavailable(
                     "The AI provider returned an invalid or oversized reply.",
                 ));
@@ -680,6 +683,17 @@ mod tests {
             "c\nd"
         );
         assert_eq!(reasoning(&json!({"content": "x"})), "");
+    }
+
+    #[test]
+    fn stored_strings_lose_the_key_and_nul() {
+        let r = super::Redactor(Some(kubeify_core::SecretString::from(
+            "k3y-value".to_owned(),
+        )));
+        assert_eq!(r.apply("a\0b k3y-value"), "ab [redacted]");
+        let v = r.value(&json!({"x\0k3y-value": ["n\0ul", 1], "t": "k3y-value"}));
+        assert_eq!(v, json!({"x[redacted]": ["nul", 1], "t": "[redacted]"}));
+        assert!(!v.to_string().contains("\\u0000"));
     }
 
     #[test]

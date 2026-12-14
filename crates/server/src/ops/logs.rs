@@ -156,13 +156,36 @@ async fn placement(pool: &PgPool, resource: Uuid) -> Result<Option<Placement>, D
     Ok(Some(p))
 }
 
+/// Every secret value of a sealed bundle, prepared for [`scrub`]: runtime
+/// and build variables, secret files and compose services' variables
+/// (which may interpolate build-only secrets), as deployment logs are
+/// scrubbed.
+#[must_use]
+pub fn bundle_secrets(b: &snapshot::SecretBundle) -> Vec<String> {
+    prepare_secrets(b.secret_values().iter().map(|v| v.as_str().to_owned()))
+}
+
 /// Secret values of a release (every secret its sealed snapshot holds),
-/// prepared for [`scrub`], cached briefly.
+/// prepared for [`scrub`]; empty when they cannot be loaded.
 pub async fn release_secrets(
     pool: &PgPool,
     keyring: &Keyring,
     deployment: DeploymentId,
 ) -> Vec<String> {
+    release_secrets_checked(pool, keyring, deployment)
+        .await
+        .unwrap_or_default()
+}
+
+/// Secret values of a release, or `None` when they cannot be loaded (an
+/// unknown deployment, a database or key error): callers that must not
+/// show unmasked lines fail closed on `None`. A release without a sealed
+/// snapshot has no secrets (`Some(vec![])`). Only successes are cached.
+pub async fn release_secrets_checked(
+    pool: &PgPool,
+    keyring: &Keyring,
+    deployment: DeploymentId,
+) -> Option<Vec<String>> {
     let key = deployment.as_uuid();
     if let Some(s) = caches().lock().ok().and_then(|c| {
         c.secrets
@@ -170,29 +193,23 @@ pub async fn release_secrets(
             .filter(|(at, _)| at.elapsed() < SECRETS_TTL)
             .map(|(_, v)| v.to_vec())
     }) {
-        return s;
+        return Some(s);
     }
-    let values = async {
-        let d = kubeify_db::deploy::get_deployment(pool, deployment)
-            .await
-            .ok()??;
-        let ct = d.secrets_ciphertext.as_ref()?;
-        let b = snapshot::open_bundle(keyring, d.org_id, d.resource_id, ct)
-            .await
-            .ok()?;
-        // Every secret of the release: runtime and build variables, secret
-        // files and compose services' variables (which may interpolate
-        // build-only secrets), as deployment logs are scrubbed.
-        Some(prepare_secrets(
-            b.secret_values().iter().map(|v| v.as_str().to_owned()),
-        ))
-    }
-    .await
-    .unwrap_or_default();
+    let d = kubeify_db::deploy::get_deployment(pool, deployment)
+        .await
+        .ok()??;
+    let values = match d.secrets_ciphertext.as_ref() {
+        None => Vec::new(),
+        Some(ct) => bundle_secrets(
+            &snapshot::open_bundle(keyring, d.org_id, d.resource_id, ct)
+                .await
+                .ok()?,
+        ),
+    };
     if let Ok(mut c) = caches().lock() {
         c.insert_secrets(key, Zeroizing::new(values.clone()));
     }
-    values
+    Some(values)
 }
 
 /// Creates the partition of `day` unless this process knows it exists.
@@ -471,6 +488,31 @@ pub async fn maintain(pool: &PgPool) -> Result<(), DbError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stored_lines_mask_build_and_compose_secrets() {
+        use crate::deploy::snapshot::{SecretBundle, ServiceEnv};
+        let mut b = SecretBundle::default();
+        b.build_env
+            .insert("NPM_TOKEN".into(), "build-secret-npm-1".into());
+        b.build_secret.push("NPM_TOKEN".into());
+        b.build_env
+            .insert("PUBLIC".into(), "public-build-arg".into());
+        let mut svc = ServiceEnv::default();
+        svc.env
+            .insert("DB_PASSWORD".into(), "compose-secret-db-2".into());
+        svc.secret_env.push("DB_PASSWORD".into());
+        b.services.insert("web".into(), svc);
+        let secrets = super::bundle_secrets(&b);
+        // What ingest stores for each line (`scrub` with the release's set).
+        assert_eq!(
+            kubeify_core::ops::logs::scrub(
+                "npm build-secret-npm-1, db compose-secret-db-2, public-build-arg",
+                &secrets
+            ),
+            "npm [redacted], db [redacted], public-build-arg"
+        );
+    }
+
     use super::*;
 
     #[test]
