@@ -304,3 +304,35 @@ test("the first reply on a fresh page stays above the composer as it grows", asy
     await context.close()
   }
 })
+
+test("a reply that cannot be rendered as Markdown leaves the chat usable", async ({ page, browser, baseURL }, testInfo) => {
+  const owner = Api.forPage(page)
+  const org = await defaultOrg(owner)
+  const member = await inviteMember(owner, org.id, await roleId(owner, org.id, "maintainer"), "chat-deep", testInfo.outputPath("chat-deep.json"), baseURL!)
+  const api = await Api.as(member.statePath, baseURL!)
+  await api.send("PUT", "/account/ai", {
+    provider: "openai_compatible", model: "test-model", api_key: "test-provider-key",
+    base_url: `http://127.0.0.1:${process.env.E2E_PORT ?? 3100}/__e2e/ai/v1`,
+  })
+  await api.dispose()
+  const context = await browser.newContext({ storageState: member.statePath, baseURL })
+  try {
+    const author = await context.newPage()
+    await author.goto("/chat")
+    const composer = author.getByRole("textbox", { name: "Message" })
+    const log = author.getByRole("log", { name: "Conversation" })
+    await composer.fill("Show me a deep quote")
+    await composer.press("Enter")
+    // Shown as plain text instead of breaking the screen.
+    await expect(log.getByText("too deep", { exact: false })).toBeVisible()
+    await composer.fill("Which thinking level?")
+    await composer.press("Enter")
+    await expect(log.getByText("Thinking level:")).toBeVisible()
+    // Opening the conversation again works too (for anyone who can read it).
+    await author.reload()
+    await expect(log.getByText("Thinking level:")).toBeVisible()
+    await expect(composer).toBeEditable()
+  } finally {
+    await context.close()
+  }
+})

@@ -1,7 +1,7 @@
 "use client"
 
 import { ChevronRight } from "lucide-react"
-import { lazy, memo, Suspense } from "react"
+import { Component, lazy, memo, type ReactNode, Suspense } from "react"
 import { StatusDot, type Tone } from "@/components/ui/status"
 import type { ChatToolCall } from "@/lib/api"
 import styles from "./chat.module.css"
@@ -9,12 +9,29 @@ import styles from "./chat.module.css"
 // The Markdown renderer and highlighter load with the first reply, not with the dashboard.
 const Markdown = lazy(() => import("./markdown"))
 
-// One reply's Markdown, parsed and highlighted again only when its text changes.
+// A reply the Markdown pipeline cannot render (pathological nesting overflows its stack) shows as plain
+// text instead of taking the whole conversation down, for every reader who opens it.
+class MarkdownBoundary extends Component<{ fallback: ReactNode; children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false }
+
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+
+  override render() {
+    return this.state.failed ? this.props.fallback : this.props.children
+  }
+}
+
+// One reply's Markdown, parsed and highlighted again only when its text changes (the boundary resets then).
 export const AssistantText = memo(function AssistantText({ content }: { content: string }) {
+  const plain = <p className={styles.plain}>{content}</p>
   return (
-    <Suspense fallback={<p className={styles.plain}>{content}</p>}>
-      <Markdown>{content}</Markdown>
-    </Suspense>
+    <MarkdownBoundary key={content} fallback={plain}>
+      <Suspense fallback={plain}>
+        <Markdown>{content}</Markdown>
+      </Suspense>
+    </MarkdownBoundary>
   )
 })
 
