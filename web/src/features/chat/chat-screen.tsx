@@ -1,7 +1,7 @@
 "use client"
 
 import { ArrowUp, Lock, Plus, Settings2 } from "lucide-react"
-import { type ComponentProps, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { type ComponentProps, memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { SelectInput } from "@/components/ui/forms"
@@ -289,7 +289,9 @@ function PendingReply() {
   )
 }
 
-function Transcript({ thread, mine, pending }: { thread?: ChatThread; mine: boolean; pending?: string }) {
+// Memoized: typing in the composer changes none of its props (the cached thread keeps its identity and
+// `pending` is set only while sending), so replies are not parsed and highlighted again per keystroke.
+const Transcript = memo(function Transcript({ thread, mine, pending }: { thread?: ChatThread; mine: boolean; pending?: string }) {
   const end = useRef<HTMLDivElement>(null)
   const writable = mine && thread?.chat.mine
   useEffect(() => {
@@ -344,4 +346,4 @@ function Transcript({ thread, mine, pending }: { thread?: ChatThread; mine: bool
       </div>
     </>
   )
-}
+})

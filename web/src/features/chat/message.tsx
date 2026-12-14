@@ -1,7 +1,7 @@
 "use client"
 
 import { ChevronRight } from "lucide-react"
-import { lazy, Suspense } from "react"
+import { lazy, memo, Suspense } from "react"
 import { StatusDot, type Tone } from "@/components/ui/status"
 import type { ChatToolCall } from "@/lib/api"
 import styles from "./chat.module.css"
@@ -9,13 +9,14 @@ import styles from "./chat.module.css"
 // The Markdown renderer and highlighter load with the first reply, not with the dashboard.
 const Markdown = lazy(() => import("./markdown"))
 
-export function AssistantText({ content }: { content: string }) {
+// One reply's Markdown, parsed and highlighted again only when its text changes.
+export const AssistantText = memo(function AssistantText({ content }: { content: string }) {
   return (
     <Suspense fallback={<p className={styles.plain}>{content}</p>}>
       <Markdown>{content}</Markdown>
     </Suspense>
   )
-}
+})
 
 const TOOL_LABELS: Record<string, string> = {
   list_projects: "Listed projects",
