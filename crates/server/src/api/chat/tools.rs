@@ -822,6 +822,8 @@ fn tail(lines: Vec<String>, max: usize, bytes: usize) -> (String, bool) {
 
 /// Most releases whose secrets one log call masks.
 const MAX_MASKED_RELEASES: usize = 8;
+/// Pages of 1000 lines a log search reads (on masked text) before it stops.
+const MAX_SEARCH_PAGES: usize = 5;
 
 /// A release's secret values for masking stored lines again (the same set
 /// and routine as the storage-time scrubber, which caches them), or `None`
@@ -927,23 +929,38 @@ struct LogsArg {
 }
 
 async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
+    use kubeify_core::DeploymentId;
+    use kubeify_core::ops::logs::{prepare_secrets, scrub};
     let a = parse::<LogsArg>(args)?;
     let max = line_count(a.lines);
     let r = c.resource(a.resource_id, Permission::LogRead).await?;
     // Recorded before anything else can answer differently for it.
     scope.need(resources::resource_target(&r), Permission::LogRead);
-    // The same validation as the Logs page's query string.
-    let query: logs::LogQuery = serde_json::from_value(json!({
-        "q": a.search.filter(|s| !s.trim().is_empty()),
-        "level": a.level, "stream": a.stream, "deployment_id": a.deployment_id,
-        "limit": max,
-    }))
-    .map_err(|_| Fail::Refused("Invalid level or stream.".into()))?;
-    let Json(page) =
-        logs::search_logs(c.st(), c.who(), ApiPath(a.resource_id), ApiQuery(query)).await?;
+    let needle = a
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    if needle
+        .as_ref()
+        .is_some_and(|n| n.chars().count() > logs::MAX_PATTERN)
+    {
+        return refuse("Invalid argument: search is at most 256 characters.");
+    }
+    // The same filters as the Logs page, except the text search: matched in
+    // SQL it would run on the stored text, so a guess could tell whether it
+    // is part of a secret masked below. It runs on masked lines instead,
+    // over a bounded number of pages.
+    let (page_size, pages) = if needle.is_some() {
+        (1000, MAX_SEARCH_PAGES)
+    } else {
+        (max, 1)
+    };
     // Lines are masked again with their release's secrets plus the current
-    // release's (as stored), loading at most a few releases, newest first.
-    // A line whose release is past that bound or cannot be loaded is left out.
+    // release's (as stored), loading a bounded number of releases, newest
+    // first. A line whose release is unknown, past that bound or cannot be
+    // loaded is left out.
     let current = match r.current_deployment_id {
         Some(cur) => match release_secrets(c, cur).await {
             Some(s) => s,
@@ -951,55 +968,75 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
         },
         None => Vec::new(),
     };
-    let mut releases: Vec<kubeify_core::DeploymentId> = Vec::new();
-    for l in &page.items {
-        if let Some(d) = l.deployment_id.map(kubeify_core::DeploymentId::from_uuid)
-            && !releases.contains(&d)
-        {
-            releases.push(d);
-        }
-    }
-    let mut masks: HashMap<kubeify_core::DeploymentId, Vec<String>> = HashMap::new();
-    for d in releases.into_iter().take(MAX_MASKED_RELEASES) {
-        if Some(d) == r.current_deployment_id {
-            masks.insert(d, current.clone());
-        } else if let Some(mut own) = release_secrets(c, d).await {
-            own.extend(current.iter().cloned());
-            masks.insert(d, kubeify_core::ops::logs::prepare_secrets(own));
-        }
-    }
+    let mut masks: HashMap<DeploymentId, Option<Vec<String>>> = HashMap::new();
+    let mut kept: Vec<String> = Vec::new();
     let mut omitted = 0;
-    let lines: Vec<String> = page
-        .items
-        .iter()
-        .rev()
-        .filter_map(|l| {
-            let mask = match l.deployment_id {
-                Some(d) => masks.get(&kubeify_core::DeploymentId::from_uuid(d)),
-                None => Some(&current),
-            };
-            let Some(mask) = mask else {
+    let mut before: Option<String> = None;
+    let mut more = false;
+    for _ in 0..pages {
+        let query: logs::LogQuery = serde_json::from_value(json!({
+            "level": a.level, "stream": a.stream, "deployment_id": a.deployment_id,
+            "limit": page_size, "before": before,
+        }))
+        .map_err(|_| Fail::Refused("Invalid level or stream.".into()))?;
+        let Json(page) =
+            logs::search_logs(c.st(), c.who(), ApiPath(a.resource_id), ApiQuery(query)).await?;
+        for l in page.items {
+            if kept.len() == max {
+                break;
+            }
+            let Some(release) = l.deployment_id.map(DeploymentId::from_uuid) else {
                 omitted += 1;
-                return None;
+                continue;
             };
+            if !masks.contains_key(&release) {
+                let loaded = if Some(release) == r.current_deployment_id {
+                    Some(current.clone())
+                } else if masks.len() < MAX_MASKED_RELEASES {
+                    release_secrets(c, release).await.map(|mut own| {
+                        own.extend(current.iter().cloned());
+                        prepare_secrets(own)
+                    })
+                } else {
+                    None
+                };
+                masks.insert(release, loaded);
+            }
+            let Some(Some(mask)) = masks.get(&release) else {
+                omitted += 1;
+                continue;
+            };
+            let line = scrub(&l.line, mask);
+            if needle
+                .as_ref()
+                .is_some_and(|n| !line.to_lowercase().contains(n))
+            {
+                continue;
+            }
             let at =
                 l.at.format(&time::format_description::well_known::Rfc3339)
                     .unwrap_or_default();
-            let line = kubeify_core::ops::logs::scrub(&l.line, mask);
-            Some(format!(
+            kept.push(format!(
                 "{at} {}#{} {}: {line}",
                 l.container, l.replica, l.stream
-            ))
-        })
-        .collect();
-    let (log, truncated) = tail(lines, max, c.log_bytes());
+            ));
+        }
+        before = page.next_before;
+        more = before.is_some();
+        if kept.len() == max || !more {
+            break;
+        }
+    }
+    // Newest first from the pages; the tail wants oldest first.
+    kept.reverse();
+    let (log, truncated) = tail(kept, max, c.log_bytes());
     let mut out = json!({
         "resource": r.name, "log": log,
-        "truncated": truncated || omitted > 0 || page.next_before.is_some()
+        "truncated": truncated || omitted > 0 || more
     });
     if omitted > 0 {
         out["omitted_lines"] = json!(omitted);
-        out["note"] = json!("Some older lines were left out because they could not be masked.");
+        out["note"] = json!("Some lines were left out because they could not be masked.");
     }
     Ok(out)
 }

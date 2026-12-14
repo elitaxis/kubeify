@@ -2097,6 +2097,90 @@ async fn chat_mixed_versions_logs_backups_and_retries() {
         assert!(!text.contains("-xq"), "a release secret went out unmasked");
     }
 
+    // A model-chosen search runs on masked text: a piece of a secret finds
+    // nothing, visible text still matches.
+    for (search, hits) in [("nine-secret", 0), ("TOKEN", 8)] {
+        let found = ask(
+            &admin,
+            format!(
+                "tool get_resource_logs {}",
+                json!({"resource_id":multi,"search":search})
+            ),
+        )
+        .await
+        .expect(200);
+        let result: Value =
+            serde_json::from_str(tools_of(&found)[0]["result"].as_str().unwrap()).unwrap();
+        let log = result["log"].as_str().unwrap();
+        assert_eq!(
+            log.lines().filter(|l| !l.is_empty()).count(),
+            hits,
+            "{search}: {result}"
+        );
+        assert!(!found.to_string().contains("-xq"));
+    }
+
+    // Lines without a release (none of Kubeify's containers lack one) are
+    // left out: an old line could hold a rotated secret, and with no
+    // current release nothing would mask it.
+    let orphan = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec, server_id)
+         VALUES ($1, $2, $3, $4, 'app', 'orphan', 'orphan', '{}', $5)",
+    )
+    .bind(orphan)
+    .bind(org)
+    .bind(project_id.as_uuid())
+    .bind(production.as_uuid())
+    .bind(server_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for (resource, line) in [
+        (orphan, "orphan rotated-secret-nq"),
+        (multi, "old rotated-secret-nq"),
+    ] {
+        sqlx::query(
+            "INSERT INTO log_lines (at, resource_id, server_id, container, replica, deployment_id, stream, line)
+             VALUES (now(), $1, $2, 'c-0', 0, NULL, 1, $3)",
+        )
+        .bind(resource)
+        .bind(server_id)
+        .bind(line)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let before = seen.lock().unwrap().len();
+    let mut stored = String::new();
+    for resource in [orphan, multi] {
+        let reply = ask(
+            &admin,
+            format!("tool get_resource_logs {}", json!({"resource_id":resource})),
+        )
+        .await
+        .expect(200);
+        let result: Value =
+            serde_json::from_str(tools_of(&reply)[0]["result"].as_str().unwrap()).unwrap();
+        assert!(result["omitted_lines"].as_u64().unwrap() >= 1, "{result}");
+        assert_eq!(result["truncated"], true);
+        let chat = reply["chat"]["id"].as_str().unwrap().to_owned();
+        stored.push_str(
+            &admin
+                .get(&format!("{path}/{chat}"))
+                .await
+                .expect(200)
+                .to_string(),
+        );
+    }
+    let sent = format!("{:?}", &seen.lock().unwrap()[before..]);
+    for text in [&sent, &stored] {
+        assert!(
+            !text.contains("rotated-secret"),
+            "a line without a release went out"
+        );
+    }
+
     let broken = Uuid::now_v7();
     let broken_release = Uuid::now_v7();
     sqlx::query(
