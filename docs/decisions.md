@@ -4465,15 +4465,19 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     environments; a resource target also needs visibility, as on the
     dashboard) and the projects it had to see. Older scopes still parse.
   - **Mixed versions fail closed.** During a rolling update or after a
-    rollback, a 1.4.4 server reads and rewrites scopes knowing only
-    `resources` and `servers`. The stored `servers` is therefore true
-    whenever the scope needs anything else (the real pool requirement is
-    in `pool`), so an older reader asks for pool read instead of showing
-    logs or backups it cannot check. A scope without `pool` was written
-    by an older binary: when its transcript has tool calls (whose
-    requirements were dropped), readers need org-wide `org:read`,
-    `project:read`, `resource:read`, `log:read` and `backup:read` (plus
-    pool read), and the next turn stores that requirement.
+    rollback, a 1.4.4 server reads scopes knowing only `resources` and
+    `servers`, and its pool check passes for `server:read` in *any* org, so
+    `servers` cannot stand in for a log or backup requirement. Whenever a
+    scope needs more than resources and the pool, a reserved target is
+    added to `resources`: a resource in no organization (nil org, project
+    and environment, all-ones resource ID), which 1.4.4 can never
+    authorize. It refuses the thread to everyone, owner included, and so
+    never writes it back; this release removes the target before
+    checking. The real pool requirement is in `pool`. A scope with the
+    reserved target but no `pool` (only possible if an older binary wrote
+    one back anyway) is readable by nobody. A scope with neither is from
+    before this release and keeps its `servers` value, so a chat that only
+    read resources is not locked.
   - **Limits degrade instead of failing.** 8 model calls per reply, 8 tool
     calls per model call (extras answered as skipped), 16 KiB per tool
     result and 96 KiB per reply to the model; the last call offers tools
@@ -4499,7 +4503,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     which some providers require.
   - **Traces are part of the transcript.** Each reply stores its tool calls
     (name, arguments, ok/refused/error, result, duration; 32 calls, 2 KiB
-    arguments, 8 KiB result, 64 KiB per reply), covered by the same read
+    arguments, 16 KiB result, 64 KiB per reply), covered by the same read
     scope. A thread stops at 100 messages or about 1.5 MB.
   - **Rendering.** Replies are GitHub-flavored Markdown without raw HTML,
     with a small highlight.js language set loaded on demand; links only

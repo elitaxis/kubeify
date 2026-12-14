@@ -741,7 +741,7 @@ read-only projections ([n80](decisions.md#n80)): projects and environments
 resources (source image or repository without credentials, builder,
 placement, replicas and each container's state, health, restarts, CPU and
 memory, ports, health check, current release), recent deployments with
-their failure reasons, the last 200 lines (16 KiB) of a resource's
+their failure reasons, the last 200 lines (14 KiB, newest kept) of a resource's
 container logs or a deployment's log (already masked like the Logs page:
 secret variable values of 4 bytes or more are `[redacted]` when written),
 domains with their certificate state and, for one resource, where DNS
@@ -760,7 +760,7 @@ One reply makes at most 8 model calls (the last may not call tools) and runs
 at most 8 tool calls per model call (up to 8 more are answered as skipped,
 and further calls are dropped from the assistant message sent back).
 The model gets at most 16 KiB per tool result and 96 KiB per reply. The
-stored trace keeps at most 32 calls, 2 KiB of arguments and 8 KiB of result
+stored trace keeps at most 32 calls, 2 KiB of arguments and 16 KiB of result
 each, 64 KiB per reply. A reply has 170 s in total (the route's timeout is
 180 s). A thread takes 100 messages and stops accepting new ones at about
 1.5 MB. Each user has one reply in progress at a time and at most 30 sends
@@ -776,9 +776,10 @@ thread: `resource:read` on each resource, `log:read` for logs (and the
 resource's visibility),
 `backup:read` for backups, `org:read` for certificates and backups, project
 and environment visibility, and server pool read. This applies to the
-author too. Scopes are stored so that a 1.4.4 server (during a rolling
-update or after a rollback) asks for pool read rather than showing what
-it cannot check ([n80](decisions.md#n80)). Models cannot execute changes. The dashboard asks the author to
+author too. A scope that needs more than resources and the pool is
+sealed for 1.4.4 servers (during a rolling update or after a rollback):
+they refuse the thread to everyone rather than show what they cannot
+check ([n80](decisions.md#n80)). Models cannot execute changes. The dashboard asks the author to
 review a proposal and uses the normal resource endpoint with its permission
 checks, audit and deploy controls.
 
