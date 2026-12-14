@@ -276,8 +276,12 @@
   color-scheme: light;
 }
 
-.previewNote {
+/* `.markdown` scopes it so it outranks the prose measure (`.markdown :is(p, …)`). */
+.markdown .previewNote {
   max-width: none;
+}
+
+.previewNote {
   margin: 0;
   padding: var(--space-2) var(--space-3);
   border-top: 1px solid var(--color-border);

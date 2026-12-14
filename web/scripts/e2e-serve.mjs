@@ -31,6 +31,7 @@ const FORMATTED = [
   "<meta http-equiv=\"refresh\" content=\"0;url=/settings\"><h1 style=\"color: teal\">Preview works</h1><a href=\"/settings\">Leave the preview</a> <a href=\"#top\">Top</a><script>parent.postMessage(\"escaped\", \"*\")</script><img src=\"https://example.com/x.png\">",
   "<svg width=\"120\" height=\"30\"><a><set attributeName=\"href\" to=\"/settings\"/><text x=\"0\" y=\"20\">SVG link</text></a><a xlink:href=\"/settings\"><text x=\"60\" y=\"20\">Old link</text></a></svg>",
   "<div><template shadowrootmode=\"open\"><a href=\"/settings\">Shadow link</a></template></div>",
+  "<form><input name=\"getAttribute\"><input name=\"removeAttribute\"><img name=\"querySelectorAll\"><img name=\"body\"></form>",
   "```",
   "",
   "```html",
@@ -66,6 +67,9 @@ const server = http.createServer((request, response) => {
         if (last.role === "user" && last.content === "Show me some formatting") {
           message.reasoning = "The user wants formatting. I will use a heading, a table and code."
           message.content = FORMATTED
+        } else if (last.role === "user" && last.content === "Show me a long table") {
+          // Taller once rendered (a table row is taller than its line of Markdown).
+          message.content = ["| Resource | State |", "| --- | --- |", ...Array.from({ length: 30 }, (_, i) => `| worker-${i} | running |`), "", "End of the table."].join("\n")
         } else if (last.role === "user" && last.content === "Which thinking level?") {
           message.content = `Thinking level: **${effort ?? "off"}**`
         } else if (last.role === "user" && tools.some((tool) => tool.function.name === "list_resources")) {

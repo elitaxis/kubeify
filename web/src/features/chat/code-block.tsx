@@ -1,7 +1,7 @@
 "use client"
 
 import { Check, Copy } from "lucide-react"
-import { type ReactNode, useState } from "react"
+import { type ReactNode, useMemo, useState } from "react"
 import { buttonClass } from "@/components/ui/button-class"
 import { useCopy } from "@/components/ui/copyable"
 import { Segmented } from "@/components/ui/forms"
@@ -22,23 +22,40 @@ const XLINK = "http://www.w3.org/1999/xlink"
 const REMOVED =
   "meta[http-equiv], base, iframe, frame, frameset, noframes, object, embed, portal, template, set, animate, animateMotion, animateTransform, discard"
 
+// A getter taken from the prototype (see below).
+function getter<T>(proto: object, name: string): (this: T) => unknown {
+  const get = Object.getOwnPropertyDescriptor(proto, name)?.get
+  if (!get) throw new Error(`no ${name} getter`)
+  return get as (this: T) => unknown
+}
+
 // A sandboxed frame may still navigate itself, and the dashboard's policy lets frames load its own
-// pages. So nothing in a preview may lead anywhere: links and form targets lose their URLs (in-page
-// `#anchors` stay) and the elements above are removed. Parsed in an inert document, where nothing
-// runs or loads.
+// pages. So nothing in a preview may lead anywhere: links lose every URL (even `#fragments`, which in
+// `srcdoc` resolve against the dashboard's address), form and ping targets go, other elements keep
+// only in-page references (an SVG `<use href="#shape">`), and the elements above are removed. Parsed
+// in an inert document, where nothing runs or loads. Every DOM method and getter comes from its
+// prototype: markup can shadow them (a form control named `getAttribute` replaces
+// `form.getAttribute`; `<img name="body">` replaces `document.body`).
 export function neutralizedMarkup(code: string): { head: string; body: string } {
+  const E = Element.prototype
+  const D = Document.prototype
   const doc = new DOMParser().parseFromString(code, "text/html")
-  doc.querySelectorAll(REMOVED).forEach((el) => el.remove())
-  for (const el of doc.querySelectorAll("*")) {
+  const all = (selector: string) => [...D.querySelectorAll.call(doc, selector)]
+  for (const el of all(REMOVED)) E.remove.call(el)
+  for (const el of all("*")) {
+    const link = E.matches.call(el, "a, area")
     for (const name of ["href", "action", "formaction", "ping"]) {
-      const value = el.getAttribute(name)
-      if (value !== null && !(name === "href" && value.startsWith("#"))) el.removeAttribute(name)
+      const value = E.getAttribute.call(el, name)
+      if (value !== null && (link || name !== "href" || !value.startsWith("#"))) E.removeAttribute.call(el, name)
     }
-    const link = el.getAttributeNS(XLINK, "href")
-    if (link !== null && !link.startsWith("#")) el.removeAttributeNS(XLINK, "href")
+    const xlink = E.getAttributeNS.call(el, XLINK, "href")
+    if (xlink !== null && (link || !xlink.startsWith("#"))) E.removeAttributeNS.call(el, XLINK, "href")
   }
+  const html = getter<Element>(E, "innerHTML")
+  const head = getter<Document>(D, "head").call(doc) as Element | null
   // A frameset document has no body once its frames are gone.
-  return { head: doc.head?.innerHTML ?? "", body: doc.body?.innerHTML ?? "" }
+  const body = getter<Document>(D, "body").call(doc) as Element | null
+  return { head: head ? String(html.call(head)) : "", body: body ? String(html.call(body)) : "" }
 }
 
 export function previewDocument(code: string) {
@@ -52,6 +69,15 @@ export function CodeBlock({ language, code, children }: { language?: string; cod
   const previewable = Boolean(language && PREVIEWABLE.has(language))
   const [view, setView] = useState<"code" | "preview">("code")
   const label = language ?? "text"
+  // Built only when shown; markup it cannot clean up falls back to the code with a note.
+  const preview = useMemo(() => {
+    if (view !== "preview") return undefined
+    try {
+      return previewDocument(code)
+    } catch {
+      return null
+    }
+  }, [view, code])
   return (
     <figure className={styles.code} data-language={label}>
       <figcaption className={styles.codeBar}>
@@ -77,19 +103,22 @@ export function CodeBlock({ language, code, children }: { language?: string; cod
           <span className="visually-hidden" aria-live="polite">{copied ? "Code copied" : ""}</span>
         </span>
       </figcaption>
-      {view === "preview" ? (
+      {view === "preview" && preview !== null ? (
         <div className={styles.preview}>
           <iframe
             title={`${label.toUpperCase()} preview`}
             sandbox=""
             referrerPolicy="no-referrer"
             loading="lazy"
-            srcDoc={previewDocument(code)}
+            srcDoc={preview}
           />
           <p className={styles.previewNote}>Preview only: scripts, forms, links and network requests are blocked.</p>
         </div>
       ) : (
-        <pre className={styles.pre} tabIndex={0}>{children}</pre>
+        <>
+          {preview === null ? <p className={styles.previewNote}>This markup can’t be previewed. Showing the code.</p> : null}
+          <pre className={styles.pre} tabIndex={0}>{children}</pre>
+        </>
       )}
     </figure>
   )

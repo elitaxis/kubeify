@@ -303,38 +303,56 @@ const Transcript = memo(function Transcript({ thread, mine, pending }: { thread?
   const end = useRef<HTMLDivElement>(null)
   const log = useRef<HTMLDivElement>(null)
   const writable = mine && thread?.chat.mine
-  // Until when growth of the transcript keeps the newest message in view: briefly after a message
-  // arrives (Markdown and highlighting load lazily) or while one is pending, never for a reader's own
-  // actions such as opening a tool trace or Thinking.
-  const followUntil = useRef(0)
+  // Whether the reader is at the newest message. Kept as state, set when the transcript scrolls there
+  // itself and updated by the reader's own scrolling, never measured after content has already grown:
+  // growth (lazy Markdown and highlighting, an opening preview) keeps them there until they scroll up
+  // or open a step.
+  const pinned = useRef(true)
   useEffect(() => {
-    followUntil.current = Date.now() + 2000
+    pinned.current = true
     end.current?.scrollIntoView({ block: "end" })
   }, [thread?.chat.id, thread?.messages.length, pending])
   useEffect(() => {
     const element = log.current
     if (!element) return
-    // At the newest message: the end marker is within the area above the sticky composer.
-    const pinned = () => {
+    let lastY = window.scrollY
+    const atEnd = () => {
       const marker = end.current
       if (!marker) return false
       const margin = parseFloat(getComputedStyle(marker).scrollMarginBottom) || 0
       return marker.getBoundingClientRect().bottom <= window.innerHeight - margin + 8
     }
-    const observer = new ResizeObserver(() => {
-      if ((pending || Date.now() < followUntil.current) && pinned()) end.current?.scrollIntoView({ block: "end" })
-    })
-    const stop = () => {
-      followUntil.current = 0
+    const onScroll = () => {
+      // Scrolling up leaves the newest message; reaching it again follows again. Scroll anchoring
+      // only ever moves down, so it never unpins.
+      if (window.scrollY < lastY - 2) pinned.current = false
+      if (atEnd()) pinned.current = true
+      lastY = window.scrollY
     }
+    const unpin = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest("summary")) pinned.current = false
+    }
+    const unpinAll = () => {
+      pinned.current = false
+    }
+    const observer = new ResizeObserver(() => {
+      if (pinned.current) end.current?.scrollIntoView({ block: "end" })
+    })
     observer.observe(element)
-    // `toggle` does not bubble; a capturing listener still sees every disclosure the reader opens.
-    element.addEventListener("toggle", stop, true)
+    window.addEventListener("scroll", onScroll, { passive: true })
+    // Opening a step is the reader's own action: stop following before the step grows. `toggle` does
+    // not bubble and may come after the growth is observed, so the press itself unpins as well.
+    element.addEventListener("pointerdown", unpin, true)
+    element.addEventListener("click", unpin, true)
+    element.addEventListener("toggle", unpinAll, true)
     return () => {
       observer.disconnect()
-      element.removeEventListener("toggle", stop, true)
+      window.removeEventListener("scroll", onScroll)
+      element.removeEventListener("pointerdown", unpin, true)
+      element.removeEventListener("click", unpin, true)
+      element.removeEventListener("toggle", unpinAll, true)
     }
-  }, [thread?.chat.id, pending])
+  }, [thread?.chat.id])
   return (
     <>
       {thread && !writable ? <p className={styles.readOnly}><Lock aria-hidden="true" />Read only · {thread.chat.owner_name}</p> : null}

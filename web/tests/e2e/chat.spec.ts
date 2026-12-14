@@ -189,26 +189,34 @@ test("replies render as safe Markdown with code, an HTML preview, thinking and t
     const frame = html.locator("iframe")
     await expect(frame).toHaveAttribute("sandbox", "")
     expect(await frame.getAttribute("srcdoc")).toMatch(/^<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'/)
+    // CSS locators inside the frame: its form controls named `getAttribute` (clobbering, on purpose)
+    // break Playwright's role queries there.
     const preview = html.frameLocator("iframe")
-    await expect(preview.getByRole("heading", { name: "Preview works" })).toBeVisible()
+    await expect(preview.locator("h1", { hasText: "Preview works" })).toBeVisible()
     // Nothing in a preview leads anywhere: the link lost its URL, the refresh is gone, and following
     // the link leaves the preview where it is.
     expect(await preview.locator("a", { hasText: "Leave the preview" }).getAttribute("href")).toBeNull()
-    expect(await preview.locator("a", { hasText: "Top" }).getAttribute("href")).toBe("#top")
+    // Even a `#fragment` would load the dashboard's address in the frame, so it goes too.
+    expect(await preview.locator("a", { hasText: "Top" }).getAttribute("href")).toBeNull()
     expect(await frame.getAttribute("srcdoc")).not.toContain("refresh")
-    await preview.locator("a", { hasText: "Leave the preview" }).click()
-    await author.waitForTimeout(500)
-    await expect(preview.getByRole("heading", { name: "Preview works" })).toBeVisible()
+    for (const name of ["Leave the preview", "Top"]) {
+      await preview.locator("a", { hasText: name }).click()
+      await author.waitForTimeout(500)
+      await expect(preview.locator("h1", { hasText: "Preview works" })).toBeVisible()
+    }
+    // Form controls named like DOM methods (clobbering) don't break the clean-up.
+    await expect(preview.locator('input[name="getAttribute"]')).toHaveCount(1)
     await expect(html).toContainText("scripts, forms, links and network requests are blocked")
     // Not even SVG animation, an SVG link or a declarative shadow root brings a URL back.
     const content = await (await frame.elementHandle())!.contentFrame()
     expect(await content!.evaluate(() => {
-      const all = [...document.querySelectorAll("*")]
-      const leads = all.filter((el) => {
-        const href = el.getAttribute("href") ?? el.getAttributeNS("http://www.w3.org/1999/xlink", "href")
-        return href !== null && !href.startsWith("#")
-      })
-      return { leads: leads.length, animations: document.querySelectorAll("set, animate, template").length, shadows: all.filter((el) => el.shadowRoot).length }
+      // Through the prototypes: the preview's `<img name="querySelectorAll">` shadows the document's.
+      const find = (selector: string) => [...Document.prototype.querySelectorAll.call(document, selector)]
+      const all = find("*")
+      const leads = all.filter((el) =>
+        Element.prototype.getAttribute.call(el, "href") !== null ||
+        Element.prototype.getAttributeNS.call(el, "http://www.w3.org/1999/xlink", "href") !== null)
+      return { leads: leads.length, animations: find("set, animate, template").length, shadows: all.filter((el) => el.shadowRoot).length }
     })).toEqual({ leads: 0, animations: 0, shadows: 0 })
     // A frameset document previews as an empty page instead of breaking the chat.
     const frameset = log.locator("figure[data-language=html]").nth(1)
@@ -239,6 +247,37 @@ test("replies render as safe Markdown with code, an HTML preview, thinking and t
     await expect(log.getByText('"resources"')).toBeVisible()
     await expect(log).not.toContainText("test-provider-key")
     await review(author, "ai-chat-markdown")
+  } finally {
+    await context.close()
+  }
+})
+
+test("the first reply on a fresh page stays above the composer as it grows", async ({ page, browser, baseURL }, testInfo) => {
+  const owner = Api.forPage(page)
+  const org = await defaultOrg(owner)
+  const member = await inviteMember(owner, org.id, await roleId(owner, org.id, "maintainer"), "chat-grow", testInfo.outputPath("chat-grow.json"), baseURL!)
+  const api = await Api.as(member.statePath, baseURL!)
+  await api.send("PUT", "/account/ai", {
+    provider: "openai_compatible", model: "test-model", api_key: "test-provider-key",
+    base_url: `http://127.0.0.1:${process.env.E2E_PORT ?? 3100}/__e2e/ai/v1`,
+  })
+  await api.dispose()
+  // A new context: the Markdown and highlighter chunk is not cached, so the reply grows after it arrives.
+  // A short window, so the reply is taller than the space above the composer.
+  const context = await browser.newContext({ storageState: member.statePath, baseURL, viewport: { width: 1280, height: 520 } })
+  try {
+    const author = await context.newPage()
+    await author.goto("/chat")
+    const composer = author.getByRole("textbox", { name: "Message" })
+    await composer.fill("Show me a long table")
+    await composer.press("Enter")
+    const log = author.getByRole("log", { name: "Conversation" })
+    await expect(log.getByRole("table")).toBeVisible()
+    await author.waitForTimeout(400)
+    await expect(log.getByText("End of the table.")).toBeInViewport()
+    const reply = await log.locator(":scope > div:not(:empty)").last().boundingBox()
+    const dock = await author.locator("form").filter({ has: composer }).boundingBox()
+    expect(reply!.y + reply!.height).toBeLessThanOrEqual(dock!.y + 1)
   } finally {
     await context.close()
   }
