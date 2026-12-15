@@ -12,7 +12,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use kubeify_core::authz::{self, Actor, Permission, Target};
-use kubeify_core::ops::logs::{Secrets, prepare_secrets, scrub};
+use kubeify_core::ops::logs::{Secrets, scrub_all};
 use kubeify_core::{OrgId, ProjectId, ResourceId, ServerId};
 use kubeify_db::{attention as attention_db, deploy as deploy_db, tenancy};
 use serde::de::DeserializeOwned;
@@ -836,20 +836,28 @@ const MAX_SEARCH_PAGES: usize = 5;
 /// A release's secret values for masking stored lines again (the same set
 /// and routine as the storage-time scrubber, which caches them), or `None`
 /// when they cannot be loaded: then its lines must not go out.
-async fn release_secrets(c: &Call<'_>, release: kubeify_core::DeploymentId) -> Option<Vec<String>> {
+/// A release's secrets, prepared and cached per sealed snapshot (built off
+/// the async workers): `None` when they cannot be loaded.
+async fn release_secrets(
+    c: &Call<'_>,
+    release: kubeify_core::DeploymentId,
+) -> Option<Arc<Secrets>> {
     crate::ops::logs::release_secrets_checked(&c.state.pool, &c.state.keyring, release).await
 }
 
-/// Masks lines on a blocking thread, each with its own set (`None`: it
+/// The sets a line is masked with, scrubbed together.
+type Mask = Arc<Vec<Arc<Secrets>>>;
+
+/// Masks lines on a blocking thread, each with its own sets (`None`: it
 /// cannot be masked and is left out), so a page of long lines never holds
 /// an async worker.
-async fn mask_lines(
-    lines: Vec<(String, Option<Arc<Secrets>>)>,
-) -> Result<Vec<Option<String>>, Fail> {
+async fn mask_lines(lines: Vec<(String, Option<Mask>)>) -> Result<Vec<Option<String>>, Fail> {
     tokio::task::spawn_blocking(move || {
         lines
             .into_iter()
-            .map(|(line, mask)| mask.map(|m| scrub(&line, &m).into_owned()))
+            .map(|(line, mask)| {
+                mask.map(|m| scrub_all(&line, m.iter().map(AsRef::as_ref)).into_owned())
+            })
             .collect()
     })
     .await
@@ -893,10 +901,10 @@ async fn get_deployment_log(c: &Call<'_>, scope: &mut ReadScope, args: Value) ->
         Err(e) => return Err(e),
     };
     scope.need(resources::resource_target(&r), Permission::LogRead);
-    let Some(values) = release_secrets(c, d.id).await else {
+    let Some(secrets) = release_secrets(c, d.id).await else {
         return refuse(UNMASKABLE);
     };
-    let secrets = Arc::new(prepare_secrets(values));
+    let mask: Mask = Arc::new(vec![secrets]);
     // The real tail: start `max` lines before the end, then page as the
     // dashboard does (the endpoint returns at most 5000 lines a page).
     let len = deploy_db::deployment_log_len(&c.state.pool, d.id).await?;
@@ -920,7 +928,7 @@ async fn get_deployment_log(c: &Call<'_>, scope: &mut ReadScope, args: Value) ->
         let (streams, raw): (Vec<_>, Vec<_>) = page
             .items
             .into_iter()
-            .map(|l| (l.stream, (l.line, Some(Arc::clone(&secrets)))))
+            .map(|l| (l.stream, (l.line, Some(Arc::clone(&mask)))))
             .unzip();
         let masked = mask_lines(raw).await?;
         lines.extend(
@@ -992,12 +1000,12 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
     // loaded is left out.
     let current = match r.current_deployment_id {
         Some(cur) => match release_secrets(c, cur).await {
-            Some(s) => s,
+            Some(s) => Some(s),
             None => return refuse(UNMASKABLE),
         },
-        None => Vec::new(),
+        None => None,
     };
-    let mut masks: HashMap<DeploymentId, Option<Arc<Secrets>>> = HashMap::new();
+    let mut masks: HashMap<DeploymentId, Option<Mask>> = HashMap::new();
     let mut kept: Vec<String> = Vec::new();
     let mut omitted = 0;
     let mut before: Option<String> = None;
@@ -1021,12 +1029,11 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
                 continue;
             }
             let loaded = if Some(release) == r.current_deployment_id {
-                Some(Arc::new(prepare_secrets(current.clone())))
+                Some(Arc::new(current.iter().cloned().collect()))
             } else if masks.len() < MAX_MASKED_RELEASES {
-                release_secrets(c, release).await.map(|mut own| {
-                    own.extend(current.iter().cloned());
-                    Arc::new(prepare_secrets(own))
-                })
+                release_secrets(c, release)
+                    .await
+                    .map(|own| Arc::new(std::iter::once(own).chain(current.clone()).collect()))
             } else {
                 None
             };

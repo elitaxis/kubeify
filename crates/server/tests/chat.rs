@@ -2331,7 +2331,11 @@ async fn chat_mixed_versions_logs_backups_and_retries() {
     let keyring = server.state().keyring.clone();
     // Warm the cache (as reading the log during the build does).
     let warm = kubeify_server::ops::logs::release_secrets(&db.pool, &keyring, release_id).await;
-    assert!(!warm.iter().any(|s| s == "q1we2r"));
+    assert!(!warm.values().iter().any(|s| s == "q1we2r"));
+    // A second batch for the same snapshot reuses the prepared set (its
+    // automaton is not built again).
+    let again = kubeify_server::ops::logs::release_secrets(&db.pool, &keyring, release_id).await;
+    assert!(std::sync::Arc::ptr_eq(&warm, &again));
     let mut built = early.clone();
     let mut service = kubeify_server::deploy::snapshot::ServiceEnv::default();
     service.env.insert("TOKEN".into(), "q1we2r".into());
@@ -2353,11 +2357,9 @@ async fn chat_mixed_versions_logs_backups_and_retries() {
         .unwrap();
     // What ingestion scrubs with now.
     let fresh = kubeify_server::ops::logs::release_secrets(&db.pool, &keyring, release_id).await;
+    assert!(!std::sync::Arc::ptr_eq(&warm, &fresh));
     assert_eq!(
-        kubeify_core::ops::logs::scrub(
-            "token q1we2r",
-            &kubeify_core::ops::logs::prepare_secrets(fresh)
-        ),
+        kubeify_core::ops::logs::scrub("token q1we2r", &fresh),
         "token [redacted]"
     );
     sqlx::query("INSERT INTO deployment_logs (deployment_id, seq, stream, line) VALUES ($1, 1, 'stdout', 'token q1we2r')")

@@ -3,8 +3,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use aho_corasick::Anchored;
-use aho_corasick::automaton::{Automaton, StateID};
 use zeroize::Zeroize;
 
 /// Replacement for scrubbed secret values.
@@ -103,24 +101,134 @@ pub fn level_of(line: &str) -> Level {
     Level::Unknown
 }
 
+/// Most bytes of secret values one set masks, counted as [`secret_values`]
+/// lists them (a multi-line value counts once whole and again for its
+/// lines). Far above real use (a release's variables and secret files come
+/// to kilobytes, rarely a few hundred), it bounds the automaton's memory
+/// (some 25 bytes per byte of values once built, about twice that while
+/// building) and build time (about a second at the bound). Past it no
+/// automaton is built and [`scrub`] masks every line whole.
+pub const MAX_SECRET_BYTES: usize = 4 * 1024 * 1024;
+
 /// Secret values prepared for [`scrub`] by [`prepare_secrets`]: the values
-/// and an Aho-Corasick automaton over them, built once per set. The values
-/// are zeroized when dropped (the automaton's tables are freed, not wiped).
+/// and an automaton over them, built once per set (keep it for as long as
+/// the same set masks lines). The values are zeroized when dropped; the
+/// automaton's transition table, which holds a copy of their bytes, is
+/// freed without being wiped.
 #[derive(Default)]
 pub struct Secrets {
     values: Vec<String>,
     matcher: Option<Matcher>,
+    /// Values that could not be prepared (past [`MAX_SECRET_BYTES`]): every
+    /// line is masked whole.
+    closed: bool,
 }
 
+/// An Aho-Corasick automaton that keeps, for each state, only the longest
+/// value ending there: from its own value, or else from its failure state.
+/// Building it and its memory are linear in the values' bytes, unlike an
+/// automaton listing every value that ends in each state (which grows with
+/// the product of the values' sizes when they overlap, e.g. runs of one
+/// byte).
 struct Matcher {
-    nfa: aho_corasick::nfa::noncontiguous::NFA,
-    /// The longest value ending in each match state.
-    longest: HashMap<StateID, usize>,
+    /// Children of the root by byte (0: none; the root is state 0).
+    root: Box<[u32; 256]>,
+    /// Other transitions, keyed `state << 8 | byte`.
+    next: HashMap<u32, u32>,
+    /// Failure state of each state.
+    fail: Vec<u32>,
+    /// The longest value ending in each state (0: none).
+    longest: Vec<u32>,
+}
+
+impl Matcher {
+    /// `None` past the size bound (state numbers must fit in 24 bits).
+    fn new(values: &[String]) -> Option<Self> {
+        let total: usize = values.iter().map(String::len).sum();
+        if total > MAX_SECRET_BYTES || total >= 1 << 24 {
+            return None;
+        }
+        let mut m = Self {
+            root: Box::new([0; 256]),
+            next: HashMap::new(),
+            fail: vec![0],
+            longest: vec![0],
+        };
+        // The trie; each state's parent, byte and depth, to fill in failure
+        // states in order of depth.
+        let mut parent: Vec<(u32, u8)> = vec![(0, 0)];
+        let mut depth: Vec<u32> = vec![0];
+        for v in values {
+            let mut s = 0u32;
+            for (i, &b) in v.as_bytes().iter().enumerate() {
+                s = match m.child(s, b) {
+                    Some(c) => c,
+                    None => {
+                        let c = u32::try_from(m.fail.len()).ok()?;
+                        m.fail.push(0);
+                        m.longest.push(0);
+                        parent.push((s, b));
+                        depth.push(u32::try_from(i + 1).ok()?);
+                        if s == 0 {
+                            m.root[usize::from(b)] = c;
+                        } else {
+                            m.next.insert(s << 8 | u32::from(b), c);
+                        }
+                        c
+                    }
+                };
+            }
+            m.longest[s as usize] = u32::try_from(v.len()).ok()?;
+        }
+        let mut order: Vec<u32> = (1..u32::try_from(m.fail.len()).ok()?).collect();
+        order.sort_unstable_by_key(|&c| depth[c as usize]);
+        drop(depth);
+        for c in order {
+            let (p, b) = parent[c as usize];
+            let f = if p == 0 {
+                0
+            } else {
+                m.step(m.fail[p as usize], b)
+            };
+            m.fail[c as usize] = f;
+            if m.longest[c as usize] == 0 {
+                // A shallower state: already final.
+                m.longest[c as usize] = m.longest[f as usize];
+            }
+        }
+        Some(m)
+    }
+
+    fn child(&self, s: u32, b: u8) -> Option<u32> {
+        let c = if s == 0 {
+            self.root[usize::from(b)]
+        } else {
+            self.next
+                .get(&(s << 8 | u32::from(b)))
+                .copied()
+                .unwrap_or(0)
+        };
+        (c != 0).then_some(c)
+    }
+
+    /// The state after `b` from `s`, following failure states as needed.
+    fn step(&self, mut s: u32, b: u8) -> u32 {
+        loop {
+            if let Some(c) = self.child(s, b) {
+                return c;
+            }
+            if s == 0 {
+                return 0;
+            }
+            s = self.fail[s as usize];
+        }
+    }
 }
 
 static NO_SECRETS: Secrets = Secrets {
     values: Vec::new(),
     matcher: None,
+    closed: false,
 };
 
 impl Secrets {
@@ -130,16 +238,43 @@ impl Secrets {
         &NO_SECRETS
     }
 
-    /// The values masked, unique, longest first.
+    /// The values masked, unique, longest first (none when the set is past
+    /// [`MAX_SECRET_BYTES`]).
     #[must_use]
     pub fn values(&self) -> &[String] {
         &self.values
     }
 
-    /// Whether there is nothing to mask.
+    /// Whether every line is masked whole: the values were past
+    /// [`MAX_SECRET_BYTES`].
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+    pub fn masks_everything(&self) -> bool {
+        self.closed
+    }
+
+    /// Marks in `reach` every match in `line` (see [`scrub_all`]); `false`:
+    /// mask the whole line.
+    fn mark(&self, line: &str, reach: &mut Vec<usize>) -> bool {
+        if self.closed {
+            return false;
+        }
+        let Some(m) = &self.matcher else {
+            return true;
+        };
+        let mut s = 0;
+        for (i, &b) in line.as_bytes().iter().enumerate() {
+            s = m.step(s, b);
+            let len = m.longest[s as usize] as usize;
+            if len > 0 {
+                let end = i + 1;
+                if reach.is_empty() {
+                    *reach = vec![0; line.len() + 1];
+                }
+                let start = end - len;
+                reach[start] = reach[start].max(end);
+            }
+        }
+        true
     }
 }
 
@@ -155,39 +290,6 @@ impl std::fmt::Debug for Secrets {
     }
 }
 
-/// The longest value matching in `sid`.
-fn longest_at(nfa: &impl Automaton, sid: StateID) -> usize {
-    (0..nfa.match_len(sid))
-        .map(|i| nfa.pattern_len(nfa.match_pattern(sid, i)))
-        .max()
-        .unwrap_or(0)
-}
-
-impl Matcher {
-    fn new(values: &[String]) -> Option<Self> {
-        let nfa = aho_corasick::nfa::noncontiguous::NFA::builder()
-            .match_kind(aho_corasick::MatchKind::Standard)
-            .build(values)
-            .ok()?;
-        let start = nfa.start_state(Anchored::No).ok()?;
-        // A search only ever stands in a state that spells a prefix of some
-        // value, and walking each value from the start goes through exactly
-        // those: the longest match of every match state is known up front,
-        // so a scan costs one step per byte however many values match there.
-        let mut longest = HashMap::new();
-        for v in values {
-            let mut sid = start;
-            for &b in v.as_bytes() {
-                sid = nfa.next_state(Anchored::No, sid, b);
-                if nfa.is_match(sid) {
-                    longest.entry(sid).or_insert_with(|| longest_at(&nfa, sid));
-                }
-            }
-        }
-        Some(Self { nfa, longest })
-    }
-}
-
 /// Replaces every occurrence of a secret value (at least
 /// [`MIN_SECRET_LEN`] bytes) with [`REDACTED`]. Occurrences that overlap
 /// (one secret's end inside another's) become one masked span, as in the
@@ -195,47 +297,29 @@ impl Matcher {
 /// stay two spans.
 ///
 /// Time and memory are linear in the line whatever the secrets: one
-/// automaton step per byte, and at each end position only the longest
-/// value ending there (every shorter one lies inside it, so the masked
-/// spans are the same). Values and lines are UTF-8, so every match starts
+/// automaton step per byte (amortized), and at each end position only the
+/// longest value ending there (every shorter one lies inside it, so the
+/// masked spans are the same). Values and lines are UTF-8, so every match starts
 /// and ends on a character boundary.
 #[must_use]
 pub fn scrub<'a>(line: &'a str, secrets: &Secrets) -> Cow<'a, str> {
-    let Some(m) = &secrets.matcher else {
-        // No automaton for a non-empty set (past the builder's size
-        // limits, far beyond any real set): mask the whole line.
-        return if secrets.values.is_empty() {
-            Cow::Borrowed(line)
-        } else {
-            Cow::Owned(REDACTED.to_owned())
-        };
-    };
-    let Ok(mut sid) = m.nfa.start_state(Anchored::No) else {
-        return Cow::Owned(REDACTED.to_owned());
-    };
+    scrub_all(line, [secrets])
+}
+
+/// [`scrub`] with several sets at once, as if they were one: matches of
+/// every set are found in the original line before anything is replaced,
+/// so a value of one set overlapping a value of another is masked as one
+/// span too.
+#[must_use]
+pub fn scrub_all<'a, 's>(
+    line: &'a str,
+    sets: impl IntoIterator<Item = &'s Secrets>,
+) -> Cow<'a, str> {
     // reach[i]: the furthest end of a match starting at byte i (0: none).
     let mut reach: Vec<usize> = Vec::new();
-    for (i, &b) in line.as_bytes().iter().enumerate() {
-        sid = m.nfa.next_state(Anchored::No, sid, b);
-        if !m.nfa.is_special(sid) {
-            continue;
-        }
-        if m.nfa.is_dead(sid) {
-            // Never with standard semantics; fail closed if it were.
+    for s in sets {
+        if !s.mark(line, &mut reach) {
             return Cow::Owned(REDACTED.to_owned());
-        }
-        if m.nfa.is_match(sid) {
-            let len = m
-                .longest
-                .get(&sid)
-                .copied()
-                .unwrap_or_else(|| longest_at(&m.nfa, sid));
-            let end = i + 1;
-            if reach.is_empty() {
-                reach = vec![0; line.len() + 1];
-            }
-            let start = end - len;
-            reach[start] = reach[start].max(end);
         }
     }
     if reach.is_empty() {
@@ -269,13 +353,12 @@ pub fn scrub<'a>(line: &'a str, secrets: &Secrets) -> Cow<'a, str> {
 /// short ones dropped, multi-line values split into their lines as well
 /// (with the same minimum: output arrives a line at a time, so each line
 /// must be masked on its own; a line padded with spaces is kept as printed
-/// and trimmed). Sets of values combine by concatenating them and calling
-/// this again.
+/// and trimmed). The values given and the duplicates dropped are zeroized.
 #[must_use]
 pub fn secret_values(values: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for v in values {
-        let v = v.trim_end_matches(['\n', '\r']).to_owned();
+    for mut given in values {
+        let v = given.trim_end_matches(['\n', '\r']);
         if v.contains('\n') {
             for raw in v.lines() {
                 let raw = raw.trim_end_matches('\r');
@@ -287,26 +370,47 @@ pub fn secret_values(values: impl IntoIterator<Item = String>) -> Vec<String> {
             }
         }
         if v.len() >= MIN_SECRET_LEN {
-            out.push(v);
+            out.push(v.to_owned());
         }
+        given.zeroize();
     }
     // By length, then value: equal values end up next to each other.
     out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    out.dedup();
+    out.dedup_by(|later, kept| {
+        let same = later == kept;
+        if same {
+            later.zeroize();
+        }
+        same
+    });
     out
 }
 
-/// [`secret_values`] with the automaton [`scrub`] runs, built once: keep
-/// the result for as long as the same set masks lines.
+/// [`secret_values`] with the automaton [`scrub`] runs. Building takes time
+/// and memory linear in the values: call it off async workers and keep the
+/// result for as long as the same set masks lines. Past
+/// [`MAX_SECRET_BYTES`] the set masks every line whole.
 #[must_use]
 pub fn prepare_secrets(values: impl IntoIterator<Item = String>) -> Secrets {
-    let values = secret_values(values);
-    let matcher = if values.is_empty() {
-        None
-    } else {
-        Matcher::new(&values)
-    };
-    Secrets { values, matcher }
+    let mut values = secret_values(values);
+    if values.is_empty() {
+        return Secrets::default();
+    }
+    match Matcher::new(&values) {
+        Some(m) => Secrets {
+            values,
+            matcher: Some(m),
+            closed: false,
+        },
+        None => {
+            values.zeroize();
+            Secrets {
+                values: Vec::new(),
+                matcher: None,
+                closed: true,
+            }
+        }
+    }
 }
 
 /// Escapes `%`, `_` and `\` for a `LIKE ... ESCAPE '\'` pattern.
@@ -388,19 +492,22 @@ mod tests {
         );
     }
 
-    /// Scrubbing time stays linear in the line, whatever the secrets: runs
-    /// of one byte (a secret file whose lines are `aaaa` up to 259 `a`s)
-    /// and many distinct values that overlap one another everywhere.
+    /// Preparing a set and scrubbing with it stay fast whatever the
+    /// secrets: runs of one byte (a secret file whose lines are `aaaa` up to
+    /// 259 `a`s) and many distinct values that overlap one another
+    /// everywhere (each state of the automaton then holds hundreds of
+    /// matches).
     #[test]
     fn overlapping_secret_sets_stay_linear() {
-        let line = "a".repeat(16 * 1024);
+        let started = std::time::Instant::now();
         let file: String = (4..260).map(|n| "a".repeat(n) + "\n").collect();
         let secrets = prepare_secrets(vec![file]);
+        let runs_prepare = started.elapsed();
+        let line = "a".repeat(16 * 1024);
         let started = std::time::Instant::now();
         assert_eq!(scrub(&line, &secrets), REDACTED);
-        let runs = started.elapsed();
+        let runs_scan = started.elapsed();
 
-        let line = "ab".repeat(8 * 1024);
         let values: Vec<String> = (4..132)
             .flat_map(|n| {
                 let ab: String = "ab".repeat(n).chars().take(n).collect();
@@ -409,16 +516,45 @@ mod tests {
             })
             .collect();
         assert_eq!(values.len(), 256);
+        let started = std::time::Instant::now();
         let secrets = prepare_secrets(values);
+        let distinct_prepare = started.elapsed();
+        let line = "ab".repeat(8 * 1024);
         let started = std::time::Instant::now();
         assert_eq!(scrub(&line, &secrets), REDACTED);
         assert_eq!(
             scrub(&format!("x{line}y"), &secrets),
             format!("x{REDACTED}y")
         );
-        let distinct = started.elapsed();
-        assert!(runs.as_secs_f64() < 1.0, "runs took {runs:?}");
-        assert!(distinct.as_secs_f64() < 1.0, "distinct took {distinct:?}");
+        let distinct_scan = started.elapsed();
+        // Many values ending in the same long run: an automaton listing
+        // every value that ends in each state would hold about
+        // 512 * 256 * 126 entries here (16 million).
+        let mut values: Vec<String> = (4..257).map(|n| "a".repeat(n)).collect();
+        values.extend((0..512).map(|i| format!("{i:04}{}", "a".repeat(256))));
+        let started = std::time::Instant::now();
+        let secrets = prepare_secrets(values);
+        let fan_prepare = started.elapsed();
+        let started = std::time::Instant::now();
+        let line = format!("x 0042{} y", "a".repeat(300));
+        assert_eq!(scrub(&line, &secrets), "x [redacted] y");
+        let fan_scan = started.elapsed();
+        let timings = format!(
+            "runs: prepare {runs_prepare:?}, scan {runs_scan:?}; \
+             distinct: prepare {distinct_prepare:?}, scan {distinct_scan:?}; \
+             fan: prepare {fan_prepare:?}, scan {fan_scan:?}"
+        );
+        for t in [
+            runs_prepare,
+            runs_scan,
+            distinct_prepare,
+            distinct_scan,
+            fan_prepare,
+            fan_scan,
+        ] {
+            assert!(t.as_secs_f64() < 1.0, "{timings}");
+        }
+        assert!(std::env::var_os("SCRUB_TIMINGS").is_none(), "{timings}");
     }
 
     /// The automaton masks exactly what every occurrence of every value
@@ -485,6 +621,95 @@ mod tests {
                     secrets.values()
                 );
             }
+        }
+    }
+
+    /// Past the size bound no automaton is built and every line is masked
+    /// whole; at the bound it is built as usual.
+    #[test]
+    fn oversized_secret_sets_mask_every_line() {
+        let big: Vec<String> = (0..9u8)
+            .map(|i| format!("{i}{}", "x".repeat(1024 * 1024)))
+            .collect();
+        let secrets = prepare_secrets(big);
+        assert!(secrets.masks_everything());
+        assert!(secrets.values().is_empty());
+        assert_eq!(scrub("nothing secret here", &secrets), REDACTED);
+        assert_eq!(scrub_all("plain", [Secrets::none(), &secrets]), REDACTED);
+
+        // Runs of one byte reach the bound in a few thousand states.
+        let mut runs: Vec<String> = Vec::new();
+        let mut total = 0;
+        for n in 4.. {
+            if total + n > MAX_SECRET_BYTES - 16 {
+                break;
+            }
+            total += n;
+            runs.push("y".repeat(n));
+        }
+        runs.push("token-0123456789".into());
+        let at_bound = prepare_secrets(runs.clone());
+        assert!(!at_bound.masks_everything());
+        assert_eq!(scrub("a token-0123456789 b", &at_bound), "a [redacted] b");
+        // One byte past the bound.
+        runs.push("z".repeat((MAX_SECRET_BYTES - total - 16 + 1).max(MIN_SECRET_LEN)));
+        assert!(prepare_secrets(runs).masks_everything());
+        assert!(!Secrets::none().masks_everything());
+        assert_eq!(scrub("plain", Secrets::none()), "plain");
+    }
+
+    /// Sets scrubbed together mask a value of one overlapping a value of
+    /// the other as one span, as one combined set would.
+    #[test]
+    fn sets_scrubbed_together_merge_overlaps() {
+        let own = prepare_secrets(vec!["abcdefgh".into()]);
+        let current = prepare_secrets(vec!["efgh1234".into()]);
+        assert_eq!(
+            scrub_all("x abcdefgh1234 y", [&own, &current]),
+            "x [redacted] y"
+        );
+        assert_eq!(
+            scrub_all("efgh1234abcdefgh", [&own, &current]),
+            "[redacted][redacted]"
+        );
+        assert!(matches!(
+            scrub_all("nothing", [&own, &current]),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    /// Prepares sets of realistic shape at 1 MiB and at the bound (release
+    /// build: `cargo test --release -- --ignored large_sets`).
+    #[test]
+    #[ignore = "timing report, run by hand"]
+    #[allow(clippy::print_stderr)]
+    fn large_sets_prepare_in_bounded_time() {
+        for total in [1024 * 1024, MAX_SECRET_BYTES - 64 * 1024] {
+            // Base64-looking tokens of 32-4096 bytes.
+            let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+            let mut values = Vec::new();
+            let mut size = 0;
+            while size < total {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let len = 32 + usize::try_from(seed % 4064).unwrap();
+                let v: String = (0..len)
+                    .map(|i| {
+                        let x = seed.rotate_left(u32::try_from(i % 64).unwrap()) as usize + i;
+                        char::from(
+                            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+                                [x % 64],
+                        )
+                    })
+                    .collect();
+                size += v.len();
+                values.push(v);
+            }
+            let started = std::time::Instant::now();
+            let secrets = prepare_secrets(values);
+            assert!(!secrets.masks_everything());
+            eprintln!("{total} bytes: prepared in {:?}", started.elapsed());
         }
     }
 

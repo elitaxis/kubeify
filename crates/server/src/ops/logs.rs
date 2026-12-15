@@ -13,10 +13,12 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use kubeify_core::ops::logs::{Level, Secrets, level_of, prepare_secrets, scrub, secret_values};
+use kubeify_core::ops::logs::{
+    Level, Secrets, level_of, prepare_secrets, scrub_all, secret_values,
+};
 use kubeify_core::{DeploymentId, ResourceId, ServerId};
 use kubeify_db::ops as db;
 use kubeify_db::{DbError, PgPool};
@@ -26,7 +28,6 @@ use time::{Date, OffsetDateTime};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use crate::agents::AgentHub;
 use crate::agents::session::SessionHandle;
@@ -37,7 +38,7 @@ use crate::secrets::Keyring;
 pub const CHANNEL_LOGS: &str = "kubeify_logs";
 /// How long resource placement is cached for scrubbing.
 const CACHE_TTL: Duration = Duration::from_secs(30);
-/// How long a release's secret values are cached for scrubbing.
+/// How long a release's prepared secrets are cached for scrubbing.
 const SECRETS_TTL: Duration = Duration::from_secs(300);
 /// Batches queued per agent stream before new ones are refused (the agent
 /// re-sends unacknowledged batches).
@@ -105,13 +106,16 @@ type SnapshotKey = (Uuid, String);
 /// Process-wide caches (keys are globally unique IDs). Expired entries are
 /// swept whenever a new one is inserted, so the maps hold only what was
 /// used within the TTL; cached secret values are zeroized when dropped.
+/// Secrets are cached prepared (with their automaton), so a log batch, a
+/// chat call or a Logs page reading the same snapshot again never rebuilds
+/// one.
 #[derive(Default)]
 struct Caches {
     placement: HashMap<Uuid, Placement>,
     /// By release and a fingerprint of its sealed snapshot: a compose build
     /// seals the snapshot again (with interpolated service secrets) under
     /// the same release, which must not keep the earlier set.
-    secrets: HashMap<SnapshotKey, (Instant, Zeroizing<Vec<String>>)>,
+    secrets: HashMap<SnapshotKey, (Instant, Arc<Secrets>)>,
     partitions: BTreeSet<(String, Date)>,
 }
 
@@ -121,9 +125,17 @@ impl Caches {
         self.placement.insert(resource, p);
     }
 
-    fn insert_secrets(&mut self, deployment: SnapshotKey, values: Zeroizing<Vec<String>>) {
+    /// Caches `set` unless another call prepared the same snapshot first;
+    /// returns the one cached.
+    fn insert_secrets(&mut self, deployment: SnapshotKey, set: Arc<Secrets>) -> Arc<Secrets> {
         self.secrets.retain(|_, (at, _)| at.elapsed() < SECRETS_TTL);
-        self.secrets.insert(deployment, (Instant::now(), values));
+        Arc::clone(
+            &self
+                .secrets
+                .entry(deployment)
+                .or_insert_with(|| (Instant::now(), set))
+                .1,
+        )
     }
 }
 
@@ -172,22 +184,23 @@ pub fn bundle_secrets(b: &snapshot::SecretBundle) -> Vec<String> {
     secret_values(b.secret_values().iter().map(|v| v.as_str().to_owned()))
 }
 
-/// Secret values of a release (every secret its sealed snapshot holds),
-/// prepared for [`scrub`]; empty when they cannot be loaded.
+/// Secrets of a release (every secret its sealed snapshot holds), prepared
+/// for [`scrub_all`]; empty when they cannot be loaded.
 pub async fn release_secrets(
     pool: &PgPool,
     keyring: &Keyring,
     deployment: DeploymentId,
-) -> Vec<String> {
+) -> Arc<Secrets> {
     release_secrets_checked(pool, keyring, deployment)
         .await
         .unwrap_or_default()
 }
 
-/// Secret values of a release, or `None` when they cannot be loaded (an
+/// Secrets of a release, prepared, or `None` when they cannot be loaded (an
 /// unknown deployment, a database or key error): callers that must not
 /// show unmasked lines fail closed on `None`. A release without a sealed
-/// snapshot has no secrets (`Some(vec![])`). Only successes are cached,
+/// snapshot has no secrets (an empty set). The automaton is built on a
+/// blocking thread, and only successes are cached,
 /// per sealed snapshot: each call reads only the snapshot's fingerprint, so
 /// one a compose build seals again (fresh nonce, interpolated service
 /// secrets) is never served from the cache of the one it replaced.
@@ -195,7 +208,7 @@ pub async fn release_secrets_checked(
     pool: &PgPool,
     keyring: &Keyring,
     deployment: DeploymentId,
-) -> Option<Vec<String>> {
+) -> Option<Arc<Secrets>> {
     let fingerprint = kubeify_db::deploy::snapshot_fingerprint(pool, deployment)
         .await
         .ok()??;
@@ -204,7 +217,7 @@ pub async fn release_secrets_checked(
         c.secrets
             .get(&key)
             .filter(|(at, _)| at.elapsed() < SECRETS_TTL)
-            .map(|(_, v)| v.to_vec())
+            .map(|(_, v)| Arc::clone(v))
     }) {
         return Some(s);
     }
@@ -220,10 +233,15 @@ pub async fn release_secrets_checked(
                 .ok()?,
         ),
     };
-    if let Ok(mut c) = caches().lock() {
-        c.insert_secrets(key, Zeroizing::new(values.clone()));
-    }
-    Some(values)
+    let set = Arc::new(
+        tokio::task::spawn_blocking(move || prepare_secrets(values))
+            .await
+            .ok()?,
+    );
+    Some(match caches().lock() {
+        Ok(mut c) => c.insert_secrets(key, set),
+        Err(_) => set,
+    })
 }
 
 /// Creates the partition of `day` unless this process knows it exists.
@@ -278,8 +296,9 @@ pub async fn ingest(
     let mut rows = db::NewLogLines::default();
     let mut usage: BTreeMap<(Uuid, Date), (i64, i64, i64)> = BTreeMap::new();
     let mut touched: BTreeSet<Uuid> = BTreeSet::new();
-    // Values are zeroized when a set is dropped.
-    let mut secrets: HashMap<(Uuid, Uuid), Secrets> = HashMap::new();
+    // A line's release and the current one, each prepared once and cached
+    // (see `release_secrets`), scrubbed together.
+    let mut secrets: HashMap<(Uuid, Uuid), Vec<Arc<Secrets>>> = HashMap::new();
     for e in batch.entries {
         let Ok(resource) = e.resource_id.parse::<Uuid>() else {
             continue;
@@ -308,18 +327,21 @@ pub async fn ingest(
         let deployment = e.deployment_id.parse::<Uuid>().unwrap_or(Uuid::nil());
         let key = (resource, deployment);
         if let std::collections::hash_map::Entry::Vacant(slot) = secrets.entry(key) {
-            let mut s = Vec::new();
+            let mut sets = Vec::new();
             if !deployment.is_nil() {
-                s.extend(release_secrets(pool, keyring, DeploymentId::from_uuid(deployment)).await);
+                sets.push(
+                    release_secrets(pool, keyring, DeploymentId::from_uuid(deployment)).await,
+                );
             }
             if let Some(cur) = p.current
                 && cur.as_uuid() != deployment
             {
-                s.extend(release_secrets(pool, keyring, cur).await);
+                sets.push(release_secrets(pool, keyring, cur).await);
             }
-            slot.insert(prepare_secrets(s));
+            slot.insert(sets);
         }
-        let line = scrub(&e.line, secrets.get(&key).unwrap_or(Secrets::none())).into_owned();
+        let sets = secrets.get(&key).into_iter().flatten().map(AsRef::as_ref);
+        let line = scrub_all(&e.line, sets).into_owned();
         let level = level_of(&line);
         let level = if level == Level::Unknown && e.stream == 2 {
             Level::Unknown

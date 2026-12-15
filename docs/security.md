@@ -2024,7 +2024,15 @@ decrypted from the deployment's sealed snapshot in memory — are replaced
 by `[redacted]` before a line is stored or streamed; values shorter than 4
 bytes are not masked (too noisy), multi-line secrets are also masked line
 by line. Scrubbing is exact matching: a secret the app prints transformed
-(base64, URL-encoded, split) is not caught — don't log secrets. An agent
+(base64, URL-encoded, split) is not caught — don't log secrets. Each
+release's secrets are prepared once per sealed snapshot (an automaton
+built off the request threads, in time and memory linear in the values,
+and cached for 5 minutes); scanning a line is linear in its length. The
+values are zeroized when a prepared set is dropped; the automaton's
+transition table holds a copy of their bytes and is freed without being
+wiped. A release whose secrets come to more than 4 MiB (each line of a
+multi-line secret counted too) is not prepared: every line it would mask
+is stored as `[redacted]` whole. An agent
 can only add lines for resources placed on its own server (checked per
 line). Logs are `log:read`; retention and size caps bound what is kept.
 Job output is masked by the agent the same way before it leaves the host.

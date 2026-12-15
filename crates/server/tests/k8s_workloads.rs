@@ -513,7 +513,7 @@ async fn create_app(api: &Http, env: &str, slug: &str, spec: Value) -> String {
 fn web_spec() -> Value {
     json!({
         "source": {"type": "image", "image": BUSYBOX},
-        "command": ["sh", "-c", "echo ok-$GREETING > /tmp/index.html; echo started-$GREETING; exec httpd -f -v -p 8080 -h /tmp"],
+        "command": ["sh", "-c", "echo ok-$GREETING > /tmp/index.html; echo started-$GREETING; echo token-$NET_TOKEN; exec httpd -f -v -p 8080 -h /tmp"],
         "ports": [{"container_port": 8080}],
         "health_check": {"probe": {"type": "http", "port": 8080, "path": "/"},
                          "interval_seconds": 2, "timeout_seconds": 2, "retries": 2},
@@ -1203,6 +1203,15 @@ async fn cron_storage_and_isolation() {
         .await,
         201,
     );
+    // Printed by the app: pod logs, read live or collected, show it masked.
+    expect(
+        &api.post(
+            &format!("/api/v1/environments/{prod}/variables"),
+            json!({"name": "NET_TOKEN", "value": "k8s-secret-0xFEEDFACE", "secret": true}),
+        )
+        .await,
+        201,
+    );
     let rid = create_app(&api, &prod, "web", web_spec()).await;
     deploy_ok(&api, &rid).await;
 
@@ -1390,13 +1399,21 @@ async fn cron_storage_and_isolation() {
         200,
     );
     assert!(pl["lines"].to_string().contains("started-net"), "{pl}");
+    assert!(pl["lines"].to_string().contains("token-[redacted]"), "{pl}");
+    assert!(!pl.to_string().contains("0xFEEDFACE"), "{pl}");
     wait_for("pod logs in the store", Duration::from_secs(60), || async {
         let l = expect(
-            &api.get(&format!("/api/v1/resources/{rid}/logs?q=started-net"))
+            &api.get(&format!("/api/v1/resources/{rid}/logs?q=token-"))
                 .await,
             200,
         );
-        !l["items"].as_array().unwrap().is_empty()
+        let items = l["items"].as_array().unwrap();
+        assert!(!l.to_string().contains("0xFEEDFACE"), "{l}");
+        items.iter().any(|i| {
+            i["line"]
+                .as_str()
+                .is_some_and(|l| l.contains("token-[redacted]"))
+        })
     })
     .await;
     let ws_url = format!(
