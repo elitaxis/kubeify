@@ -833,9 +833,6 @@ const MAX_MASKED_RELEASES: usize = 8;
 /// Pages of 1000 lines a log search reads (on masked text) before it stops.
 const MAX_SEARCH_PAGES: usize = 5;
 
-/// A release's secret values for masking stored lines again (the same set
-/// and routine as the storage-time scrubber, which caches them), or `None`
-/// when they cannot be loaded: then its lines must not go out.
 /// A release's secrets, prepared and cached per sealed snapshot (built off
 /// the async workers): `None` when they cannot be loaded.
 async fn release_secrets(
@@ -1391,13 +1388,20 @@ async fn get_server(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer 
         .map(|r| r.resource_id)
         .collect();
     let mut placed = Vec::new();
+    let mut truncated = false;
     for r in deploy_db::list_server_resources(&c.state.pool, ServerId::from_uuid(server_id))
         .await?
         .into_iter()
         .filter(|r| r.org_id == c.org && shown.contains(&r.id))
-        .take(MAX_ITEMS)
+        .take(MAX_ITEMS + 1)
     {
+        // One past the limit only says the list is cut, but it is still
+        // something this caller read.
         scope.need(resources::resource_target(&r), Permission::ResourceRead);
+        if placed.len() == MAX_ITEMS {
+            truncated = true;
+            break;
+        }
         let state = r
             .status
             .as_ref()
@@ -1410,6 +1414,7 @@ async fn get_server(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer 
         }));
     }
     out["resources"] = json!(placed);
+    out["resources_truncated"] = json!(truncated);
     Ok(out)
 }
 
