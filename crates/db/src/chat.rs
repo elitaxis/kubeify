@@ -15,6 +15,8 @@ pub struct Settings {
     pub base_url: Option<String>,
     pub model: String,
     pub api_key: Option<Vec<u8>>,
+    /// Reasoning effort: `off`, `low`, `medium`, `high` or `max`.
+    pub thinking: String,
 }
 
 pub async fn settings<'e>(
@@ -23,7 +25,7 @@ pub async fn settings<'e>(
 ) -> Result<Option<Settings>, DbError> {
     Ok(sqlx::query_as!(
         Settings,
-        "SELECT provider, base_url, model, api_key FROM ai_settings WHERE user_id = $1",
+        "SELECT provider, base_url, model, api_key, thinking FROM ai_settings WHERE user_id = $1",
         user as UserId
     )
     .fetch_optional(e)
@@ -32,30 +34,34 @@ pub async fn settings<'e>(
 
 /// A missing replacement preserves the old key only for the same destination.
 /// Do this in the upsert itself, including for concurrent settings edits.
+/// `thinking: None` keeps the stored effort (`off` for a new row).
 pub async fn save_settings(
     conn: &mut PgConnection,
     user: UserId,
     s: &Settings,
+    thinking: Option<&str>,
     clear: bool,
 ) -> Result<Settings, DbError> {
     Ok(sqlx::query_as!(
         Settings,
-        r#"INSERT INTO ai_settings (user_id, provider, base_url, model, api_key)
-           VALUES ($1, $2, $3, $4, $5)
+        r#"INSERT INTO ai_settings (user_id, provider, base_url, model, api_key, thinking)
+           VALUES ($1, $2, $3, $4, $5, COALESCE($7, 'off'))
            ON CONFLICT (user_id) DO UPDATE SET
                provider = EXCLUDED.provider, base_url = EXCLUDED.base_url, model = EXCLUDED.model,
+               thinking = COALESCE($7, ai_settings.thinking),
                api_key = CASE WHEN $6 THEN NULL
                               WHEN ai_settings.provider = EXCLUDED.provider AND
                                    ai_settings.base_url IS NOT DISTINCT FROM EXCLUDED.base_url
                               THEN COALESCE(EXCLUDED.api_key, ai_settings.api_key)
                               ELSE EXCLUDED.api_key END
-           RETURNING provider, base_url, model, api_key"#,
+           RETURNING provider, base_url, model, api_key, thinking"#,
         user as UserId,
         s.provider,
         s.base_url,
         s.model,
         s.api_key,
-        clear
+        clear,
+        thinking
     )
     .fetch_one(conn)
     .await?)
@@ -133,6 +139,23 @@ pub async fn append(
         turn.scope,
         turn.messages,
         turn.previous
+    )
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Changes only the reasoning effort of saved settings (`None`: nothing saved).
+pub async fn set_thinking(
+    conn: &mut PgConnection,
+    user: UserId,
+    thinking: &str,
+) -> Result<Option<Settings>, DbError> {
+    Ok(sqlx::query_as!(
+        Settings,
+        "UPDATE ai_settings SET thinking = $2 WHERE user_id = $1
+         RETURNING provider, base_url, model, api_key, thinking",
+        user as UserId,
+        thinking
     )
     .fetch_optional(conn)
     .await?)

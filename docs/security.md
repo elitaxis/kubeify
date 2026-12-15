@@ -723,27 +723,97 @@ encrypted with the instance data key and bound to the account, provider
 and base URL. The API returns only whether a key exists. The control
 plane forwards no browser cookies or Kubeify tokens to the provider.
 It pins connections to checked addresses, disables proxies and redirects,
-and caps the response and number of tool calls. An operator can approve
-[one private base URL](install.md#choosing-an-ai-provider).
+caps the response size and replaces the key with `[redacted]` (and drops
+NUL characters) in replies, reasoning text and stored tool calls. An operator can approve
+[one private base URL](install.md#choosing-an-ai-provider). Every chat
+route needs a signed-in browser session: API tokens are refused
+(`session_required`) and writes need the CSRF header, like every other
+session write.
 
-Messages and validated action proposals are stored in Postgres as shared
-organization records. Keep secrets out of messages. When you send a
-message, the provider you currently selected gets that text and up to six
-prior turns, including when you change providers. A model requesting live
-data receives only authorized resource names, IDs, status and available
-operations or server names, availability and update counts. Tools exclude
-logs, configuration and credentials. Only the conversation, validated
-proposals and the access requirements for tool data are retained. Model
-replies can repeat what the tools returned. The audit log records settings
-changes and message sends without transcripts or keys.
+Messages, validated action proposals, the model's reasoning text (when the
+provider returns it, at most 16 KiB) and a trace of each reply's tool calls
+are stored in Postgres as shared organization records. Keep secrets out of
+messages. When you send a message, the provider you currently selected gets
+that text and up to six prior turns (text only, not traces or reasoning),
+including when you change providers. A model requesting live data gets
+read-only projections ([n80](decisions.md#n80)): projects and environments
+(without resource counts); resources (source image or repository without
+credentials, builder, placement, replicas and each container's state,
+health, restarts, CPU and memory, ports, health check, current release);
+recent deployments with their failure reasons; the last 200 lines (14 KiB,
+newest kept) of a resource's container logs or a deployment's log; domains
+with their certificate state and, for one resource, where DNS points;
+backup schedules and runs; the "needs attention" items; and, with server
+pool access, servers with metrics, pending updates and the resources placed
+on them.
 
-The server reloads the session and roles after provider calls. Only the
+Log lines are masked as on the Logs page. Every secret of the release
+(runtime and build variables, secret files and Compose services' variables)
+of 4 bytes or more is `[redacted]` when a line is written, and so is each
+line of 4 bytes or more of a multi-line secret such as a secret file, since
+output is stored a line at a time. Overlapping secrets are masked as one
+span. The secrets come from the release's current sealed snapshot, so a
+snapshot that a Compose build seals again with interpolated service secrets
+is never masked with the earlier set. The chat masks the lines again with
+the same set before they go out, and leaves out lines it cannot mask: lines
+without a release (none of Kubeify's containers lack one), lines of a
+release whose snapshot cannot be read, and lines of more releases than one
+call loads. A text search the model asks for runs on the masked lines, over
+at most 5,000 recent lines, never on the stored text, so it cannot probe
+for a secret's contents.
+
+Each tool calls the dashboard's own API handler
+with the caller's live grants, so it sees exactly what the person could
+open in the dashboard, and keeps an allow-list of fields: never variable
+values, file contents, commands, labels (resource, placement and server),
+probe query strings, request headers, registry user names or passwords,
+keys or tokens. Tool arguments are untrusted: unknown fields, bad IDs and
+objects in other orgs are refused, and a trace stores a tool's name only
+when it is a known tool (`unknown_tool` otherwise).
+
+One reply makes at most 8 model calls (the last may not call tools) and runs
+at most 8 tool calls per model call (up to 8 more are answered as skipped,
+and further calls are dropped from the assistant message sent back).
+The model gets at most 16 KiB per tool result and 96 KiB per reply. The
+stored trace keeps at most 32 calls, 2 KiB of arguments and 16 KiB of result
+each, 64 KiB per reply. A reply has 170 s in total (the route's timeout is
+180 s). A thread takes 100 messages and stops accepting new ones at about
+1.5 MB. Each user has one reply in progress at a time and at most 30 sends
+in a burst, then 10 a minute (per control-plane instance). The audit log
+records settings changes and message sends without transcripts or keys.
+
+The server reloads the session and roles after each provider call, before
+each tool call and before tool results go back to the provider. Only the
 author can continue a thread. Other readers need `member:read` at org
-scope. Access to thread titles and messages also depends on current read
-permission for every resource and the server pool consulted through tools,
-including for the author. Models cannot execute changes. The dashboard
-asks the author to review a proposal and uses the normal resource endpoint
-with its permission checks, audit and deploy controls.
+scope. Access to thread titles and messages, including their stored tool
+calls, also depends on current access to everything the tools read for the
+thread: `resource:read` on each resource, `log:read` for logs (and the
+resource's visibility),
+`backup:read` for backups, `org:read` for certificates and backups, project
+and environment visibility, and server pool read. This applies to the
+author too. A scope that needs more than resources and the pool is
+sealed for 1.4.4 servers (during a rolling update or after a rollback):
+they refuse the thread to everyone rather than show what they cannot
+check ([n80](decisions.md#n80)). Models cannot execute changes. The dashboard asks the author to
+review a proposal and uses the normal resource endpoint with its permission
+checks, audit and deploy controls.
+
+Assistant replies are rendered as Markdown without raw HTML: HTML in a
+reply shows as text, links are limited to `http`, `https` and `mailto` and
+open with `rel="noopener noreferrer nofollow"`, and images are shown as
+links, never loaded, so a reply cannot fetch a URL that carries data out.
+An HTML or SVG block's Preview renders in an `<iframe sandbox>` without any
+allowance (no scripts, same origin, forms, popups or top navigation) from
+`srcdoc` with a `default-src 'none'` policy first, and the iframe inherits
+the dashboard's own policy as well. A sandboxed frame may still navigate
+itself, so before the preview is built its markup is parsed in an inert
+document and loses link, form and ping targets (links lose even
+`#fragments`, which in `srcdoc` resolve against the dashboard's address;
+SVG `xlink:href` included), refreshes, `<base>`, nested frames, SVG
+animation elements (which could set a link) and templates (declarative
+shadow roots), so no link in it leads to another page. Markup that cannot
+be cleaned up, or whose cleaned form changes when it is parsed again, is
+shown as code instead.
 
 ## Audit log (Phase 1)
 
@@ -1954,7 +2024,15 @@ decrypted from the deployment's sealed snapshot in memory — are replaced
 by `[redacted]` before a line is stored or streamed; values shorter than 4
 bytes are not masked (too noisy), multi-line secrets are also masked line
 by line. Scrubbing is exact matching: a secret the app prints transformed
-(base64, URL-encoded, split) is not caught — don't log secrets. An agent
+(base64, URL-encoded, split) is not caught — don't log secrets. Each
+release's secrets are prepared once per sealed snapshot (an automaton
+built off the request threads, in time and memory linear in the values,
+and cached for 5 minutes); scanning a line is linear in its length. The
+values are zeroized when a prepared set is dropped; the automaton's
+transition table holds a copy of their bytes and is freed without being
+wiped. A release whose secrets come to more than 4 MiB (each line of a
+multi-line secret counted too) is not prepared: every line it would mask
+is stored as `[redacted]` whole. An agent
 can only add lines for resources placed on its own server (checked per
 line). Logs are `log:read`; retention and size caps bound what is kept.
 Job output is masked by the agent the same way before it leaves the host.

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT provider, base_url, model, api_key FROM ai_settings WHERE user_id = $1",
+  "query": "UPDATE ai_settings SET thinking = $2 WHERE user_id = $1\n         RETURNING provider, base_url, model, api_key, thinking",
   "describe": {
     "columns": [
       {
@@ -46,19 +46,32 @@
             "name": "api_key"
           }
         }
+      },
+      {
+        "ordinal": 4,
+        "name": "thinking",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ai_settings",
+            "name": "thinking"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Uuid",
+        "Text"
       ]
     },
     "nullable": [
       false,
       true,
       false,
-      true
+      true,
+      false
     ]
   },
-  "hash": "f3efec24bb9693ae09f5d05ed97aca504fddfbd48d5298f49ab91d944e29a06c"
+  "hash": "18a02715135094cf7e6efc6af44868d092f2cbe6836fe1e24928ff7f93ee3dbe"
 }

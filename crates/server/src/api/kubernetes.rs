@@ -664,15 +664,15 @@ pub async fn pod_logs(
         .and_then(|a| a.get(l::A_RELEASE))
         .and_then(|s| s.parse::<Uuid>().ok());
     let secrets = match release {
-        Some(d) => kubeify_core::ops::logs::prepare_secrets(
+        Some(d) => {
             crate::ops::logs::release_secrets(
                 &state.pool,
                 &state.keyring,
                 kubeify_core::DeploymentId::from_uuid(d),
             )
-            .await,
-        ),
-        None => Vec::new(),
+            .await
+        }
+        None => std::sync::Arc::default(),
     };
     Ok(Json(PodLogs {
         lines: text

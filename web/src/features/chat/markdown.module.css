@@ -1,0 +1,292 @@
+/* Assistant replies: GitHub-flavored Markdown on the dashboard's type scale. Prose keeps a reading
+   measure; code, tables and previews are framed objects that may use the full column. */
+.markdown {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  font-size: var(--text-md);
+  line-height: var(--leading-md);
+  overflow-wrap: anywhere;
+}
+
+.markdown > * {
+  margin: 0;
+}
+
+.markdown :is(p, li, blockquote) {
+  max-width: 72ch;
+}
+
+.markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin-top: var(--space-2);
+  font-size: var(--text-md);
+  line-height: var(--leading-md);
+  font-weight: var(--weight-semibold);
+  text-wrap: balance;
+}
+
+.markdown h1 {
+  font-size: var(--text-lg);
+  line-height: var(--leading-lg);
+  letter-spacing: var(--tracking-title);
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown :is(ul, ol) {
+  display: grid;
+  gap: var(--space-1);
+  padding-left: var(--space-5);
+}
+
+.markdown li > :is(ul, ol) {
+  margin-top: var(--space-1);
+}
+
+.markdown li::marker {
+  color: var(--color-text-3);
+}
+
+/* GFM task lists: the checkbox replaces the bullet. */
+.markdown :global(.contains-task-list) {
+  padding-left: 0;
+  list-style: none;
+}
+
+.markdown :global(.task-list-item) input {
+  margin: 0 var(--space-2) 0 0;
+  vertical-align: -0.125em;
+  accent-color: var(--color-ink);
+}
+
+.markdown blockquote {
+  padding-left: var(--space-4);
+  border-left: 1px solid var(--color-border-strong);
+  color: var(--color-text-2);
+}
+
+.markdown hr {
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.markdown strong {
+  font-weight: var(--weight-semibold);
+}
+
+.link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--color-control-edge);
+  text-underline-offset: 0.2em;
+}
+
+.link:hover {
+  text-decoration-color: currentColor;
+}
+
+.imageUrl {
+  color: var(--color-text-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+}
+
+/* Inline code. */
+.markdown :not(pre) > code {
+  padding: 0.0625rem 0.3125rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-xs);
+  background: var(--color-bg-sunken);
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+}
+
+/* Tables: ruled rows on the one left edge, scrolling sideways inside their own region. */
+.tableScroll {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.tableScroll table {
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  overflow-wrap: normal;
+}
+
+.tableScroll :is(th, td) {
+  padding: var(--space-2) var(--space-4) var(--space-2) 0;
+  border-bottom: 1px solid var(--color-border);
+  text-align: start;
+  vertical-align: top;
+}
+
+.tableScroll :is(th, td):last-child {
+  padding-right: 0;
+}
+
+/* Names and IDs in a cell stay whole; the table scrolls sideways instead. */
+.tableScroll td code {
+  white-space: nowrap;
+}
+
+.tableScroll th {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-xs);
+  white-space: nowrap;
+}
+
+.tableScroll:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+/* Fenced code: one framed object with a sunken bar (language, actions) above the code. */
+.code {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+
+.codeBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: 2.25rem;
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-bg-sunken);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+}
+
+.codeLanguage {
+  color: var(--color-text-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  line-height: var(--leading-xs);
+}
+
+.codeActions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.pre {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  line-height: 1.25rem;
+  tab-size: 2;
+  overflow-wrap: normal;
+}
+
+.pre code {
+  font: inherit;
+  white-space: pre;
+}
+
+.pre:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+/* Syntax: tone and weight, not hue (ink is the only accent). Diffs keep the status tints DiffView uses. */
+.pre :global(.hljs-keyword),
+.pre :global(.hljs-selector-tag),
+.pre :global(.hljs-built_in),
+.pre :global(.hljs-meta .hljs-keyword),
+.pre :global(.hljs-doctag) {
+  font-weight: var(--weight-semibold);
+}
+
+.pre :global(.hljs-title),
+.pre :global(.hljs-section),
+.pre :global(.hljs-name),
+.pre :global(.hljs-selector-id),
+.pre :global(.hljs-selector-class) {
+  font-weight: var(--weight-medium);
+  text-decoration: underline;
+  text-decoration-color: var(--color-border-strong);
+  text-underline-offset: 0.25em;
+}
+
+.pre :global(.hljs-string),
+.pre :global(.hljs-attr),
+.pre :global(.hljs-attribute),
+.pre :global(.hljs-variable),
+.pre :global(.hljs-template-variable),
+.pre :global(.hljs-symbol),
+.pre :global(.hljs-bullet),
+.pre :global(.hljs-regexp) {
+  color: var(--color-text-2);
+}
+
+.pre :global(.hljs-number),
+.pre :global(.hljs-literal),
+.pre :global(.hljs-type),
+.pre :global(.hljs-params) {
+  font-style: italic;
+}
+
+.pre :global(.hljs-comment),
+.pre :global(.hljs-quote),
+.pre :global(.hljs-meta) {
+  color: var(--color-text-3);
+  font-style: italic;
+}
+
+.pre :global(.hljs-addition) {
+  display: inline-block;
+  min-width: 100%;
+  background: color-mix(in srgb, var(--color-ok) 8%, transparent);
+}
+
+.pre :global(.hljs-deletion) {
+  display: inline-block;
+  min-width: 100%;
+  background: color-mix(in srgb, var(--color-bad) 8%, transparent);
+}
+
+/* HTML and SVG previews render in a sandboxed frame on white, like a page would. */
+.preview {
+  display: grid;
+}
+
+.preview iframe {
+  display: block;
+  width: 100%;
+  height: 20rem;
+  border: 0;
+  background: #ffffff;
+  color-scheme: light;
+}
+
+/* `.markdown` scopes it so it outranks the prose measure (`.markdown :is(p, …)`). */
+.markdown .previewNote {
+  max-width: none;
+}
+
+.previewNote {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--color-border);
+  background: var(--color-bg-sunken);
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}

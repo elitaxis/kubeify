@@ -1413,7 +1413,10 @@ Open **AI chat → Model settings** and enter the model ID your provider
 accepts. OpenRouter requires your own API key. For an OpenAI-compatible
 provider, enter the base URL including the version path, for example
 `https://api.example.com/v1`. Kubeify appends `/chat/completions`.
-Choose a model with function calling for live resource and server queries.
+Choose a model with function calling (tools) for live questions about
+resources, deployments, logs, domains, servers and backups. **Thinking**
+sets the reasoning effort; a provider that rejects it gets the request
+again without it.
 
 The control plane connects to public HTTPS providers by default. To use
 a private service, set `server.trusted_ai_base_url` in the server config

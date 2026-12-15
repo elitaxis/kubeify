@@ -1,9 +1,15 @@
 //! Personal AI providers and shared, owner-written organization chats.
-//! Only the two speakers' text and validated proposals are persisted. The
-//! permission footprint of all tool results follows the thread forever.
+//! The two speakers' text, validated proposals, the model's reasoning text
+//! and a bounded trace of its tool calls are persisted. The permission
+//! footprint of all tool results follows the thread forever.
 
 mod provider;
 mod tools;
+
+use std::collections::HashSet;
+use std::num::NonZeroU32;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
@@ -20,6 +26,7 @@ use super::common::load_org;
 use crate::audit::{AuditEntry, AuditTarget, Mutation};
 use crate::auth::session::SessionCaller;
 use crate::error::{ApiError, ApiJson, ApiPath, Problem};
+use crate::http::rate_limit::KeyedLimiter;
 use crate::secrets::SecretContext;
 use crate::state::AppState;
 
@@ -30,12 +37,50 @@ pub enum ChatProvider {
     OpenaiCompatible,
 }
 
+/// How much the model reasons before answering. `off` sends no effort;
+/// the others are sent as `reasoning.effort` (OpenRouter, `max` as
+/// `xhigh`) or `reasoning_effort` (compatible endpoints). An endpoint that
+/// rejects it gets the request again without it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatThinking {
+    #[default]
+    Off,
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl ChatThinking {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "low" => Self::Low,
+            "medium" => Self::Medium,
+            "high" => Self::High,
+            "max" => Self::Max,
+            _ => Self::Off,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ChatSettings {
     provider: ChatProvider,
     base_url: Option<String>,
     model: String,
     has_api_key: bool,
+    thinking: ChatThinking,
 }
 
 impl From<db::Settings> for ChatSettings {
@@ -49,6 +94,7 @@ impl From<db::Settings> for ChatSettings {
             base_url: s.base_url,
             model: s.model,
             has_api_key: s.api_key.is_some(),
+            thinking: ChatThinking::parse(&s.thinking),
         }
     }
 }
@@ -65,6 +111,9 @@ pub struct ChatSettingsInput {
     api_key: Option<SecretString>,
     #[serde(default)]
     clear_api_key: bool,
+    /// Omit to keep the current level (`off` for new settings).
+    #[serde(default)]
+    thinking: Option<ChatThinking>,
 }
 
 fn key_context(user: UserId, settings: &db::Settings) -> SecretContext {
@@ -91,6 +140,7 @@ pub async fn get_settings(
                 base_url: None,
                 model: String::new(),
                 has_api_key: false,
+                thinking: ChatThinking::Off,
             },
             ChatSettings::from,
         ),
@@ -135,6 +185,7 @@ pub async fn save_settings(
         base_url,
         model: model.to_owned(),
         api_key: None,
+        thinking: String::new(),
     };
     if let Some(key) = input.api_key {
         if input.clear_api_key
@@ -157,11 +208,61 @@ pub async fn save_settings(
         );
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    let saved = db::save_settings(m.conn(), user, &settings, input.clear_api_key).await?;
+    let saved = db::save_settings(
+        m.conn(),
+        user,
+        &settings,
+        input.thinking.map(ChatThinking::as_str),
+        input.clear_api_key,
+    )
+    .await?;
     m.commit(AuditEntry::new(
         "ai.settings",
         AuditTarget::instance("user", Some(user.to_string()), &caller.label),
     ))
+    .await?;
+    Ok(Json(saved.into()))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChatThinkingInput {
+    thinking: ChatThinking,
+}
+
+/// Change only the thinking level (the composer's quick switch), so it
+/// never overwrites a provider, model or key saved elsewhere meanwhile.
+#[utoipa::path(
+    put, path = "/api/v1/account/ai/thinking", tag = "chat", operation_id = "saveChatThinking",
+    request_body = ChatThinkingInput,
+    responses(
+        (status = 200, description = "Saved settings.", body = ChatSettings),
+        (status = 422, description = "No provider and model saved yet.", body = Problem, content_type = "application/problem+json")
+    ),
+)]
+pub async fn save_thinking(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+    ApiJson(input): ApiJson<ChatThinkingInput>,
+) -> Result<Json<ChatSettings>, ApiError> {
+    let user = session.user_id;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let saved = db::set_thinking(m.conn(), user, input.thinking.as_str())
+        .await?
+        .ok_or_else(|| {
+            ApiError::invalid_field(
+                "thinking",
+                "required",
+                "Configure an AI provider and model first.",
+            )
+        })?;
+    m.commit(
+        AuditEntry::new(
+            "ai.settings",
+            AuditTarget::instance("user", Some(user.to_string()), &caller.label),
+        )
+        .metadata(json!({"thinking": input.thinking})),
+    )
     .await?;
     Ok(Json(saved.into()))
 }
@@ -207,13 +308,48 @@ pub enum ChatRole {
     Assistant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatToolStatus {
+    /// The tool answered.
+    Ok,
+    /// Not found, not permitted, invalid arguments or over a limit.
+    Refused,
+    /// The tool failed.
+    Error,
+}
+
+/// One tool call the assistant made for a reply, as stored: read-only
+/// projections that never contain secrets, capped (arguments 2 KiB, result
+/// 16 KiB, 64 KiB and 32 calls per reply).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct ChatToolCall {
+    /// Tool name.
+    name: String,
+    /// Arguments as compact JSON (empty when over the cap).
+    arguments: String,
+    status: ChatToolStatus,
+    /// Result as pretty-printed JSON, possibly cut short.
+    result: String,
+    /// Arguments or result were cut short.
+    truncated: bool,
+    duration_ms: u32,
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ChatMessage {
     role: ChatRole,
+    /// Markdown for the assistant, plain text for the user.
     content: String,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     action: Option<ChatAction>,
+    /// The model's reasoning text, when the provider returned it (16 KiB at most).
+    #[serde(default)]
+    thinking: Option<String>,
+    /// Tool calls made for this reply.
+    #[serde(default)]
+    tools: Vec<ChatToolCall>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -295,8 +431,9 @@ async fn load_thread(
     if (row.owner_id != user && !may_browse(actor, org)) || !scope.allowed(actor, org) {
         return Err(missing(id));
     }
-    let messages = serde_json::from_value(row.messages.take().ok_or_else(|| missing(id))?)
-        .map_err(ApiError::internal)?;
+    let messages: Vec<ChatMessage> =
+        serde_json::from_value(row.messages.take().ok_or_else(|| missing(id))?)
+            .map_err(ApiError::internal)?;
     Ok((
         ChatThread {
             chat: summary(row, user),
@@ -324,6 +461,67 @@ pub async fn get_chat(
     Ok(Json(load_thread(&state, &auth, org.id, id).await?.0))
 }
 
+/// Messages per thread (50 turns).
+const MAX_MESSAGES: usize = 100;
+/// Longest new message, in characters.
+const MAX_INPUT: usize = 8000;
+/// A thread accepts no new message once its stored transcript is this
+/// large; one reply adds at most ~130 KiB (reply, reasoning, trace).
+const MAX_TRANSCRIPT: usize = 1536 * 1024;
+/// Time for the whole reply: every model call and tool. Below the route's
+/// request timeout (`http::CHAT_REQUEST_TIMEOUT`).
+pub const REPLY_DEADLINE: Duration = Duration::from_secs(170);
+
+/// Sends per user: 30 in a burst, then 10 a minute (per control-plane
+/// instance; one reply at a time already bounds the load, and each send
+/// costs the user provider credits).
+fn send_limiter() -> &'static KeyedLimiter<UserId> {
+    static LIMITER: OnceLock<KeyedLimiter<UserId>> = OnceLock::new();
+    LIMITER.get_or_init(|| {
+        KeyedLimiter::per_minute(
+            NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN),
+            NonZeroU32::new(30).unwrap_or(NonZeroU32::MIN),
+        )
+    })
+}
+
+/// Users with a reply in progress on this instance: one at a time each.
+fn in_flight() -> &'static Mutex<HashSet<UserId>> {
+    static USERS: OnceLock<Mutex<HashSet<UserId>>> = OnceLock::new();
+    USERS.get_or_init(Mutex::default)
+}
+
+/// Marks a user busy until dropped, including when the request is cancelled.
+struct Busy(UserId);
+
+impl Busy {
+    fn take(user: UserId) -> Option<Self> {
+        let added = in_flight()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(user);
+        // Built only once the lock is released: dropping a `Busy` locks it again.
+        added.then(|| Self(user))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        in_flight()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// The one answer for a reply that ran out of time, wherever it stopped.
+fn too_slow() -> ApiError {
+    CoreError::Unavailable(
+        "The reply took too long. Try a narrower question or a lower thinking level.".into(),
+    )
+    .into()
+}
+
 /// Recheck this browser session after each potentially slow provider call.
 async fn current_actor(state: &AppState, auth: &SessionCaller) -> Result<Actor, ApiError> {
     let user_id = auth.session.user_id;
@@ -343,9 +541,10 @@ async fn current_actor(state: &AppState, auth: &SessionCaller) -> Result<Actor, 
         (status = 200, description = "Updated thread.", body = ChatThread),
         (status = 403, description = "Another user's chat is read-only.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Unknown or inaccessible chat.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Concurrent modification or full transcript.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Another reply in progress, concurrent modification or full transcript.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid message or missing configuration.", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "Provider unavailable.", body = Problem, content_type = "application/problem+json")
+        (status = 429, description = "Too many messages; retry later.", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "Provider unavailable or too slow.", body = Problem, content_type = "application/problem+json")
     ),
 )]
 pub async fn send_message(
@@ -356,7 +555,7 @@ pub async fn send_message(
 ) -> Result<Json<ChatThread>, ApiError> {
     let org = load_org(&state, &auth.caller, OrgId::from_uuid(org_id)).await?;
     let content = input.content.trim();
-    if content.is_empty() || content.chars().count() > 8000 || content.contains('\0') {
+    if content.is_empty() || content.chars().count() > MAX_INPUT || content.contains('\0') {
         return Err(ApiError::invalid_field(
             "content",
             "invalid_length",
@@ -364,6 +563,14 @@ pub async fn send_message(
         ));
     }
     let user = auth.session.user_id;
+    let _busy = Busy::take(user).ok_or_else(|| {
+        CoreError::Conflict("Wait for the reply to your previous message.".into())
+    })?;
+    send_limiter()
+        .check(&user)
+        .map_err(|retry| CoreError::RateLimited {
+            retry_after_secs: Some(retry),
+        })?;
     let now = OffsetDateTime::now_utc();
     let (mut thread, mut scope) = if let Some(id) = input.chat_id {
         load_thread(&state, &auth, org.id, id).await?
@@ -393,9 +600,12 @@ pub async fn send_message(
         ));
     }
     let previous = thread.messages.len();
-    if previous >= 100 {
+    let stored = serde_json::to_vec(&thread.messages)
+        .map_err(ApiError::internal)?
+        .len();
+    if previous >= MAX_MESSAGES || stored > MAX_TRANSCRIPT {
         return Err(CoreError::Conflict(
-            "This chat has reached 50 turns. Start a new chat.".into(),
+            "This chat is full (50 turns or about 1.5 MB). Start a new chat.".into(),
         )
         .into());
     }
@@ -404,13 +614,23 @@ pub async fn send_message(
         content: content.into(),
         created_at: now,
         action: None,
+        thinking: None,
+        tools: Vec::new(),
     });
-    let reply = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
-        provider::reply(&state, &auth, org.id, &mut scope, &thread.messages),
+    let deadline = tokio::time::Instant::now() + REPLY_DEADLINE;
+    let reply = tokio::time::timeout_at(
+        deadline,
+        provider::reply(
+            &state,
+            &auth,
+            org.id,
+            &mut scope,
+            &thread.messages,
+            deadline,
+        ),
     )
     .await
-    .map_err(|_| CoreError::Timeout)??;
+    .map_err(|_| too_slow())??;
     thread.messages.push(reply);
     let chat = &mut thread.chat;
     let mut m = Mutation::begin(&state.pool, &auth.caller).await?;

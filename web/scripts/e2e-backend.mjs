@@ -119,7 +119,8 @@ export async function start() {
     KUBEIFY_SERVER_DATA_DIR: dataDir,
     KUBEIFY_SERVER_PUBLIC_BASE_URL: `http://localhost:${WEB_PORT}`,
     // The test proxy also serves a local OpenAI-compatible endpoint.
-    KUBEIFY_SERVER_TRUSTED_AI_BASE_URL: `http://127.0.0.1:${WEB_PORT}/__e2e/ai/v1`,
+    // The suite's mock model; a live run against a private endpoint names that one instead.
+    KUBEIFY_SERVER_TRUSTED_AI_BASE_URL: process.env.E2E_TRUSTED_AI_BASE_URL ?? `http://127.0.0.1:${WEB_PORT}/__e2e/ai/v1`,
     KUBEIFY_SERVER_RATE_LIMIT_ENABLED: "false",
     // The dashboard: the static export `pnpm build` wrote (Playwright's web server step runs it before this).
     KUBEIFY_SERVER_WEB_ROOT: path.join(webRoot, "out"),

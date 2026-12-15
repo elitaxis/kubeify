@@ -17,7 +17,7 @@ use std::time::Duration;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, LogParams};
 use kubeify_core::DeploymentId;
-use kubeify_core::ops::logs::{level_of, prepare_secrets, scrub};
+use kubeify_core::ops::logs::{Secrets, level_of, scrub};
 use kubeify_db::ops as db;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -96,7 +96,7 @@ pub async fn collect_resource(
         .map_err(|e| e.to_string())?;
     let api: Api<Pod> = Api::namespaced(client.clone(), ns);
     let mut rows = db::NewLogLines::default();
-    let mut secrets: BTreeMap<Uuid, Vec<String>> = BTreeMap::new();
+    let mut secrets: BTreeMap<Uuid, std::sync::Arc<Secrets>> = BTreeMap::new();
     let now = OffsetDateTime::now_utc();
     for p in &pods {
         let Some(name) = p.metadata.name.clone() else {
@@ -144,8 +144,10 @@ pub async fn collect_resource(
             .and_then(|s| s.parse::<Uuid>().ok())
             .unwrap_or(Uuid::nil());
         if let std::collections::btree_map::Entry::Vacant(slot) = secrets.entry(release) {
+            // Prepared once per snapshot and cached (built off the async
+            // workers).
             let s = if release.is_nil() {
-                Vec::new()
+                std::sync::Arc::default()
             } else {
                 crate::ops::logs::release_secrets(
                     &state.pool,
@@ -154,7 +156,7 @@ pub async fn collect_resource(
                 )
                 .await
             };
-            slot.insert(prepare_secrets(s));
+            slot.insert(s);
         }
         let mut last = since;
         for raw in text.lines() {
@@ -165,8 +167,11 @@ pub async fn collect_resource(
                 continue;
             }
             let at = at.min(now);
-            let clean =
-                scrub(line, secrets.get(&release).map_or(&[][..], Vec::as_slice)).into_owned();
+            let clean = scrub(
+                line,
+                secrets.get(&release).map_or(Secrets::none(), AsRef::as_ref),
+            )
+            .into_owned();
             rows.at.push(at);
             rows.resource_id.push(resource);
             rows.container.push(name.clone());
