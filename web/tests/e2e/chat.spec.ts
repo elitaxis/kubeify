@@ -24,7 +24,8 @@ test("personal model settings, persistent chats and another member’s read-only
     await expect(dialog).toBeHidden()
     await expect(author.getByText("test-model")).toBeVisible()
     const composer = author.getByRole("textbox", { name: "Message" })
-    await composer.fill("How is my deployment?")
+    // A title no other test uses: specs run in parallel in one org, so "Other chats" lists their chats too.
+    await composer.fill("How is my deployment (read-only view)?")
     await composer.press("Enter")
     const log = author.getByRole("log", { name: "Conversation" })
     await expect(log).toContainText("The deployment looks healthy.")
@@ -51,6 +52,7 @@ test("personal model settings, persistent chats and another member’s read-only
 
     await page.goto("/chat")
     await page.getByRole("tab", { name: "Other chats" }).click()
+    await page.getByRole("button", { name: /How is my deployment \(read-only view\)/ }).click()
     await expect(page.getByText("Read only · Mo Member")).toBeVisible()
     await expect(page.getByRole("log")).toContainText("Check it again.")
     await expect(page.getByRole("textbox", { name: "Message" })).toHaveCount(0)
@@ -58,7 +60,7 @@ test("personal model settings, persistent chats and another member’s read-only
     await review(page, "ai-chat-read-only")
     const path = `/orgs/${org.id}/chats`
     const { chats } = await owner.get<{ chats: { id: string; mine: boolean; title: string }[] }>(path)
-    const chat = chats.find((item) => !item.mine && item.title === "How is my deployment?")!
+    const chat = chats.find((item) => !item.mine && item.title === "How is my deployment (read-only view)?")!
     await owner.send("POST", path, { chat_id: chat.id, content: "Reply from someone else" }, 403)
     expect((await owner.get<{ model: string }>("/account/ai")).model).toBe("")
   } finally {
