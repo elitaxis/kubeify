@@ -672,7 +672,7 @@ pub async fn pod_logs(
             )
             .await,
         ),
-        None => Vec::new(),
+        None => kubeify_core::ops::logs::Secrets::default(),
     };
     Ok(Json(PodLogs {
         lines: text

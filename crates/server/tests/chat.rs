@@ -2354,7 +2354,10 @@ async fn chat_mixed_versions_logs_backups_and_retries() {
     // What ingestion scrubs with now.
     let fresh = kubeify_server::ops::logs::release_secrets(&db.pool, &keyring, release_id).await;
     assert_eq!(
-        kubeify_core::ops::logs::scrub("token q1we2r", &fresh),
+        kubeify_core::ops::logs::scrub(
+            "token q1we2r",
+            &kubeify_core::ops::logs::prepare_secrets(fresh)
+        ),
         "token [redacted]"
     );
     sqlx::query("INSERT INTO deployment_logs (deployment_id, seq, stream, line) VALUES ($1, 1, 'stdout', 'token q1we2r')")

@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use kubeify_core::ops::logs::{Level, level_of, prepare_secrets, scrub};
+use kubeify_core::ops::logs::{Level, Secrets, level_of, prepare_secrets, scrub, secret_values};
 use kubeify_core::{DeploymentId, ResourceId, ServerId};
 use kubeify_db::ops as db;
 use kubeify_db::{DbError, PgPool};
@@ -162,13 +162,14 @@ async fn placement(pool: &PgPool, resource: Uuid) -> Result<Option<Placement>, D
     Ok(Some(p))
 }
 
-/// Every secret value of a sealed bundle, prepared for [`scrub`]: runtime
+/// Every secret value of a sealed bundle, as [`secret_values`] lists them
+/// (give it to [`prepare_secrets`] to mask lines): runtime
 /// and build variables, secret files and compose services' variables
 /// (which may interpolate build-only secrets), as deployment logs are
 /// scrubbed.
 #[must_use]
 pub fn bundle_secrets(b: &snapshot::SecretBundle) -> Vec<String> {
-    prepare_secrets(b.secret_values().iter().map(|v| v.as_str().to_owned()))
+    secret_values(b.secret_values().iter().map(|v| v.as_str().to_owned()))
 }
 
 /// Secret values of a release (every secret its sealed snapshot holds),
@@ -277,7 +278,8 @@ pub async fn ingest(
     let mut rows = db::NewLogLines::default();
     let mut usage: BTreeMap<(Uuid, Date), (i64, i64, i64)> = BTreeMap::new();
     let mut touched: BTreeSet<Uuid> = BTreeSet::new();
-    let mut secrets: HashMap<(Uuid, Uuid), Zeroizing<Vec<String>>> = HashMap::new();
+    // Values are zeroized when a set is dropped.
+    let mut secrets: HashMap<(Uuid, Uuid), Secrets> = HashMap::new();
     for e in batch.entries {
         let Ok(resource) = e.resource_id.parse::<Uuid>() else {
             continue;
@@ -315,9 +317,9 @@ pub async fn ingest(
             {
                 s.extend(release_secrets(pool, keyring, cur).await);
             }
-            slot.insert(Zeroizing::new(prepare_secrets(s)));
+            slot.insert(prepare_secrets(s));
         }
-        let line = scrub(&e.line, secrets.get(&key).map_or(&[][..], |v| v.as_slice())).into_owned();
+        let line = scrub(&e.line, secrets.get(&key).unwrap_or(Secrets::none())).into_owned();
         let level = level_of(&line);
         let level = if level == Level::Unknown && e.stream == 2 {
             Level::Unknown
@@ -520,7 +522,7 @@ mod tests {
         assert_eq!(
             kubeify_core::ops::logs::scrub(
                 "npm build-secret-npm-1, db compose-secret-db-2, public-build-arg",
-                &secrets
+                &prepare_secrets(secrets)
             ),
             "npm [redacted], db [redacted], public-build-arg"
         );

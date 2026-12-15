@@ -6,11 +6,13 @@
 //! names, limits and any proposed operation.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use kubeify_core::authz::{self, Actor, Permission, Target};
+use kubeify_core::ops::logs::{Secrets, prepare_secrets, scrub};
 use kubeify_core::{OrgId, ProjectId, ResourceId, ServerId};
 use kubeify_db::{attention as attention_db, deploy as deploy_db, tenancy};
 use serde::de::DeserializeOwned;
@@ -838,6 +840,22 @@ async fn release_secrets(c: &Call<'_>, release: kubeify_core::DeploymentId) -> O
     crate::ops::logs::release_secrets_checked(&c.state.pool, &c.state.keyring, release).await
 }
 
+/// Masks lines on a blocking thread, each with its own set (`None`: it
+/// cannot be masked and is left out), so a page of long lines never holds
+/// an async worker.
+async fn mask_lines(
+    lines: Vec<(String, Option<Arc<Secrets>>)>,
+) -> Result<Vec<Option<String>>, Fail> {
+    tokio::task::spawn_blocking(move || {
+        lines
+            .into_iter()
+            .map(|(line, mask)| mask.map(|m| scrub(&line, &m).into_owned()))
+            .collect()
+    })
+    .await
+    .map_err(|e| Fail::Error(ApiError::internal(e)))
+}
+
 const UNMASKABLE: &str =
     "This log can't be shown right now: the secrets needed to mask it could not be loaded.";
 
@@ -875,9 +893,10 @@ async fn get_deployment_log(c: &Call<'_>, scope: &mut ReadScope, args: Value) ->
         Err(e) => return Err(e),
     };
     scope.need(resources::resource_target(&r), Permission::LogRead);
-    let Some(secrets) = release_secrets(c, d.id).await else {
+    let Some(values) = release_secrets(c, d.id).await else {
         return refuse(UNMASKABLE);
     };
+    let secrets = Arc::new(prepare_secrets(values));
     // The real tail: start `max` lines before the end, then page as the
     // dashboard does (the endpoint returns at most 5000 lines a page).
     let len = deploy_db::deployment_log_len(&c.state.pool, d.id).await?;
@@ -898,13 +917,18 @@ async fn get_deployment_log(c: &Call<'_>, scope: &mut ReadScope, args: Value) ->
         )
         .await?;
         let stalled = page.items.is_empty() || page.next_after == after;
-        lines.extend(page.items.into_iter().map(|l| {
-            format!(
-                "{} {}",
-                l.stream,
-                kubeify_core::ops::logs::scrub(&l.line, &secrets)
-            )
-        }));
+        let (streams, raw): (Vec<_>, Vec<_>) = page
+            .items
+            .into_iter()
+            .map(|l| (l.stream, (l.line, Some(Arc::clone(&secrets)))))
+            .unzip();
+        let masked = mask_lines(raw).await?;
+        lines.extend(
+            streams
+                .into_iter()
+                .zip(masked)
+                .map(|(stream, line)| format!("{stream} {}", line.unwrap_or_default())),
+        );
         if stalled || page.next_after >= len || lines.len() >= max {
             break;
         }
@@ -936,7 +960,6 @@ struct LogsArg {
 
 async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answer {
     use kubeify_core::DeploymentId;
-    use kubeify_core::ops::logs::{prepare_secrets, scrub};
     let a = parse::<LogsArg>(args)?;
     let max = line_count(a.lines);
     let r = c.resource(a.resource_id, Permission::LogRead).await?;
@@ -974,7 +997,7 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
         },
         None => Vec::new(),
     };
-    let mut masks: HashMap<DeploymentId, Option<Vec<String>>> = HashMap::new();
+    let mut masks: HashMap<DeploymentId, Option<Arc<Secrets>>> = HashMap::new();
     let mut kept: Vec<String> = Vec::new();
     let mut omitted = 0;
     let mut before: Option<String> = None;
@@ -988,34 +1011,48 @@ async fn get_resource_logs(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> 
         .map_err(|_| Fail::Refused("Invalid level or stream.".into()))?;
         let Json(page) =
             logs::search_logs(c.st(), c.who(), ApiPath(a.resource_id), ApiQuery(query)).await?;
-        for l in page.items {
+        // The sets this page needs, in line order, then the page masked off
+        // the async workers.
+        for l in &page.items {
+            let Some(release) = l.deployment_id.map(DeploymentId::from_uuid) else {
+                continue;
+            };
+            if masks.contains_key(&release) {
+                continue;
+            }
+            let loaded = if Some(release) == r.current_deployment_id {
+                Some(Arc::new(prepare_secrets(current.clone())))
+            } else if masks.len() < MAX_MASKED_RELEASES {
+                release_secrets(c, release).await.map(|mut own| {
+                    own.extend(current.iter().cloned());
+                    Arc::new(prepare_secrets(own))
+                })
+            } else {
+                None
+            };
+            masks.insert(release, loaded);
+        }
+        let mut items = page.items;
+        let raw = items
+            .iter_mut()
+            .map(|l| {
+                let mask = l
+                    .deployment_id
+                    .and_then(|id| masks.get(&DeploymentId::from_uuid(id)).cloned().flatten());
+                (std::mem::take(&mut l.line), mask)
+            })
+            .collect();
+        let masked = mask_lines(raw).await?;
+        for (l, line) in items.into_iter().zip(masked) {
             // Full with lines left unread in this page: the answer is cut.
             if kept.len() == max {
                 cut = true;
                 break;
             }
-            let Some(release) = l.deployment_id.map(DeploymentId::from_uuid) else {
+            let Some(line) = line else {
                 omitted += 1;
                 continue;
             };
-            if !masks.contains_key(&release) {
-                let loaded = if Some(release) == r.current_deployment_id {
-                    Some(current.clone())
-                } else if masks.len() < MAX_MASKED_RELEASES {
-                    release_secrets(c, release).await.map(|mut own| {
-                        own.extend(current.iter().cloned());
-                        prepare_secrets(own)
-                    })
-                } else {
-                    None
-                };
-                masks.insert(release, loaded);
-            }
-            let Some(Some(mask)) = masks.get(&release) else {
-                omitted += 1;
-                continue;
-            };
-            let line = scrub(&l.line, mask);
             if needle
                 .as_ref()
                 .is_some_and(|n| !line.to_lowercase().contains(n))

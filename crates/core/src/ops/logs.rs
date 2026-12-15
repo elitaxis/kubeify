@@ -1,6 +1,11 @@
 //! Container logs: secret scrubbing, level heuristic, search input.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+
+use aho_corasick::Anchored;
+use aho_corasick::automaton::{Automaton, StateID};
+use zeroize::Zeroize;
 
 /// Replacement for scrubbed secret values.
 pub const REDACTED: &str = "[redacted]";
@@ -98,28 +103,139 @@ pub fn level_of(line: &str) -> Level {
     Level::Unknown
 }
 
+/// Secret values prepared for [`scrub`] by [`prepare_secrets`]: the values
+/// and an Aho-Corasick automaton over them, built once per set. The values
+/// are zeroized when dropped (the automaton's tables are freed, not wiped).
+#[derive(Default)]
+pub struct Secrets {
+    values: Vec<String>,
+    matcher: Option<Matcher>,
+}
+
+struct Matcher {
+    nfa: aho_corasick::nfa::noncontiguous::NFA,
+    /// The longest value ending in each match state.
+    longest: HashMap<StateID, usize>,
+}
+
+static NO_SECRETS: Secrets = Secrets {
+    values: Vec::new(),
+    matcher: None,
+};
+
+impl Secrets {
+    /// An empty set: [`scrub`] leaves every line as it is.
+    #[must_use]
+    pub fn none() -> &'static Self {
+        &NO_SECRETS
+    }
+
+    /// The values masked, unique, longest first.
+    #[must_use]
+    pub fn values(&self) -> &[String] {
+        &self.values
+    }
+
+    /// Whether there is nothing to mask.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+}
+
+impl Drop for Secrets {
+    fn drop(&mut self) {
+        self.values.zeroize();
+    }
+}
+
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Secrets({} values)", self.values.len())
+    }
+}
+
+/// The longest value matching in `sid`.
+fn longest_at(nfa: &impl Automaton, sid: StateID) -> usize {
+    (0..nfa.match_len(sid))
+        .map(|i| nfa.pattern_len(nfa.match_pattern(sid, i)))
+        .max()
+        .unwrap_or(0)
+}
+
+impl Matcher {
+    fn new(values: &[String]) -> Option<Self> {
+        let nfa = aho_corasick::nfa::noncontiguous::NFA::builder()
+            .match_kind(aho_corasick::MatchKind::Standard)
+            .build(values)
+            .ok()?;
+        let start = nfa.start_state(Anchored::No).ok()?;
+        // A search only ever stands in a state that spells a prefix of some
+        // value, and walking each value from the start goes through exactly
+        // those: the longest match of every match state is known up front,
+        // so a scan costs one step per byte however many values match there.
+        let mut longest = HashMap::new();
+        for v in values {
+            let mut sid = start;
+            for &b in v.as_bytes() {
+                sid = nfa.next_state(Anchored::No, sid, b);
+                if nfa.is_match(sid) {
+                    longest.entry(sid).or_insert_with(|| longest_at(&nfa, sid));
+                }
+            }
+        }
+        Some(Self { nfa, longest })
+    }
+}
+
 /// Replaces every occurrence of a secret value (at least
 /// [`MIN_SECRET_LEN`] bytes) with [`REDACTED`]. Occurrences that overlap
 /// (one secret's end inside another's) become one masked span, as in the
-/// build scrubber, so no part of either is left in clear. Memory stays
-/// proportional to the line, whatever the number of secrets or matches:
-/// each start position keeps only the furthest end that begins there.
+/// build scrubber, so no part of either is left in clear; touching ones
+/// stay two spans.
+///
+/// Time and memory are linear in the line whatever the secrets: one
+/// automaton step per byte, and at each end position only the longest
+/// value ending there (every shorter one lies inside it, so the masked
+/// spans are the same). Values and lines are UTF-8, so every match starts
+/// and ends on a character boundary.
 #[must_use]
-pub fn scrub<'a>(line: &'a str, secrets: &[String]) -> Cow<'a, str> {
+pub fn scrub<'a>(line: &'a str, secrets: &Secrets) -> Cow<'a, str> {
+    let Some(m) = &secrets.matcher else {
+        // No automaton for a non-empty set (past the builder's size
+        // limits, far beyond any real set): mask the whole line.
+        return if secrets.values.is_empty() {
+            Cow::Borrowed(line)
+        } else {
+            Cow::Owned(REDACTED.to_owned())
+        };
+    };
+    let Ok(mut sid) = m.nfa.start_state(Anchored::No) else {
+        return Cow::Owned(REDACTED.to_owned());
+    };
     // reach[i]: the furthest end of a match starting at byte i (0: none).
     let mut reach: Vec<usize> = Vec::new();
-    for s in secrets {
-        if s.len() < MIN_SECRET_LEN {
+    for (i, &b) in line.as_bytes().iter().enumerate() {
+        sid = m.nfa.next_state(Anchored::No, sid, b);
+        if !m.nfa.is_special(sid) {
             continue;
         }
-        let mut from = 0;
-        while let Some(i) = line[from..].find(s.as_str()) {
-            let start = from + i;
+        if m.nfa.is_dead(sid) {
+            // Never with standard semantics; fail closed if it were.
+            return Cow::Owned(REDACTED.to_owned());
+        }
+        if m.nfa.is_match(sid) {
+            let len = m
+                .longest
+                .get(&sid)
+                .copied()
+                .unwrap_or_else(|| longest_at(&m.nfa, sid));
+            let end = i + 1;
             if reach.is_empty() {
                 reach = vec![0; line.len() + 1];
             }
-            reach[start] = reach[start].max(start + s.len());
-            from = start + line[start..].chars().next().map_or(1, char::len_utf8);
+            let start = end - len;
+            reach[start] = reach[start].max(end);
         }
     }
     if reach.is_empty() {
@@ -149,12 +265,14 @@ pub fn scrub<'a>(line: &'a str, secrets: &[String]) -> Cow<'a, str> {
     Cow::Owned(out)
 }
 
-/// Orders secrets for [`scrub`]: unique by value, longest first, short ones
-/// dropped, multi-line values split into their lines as well (with the same
-/// minimum: output arrives a line at a time, so each line must be masked on
-/// its own; a line padded with spaces is kept as printed and trimmed).
+/// Secret values as [`scrub`] masks them: unique by value, longest first,
+/// short ones dropped, multi-line values split into their lines as well
+/// (with the same minimum: output arrives a line at a time, so each line
+/// must be masked on its own; a line padded with spaces is kept as printed
+/// and trimmed). Sets of values combine by concatenating them and calling
+/// this again.
 #[must_use]
-pub fn prepare_secrets(values: impl IntoIterator<Item = String>) -> Vec<String> {
+pub fn secret_values(values: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for v in values {
         let v = v.trim_end_matches(['\n', '\r']).to_owned();
@@ -176,6 +294,19 @@ pub fn prepare_secrets(values: impl IntoIterator<Item = String>) -> Vec<String> 
     out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     out.dedup();
     out
+}
+
+/// [`secret_values`] with the automaton [`scrub`] runs, built once: keep
+/// the result for as long as the same set masks lines.
+#[must_use]
+pub fn prepare_secrets(values: impl IntoIterator<Item = String>) -> Secrets {
+    let values = secret_values(values);
+    let matcher = if values.is_empty() {
+        None
+    } else {
+        Matcher::new(&values)
+    };
+    Secrets { values, matcher }
 }
 
 /// Escapes `%`, `_` and `\` for a `LIKE ... ESCAPE '\'` pattern.
@@ -222,9 +353,10 @@ mod tests {
             "hunter22-long".into(),
             "-----BEGIN KEY-----\nAAAABBBBCCCC\n-----END KEY-----\n".into(),
         ]);
+        let values = secrets.values();
         assert_eq!(
-            secrets[0].len(),
-            secrets.iter().map(String::len).max().unwrap()
+            values[0].len(),
+            values.iter().map(String::len).max().unwrap()
         );
         assert_eq!(
             scrub("pw=hunter22-long or hunter22 abc", &secrets),
@@ -244,7 +376,7 @@ mod tests {
             .collect();
         let secrets = prepare_secrets(vec![file.clone(), file]);
         // The file itself, then each distinct line once.
-        assert_eq!(secrets.len(), 3, "{secrets:?}");
+        assert_eq!(secrets.values().len(), 3, "{:?}", secrets.values());
         let line = "a".repeat(64 * 1024);
         let out = scrub(&line, &secrets);
         assert_eq!(out, REDACTED);
@@ -254,6 +386,106 @@ mod tests {
             scrub(&mixed, &secrets),
             "x[redacted][redacted]".repeat(8 * 1024)
         );
+    }
+
+    /// Scrubbing time stays linear in the line, whatever the secrets: runs
+    /// of one byte (a secret file whose lines are `aaaa` up to 259 `a`s)
+    /// and many distinct values that overlap one another everywhere.
+    #[test]
+    fn overlapping_secret_sets_stay_linear() {
+        let line = "a".repeat(16 * 1024);
+        let file: String = (4..260).map(|n| "a".repeat(n) + "\n").collect();
+        let secrets = prepare_secrets(vec![file]);
+        let started = std::time::Instant::now();
+        assert_eq!(scrub(&line, &secrets), REDACTED);
+        let runs = started.elapsed();
+
+        let line = "ab".repeat(8 * 1024);
+        let values: Vec<String> = (4..132)
+            .flat_map(|n| {
+                let ab: String = "ab".repeat(n).chars().take(n).collect();
+                let ba: String = "ba".repeat(n).chars().take(n).collect();
+                [ab, ba]
+            })
+            .collect();
+        assert_eq!(values.len(), 256);
+        let secrets = prepare_secrets(values);
+        let started = std::time::Instant::now();
+        assert_eq!(scrub(&line, &secrets), REDACTED);
+        assert_eq!(
+            scrub(&format!("x{line}y"), &secrets),
+            format!("x{REDACTED}y")
+        );
+        let distinct = started.elapsed();
+        assert!(runs.as_secs_f64() < 1.0, "runs took {runs:?}");
+        assert!(distinct.as_secs_f64() < 1.0, "distinct took {distinct:?}");
+    }
+
+    /// The automaton masks exactly what every occurrence of every value
+    /// covers, merged as before: checked against a direct search over
+    /// small alphabets, where overlaps are everywhere.
+    #[test]
+    fn scrub_matches_a_direct_search() {
+        fn direct(line: &str, values: &[String]) -> String {
+            let mut reach = vec![0; line.len() + 1];
+            for v in values {
+                for start in 0..line.len() {
+                    if line.is_char_boundary(start) && line[start..].starts_with(v.as_str()) {
+                        reach[start] = reach[start].max(start + v.len());
+                    }
+                }
+            }
+            let (mut out, mut at, mut i) = (String::new(), 0, 0);
+            while i < line.len() {
+                if reach[i] == 0 {
+                    i += 1;
+                    continue;
+                }
+                let mut end = reach[i];
+                let mut j = i + 1;
+                while j < end {
+                    end = end.max(reach[j]);
+                    j += 1;
+                }
+                out.push_str(&line[at..i]);
+                out.push_str(REDACTED);
+                at = end;
+                i = end;
+            }
+            out.push_str(&line[at..]);
+            out
+        }
+        fn next(seed: &mut u64, n: usize) -> usize {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            usize::try_from(*seed % n as u64).unwrap()
+        }
+        fn word(seed: &mut u64, alphabet: &[&str], len: usize) -> String {
+            (0..len)
+                .map(|_| alphabet[next(seed, alphabet.len())])
+                .collect()
+        }
+        let seed = &mut 0x9e37_79b9_7f4a_7c15_u64;
+        for alphabet in [&["a", "b"][..], &["a", "b", "c"], &["a", "é"]] {
+            for _ in 0..300 {
+                let values: Vec<String> = (0..1 + next(seed, 6))
+                    .map(|_| {
+                        let len = 4 + next(seed, 5);
+                        word(seed, alphabet, len)
+                    })
+                    .collect();
+                let len = next(seed, 48);
+                let line = word(seed, alphabet, len);
+                let secrets = prepare_secrets(values);
+                assert_eq!(
+                    scrub(&line, &secrets),
+                    direct(&line, secrets.values()),
+                    "{line:?} {:?}",
+                    secrets.values()
+                );
+            }
+        }
     }
 
     #[test]
