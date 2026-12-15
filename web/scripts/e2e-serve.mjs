@@ -38,6 +38,10 @@ const FORMATTED = [
   "```html",
   "<frameset><frame src=\"/settings\"></frameset>",
   "```",
+  "",
+  "```html",
+  "<!doctype html><html lang=\"en\" class=\"themed\"><head><title>Card</title></head><body style=\"background:#111;color:#eee\" onload=\"parent.postMessage(1, '*')\" background=\"https://example.com/bg.png\"><p>Dark card</p></body></html>",
+  "```",
 ].join("\n")
 const apiPort = Number(process.env.E2E_API_PORT ?? 18080)
 

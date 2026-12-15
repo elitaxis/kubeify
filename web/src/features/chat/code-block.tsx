@@ -22,6 +22,15 @@ const XLINK = "http://www.w3.org/1999/xlink"
 const REMOVED =
   "meta[http-equiv], base, iframe, frame, frameset, noframes, object, embed, portal, template, set, animate, animateMotion, animateTransform, discard"
 
+// Presentation attributes the preview keeps on `<html>` and `<body>` (a page's colors often live on
+// `<body style>`); event handlers would not run anyway, and anything that names a URL goes.
+const ROOT_ATTRIBUTES = ["style", "class", "id", "lang", "dir", "bgcolor", "text"]
+
+export type NeutralizedMarkup = { head: string; body: string; htmlAttributes: string; bodyAttributes: string }
+
+const escapeAttribute = (value: string) =>
+  value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+
 // A getter taken from the prototype (see below).
 function getter<T>(proto: object, name: string): (this: T) => unknown {
   const get = Object.getOwnPropertyDescriptor(proto, name)?.get
@@ -36,7 +45,7 @@ function getter<T>(proto: object, name: string): (this: T) => unknown {
 // in an inert document, where nothing runs or loads. Every DOM method and getter comes from its
 // prototype: markup can shadow them (a form control named `getAttribute` replaces
 // `form.getAttribute`; `<img name="body">` replaces `document.body`).
-export function neutralizedMarkup(code: string): { head: string; body: string } {
+export function neutralizedMarkup(code: string): NeutralizedMarkup {
   const E = Element.prototype
   const D = Document.prototype
   const doc = new DOMParser().parseFromString(code, "text/html")
@@ -52,22 +61,35 @@ export function neutralizedMarkup(code: string): { head: string; body: string } 
     if (xlink !== null && (link || !xlink.startsWith("#"))) E.removeAttributeNS.call(el, XLINK, "href")
   }
   const html = getter<Element>(E, "innerHTML")
+  const root = getter<Document>(D, "documentElement").call(doc) as Element | null
   const head = getter<Document>(D, "head").call(doc) as Element | null
   // A frameset document has no body once its frames are gone.
   const body = getter<Document>(D, "body").call(doc) as Element | null
-  return { head: head ? String(html.call(head)) : "", body: body ? String(html.call(body)) : "" }
+  const attributes = (el: Element | null) =>
+    ROOT_ATTRIBUTES.map((name) => {
+      const value = el ? E.getAttribute.call(el, name) : null
+      return value === null ? "" : ` ${name}="${escapeAttribute(value)}"`
+    }).join("")
+  return {
+    head: head ? String(html.call(head)) : "",
+    body: body ? String(html.call(body)) : "",
+    htmlAttributes: attributes(root),
+    bodyAttributes: attributes(body),
+  }
 }
 
 export function previewDocument(code: string) {
   // The first pass may normalize harmless markup (a `<pre>` drops its leading newline); after that,
   // what the frame will parse must stay the same when cleaned again. Markup whose meaning still
   // changes (mutation tricks) gets the code view instead.
-  const wrap = ({ head, body }: { head: string; body: string }) =>
-    `<!doctype html><html><head>${head}</head><body>${body}</body></html>`
-  const { head, body } = neutralizedMarkup(wrap(neutralizedMarkup(code)))
-  const third = neutralizedMarkup(wrap({ head, body }))
-  if (third.head !== head || third.body !== body) throw new Error("preview markup is not stable")
-  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}"><meta charset="utf-8"><meta name="color-scheme" content="light dark"><style>body{margin:16px;font:14px/1.5 system-ui,sans-serif}</style>${head}</head><body>${body}</body></html>`
+  const wrap = (m: NeutralizedMarkup) =>
+    `<!doctype html><html${m.htmlAttributes}><head>${m.head}</head><body${m.bodyAttributes}>${m.body}</body></html>`
+  const second = neutralizedMarkup(wrap(neutralizedMarkup(code)))
+  const third = neutralizedMarkup(wrap(second))
+  const keys = ["head", "body", "htmlAttributes", "bodyAttributes"] as const
+  if (keys.some((key) => third[key] !== second[key])) throw new Error("preview markup is not stable")
+  const { head, body, htmlAttributes, bodyAttributes } = second
+  return `<!doctype html><html${htmlAttributes}><head><meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}"><meta charset="utf-8"><meta name="color-scheme" content="light dark"><style>body{margin:16px;font:14px/1.5 system-ui,sans-serif}</style>${head}</head><body${bodyAttributes}>${body}</body></html>`
 }
 
 // A fenced block: language, Copy, and for HTML and SVG a Code/Preview switch like ChatGPT's.

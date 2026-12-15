@@ -226,6 +226,23 @@ test("replies render as safe Markdown with code, an HTML preview, thinking and t
     const frameset = log.locator("figure[data-language=html]").nth(1)
     await frameset.getByRole("radio", { name: "Preview" }).click()
     await expect(frameset.locator("iframe")).toBeVisible()
+    // A full document keeps its `<html>` and `<body>` presentation (colors set on `<body>`), not
+    // their handlers or URLs, and still passes the stability check.
+    const card = log.locator("figure[data-language=html]").nth(2)
+    await card.getByRole("radio", { name: "Preview" }).click()
+    await expect(card.frameLocator("iframe").locator("p", { hasText: "Dark card" })).toBeVisible()
+    const cardFrame = await (await card.locator("iframe").elementHandle())!.contentFrame()
+    expect(await cardFrame!.evaluate(() => {
+      const style = getComputedStyle(document.body)
+      return {
+        color: style.color,
+        background: style.backgroundColor,
+        lang: document.documentElement.lang,
+        theme: document.documentElement.className,
+        onload: document.body.getAttribute("onload"),
+        image: document.body.getAttribute("background"),
+      }
+    })).toEqual({ color: "rgb(238, 238, 238)", background: "rgb(17, 17, 17)", lang: "en", theme: "themed", onload: null, image: null })
     await expect(log.getByRole("heading", { name: "Deployment summary" })).toBeVisible()
     // Reasoning folds above the answer.
     const thinking = log.getByText("Thinking", { exact: true }).last()
