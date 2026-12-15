@@ -1851,15 +1851,16 @@ pub async fn append_logs(
     Ok(())
 }
 
-/// A fingerprint of a deployment's sealed secret snapshot (`Some("")` when
-/// it has none, `None` for an unknown deployment): cheap enough to check on
-/// every log batch, unlike reading the whole row.
+/// A fingerprint of a deployment's sealed secret snapshot, its SHA-256 in
+/// hex (`Some("")` when it has none, `None` for an unknown deployment):
+/// cheap enough to check on every log batch, unlike reading the whole row.
+/// Not `md5()`, which a FIPS-mode Postgres refuses.
 pub async fn snapshot_fingerprint<'e>(
     e: impl PgExecutor<'e>,
     deployment: DeploymentId,
 ) -> Result<Option<String>, DbError> {
     Ok(sqlx::query_scalar!(
-        r#"SELECT COALESCE(md5(secrets_ciphertext), '') AS "fingerprint!" FROM deployments WHERE id = $1"#,
+        r#"SELECT COALESCE(encode(sha256(secrets_ciphertext), 'hex'), '') AS "fingerprint!" FROM deployments WHERE id = $1"#,
         deployment as DeploymentId,
     )
     .fetch_optional(e)
