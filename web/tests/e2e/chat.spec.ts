@@ -158,6 +158,29 @@ test("replies render as safe Markdown with code, an HTML preview, thinking and t
     await composer.fill("Which thinking level?")
     await composer.press("Enter")
     await expect(log.getByText("Thinking level:").last()).toContainText("high")
+    // A slow thinking save keeps Model settings shut until it lands; a failed one puts back only the
+    // level.
+    const thinkingRoute = "**/api/v1/account/ai/thinking"
+    let land!: () => void
+    const held = new Promise<void>((resolve) => { land = resolve })
+    await author.route(thinkingRoute, async (route) => { await held; await route.continue() })
+    await author.getByRole("button", { name: "Thinking: High" }).click()
+    await author.getByRole("menuitemradio", { name: /^Low/ }).click()
+    await expect(author.getByRole("button", { name: "Thinking: Low" })).toBeDisabled()
+    await expect(author.getByRole("button", { name: "Model settings" })).toBeDisabled()
+    land()
+    await expect(author.getByRole("button", { name: "Thinking: Low" })).toBeEnabled()
+    await expect(author.getByRole("button", { name: "Model settings" })).toBeEnabled()
+    await author.unroute(thinkingRoute)
+    await author.route(thinkingRoute, (route) => route.fulfill({ status: 500, contentType: "application/json", body: "{}" }))
+    await author.getByRole("button", { name: "Thinking: Low" }).click()
+    await author.getByRole("menuitemradio", { name: /^Max/ }).click()
+    await expect(author.getByRole("button", { name: "Thinking: Low" })).toBeEnabled()
+    await author.unroute(thinkingRoute)
+    expect((await (await author.request.get("/api/v1/account/ai")).json()).thinking).toBe("low")
+    await author.getByRole("button", { name: "Model settings" }).click()
+    await expect(author.getByRole("dialog").getByRole("radio", { name: "Low" })).toBeChecked()
+    await author.getByRole("dialog").getByRole("button", { name: "Cancel" }).click()
 
     await composer.fill("Show me some formatting")
     await composer.press("Enter")

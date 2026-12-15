@@ -322,6 +322,11 @@ export function invalidate(...matches: (string | ((key: string) => boolean))[]):
   return Promise.all(pending).then(() => undefined)
 }
 
+// The value cached now for `key`, if any (for writes that must merge into the latest state).
+export function getCached<T>(key: string): T | undefined {
+  return cache.get(key)?.data as T | undefined
+}
+
 // Replaces a cached value without a request, for responses that already carry the new state.
 export function setCached<T>(key: string, data: T): void {
   const entry = entryFor(key)

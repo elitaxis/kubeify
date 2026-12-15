@@ -15,7 +15,7 @@ import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api, type ChatList, type ChatSettings, type ChatSummary, type ChatThinking, type ChatThinkingInput, type ChatThread, type Org, type SendChatMessage } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import { invalidate, setCached, useApi, usePolling } from "@/lib/data"
+import { getCached, invalidate, setCached, useApi, usePolling } from "@/lib/data"
 import { formatDateTime } from "@/lib/format"
 import { useIsPhone } from "@/lib/media"
 import { useWorkspace } from "@/lib/workspace"
@@ -102,7 +102,8 @@ function OrganizationChat({ org }: { org: Org }) {
   }
 
   // The composer's quick switch changes only the thinking level, one save at a time; the next message
-  // waits for it, so it always goes out with the level the picker shows.
+  // waits for it, so it always goes out with the level the picker shows. Model settings stay closed
+  // meanwhile, and a failure puts back only the level, never older copies of the other settings.
   async function saveThinking(thinking: ChatThinking) {
     const current = settings.data
     if (!current || savingThinking) return
@@ -112,7 +113,7 @@ function OrganizationChat({ org }: { org: Org }) {
       const body: ChatThinkingInput = { thinking }
       setCached(settingsKey, await api.put<ChatSettings>(`${settingsKey}/thinking`, body))
     } catch (caught) {
-      setCached(settingsKey, current)
+      setCached(settingsKey, { ...(getCached<ChatSettings>(settingsKey) ?? current), thinking: current.thinking })
       notify.error("Couldn’t change the thinking level", { description: errorMessage(caught) })
     } finally {
       setSavingThinking(false)
@@ -215,7 +216,7 @@ function OrganizationChat({ org }: { org: Org }) {
         meta={mine && model ? <><span>{model.provider === "openrouter" ? "OpenRouter" : "OpenAI-compatible"}</span><span className="mono">{model.model}</span></> : null}
         actions={mine && model ? (
           <>
-            <Button disabled={sending} onClick={() => setEditing(true)}><Settings2 aria-hidden="true" />Model settings</Button>
+            <Button disabled={sending || savingThinking} onClick={() => setEditing(true)}><Settings2 aria-hidden="true" />Model settings</Button>
             {id ? <Button disabled={sending} onClick={() => selectChat(null)}><Plus aria-hidden="true" />New chat</Button> : null}
           </>
         ) : null}
