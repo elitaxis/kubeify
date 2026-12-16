@@ -455,6 +455,13 @@ pub async fn run(cli: &Cli, args: &StatusArgs) -> Result<ExitCode> {
     })
 }
 
+/// The public URL (`--public-url`) when it is not the dashboard URL.
+fn public_url(s: &InstallState) -> Option<&str> {
+    s.public_url
+        .as_deref()
+        .filter(|u| *u != s.dashboard_url.as_str())
+}
+
 fn print_report(r: &Report, note: Option<&str>) {
     let mut out = String::new();
     match &r.install {
@@ -465,6 +472,9 @@ fn print_report(r: &Report, note: Option<&str>) {
                 out.push_str("  run `kubeify install` to repair\n");
             }
             out.push_str(&format!("  Dashboard:   {}\n", s.dashboard_url));
+            if let Some(u) = public_url(s) {
+                out.push_str(&format!("  Public URL:  {u}\n"));
+            }
             if let DatabaseState::External { redacted_url } = &s.database {
                 out.push_str(&format!("  Database:    external, {redacted_url}\n"));
             }
@@ -614,6 +624,20 @@ mod tests {
             "installed_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"{extra}}}"#
         ))
         .unwrap()
+    }
+
+    /// The public URL is shown only when it is not the dashboard URL.
+    #[test]
+    fn shows_the_public_url_when_it_differs() {
+        assert_eq!(public_url(&state("")), None);
+        assert_eq!(
+            public_url(&state(r#","public_url":"https://h:8443""#)),
+            None
+        );
+        assert_eq!(
+            public_url(&state(r#","public_url":"https://cloud.example.com""#)),
+            Some("https://cloud.example.com")
+        );
     }
 
     /// `--join-port 0` does not hide the warning: the bootstrap

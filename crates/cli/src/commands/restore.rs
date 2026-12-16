@@ -507,6 +507,9 @@ impl Host for RealHost<'_> {
                 kubeconfig: None,
             },
             domain: st.panel_domain.clone(),
+            // Kept from the restored state (the backup's public URL).
+            public_url: None,
+            allow_passkey_domain_change: false,
             new_setup_token: false,
             bind: Some(st.bind),
             host: Some(st.host.clone()),

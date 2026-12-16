@@ -514,6 +514,7 @@ pub fn install_settings(st: &InstallState, postgres_image: Option<String>) -> In
         mesh_port: st.mesh_port,
         tailscale_login_server: st.tailscale_login_server.clone(),
         panel_domain: st.panel_domain.clone(),
+        public_url: st.public_url.clone(),
         database: match st.database {
             DatabaseState::Bundled => "bundled".into(),
             DatabaseState::External { .. } => "external".into(),
@@ -589,6 +590,12 @@ pub fn restored_state(
     } else {
         host.clone()
     };
+    // The public URL names the dashboard, not the lost machine: kept (its
+    // host is the passkeys' relying party ID). Point its DNS at this one.
+    let public_url = match install.public_url.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(u) => Some(crate::commands::install::parse_public_url(u)?),
+    };
     let database = match (&o.external_redacted, install.database.as_str()) {
         (Some(r), _) => DatabaseState::External {
             redacted_url: r.clone(),
@@ -636,6 +643,7 @@ pub fn restored_state(
         mode: parse_mode(&install.mode),
         mesh: parse_mesh(&install.mesh),
         panel_domain: install.panel_domain.clone(),
+        public_url,
         database,
         kubeconfig: None,
         master_key_created_at: Some(now),

@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n80`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n81`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -4513,3 +4513,44 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     `srcdoc` with a `default-src 'none'` policy, which also inherits the
     dashboard's policy, so scripts never run there (the preview says so).
     Syntax colors are tone and weight, not hue (ink is the only accent).
+- <a id="n81"></a>**2026-12-16, D8 / spec §2 (installer): `kubeify install
+  --public-url` sets `server.public_base_url`, remembered.**
+  The installer wrote the bootstrap URL `https://<host>:<port>` into the
+  server's `KUBEIFY_SERVER_PUBLIC_BASE_URL` on every run, and the
+  environment beats `/etc/kubeify/server.toml`, so an installation whose
+  dashboard moved to a panel domain on 443 had no supported way to drop the
+  port (new GitHub Apps' webhook and callback URLs, the dashboard origin
+  for CSRF, passkey origins and the links used without a panel domain all
+  kept `:8443`).
+  - **The flag.** `--public-url https://<host>[:<port>]` sets it; it is
+    recorded in `install.json` (`public_url`, absent = the dashboard URL)
+    and in the self-backup install record, so repairs, `kubeify update` /
+    `rollback` (they run `kubeify install --yes` without it) and
+    `kubeify restore` keep it. `--public-url ""` returns to the dashboard
+    URL. Like `--domain`, it changes no routing: the URL must already reach
+    this dashboard (a panel domain, or a proxy in front of it).
+  - **Validation.** `https://` only, a host (DNS name, IPv4 or bracketed
+    IPv6) and an optional port; a trailing `/` is allowed, credentials,
+    path, query and fragment are refused. Normalized to lower case without
+    the trailing `/` and without `:443`. The server accepts a superset
+    (`http://`, paths) for hand-written configurations; Kubeify serves the
+    dashboard over HTTPS only, so the installer does not.
+  - **Passkeys.** The relying party ID is the host of
+    `server.public_base_url` (unless `auth.webauthn_rp_id` pins it) and
+    passkeys are bound to it, while origins accept any port. So dropping or
+    changing the port is free, but a run that would move the public URL to
+    another host name (`--public-url`, `--host` without a remembered
+    public URL, or `--public-url ""` back to a dashboard URL on another
+    host) is refused unless `--allow-passkey-domain-change` is given, also
+    with `--yes`: a silent change would lock users out of their passkeys.
+    Moving away from an IP address is not checked (WebAuthn needs a domain
+    name, so there were no passkeys). An explicit flag rather than a
+    prompt: `--yes` runs (and `kubeify update`) must never change it.
+  - **Restore** keeps the backup's public URL even onto a new host address
+    (it names the dashboard, not the lost machine); point its DNS at the
+    new machine, or change it afterwards with `kubeify install
+    --public-url`.
+  - **Rollback to an older release** (before this note) runs that
+    release's installer, which does not know the field: the server goes
+    back to the dashboard URL and the next `install.json` drops it. Set it
+    again after moving forward.
