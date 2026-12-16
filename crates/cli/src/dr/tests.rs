@@ -1213,6 +1213,41 @@ fn restored_state_rules() {
     .unwrap();
     assert_eq!(st.prefix, "kubeify");
     assert_eq!(st.port, crate::stack::DEFAULT_PORT);
+    assert_eq!(st.public_url, None);
+}
+
+/// The public URL names the dashboard, not the lost machine: a restore
+/// keeps it (passkeys are bound to its host), even onto another host
+/// address. A broken record is refused, not silently dropped.
+#[test]
+fn restored_state_keeps_the_public_url() {
+    let l = labels("0.1.0", 10);
+    let now = OffsetDateTime::now_utc();
+    let mut rec = install();
+    rec.public_url = Some("https://Cloud.Example.com/".into());
+    let st = restored_state(
+        &rec,
+        &l,
+        &Overrides {
+            host: Some("198.51.100.9".into()),
+            ..Overrides::default()
+        },
+        None,
+        now,
+    )
+    .unwrap();
+    assert_eq!(st.dashboard_url, "https://198.51.100.9:8443");
+    assert_eq!(st.public_url.as_deref(), Some("https://cloud.example.com"));
+    let back = install_settings(&st, None);
+    assert_eq!(
+        back.public_url.as_deref(),
+        Some("https://cloud.example.com")
+    );
+    rec.public_url = Some(String::new());
+    let st = restored_state(&rec, &l, &Overrides::default(), None, now).unwrap();
+    assert_eq!(st.public_url, None);
+    rec.public_url = Some("http://cloud.example.com".into());
+    assert!(restored_state(&rec, &l, &Overrides::default(), None, now).is_err());
 }
 
 #[test]

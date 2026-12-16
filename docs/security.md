@@ -1275,6 +1275,11 @@ decides. Everything below produces that identity.
   `auth.webauthn_origins`, any port, plus the active panel domain's origin
   when its host is the RP ID or below it (followed at run time). The RP ID
   never follows the panel domain (registered passkeys are bound to it).
+  The installer sets `server.public_base_url` (`--public-url`, default the
+  bootstrap URL, remembered across upgrades and restores) and refuses a
+  run that would move it to another host name, which would change the RP
+  ID, unless `--allow-passkey-domain-change` is given
+  ([n81](decisions.md#n81)); a port change keeps passkeys.
   WebAuthn needs a domain: on a bare-IP bootstrap URL passkeys report
   `passkeys_unavailable` until `auth.webauthn_rp_id` (or a domain-name
   `server.public_base_url`) is configured. User verification is required, so a passkey is

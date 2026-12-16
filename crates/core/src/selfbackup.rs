@@ -184,6 +184,10 @@ pub struct InstallSettings {
     pub tailscale_login_server: Option<String>,
     /// Panel domain.
     pub panel_domain: Option<String>,
+    /// `--public-url` (`server.public_base_url`) when it is not the
+    /// dashboard URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
     /// `bundled` / `external`.
     pub database: String,
     /// Bundled Postgres major version.
@@ -454,8 +458,12 @@ mod tests {
             prefix: "kubeify".into(),
             mesh_cidr: Some("10.210.0.0/16".into()),
             jobs_classes: vec!["workload=8/3".into()],
+            public_url: Some("https://cloud.example.com".into()),
             ..InstallSettings::default()
         };
+        // Records without a public URL do not name one.
+        let text = serde_json::to_string(&InstallSettings::default()).unwrap();
+        assert!(!text.contains("public_url"), "{text}");
         let back: InstallSettings =
             serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
         assert_eq!(back, full);

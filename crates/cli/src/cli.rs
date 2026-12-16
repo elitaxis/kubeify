@@ -532,6 +532,23 @@ pub struct InstallArgs {
     #[arg(long, value_name = "DOMAIN")]
     pub domain: Option<String>,
 
+    /// Public URL of the dashboard (`server.public_base_url`), e.g.
+    /// `https://cloud.example.com` once a panel domain serves the dashboard
+    /// on 443: new GitHub Apps' webhook and callback URLs, the dashboard
+    /// origin (CSRF), passkeys (its host is the relying party ID) and
+    /// links when no panel domain is set. `https://` with a host and
+    /// optional port only. Remembered across repairs, upgrades and
+    /// restores; an empty value returns to the default
+    /// [default: the dashboard URL, https://<host>:<port>].
+    #[arg(long, value_name = "URL")]
+    pub public_url: Option<String>,
+
+    /// Let `--public-url` (or `--host`) move the public URL to another host
+    /// name. Passkeys are bound to that host (the relying party ID):
+    /// passkeys registered under the old one stop working.
+    #[arg(long)]
+    pub allow_passkey_domain_change: bool,
+
     /// Issue a new one-time setup token (replaces an unused one). Has no
     /// effect once the owner account exists.
     #[arg(long)]
@@ -828,6 +845,27 @@ mod tests {
         assert_eq!(a.target.mesh, Some(Mesh::Wireguard));
         assert_eq!(a.domain.as_deref(), Some("example.com"));
         assert!(a.dry_run && a.yes);
+        assert_eq!(a.public_url, None);
+        assert!(!a.allow_passkey_domain_change);
+        let cli = Cli::try_parse_from([
+            "kubeify",
+            "install",
+            "--public-url",
+            "https://cloud.example.com",
+            "--allow-passkey-domain-change",
+        ])
+        .unwrap();
+        let Command::Install(a) = cli.command else {
+            panic!("not install")
+        };
+        assert_eq!(a.public_url.as_deref(), Some("https://cloud.example.com"));
+        assert!(a.allow_passkey_domain_change);
+        // An empty value is passed through (it clears the remembered URL).
+        let cli = Cli::try_parse_from(["kubeify", "install", "--public-url="]).unwrap();
+        let Command::Install(a) = cli.command else {
+            panic!("not install")
+        };
+        assert_eq!(a.public_url.as_deref(), Some(""));
         assert!(
             Cli::try_parse_from(["kubeify", "install", "--mesh=zerotier"]).is_err(),
             "only wireguard|tailscale"

@@ -263,6 +263,9 @@ pub struct Settings {
     pub edge_subnet: String,
     /// Panel domain stored for later (`--domain`).
     pub panel_domain: Option<String>,
+    /// Public URL (`--public-url`) when it is not the dashboard URL
+    /// ([`Self::public_url`]).
+    pub public_url: Option<String>,
     /// Host port of the agent join endpoint (0 = not published).
     pub join_port: u16,
     /// Private mesh.
@@ -319,6 +322,11 @@ impl Settings {
             Some(d) => Some(parse_domain(d)?),
             None => previous.and_then(|p| p.panel_domain.clone()),
         };
+        let public_url = match &args.public_url {
+            Some(u) if u.trim().is_empty() => None,
+            Some(u) => Some(parse_public_url(u)?),
+            None => previous.and_then(|p| p.public_url.clone()),
+        };
         let join_port = args
             .join_port
             .or_else(|| previous.and_then(|p| p.join_port))
@@ -329,7 +337,7 @@ impl Settings {
             .or(existing_edge_subnet)
             .unwrap_or_else(|| stack::default_edge_subnet(&internal_subnet));
         let (jobs_classes, jobs_class_kinds) = resolve_jobs(args, previous)?;
-        Ok(Self {
+        let settings = Self {
             mesh,
             jobs_classes,
             jobs_class_kinds,
@@ -356,7 +364,14 @@ impl Settings {
                 .or_else(|| previous.map(|p| p.download_url.clone()))
                 .unwrap_or_else(|| trust::OFFICIAL_DOWNLOAD_URL.to_owned()),
             panel_domain,
-        })
+            public_url,
+        };
+        check_passkey_domain(
+            previous,
+            &settings.public_url(),
+            args.allow_passkey_domain_change,
+        )?;
+        Ok(settings)
     }
 
     /// The stack configuration for these settings.
@@ -373,7 +388,7 @@ impl Settings {
             layout: layout.clone(),
             bind: self.bind,
             port: self.port,
-            public_url: self.dashboard_url(),
+            public_url: self.public_url(),
             version: version.to_string(),
             internal_subnet: self.internal_subnet.clone(),
             edge_subnet: self.edge_subnet.clone(),
@@ -423,6 +438,15 @@ impl Settings {
         }
     }
 
+    /// The server's `server.public_base_url`: `--public-url`, else the
+    /// dashboard URL.
+    #[must_use]
+    pub fn public_url(&self) -> String {
+        self.public_url
+            .clone()
+            .unwrap_or_else(|| self.dashboard_url())
+    }
+
     /// Names in the bootstrap certificate.
     #[must_use]
     pub fn cert_sans(&self, hostname: Option<String>) -> Vec<String> {
@@ -470,6 +494,145 @@ fn parse_domain(d: &str) -> Result<String> {
             "--domain: '{d}' is not a domain name such as panel.example.com (no https://, port or path)"
         )))
     }
+}
+
+/// `--public-url`: `https://host[:port]` with an optional trailing `/`
+/// only (no credentials, path, query or fragment). The server accepts any
+/// such URL for `server.public_base_url`; Kubeify serves the dashboard
+/// over HTTPS only, so `http://` is refused here. Returns it normalized:
+/// lower-case scheme and host, no trailing `/`, no `:443`.
+pub(crate) fn parse_public_url(u: &str) -> Result<String> {
+    let bad = |why: &str| {
+        Error::Invalid(format!(
+            "--public-url: '{}' {why} (expected https://<host>[:<port>], e.g. \
+             https://cloud.example.com)",
+            redact_userinfo(u.trim())
+        ))
+    };
+    let t = u.trim();
+    let Some((scheme, rest)) = t.split_once("://") else {
+        return Err(bad("is not an absolute URL"));
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err(bad("must use https://"));
+    }
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.contains('@') {
+        return Err(bad("must not contain credentials"));
+    }
+    if authority.contains(['?', '#']) {
+        return Err(bad("must not have a query or fragment"));
+    }
+    if authority.contains('/') {
+        return Err(bad("must not have a path"));
+    }
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(bad("has no valid host"));
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (addr, after) = v6.split_once(']').ok_or_else(|| bad("has no valid host"))?;
+        let addr: Ipv6Addr = addr.parse().map_err(|_| bad("has no valid host"))?;
+        let port = match after {
+            "" => None,
+            p => Some(
+                p.strip_prefix(':')
+                    .ok_or_else(|| bad("has no valid host"))?,
+            ),
+        };
+        (format!("[{addr}]"), port)
+    } else {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let ok = host.parse::<Ipv4Addr>().is_ok()
+            || (host.len() <= 253
+                && host.split('.').all(|l| {
+                    !l.is_empty()
+                        && l.len() <= 63
+                        && !l.starts_with('-')
+                        && !l.ends_with('-')
+                        && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                }));
+        if !ok {
+            return Err(bad("has no valid host"));
+        }
+        (host, port)
+    };
+    let port = match port {
+        None => None,
+        Some(p) => match p.parse::<u16>() {
+            Ok(0) | Err(_) => return Err(bad("has an invalid port")),
+            Ok(443) => None,
+            Ok(n) => Some(n),
+        },
+    };
+    Ok(match port {
+        Some(p) => format!("https://{host}:{p}"),
+        None => format!("https://{host}"),
+    })
+}
+
+/// `scheme://user:pass@rest` with the userinfo replaced (for messages).
+fn redact_userinfo(u: &str) -> String {
+    match u.split_once("://") {
+        Some((scheme, rest)) => {
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            match rest[..end].rfind('@') {
+                Some(at) => format!("{scheme}://***@{}", &rest[at + 1..]),
+                None => u.to_owned(),
+            }
+        }
+        None => u.to_owned(),
+    }
+}
+
+/// The lower-case host of an `https://host[:port][/...]` URL, without
+/// IPv6 brackets.
+fn url_host(u: &str) -> Option<String> {
+    let rest = u.split_once("://")?.1;
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split_once(']')?.0,
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    (!host.is_empty()).then(|| host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// Refuses to move the public URL of an existing installation to another
+/// host name without `--allow-passkey-domain-change`: the server's
+/// passkey relying party ID is that host (unless `auth.webauthn_rp_id`
+/// pins it), and passkeys registered under the old one stop working. A
+/// previous IP address had no passkeys (WebAuthn needs a domain name), so
+/// moving away from one is not checked.
+fn check_passkey_domain(
+    previous: Option<&InstallState>,
+    new_url: &str,
+    allowed: bool,
+) -> Result<()> {
+    let Some(p) = previous else {
+        return Ok(());
+    };
+    let old_url = p.public_url.as_deref().unwrap_or(&p.dashboard_url);
+    let (Some(old), Some(new)) = (url_host(old_url), url_host(new_url)) else {
+        return Ok(());
+    };
+    if allowed || old == new || old.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    Err(Error::Conflict(format!(
+        "this changes the public URL from {old_url} to {new_url}: passkeys are bound to its host \
+         ({old}), so passkeys registered there stop working (users sign in with another method \
+         and register new ones), and GitHub Apps created before keep their webhook URL. To keep \
+         the host, pass --public-url https://{old}[:<port>]; to change it anyway, add \
+         --allow-passkey-domain-change"
+    )))
 }
 
 /// Mesh settings: flags, else the previous install's values, else
@@ -1013,6 +1176,7 @@ fn is_up_to_date(previous: Option<&InstallState>, u: &UpToDate<'_>) -> bool {
                 && p.download_url == settings.download_url
                 && p.dashboard_url == settings.dashboard_url()
                 && p.panel_domain == settings.panel_domain
+                && p.public_url == settings.public_url
                 && p.mode == u.target.mode
                 && p.mesh == u.target.mesh
                 && p.kubeconfig == u.target.kubeconfig
@@ -1611,6 +1775,7 @@ async fn install(
         mode: target.mode,
         mesh: target.mesh,
         panel_domain: settings.panel_domain.clone(),
+        public_url: settings.public_url.clone(),
         database: target.database.state(),
         kubeconfig: target.kubeconfig.clone(),
         master_key_created_at: previous.as_ref().and_then(|p| p.master_key_created_at),
@@ -1753,6 +1918,12 @@ fn plan_details(
         target.mode.as_str(),
         target.mesh.as_str()
     ));
+    if let Some(u) = &settings.public_url {
+        s.push_str(&format!(
+            "  Public URL:   {u} (server.public_base_url: new GitHub Apps' webhooks, the \
+             dashboard origin, passkeys)\n"
+        ));
+    }
     if let Some(d) = &settings.panel_domain {
         s.push_str(&format!(
             "  Panel domain: {d} (stored; enable it in Settings once DNS points here)\n"
@@ -2672,6 +2843,9 @@ fn print_summary(st: &InstallState, log: &Path, token: Option<&SetupToken>) {
         ),
     }
     let mut tail = String::new();
+    if let Some(u) = st.public_url.as_ref().filter(|u| **u != st.dashboard_url) {
+        tail.push_str(&format!("\n  Public URL:  {u} (server.public_base_url)\n"));
+    }
     if let Some(d) = &st.panel_domain {
         tail.push_str(&format!(
             "\n  Panel domain {d} is stored: point its DNS here, then enable it in Settings.\n"
@@ -2880,6 +3054,8 @@ mod tests {
     fn a_rerun_starts_from_the_public_route_whatever_was_remembered() {
         let mut a = args();
         a.host = Some("203.0.113.7".into());
+        // (From kube.example: moves the passkey domain.)
+        a.allow_passkey_domain_change = true;
         let mut prev = installed("1.0.0");
         prev.mesh = Mesh::Wireguard;
         prev.mesh_cidr = Some("10.213.128.0/17".into());
@@ -3046,6 +3222,8 @@ mod tests {
             dry_run: false,
             target: TargetArgs::default(),
             domain: None,
+            public_url: None,
+            allow_passkey_domain_change: false,
             new_setup_token: false,
             bind: None,
             host: None,
@@ -3145,6 +3323,8 @@ mod tests {
     fn mesh_settings_are_validated_and_remembered() {
         let mut a = args();
         a.host = Some("203.0.113.7".into());
+        // (Re-runs below come from kube.example: moves the passkey domain.)
+        a.allow_passkey_domain_change = true;
         let s = resolve(&a, None, None, None).unwrap();
         assert_eq!(s.mesh.cidr, kubeify_core::mesh::DEFAULT_OVERLAY_CIDR);
         assert!(s.mesh.address.is_none());
@@ -3209,6 +3389,7 @@ mod tests {
             mode: Mode::Docker,
             mesh: Mesh::Wireguard,
             panel_domain: None,
+            public_url: None,
             database: DatabaseState::Bundled,
             kubeconfig: None,
             master_key_created_at: Some(OffsetDateTime::now_utc()),
@@ -3628,6 +3809,181 @@ mod tests {
     }
 
     #[test]
+    fn public_urls_are_validated_and_normalized() {
+        for (input, want) in [
+            ("https://cloud.example.com", "https://cloud.example.com"),
+            ("https://cloud.example.com/", "https://cloud.example.com"),
+            (" HTTPS://Cloud.Example.COM. ", "https://cloud.example.com"),
+            ("https://cloud.example.com:443", "https://cloud.example.com"),
+            (
+                "https://cloud.example.com:8443/",
+                "https://cloud.example.com:8443",
+            ),
+            ("https://kubeify", "https://kubeify"),
+            ("https://203.0.113.7:8443", "https://203.0.113.7:8443"),
+            ("https://[2001:DB8::5]:8443", "https://[2001:db8::5]:8443"),
+            ("https://[2001:db8::5]", "https://[2001:db8::5]"),
+        ] {
+            assert_eq!(parse_public_url(input).unwrap(), want, "{input}");
+        }
+        for bad in [
+            "http://cloud.example.com",
+            "cloud.example.com",
+            "ftp://cloud.example.com",
+            "https://",
+            "https:///",
+            "https://user:pw@cloud.example.com",
+            "https://cloud.example.com/panel",
+            "https://cloud.example.com//",
+            "https://cloud.example.com?x=1",
+            "https://cloud.example.com/?x=1",
+            "https://cloud.example.com#frag",
+            "https://cloud.example.com:0",
+            "https://cloud.example.com:99999",
+            "https://cloud.example.com:",
+            "https://cloud.example.com:x",
+            "https://-bad.example.com",
+            "https://a..example.com",
+            "https://under_score.example.com",
+            "https://cloud example.com",
+            "https://[2001:db8::5",
+            "https://[nope]",
+            "https://2001:db8::5",
+        ] {
+            assert!(parse_public_url(bad).is_err(), "{bad}");
+        }
+        // Credentials never reach the message.
+        let e = parse_public_url("https://user:hunter2@cloud.example.com").unwrap_err();
+        assert!(!e.to_string().contains("hunter2"), "{e}");
+    }
+
+    #[test]
+    fn url_hosts() {
+        assert_eq!(
+            url_host("https://Kube.Example:9443").as_deref(),
+            Some("kube.example")
+        );
+        assert_eq!(
+            url_host("https://kube.example").as_deref(),
+            Some("kube.example")
+        );
+        assert_eq!(
+            url_host("https://[2001:db8::5]:8443").as_deref(),
+            Some("2001:db8::5")
+        );
+        assert_eq!(
+            url_host("https://203.0.113.7:8443/x").as_deref(),
+            Some("203.0.113.7")
+        );
+        assert_eq!(url_host("nope"), None);
+    }
+
+    /// `--public-url` reaches the server container, is remembered by every
+    /// later run that omits it (repairs; `kubeify update` and restores run
+    /// `kubeify install` without it), and an empty value returns to the
+    /// dashboard URL.
+    #[test]
+    fn the_public_url_is_remembered_and_can_be_cleared() {
+        let layout = Layout::new(Path::new("/etc/kubeify"));
+        let v: Version = "1.0.0".parse().unwrap();
+        let server_env = |s: &Settings| {
+            let cfg = s.stack_config("kubeify", &layout, &v, DatabaseMode::Bundled);
+            stack::server_container(&cfg, "img").env
+        };
+        let env_has = |s: &Settings, url: &str| {
+            server_env(s).contains(&format!("KUBEIFY_SERVER_PUBLIC_BASE_URL={url}"))
+        };
+        // Default: the dashboard URL, nothing recorded.
+        let prev = installed("1.0.0");
+        let s = resolve(&args(), Some(&prev), None, None).unwrap();
+        assert_eq!(s.public_url, None);
+        assert_eq!(s.public_url(), "https://kube.example:9443");
+        assert!(env_has(&s, "https://kube.example:9443"));
+        // Same host, portless: no passkey confirmation needed.
+        let mut a = args();
+        a.public_url = Some("https://Kube.Example/".into());
+        let s = resolve(&a, Some(&prev), None, None).unwrap();
+        assert_eq!(s.public_url.as_deref(), Some("https://kube.example"));
+        assert_eq!(s.dashboard_url(), "https://kube.example:9443");
+        assert!(env_has(&s, "https://kube.example"));
+        // A re-run or upgrade without the flag keeps it, also with other
+        // changes (port).
+        let mut prev2 = installed("1.0.0");
+        prev2.public_url = s.public_url.clone();
+        let mut upgrade = args();
+        upgrade.download_url = Some("https://mirror.local/releases".into());
+        upgrade.target.port = Some(10443);
+        let s2 = resolve(&upgrade, Some(&prev2), None, None).unwrap();
+        assert_eq!(s2.public_url.as_deref(), Some("https://kube.example"));
+        assert_eq!(s2.dashboard_url(), "https://kube.example:10443");
+        assert!(env_has(&s2, "https://kube.example"));
+        // Empty (or blank) clears it.
+        for empty in ["", "  "] {
+            let mut clear = args();
+            clear.public_url = Some(empty.into());
+            let s3 = resolve(&clear, Some(&prev2), None, None).unwrap();
+            assert_eq!(s3.public_url, None);
+            assert!(env_has(&s3, "https://kube.example:9443"));
+        }
+        // Invalid values are refused.
+        let mut bad = args();
+        bad.public_url = Some("http://kube.example".into());
+        assert!(resolve(&bad, Some(&prev2), None, None).is_err());
+        // A fresh install may set any host.
+        let mut fresh = args();
+        fresh.host = Some("203.0.113.7".into());
+        fresh.public_url = Some("https://cloud.example.com".into());
+        let s4 = resolve(&fresh, None, None, None).unwrap();
+        assert!(env_has(&s4, "https://cloud.example.com"));
+        assert_eq!(s4.dashboard_url(), "https://203.0.113.7:8443");
+    }
+
+    /// Moving the public URL to another host name changes the passkeys'
+    /// relying party ID: refused unless `--allow-passkey-domain-change`.
+    #[test]
+    fn changing_the_public_url_host_needs_confirmation() {
+        let prev = installed("1.0.0"); // https://kube.example:9443
+        let mut a = args();
+        a.public_url = Some("https://cloud.example.com".into());
+        let e = resolve(&a, Some(&prev), None, None).unwrap_err();
+        assert!(matches!(e, Error::Conflict(_)), "{e}");
+        let msg = e.to_string();
+        assert!(
+            msg.contains("--allow-passkey-domain-change") && msg.contains("kube.example"),
+            "{msg}"
+        );
+        a.allow_passkey_domain_change = true;
+        let s = resolve(&a, Some(&prev), None, None).unwrap();
+        assert_eq!(s.public_url(), "https://cloud.example.com");
+        // `--host` moves the default public URL just the same.
+        let mut h = args();
+        h.host = Some("other.example".into());
+        assert!(resolve(&h, Some(&prev), None, None).is_err());
+        // ... but not while --public-url pins it.
+        let mut pinned = installed("1.0.0");
+        pinned.public_url = Some("https://kube.example".into());
+        let s = resolve(&h, Some(&pinned), None, None).unwrap();
+        assert_eq!(s.public_url(), "https://kube.example");
+        assert_eq!(s.dashboard_url(), "https://other.example:9443");
+        // Clearing a pinned URL back to a dashboard URL on another host is a
+        // change too.
+        let mut clear = args();
+        clear.public_url = Some(String::new());
+        let mut moved = pinned.clone();
+        moved.host = "other.example".into();
+        moved.dashboard_url = "https://other.example:9443".into();
+        assert!(resolve(&clear, Some(&moved), None, None).is_err());
+        // An IP address never had passkeys: moving away is not checked.
+        let mut ip = installed("1.0.0");
+        ip.host = "203.0.113.7".into();
+        ip.dashboard_url = "https://203.0.113.7:9443".into();
+        let s = resolve(&a, Some(&ip), None, None).unwrap();
+        assert_eq!(s.public_url(), "https://cloud.example.com");
+        a.allow_passkey_domain_change = false;
+        assert!(resolve(&a, Some(&ip), None, None).is_ok());
+    }
+
+    #[test]
     fn pending_secrets_or_changed_options_are_not_up_to_date() {
         let now = OffsetDateTime::now_utc();
         let v: Version = "1.0.0".parse().unwrap();
@@ -3660,6 +4016,22 @@ mod tests {
             Some(&no_key),
             &UpToDate {
                 settings: &settings,
+                target: &t,
+                version: &v,
+                plan_noop: true,
+                cert_sans: &sans,
+                pending: false,
+                now
+            },
+        ));
+        // A changed public URL needs a run (the server's environment).
+        let mut a = args();
+        a.public_url = Some("https://kube.example".into());
+        let changed = resolve(&a, Some(&prev), None, None).unwrap();
+        assert!(!is_up_to_date(
+            Some(&prev),
+            &UpToDate {
+                settings: &changed,
                 target: &t,
                 version: &v,
                 plan_noop: true,

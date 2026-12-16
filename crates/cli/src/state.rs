@@ -104,6 +104,11 @@ pub struct InstallState {
     /// Panel domain for later (`--domain`, D8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panel_domain: Option<String>,
+    /// Public URL of the dashboard (`--public-url`,
+    /// `server.public_base_url`) when it is not the dashboard URL; absent:
+    /// the dashboard URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
     /// Database.
     #[serde(default)]
     pub database: DatabaseState,
@@ -249,6 +254,7 @@ mod tests {
             mode: Mode::K8s,
             mesh: Mesh::Tailscale,
             panel_domain: Some("panel.example".into()),
+            public_url: Some("https://panel.example".into()),
             database: DatabaseState::External {
                 redacted_url: "postgres://k:***@db/k".into(),
             },
@@ -297,6 +303,28 @@ mod tests {
         assert_eq!(s.mode, Mode::Docker);
         assert_eq!(s.database, DatabaseState::Bundled);
         assert_eq!(s.master_key_created_at, None);
+        assert_eq!(s.public_url, None, "states from before --public-url");
+    }
+
+    /// The default public URL is not written (old CLIs read the file too).
+    #[test]
+    fn default_public_url_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        std::fs::write(
+            layout.state_file(),
+            r#"{"schema":1,"status":"installed","version":"0.1.0","prefix":"kubeify","port":8443,
+            "bind":"0.0.0.0","host":"h","download_url":"https://x","dashboard_url":"https://h:8443",
+            "tls":null,"postgres_major":16,"installed_at":"2026-12-01T00:00:00Z",
+            "updated_at":"2026-12-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let mut s = load(&layout).unwrap().unwrap();
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(!text.contains("public_url"), "{text}");
+        s.public_url = Some("https://h".into());
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains(r#""public_url":"https://h""#), "{text}");
     }
 
     #[test]

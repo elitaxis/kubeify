@@ -204,6 +204,8 @@ systemctl enable --now docker
 | `--firewall ask\|skip` | `ask` | `ask`: show the host firewall rule set and ask (`--yes` agrees). `skip`: you manage the firewall yourself; Kubeify never touches it (`--no-firewall` is the old spelling). |
 | `--port PORT` | `8443` | HTTPS port for the dashboard (the bootstrap entrypoint, decision D8). |
 | `--domain DOMAIN` | | Panel domain, stored for later: once DNS points here and you enable it in Settings, Traefik serves it on 443 with Let's Encrypt. |
+| `--public-url URL` | `https://<host>:<port>` | Kubeify's public URL (`server.public_base_url`), e.g. `https://cloud.example.com` once the panel domain serves the dashboard on 443. Used for new GitHub Apps' webhook and callback URLs, the dashboard origin, passkeys and links when no panel domain is set. `https://`, host and optional port only. Remembered across repairs, upgrades and restores; `--public-url ""` returns to the default. See [Public URL](#public-url). |
+| `--allow-passkey-domain-change` | off | Allow `--public-url` or `--host` to move the public URL to another host name; passkeys registered under the old one stop working. |
 | `--database-url URL` | bundled | External PostgreSQL 16+ (`postgres://user:pass@host:5432/db?sslmode=verify-full`, with `&sslrootcert=/run/secrets/kubeify/db-ca.pem` for a private CA). Also `KUBEIFY_DATABASE_URL`. Prefer `--database-url-file FILE`: command lines are visible to other users. Checked for connectivity, version and TLS (see [External database](#external-database)); never printed or logged. |
 | `--database-allow-insecure-tls` | off | Accept an external database on a public network whose `sslmode` may fall back to plaintext (`disable`, `allow`, `prefer`, or none). Remembered; also `KUBEIFY_DATABASE_ALLOW_INSECURE_TLS=true`. |
 | `--kubeconfig FILE` | | `--mode=k8s` with an existing cluster: checks that its API server is reachable. |
@@ -786,9 +788,8 @@ host).
 GitHub Apps already created keep the webhook URL registered at GitHub
 (built from `server.public_base_url`, the bootstrap URL by default); new
 apps also use `server.public_base_url`. To move webhooks to the panel
-domain, set `server.public_base_url` to it (re-run `kubeify install --host
-kubeify.example.com`) before creating the app, or change the app's webhook
-URL at GitHub.
+domain, set the public URL to it before creating the app (see
+[Public URL](#public-url)), or change the app's webhook URL at GitHub.
 
 **Changing the panel domain** while the bootstrap port is disabled: the new
 name does not replace the current one until it works. Saving it keeps it as
@@ -849,6 +850,34 @@ organization uses, a wildcard covering one, the panel domain, or names
 directly under the instance's wildcard base (generated names live there).
 Kubeify does not verify that an organization controls a domain; keep
 untrusted organizations off shared instances, or check new domains.
+
+### Public URL
+
+`server.public_base_url` is the installer's bootstrap URL,
+`https://<host>:<port>`, unless you set it. The installer passes it to the
+server in its environment, which takes precedence over
+`/etc/kubeify/server.toml`, so set it with the installer:
+
+```sh
+kubeify install --public-url https://kubeify.example.com
+```
+
+It is remembered: later `kubeify install` runs, `kubeify update`,
+`kubeify rollback` and `kubeify restore` keep it, and `kubeify status`
+shows it when it differs from the dashboard URL. `kubeify install
+--public-url ""` returns to the bootstrap URL. It changes no routing: the
+URL must already reach this dashboard (normally the panel domain, enabled
+in Settings). Only `https://`, a host and an optional port are accepted
+(`:443` and a trailing `/` are dropped).
+
+Passkeys are bound to the public URL's host (the relying party ID), not to
+its port: going from `https://kubeify.example.com:8443` to
+`https://kubeify.example.com` keeps them. Moving it to another host name
+makes registered passkeys stop working, so the installer refuses that
+(also a `--host` change that would move it) unless you add
+`--allow-passkey-domain-change`; users then sign in with their password or
+a provider and register new passkeys. GitHub Apps created before a change
+keep their old webhook URL.
 
 ## TLS certificates
 
@@ -1930,8 +1959,9 @@ What it does, in order:
    installation's containers, database and secrets deleted.
 4. Writes the master key from the backup and an install state with the
    backup's settings (prefix, port, mode, mesh, CIDR, panel domain,
-   mirror). The dashboard host becomes this machine's IP unless the old
-   host was a DNS name (`--host` overrides).
+   public URL, mirror). The dashboard host becomes this machine's IP unless
+   the old host was a DNS name (`--host` overrides). A `--public-url` is
+   kept as it was (passkeys are bound to its host): point its DNS here.
 5. Runs the installer (signed release manifest, `--dev-trust-key`,
    `--download-url`, `--registry`, `--firewall` as for `install`; the
    version rules of `install` apply: no downgrade, Postgres major must

@@ -58,7 +58,7 @@ export function PublicAddressFix() {
   const { instanceAdmin } = useWorkspace()
   return instanceAdmin ? (
     <>
-      Set the panel domain in <Link className="link" href={"/settings/instance/domains" as Route}>Settings → Instance → Domains</Link>, re-run <span className="mono">kubeify install --host</span> with that domain,
+      Set the panel domain in <Link className="link" href={"/settings/instance/domains" as Route}>Settings → Instance → Domains</Link>, re-run <span className="mono">kubeify install --public-url https://&lt;panel domain&gt;</span>,
       then try again.
     </>
   ) : (
