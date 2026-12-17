@@ -865,10 +865,15 @@ pub const MIN_SCRUB_LEN: usize = 4;
 /// found in one pass; occurrences that overlap (a secret containing
 /// another, or two secrets sharing bytes) are masked as one span, so no
 /// byte of any of them is left.
+///
+/// The search is the linear automaton of [`crate::ops::logs`] (time and
+/// memory linear in the values and the line, whatever the values; a
+/// standard Aho-Corasick automaton grows with the product of overlapping
+/// values' sizes). Past [`crate::ops::logs::MAX_SECRET_BYTES`] of values
+/// every line is masked whole.
 #[derive(Debug, Clone, Default)]
 pub struct Scrubber {
-    needles: Vec<String>,
-    matcher: Option<aho_corasick::AhoCorasick>,
+    secrets: std::sync::Arc<crate::ops::logs::Secrets>,
 }
 
 impl Scrubber {
@@ -887,35 +892,26 @@ impl Scrubber {
                 set.insert(line.trim().to_owned());
             }
         }
-        let mut needles: Vec<String> = set
+        let needles: Vec<String> = set
             .into_iter()
             .filter(|s| s.len() >= MIN_SCRUB_LEN)
             .collect();
-        needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        // Standard semantics: overlapping search reports every occurrence.
-        // Building fails only past internal size limits, far beyond any set
-        // of secrets; then `scrub_cow` replaces value by value instead.
-        let matcher = if needles.is_empty() {
-            None
-        } else {
-            aho_corasick::AhoCorasick::builder()
-                .match_kind(aho_corasick::MatchKind::Standard)
-                .build(&needles)
-                .ok()
-        };
-        Self { needles, matcher }
+        Self {
+            secrets: std::sync::Arc::new(crate::ops::logs::prepare_exact(needles)),
+        }
     }
 
     /// Whether there is nothing to mask.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.needles.is_empty()
+        self.secrets.values().is_empty() && !self.secrets.masks_everything()
     }
 
-    /// Length in bytes of the longest value masked (0 when none).
+    /// Length in bytes of the longest value masked (0 when none, or when
+    /// every line is masked whole).
     #[must_use]
     pub fn max_len(&self) -> usize {
-        self.needles.first().map_or(0, String::len)
+        self.secrets.values().first().map_or(0, String::len)
     }
 
     /// `line` with every secret value replaced.
@@ -927,39 +923,7 @@ impl Scrubber {
     /// `line` with every secret value replaced, borrowed when it has none.
     #[must_use]
     pub fn scrub_cow<'a>(&self, line: &'a str) -> std::borrow::Cow<'a, str> {
-        let Some(matcher) = &self.matcher else {
-            let mut out = std::borrow::Cow::Borrowed(line);
-            for n in &self.needles {
-                if out.contains(n.as_str()) {
-                    out = std::borrow::Cow::Owned(out.replace(n.as_str(), "[redacted]"));
-                }
-            }
-            return out;
-        };
-        let mut spans: Vec<(usize, usize)> = matcher
-            .find_overlapping_iter(line)
-            .map(|m| (m.start(), m.end()))
-            .collect();
-        if spans.is_empty() {
-            return std::borrow::Cow::Borrowed(line);
-        }
-        spans.sort_unstable();
-        let mut out = String::with_capacity(line.len());
-        let mut at = 0;
-        let mut i = 0;
-        while i < spans.len() {
-            let (start, mut end) = spans[i];
-            i += 1;
-            while i < spans.len() && spans[i].0 < end {
-                end = end.max(spans[i].1);
-                i += 1;
-            }
-            out.push_str(&line[at..start]);
-            out.push_str("[redacted]");
-            at = end;
-        }
-        out.push_str(&line[at..]);
-        std::borrow::Cow::Owned(out)
+        crate::ops::logs::scrub(line, &self.secrets)
     }
 }
 
@@ -1271,10 +1235,68 @@ mod tests {
         assert_eq!(Scrubber::default().scrub("abcd"), "abcd");
     }
 
+    /// Secret sets that make a standard Aho-Corasick automaton blow up
+    /// (runs of one byte: every state lists every shorter run; many values
+    /// ending in one long run) prepare and scan in linear time, and mask
+    /// the same spans.
+    #[test]
+    fn crafted_secret_sets_stay_linear() {
+        let started = std::time::Instant::now();
+        let mut values: Vec<String> = (4..2048).map(|n| "a".repeat(n)).collect();
+        values.extend((0..512).map(|i| format!("{i:04}{}", "a".repeat(512))));
+        let s = Scrubber::new(&values);
+        assert_eq!(s.max_len(), 2047);
+        let line = "a".repeat(256 * 1024);
+        assert_eq!(s.scrub(&line), "[redacted]");
+        assert_eq!(
+            s.scrub(&format!("x 0042{} y", "a".repeat(600))),
+            "x [redacted] y"
+        );
+        // Multi-line values: lines of a long secret file of runs.
+        let file: String = (4..1024).map(|n| "b".repeat(n) + "\n").collect();
+        let s = Scrubber::new([file]);
+        assert_eq!(s.scrub(&"b".repeat(64 * 1024)), "[redacted]");
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(20),
+            "crafted secrets took {took:?}"
+        );
+    }
+
+    /// Past the size bound no automaton is built: every line is masked
+    /// whole (fail closed), never searched value by value.
+    #[test]
+    fn oversized_secret_sets_mask_every_line() {
+        let values: Vec<String> = (0..80u32)
+            .map(|i| format!("{i:08}{}", "q".repeat(64 * 1024)))
+            .collect();
+        let s = Scrubber::new(&values);
+        assert!(!s.is_empty());
+        assert_eq!(s.max_len(), 0);
+        assert_eq!(s.scrub("nothing secret here"), "[redacted]");
+        assert_eq!(s.scrub(""), "[redacted]");
+    }
+
+    /// Overlapping values are masked as one span, touching ones as two;
+    /// a value containing another masks the longer one.
+    #[test]
+    fn overlapping_secrets_are_one_span() {
+        let s = Scrubber::new(["abcdef", "defghi", "xyz1", "xyz1xyz1-long"]);
+        assert_eq!(s.scrub("--abcdefghi--"), "--[redacted]--");
+        assert_eq!(s.scrub("abcdefdefghi"), "[redacted][redacted]");
+        assert_eq!(s.scrub("a xyz1xyz1-long b"), "a [redacted] b");
+        assert_eq!(s.scrub("xyz1xyz1"), "[redacted][redacted]");
+        // Values are masked as given and line by line, trimmed.
+        let s = Scrubber::new(["  pass word  ", "first-line\n  second-line  \n"]);
+        assert_eq!(s.scrub("[pass word]"), "[[redacted]]");
+        assert_eq!(s.scrub("got second-line"), "got [redacted]");
+        assert_eq!(s.scrub("first-line\n  second-line  \n"), "[redacted]");
+    }
+
     /// The previous scrubber: one `replace` pass per value, longest first.
     fn scrub_sequential(s: &Scrubber, line: &str) -> String {
         let mut out = line.to_owned();
-        for n in &s.needles {
+        for n in s.secrets.values() {
             if out.contains(n.as_str()) {
                 out = out.replace(n.as_str(), "[redacted]");
             }
@@ -1327,7 +1349,7 @@ mod tests {
             }
             // Same-alphabet repeats (e.g. "abab" twice) can overlap with
             // themselves; compare only where no value overlaps itself.
-            let overlapping = s.needles.iter().any(|n| {
+            let overlapping = s.secrets.values().iter().any(|n| {
                 let mut from = 0;
                 let mut prev_end = 0;
                 let mut any = false;
@@ -1359,7 +1381,7 @@ mod tests {
             let s = Scrubber::new(&secrets);
             let line = rng.word(b"xyz", 0, 40);
             let new = s.scrub(&line);
-            for n in &s.needles {
+            for n in s.secrets.values() {
                 assert!(
                     !new.contains(n.as_str()),
                     "{n:?} left in {new:?} ({line:?})"

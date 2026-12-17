@@ -2040,7 +2040,9 @@ multi-line secret counted too) is not prepared: every line it would mask
 is stored as `[redacted]` whole. An agent
 can only add lines for resources placed on its own server (checked per
 line). Logs are `log:read`; retention and size caps bound what is kept.
-Job output is masked by the agent the same way before it leaves the host.
+Job output is masked by the agent the same way before it leaves the host
+(the same linear automaton; past 4 MiB of values every line is masked
+whole).
 
 **Volume files.** `volume:read` lists and reads, `volume:write` writes,
 creates directories and deletes (audited with path, size and SHA-256 of

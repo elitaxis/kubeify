@@ -2984,7 +2984,6 @@ dependencies = [
 name = "kubeify-core"
 version = "1.4.5"
 dependencies = [
- "aho-corasick",
  "base64 0.22.1",
  "ipnet",
  "serde",

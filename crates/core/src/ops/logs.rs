@@ -392,7 +392,24 @@ pub fn secret_values(values: impl IntoIterator<Item = String>) -> Vec<String> {
 /// [`MAX_SECRET_BYTES`] the set masks every line whole.
 #[must_use]
 pub fn prepare_secrets(values: impl IntoIterator<Item = String>) -> Secrets {
-    let mut values = secret_values(values);
+    prepare_exact(secret_values(values))
+}
+
+/// [`prepare_secrets`] over `values` exactly as given (no minimum length,
+/// no splitting into lines): for callers that choose their own values,
+/// like the build log [`crate::deploy::build::Scrubber`]. Sorted longest
+/// first and made unique; duplicates are zeroized.
+#[must_use]
+pub fn prepare_exact(mut values: Vec<String>) -> Secrets {
+    values.retain(|v| !v.is_empty());
+    values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values.dedup_by(|later, kept| {
+        let same = later == kept;
+        if same {
+            later.zeroize();
+        }
+        same
+    });
     if values.is_empty() {
         return Secrets::default();
     }
