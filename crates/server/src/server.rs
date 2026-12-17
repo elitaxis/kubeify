@@ -280,6 +280,7 @@ impl Server {
             state.clone(),
             background.clone(),
         )));
+        tasks.push(crate::github::hook::start(&state, &background));
         tasks.extend(crate::ops::start(&state, &background));
         tasks.push(tokio::spawn(crate::wake::listen(
             state.clone(),

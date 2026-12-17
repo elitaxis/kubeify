@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT app_id, expected_url, github_url, outcome, message, checked_at\n           FROM github_app_webhook_sync WHERE app_id = ANY($1)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "app_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "app_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "expected_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "expected_url"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "github_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "github_url"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "outcome",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "outcome"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "message"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "checked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "checked_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "144f3c060ccafab04b6669398d2e5223c33d1cade065b703befbedf880368b76"
+}

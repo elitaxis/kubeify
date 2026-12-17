@@ -106,6 +106,37 @@ test("GitHub settings: the app, its installation, repositories and deliveries", 
   await secret.getByRole("button", { name: "Cancel" }).click()
 })
 
+test("a webhook URL GitHub still has from an old public URL is flagged, and admins can update it", async ({ page }) => {
+  const old = `https://kubeify.example:8443/api/v1/github/webhooks/${appRef}`
+  sql(
+    `INSERT INTO github_app_webhook_sync (app_id, expected_url, github_url, outcome, message) VALUES ('${appRef}', 'https://localhost/api/v1/github/webhooks/${appRef}', '${old}', 'failed', 'Kubeify couldn''t change the app''s webhook URL on GitHub: GitHub answered 500: Server Error')`,
+  )
+  try {
+    await open(page, "/settings/integrations/github")
+    const apps = page.getByRole("table", { name: "GitHub apps" })
+    await expect(apps.getByRole("row", { name: /Kubeify \(larchwood\)/ })).toContainText("Check webhook URL")
+    await apps.getByRole("link", { name: /Kubeify \(larchwood\)/ }).click()
+    await settledPage(page)
+    const webhook = page.getByRole("region", { name: "Webhook" })
+    await expect(webhook.getByText("GitHub may still deliver to an old webhook URL")).toBeVisible()
+    await expect(webhook).toContainText("GitHub answered 500")
+    await review(page, "github-app-webhook-warning", phaseFourShots)
+    // The update itself goes to GitHub: answered here, so the suite never reaches github.com.
+    let posted = 0
+    await page.route(`**/api/v1/github/apps/${appRef}/webhook/sync`, async (route) => {
+      posted += 1
+      const app = await (await page.request.get(`/api/v1/github/apps/${appRef}`)).json()
+      await route.fulfill({ json: { ...app, webhook_sync: { ...app.webhook_sync, outcome: "updated", message: null, github_url: old } } })
+    })
+    await webhook.getByRole("button", { name: "Update webhook URL" }).click()
+    await expect(page.getByText("GitHub delivers to Kubeify’s webhook URL")).toBeVisible()
+    await expect(webhook.getByText("GitHub may still deliver to an old webhook URL")).toHaveCount(0)
+    expect(posted).toBe(1)
+  } finally {
+    sql(`DELETE FROM github_app_webhook_sync WHERE app_id = '${appRef}'`)
+  }
+})
+
 test("Connect GitHub posts the manifest to GitHub; a stale callback link says to start again", async ({ page }) => {
   let posted = ""
   await page.route("https://github.com/**", async (route) => {

@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n81`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n82`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -4554,3 +4554,29 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     release's installer, which does not know the field: the server goes
     back to the dashboard URL and the next `install.json` drops it. Set it
     again after moving forward.
+
+- <a id="n82"></a>**2026-12-16, n81 follow-up: GitHub Apps' webhook URLs
+  follow `server.public_base_url`.**
+  The manifest flow registers `<public_base_url>/api/v1/github/webhooks/<app>`
+  at GitHub, and since n81 the public URL can change, after which GitHub
+  kept delivering to the old one.
+  - **At start-up** every server instance reads each active app's webhook
+    configuration (`GET /app/hook/config`, app JWT). When GitHub's URL ends
+    in that app's Kubeify webhook path under another base, it is changed to
+    the current one (`PATCH /app/hook/config`, URL only; the secret, content
+    type and TLS check stay). Instances starting together may send the same
+    change twice, which is harmless.
+  - **Conservative default:** a URL with another path (a relay or proxy of
+    the owner's, or an imported app's own receiver) is not changed
+    automatically, only reported. An owner or admin (`provider:manage`)
+    can still replace it with Kubeify's from the app's page (`POST
+    /github/apps/{id}/webhook/sync`), which changes any other URL.
+  - **Visible outcome.** Each check is stored per app
+    (`github_app_webhook_sync`: ok, updated, foreign, failed) and returned
+    as `webhook_sync` on the app; the dashboard marks the app "Check webhook
+    URL" and explains on its page when the last check failed or the URL
+    points elsewhere. Changes are audited (`github_app.webhook_url_update`,
+    actor `system` at start-up). No public URL: nothing is checked.
+  - Not done: a periodic re-check (the URL only changes with a restart), and
+    following the panel domain (webhooks stay on the configured URL, as in
+    `public_url`).

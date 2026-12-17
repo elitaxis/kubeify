@@ -8331,6 +8331,69 @@
         }
       }
     },
+    "/api/v1/github/apps/{app_id}/webhook/sync": {
+      "post": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Checks the app's webhook URL at GitHub and points it at Kubeify's\n(`provider:manage`; app JWT, `PATCH /app/hook/config`). Unlike the\nstart-up check, a URL Kubeify didn't set is replaced too. A GitHub\nfailure is recorded and returned in `webhook_sync` (`failed`).",
+        "operationId": "syncGithubWebhookUrl",
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "path",
+            "description": "Kubeify GitHub App ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The app with the check's outcome in `webhook_sync`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubAppView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such app (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The app is not registered yet, or server.public_base_url is not set.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/github/deliveries/{delivery_id}": {
       "get": {
         "tags": [
@@ -37582,6 +37645,17 @@
             "type": "string",
             "description": "GitHub (or GitHub Enterprise Server) URL."
           },
+          "webhook_sync": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WebhookSyncView",
+                "description": "The last check of the app's webhook URL at GitHub against\n`webhook_url` (at start-up, or `POST …/webhook/sync`); none yet."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "webhook_url": {
             "type": [
               "string",
@@ -53428,6 +53502,43 @@
           "result": {
             "type": "string",
             "description": "`queued`, `duplicate`, `ignored` or `pong`."
+          }
+        }
+      },
+      "WebhookSyncView": {
+        "type": "object",
+        "description": "The last check of an app's webhook URL at GitHub.",
+        "required": [
+          "outcome",
+          "expected_url",
+          "checked_at"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": "string",
+            "description": "When."
+          },
+          "expected_url": {
+            "type": "string",
+            "description": "The URL Kubeify serves the app's webhooks on."
+          },
+          "github_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The URL GitHub had before the check (none: it couldn't be read)."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What went wrong (failed, foreign)."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`ok` (GitHub had Kubeify's URL), `updated` (Kubeify changed it),\n`foreign` (it points somewhere Kubeify didn't set; left alone) or\n`failed` (not read or not changed): warn on the last two."
           }
         }
       },
