@@ -788,6 +788,7 @@ async fn start_fresh(
         },
     )
     .await?;
+    super::image_updates::started_in(m.conn(), locked.id, &source.config, Some(d.id)).await?;
     let mut meta = json!({
         "deployment_id": d.id,
         "number": d.number,

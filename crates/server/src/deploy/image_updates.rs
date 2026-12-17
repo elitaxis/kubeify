@@ -345,6 +345,40 @@ pub async fn skipped(state: &AppState, id: ResourceId, message: &str, key: Optio
     }
 }
 
+/// Records that an image update started the digest set of `config` (the
+/// snapshot of the deployment or request being created; nothing when it is
+/// not an image update), in the transaction that creates it: a crash
+/// between creating the deployment and recording this could otherwise
+/// lose the record (the next check starts the digest set again; replayed
+/// by its idempotency key, but then a skip in between leaves it marked) or
+/// keep it after the deployment was rolled back. Both or neither persist.
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn started_in(
+    conn: &mut sqlx::PgConnection,
+    id: ResourceId,
+    config: &Value,
+    deployment: Option<DeploymentId>,
+) -> Result<(), DbError> {
+    let Some(key) = key_of(config) else {
+        return Ok(());
+    };
+    watches::record(
+        &mut *conn,
+        id,
+        &CheckResult {
+            result: "update_found",
+            message: Some("a new digest is being rolled out"),
+            latest: None,
+            triggered: Some(&key),
+            deployment,
+        },
+    )
+    .await
+}
+
 /// [`skipped`] in `conn`'s transaction: called in the transaction that
 /// ends the deployment or request (Sol R4 L2), so a crash between the two
 /// cannot leave the digest set marked as rolled out.
@@ -1029,7 +1063,10 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
                     result: "update_found",
                     message: Some(&msg),
                     latest: Some(&latest),
-                    triggered: Some(&fingerprint),
+                    // Recorded with the deployment or request itself
+                    // ([`started_in`]); setting it again here could undo a
+                    // skip that freed it meanwhile.
+                    triggered: None,
                     deployment: d.0,
                 },
             )
