@@ -2166,3 +2166,101 @@ async fn stale_listening_ports_are_checked_live() {
     let _ = task.await;
     s.shutdown().await;
 }
+
+/// Known issue (2026-12-16): the join command defaulted to the panel's
+/// domain even when Cloudflare proxies it, and agents cannot join through
+/// Cloudflare's proxy (mTLS to the join endpoint). Then the default is a
+/// control-plane host's public address, and the dashboard says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_address_avoids_a_cloudflare_proxied_panel_domain() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let enroll = format!("127.0.0.1:{}", ports.enroll);
+    let control = format!("127.0.0.1:{}", ports.control);
+    // No agent.join_address: the default comes from the public URL (a
+    // name that does not resolve: a lookup is no evidence).
+    let host = "panel.kubeify-join.test";
+    let base = format!("https://{host}");
+    let env = [
+        ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll.as_str()),
+        ("KUBEIFY_AGENT_CONTROL_LISTEN", control.as_str()),
+        ("KUBEIFY_AGENT_CONTROL_ENDPOINTS", control.as_str()),
+        ("KUBEIFY_SERVER_PUBLIC_BASE_URL", base.as_str()),
+    ];
+    let s = Box::pin(common::start_with_key(&db, &common::master_key(), &env)).await;
+    let api = Api::new(&s, Some(&owner));
+    let created = |body: Value| {
+        let api = &api;
+        async move { expect(&api.post("/api/v1/join-tokens", body).await, 201) }
+    };
+
+    let t = created(json!({})).await;
+    assert_eq!(t["join_address"], format!("{host}:443"), "{t}");
+    assert_eq!(t["join_address_source"], "panel_domain", "{t}");
+    assert!(
+        t["command"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--server '{host}:443'"))
+    );
+
+    // Cloudflare proxies the domain (evidence: it resolves only to
+    // Cloudflare's addresses), and no control-plane address is known yet:
+    // the domain stays, and the reason says what to do.
+    kubeify_db::cloudflare_dns::put_evidence(&db.pool, host, true, &["104.16.0.1".to_owned()])
+        .await
+        .unwrap();
+    let t = created(json!({})).await;
+    assert_eq!(t["join_address"], format!("{host}:443"), "{t}");
+    let reason = t["join_address_reason"].as_str().unwrap();
+    assert!(reason.contains("Cloudflare"), "{reason}");
+    assert!(reason.contains("public address is not known"), "{reason}");
+
+    // With the control-plane host's public address known, that is the
+    // default.
+    let token = t["secret"].as_str().unwrap().to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let enrolled =
+        kubeify_agent::enroll::enroll(&paths(dir.path()), &token, Some(&enroll), &NoMesh, false)
+            .await
+            .unwrap();
+    let id = uuid::Uuid::parse_str(&enrolled.server_id).unwrap();
+    sqlx::query("UPDATE servers SET is_control_plane = true WHERE id = $1")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO server_routing (server_id, public_address) VALUES ($1, '45.33.1.2')")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let t = created(json!({})).await;
+    assert_eq!(t["join_address"], "45.33.1.2:443", "{t}");
+    assert_eq!(t["join_address_source"], "public_address", "{t}");
+    let reason = t["join_address_reason"].as_str().unwrap();
+    assert!(
+        reason.contains(host) && reason.contains("Cloudflare's proxy"),
+        "{reason}"
+    );
+    assert!(
+        t["command"]
+            .as_str()
+            .unwrap()
+            .contains("--server '45.33.1.2:443'")
+    );
+
+    // A join address given with the request wins.
+    let t = created(json!({"join_address": "join.example.com:8443"})).await;
+    assert_eq!(t["join_address"], "join.example.com:8443", "{t}");
+    assert_eq!(t["join_address_source"], "requested", "{t}");
+
+    // Not proxied any more: the domain again.
+    kubeify_db::cloudflare_dns::put_evidence(&db.pool, host, false, &["45.33.1.2".to_owned()])
+        .await
+        .unwrap();
+    let t = created(json!({})).await;
+    assert_eq!(t["join_address"], format!("{host}:443"), "{t}");
+    s.shutdown().await;
+}

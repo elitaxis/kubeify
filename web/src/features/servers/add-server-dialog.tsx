@@ -80,6 +80,9 @@ function JoinCommand({ token, onJoined }: { token: CreatedJoinToken; onJoined: (
     <div className={styles.joinResult}>
       <p className={styles.joinLead}>Run this as root on the new server. It works once; it isn’t shown again after you close this.</p>
       <Copyable value={token.command} display={joinCommandDisplay(token.command)} label="join command" variant="block" />
+      <p className={styles.joinMeta}>
+        Connects to <code>{token.join_address}</code>: {token.join_address_reason}.
+      </p>
       {token.shared ? <p className={styles.joinMeta}>Joins as a shared server: no host shell and no privileged workloads on it.</p> : null}
       <p className={styles.joinMeta}>
         The agent pins the CA <Copyable value={token.ca_fingerprint} display={shortFingerprint(token.ca_fingerprint)} label="CA fingerprint" />

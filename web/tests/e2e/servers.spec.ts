@@ -98,6 +98,8 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   // The token goes through the environment, never on a command line (ps, /proc/*/cmdline).
   await expect(command).not.toContainText("--token")
   await expect(dialog.getByRole("button", { name: "Copy join command" })).toBeVisible()
+  // Where the new server connects, and why that address.
+  await expect(dialog.getByText(/^Connects to .+: .+\.$/)).toBeVisible()
   await expect(dialog.getByText("Waiting for the server to join")).toBeVisible()
   await expect(dialog.getByText(/Expires in (59|60):\d\d/)).toBeVisible()
   await review(page, "add-server-command", phaseTwoShots)
