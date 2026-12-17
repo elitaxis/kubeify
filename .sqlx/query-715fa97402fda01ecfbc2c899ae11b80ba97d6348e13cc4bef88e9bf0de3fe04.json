@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT app_id, expected_url, github_url, outcome, message, checked_at\n           FROM github_app_webhook_sync WHERE app_id = ANY($1)",
+  "query": "SELECT app_id, expected_url, github_url, outcome, message, checked_at, own_url\n           FROM github_app_webhook_sync WHERE app_id = ANY($1)",
   "describe": {
     "columns": [
       {
@@ -68,6 +68,17 @@
             "name": "checked_at"
           }
         }
+      },
+      {
+        "ordinal": 6,
+        "name": "own_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "own_url"
+          }
+        }
       }
     ],
     "parameters": {
@@ -81,8 +92,9 @@
       true,
       false,
       true,
-      false
+      false,
+      true
     ]
   },
-  "hash": "144f3c060ccafab04b6669398d2e5223c33d1cade065b703befbedf880368b76"
+  "hash": "715fa97402fda01ecfbc2c899ae11b80ba97d6348e13cc4bef88e9bf0de3fe04"
 }

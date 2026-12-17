@@ -626,6 +626,12 @@ pub async fn complete_manifest(
         }
     })?
     .ok_or_else(|| not_found("github_app", pending.id))?;
+    // The manifest registered Kubeify's webhook URL: start-up may move it
+    // when the public URL changes (n84).
+    if let Some(base) = state.config.server.public_base_url.as_deref() {
+        let url = app::webhook_url(base, a.id);
+        gdb::put_webhook_sync(m.conn(), a.id, &url, Some(&url), "ok", None, Some(&url)).await?;
+    }
     m.commit(
         AuditEntry::new("github_app.register", app_audit(&a))
             .metadata(json!({"app_id": a.app_id, "slug": a.slug, "method": "manifest"})),

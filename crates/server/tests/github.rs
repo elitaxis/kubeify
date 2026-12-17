@@ -225,6 +225,18 @@ async fn setup_with(extra: &[(&str, &str)]) -> Ctx {
         .await,
         404,
     );
+    // The URL the manifest registered is Kubeify's own: start-up may move
+    // it when the public URL changes (n84).
+    let (own,): (Option<String>,) =
+        sqlx::query_as("SELECT own_url FROM github_app_webhook_sync WHERE app_id = $1::uuid")
+            .bind(&app)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        own.as_deref(),
+        flow["manifest"]["hook_attributes"]["url"].as_str()
+    );
 
     let hook = Hook {
         url: api.url(&format!("/api/v1/github/webhooks/{app}")),
@@ -1252,9 +1264,21 @@ async fn webhook_url_follows_the_public_url() {
         201,
     );
     let app = a["id"].as_str().unwrap().to_owned();
-    let old = format!("https://kubeify.test:8443/api/v1/github/webhooks/{app}");
+    let old = format!("https://kubeify.test/api/v1/github/webhooks/{app}");
     let new = format!("https://cloud.kubeify.test/api/v1/github/webhooks/{app}");
+    // GitHub delivers to Kubeify's URL: a check records it as Kubeify's
+    // own (an imported app's URL is the owner's until then).
     mock.seen.lock().unwrap().hook_url = old.clone();
+    let v = expect(
+        &api.post(
+            &format!("/api/v1/github/apps/{app}/webhook/sync"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(v["webhook_sync"]["outcome"], "ok", "{v}");
+    assert!(mock.seen.lock().unwrap().hook_patches.is_empty());
     first.shutdown().await;
 
     // Restarted with another public URL: the old Kubeify URL is replaced.
@@ -1293,6 +1317,25 @@ async fn webhook_url_follows_the_public_url() {
     assert_eq!(metadata["from"], old);
     assert_eq!(metadata["to"], new);
     second.shutdown().await;
+
+    // A relay of the owner's that keeps Kubeify's path under another host
+    // is not Kubeify's URL: left alone at start-up.
+    let path_relay = format!("https://relay.example.com/api/v1/github/webhooks/{app}");
+    mock.seen.lock().unwrap().hook_url = path_relay.clone();
+    let relayed = common::start_with_key(&db, &key, &moved).await;
+    let api = Api::new(&relayed, Some(&owner));
+    wait_for(
+        "the start-up webhook check",
+        Duration::from_secs(30),
+        || {
+            let api = api.clone();
+            async move { view(api).await["webhook_sync"]["outcome"] == "foreign" }
+        },
+    )
+    .await;
+    assert_eq!(mock.seen.lock().unwrap().hook_url, path_relay);
+    assert_eq!(mock.seen.lock().unwrap().hook_patches.len(), 1);
+    relayed.shutdown().await;
 
     // A URL Kubeify didn't set (a relay) is left alone at start-up.
     let relay = "https://relay.example.com/hooks/github";

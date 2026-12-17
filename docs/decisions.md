@@ -4643,16 +4643,22 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   at GitHub, and since n81 the public URL can change, after which GitHub
   kept delivering to the old one.
   - **At start-up** every server instance reads each active app's webhook
-    configuration (`GET /app/hook/config`, app JWT). When GitHub's URL ends
-    in that app's Kubeify webhook path under another base, it is changed to
-    the current one (`PATCH /app/hook/config`, URL only; the secret, content
-    type and TLS check stay). Instances starting together may send the same
-    change twice, which is harmless.
-  - **Conservative default:** a URL with another path (a relay or proxy of
-    the owner's, or an imported app's own receiver) is not changed
-    automatically, only reported. An owner or admin (`provider:manage`)
-    can still replace it with Kubeify's from the app's page (`POST
-    /github/apps/{id}/webhook/sync`), which changes any other URL.
+    configuration (`GET /app/hook/config`, app JWT). When GitHub's URL is
+    the one Kubeify itself last gave GitHub or found there as its own
+    (`own_url` of the stored check: the URL the manifest registered, one
+    Kubeify changed GitHub's to, or the expected URL a check found), it is
+    changed to the current one (`PATCH /app/hook/config`, URL only; the
+    secret, content type and TLS check stay). Instances starting together
+    may send the same change twice, which is harmless.
+  - **Conservative default:** any other URL is not changed automatically,
+    only reported (`foreign`): a relay or proxy of the owner's, also one
+    that keeps Kubeify's webhook path under another host (production once
+    ran such an nginx relay), or an imported app's own receiver. A failed
+    or foreign check keeps the recorded own URL. Apps from before 1.4.6
+    have none until a check finds GitHub on Kubeify's URL, so a URL left
+    on an older public URL is reported once and replaced by the admin. An
+    owner or admin (`provider:manage`) can replace any URL with Kubeify's
+    from the app's page (`POST /github/apps/{id}/webhook/sync`).
   - **Visible outcome.** Each check is stored per app
     (`github_app_webhook_sync`: ok, updated, foreign, failed) and returned
     as `webhook_sync` on the app; the dashboard marks the app "Check webhook

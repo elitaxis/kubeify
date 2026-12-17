@@ -246,10 +246,16 @@ pub struct WebhookSync {
     pub message: Option<String>,
     /// When.
     pub checked_at: OffsetDateTime,
+    /// The last webhook URL Kubeify itself gave GitHub (registered or
+    /// changed) or found there as its own; kept by failed and foreign
+    /// checks. Start-up changes GitHub's URL only when it is this one.
+    pub own_url: Option<String>,
 }
 
 /// Records the check of an app's webhook URL (replacing the previous one).
-/// Nothing is recorded for an app removed meanwhile.
+/// `own_url`: the URL GitHub now has from Kubeify ([`WebhookSync::own_url`];
+/// `None` keeps the recorded one). Nothing is recorded for an app removed
+/// meanwhile.
 pub async fn put_webhook_sync<'e>(
     e: impl PgExecutor<'e>,
     app: Uuid,
@@ -257,22 +263,25 @@ pub async fn put_webhook_sync<'e>(
     github_url: Option<&str>,
     outcome: &str,
     message: Option<&str>,
+    own_url: Option<&str>,
 ) -> Result<Option<WebhookSync>, DbError> {
     Ok(sqlx::query_as!(
         WebhookSync,
         r#"INSERT INTO github_app_webhook_sync
-               (app_id, expected_url, github_url, outcome, message, checked_at)
-           SELECT id, $2, $3, $4, $5, now() FROM github_apps WHERE id = $1
+               (app_id, expected_url, github_url, outcome, message, checked_at, own_url)
+           SELECT id, $2, $3, $4, $5, now(), $6 FROM github_apps WHERE id = $1
            ON CONFLICT (app_id) DO UPDATE SET
                expected_url = EXCLUDED.expected_url, github_url = EXCLUDED.github_url,
                outcome = EXCLUDED.outcome, message = EXCLUDED.message,
-               checked_at = EXCLUDED.checked_at
-           RETURNING app_id, expected_url, github_url, outcome, message, checked_at"#,
+               checked_at = EXCLUDED.checked_at,
+               own_url = COALESCE(EXCLUDED.own_url, github_app_webhook_sync.own_url)
+           RETURNING app_id, expected_url, github_url, outcome, message, checked_at, own_url"#,
         app,
         expected_url,
         github_url,
         outcome,
         message,
+        own_url,
     )
     .fetch_optional(e)
     .await?)
@@ -285,7 +294,7 @@ pub async fn webhook_syncs<'e>(
 ) -> Result<Vec<WebhookSync>, DbError> {
     Ok(sqlx::query_as!(
         WebhookSync,
-        r#"SELECT app_id, expected_url, github_url, outcome, message, checked_at
+        r#"SELECT app_id, expected_url, github_url, outcome, message, checked_at, own_url
            FROM github_app_webhook_sync WHERE app_id = ANY($1)"#,
         apps,
     )

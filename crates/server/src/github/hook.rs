@@ -7,10 +7,12 @@
 //!
 //! - **At start-up** every instance reads each active app's webhook
 //!   configuration (`GET /app/hook/config`, app JWT). When GitHub's URL is
-//!   a Kubeify webhook URL of that app under another base (same path), it
-//!   is pointed at the current one (`PATCH /app/hook/config`, URL only).
-//!   A URL Kubeify did not set (another path: a relay, an imported app's
-//!   own receiver) is left alone and reported.
+//!   the one Kubeify last gave GitHub itself (registered with the manifest,
+//!   or changed) or found there as its own (`own_url` of the recorded
+//!   check), it is pointed at the current one (`PATCH /app/hook/config`,
+//!   URL only). Any other URL — a relay or proxy of the owner's, also one
+//!   that keeps Kubeify's path, or an imported app's own receiver — is left
+//!   alone and reported.
 //! - **An admin** (`provider:manage`) can check again and point the app at
 //!   Kubeify's URL whatever it was (`POST /github/apps/{id}/webhook/sync`).
 //!
@@ -25,7 +27,6 @@ use kubeify_core::Error as CoreError;
 use kubeify_db::github::{self as gdb, GithubApp, WebhookSync};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use super::{app, client};
 use crate::state::AppState;
@@ -51,14 +52,29 @@ pub struct Checked {
     pub replaced: Option<String>,
 }
 
-/// Whether `url` is a Kubeify webhook URL of `app` (under any base).
-#[must_use]
-pub fn is_own_url(url: &str, app: Uuid) -> bool {
-    url::Url::parse(url).is_ok_and(|u| {
-        u.path()
-            .trim_end_matches('/')
-            .ends_with(&format!("/api/v1/github/webhooks/{app}"))
-    })
+/// What a check does with GitHub's webhook URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    /// Already Kubeify's current URL.
+    Keep,
+    /// Not a URL Kubeify gave GitHub: left alone at start-up.
+    Leave,
+    /// Changed to Kubeify's current URL.
+    Change,
+}
+
+/// `current`: GitHub's URL; `own`: the one Kubeify last gave GitHub or
+/// found there as its own ([`WebhookSync::own_url`]). At start-up only
+/// that one is changed (a relay keeping Kubeify's path under another host
+/// looks the same as an old public URL otherwise); an admin changes any.
+fn decide(current: &str, expected: &str, own: Option<&str>, trigger: Trigger) -> Action {
+    if current == expected {
+        Action::Keep
+    } else if trigger == Trigger::Admin || own == Some(current) {
+        Action::Change
+    } else {
+        Action::Leave
+    }
 }
 
 /// Checks `a`'s webhook URL at GitHub and changes it as `trigger` allows,
@@ -80,6 +96,11 @@ pub async fn check(
         return Ok(None);
     }
     let expected = app::webhook_url(base, a.id);
+    let own = gdb::webhook_syncs(&state.pool, &[a.id])
+        .await?
+        .into_iter()
+        .next()
+        .and_then(|p| p.own_url);
     let (github, outcome, message, replaced) = match client::hook_url(state, a).await {
         Err(e) => (
             None,
@@ -89,34 +110,39 @@ pub async fn check(
             )),
             None,
         ),
-        Ok(current) if current == expected => (Some(current), "ok", None, None),
-        Ok(current) if trigger == Trigger::Startup && !is_own_url(&current, a.id) => {
-            let shown = if current.is_empty() {
-                "no URL".to_owned()
-            } else {
-                current.clone()
-            };
-            (
-                Some(current),
-                "foreign",
-                Some(format!(
-                    "GitHub sends this app's webhooks to {shown}, which Kubeify didn't set, so Kubeify left it alone. Update it if GitHub should deliver to {expected}."
-                )),
-                None,
-            )
-        }
-        Ok(current) => match client::set_hook_url(state, a, &expected).await {
-            Ok(()) => (Some(current.clone()), "updated", None, Some(current)),
-            Err(e) => (
-                Some(current),
-                "failed",
-                Some(format!(
-                    "Kubeify couldn't change the app's webhook URL on GitHub to {expected}: {e}"
-                )),
-                None,
-            ),
+        Ok(current) => match decide(&current, &expected, own.as_deref(), trigger) {
+            Action::Keep => (Some(current), "ok", None, None),
+            Action::Leave => {
+                let shown = if current.is_empty() {
+                    "no URL".to_owned()
+                } else {
+                    current.clone()
+                };
+                (
+                    Some(current),
+                    "foreign",
+                    Some(format!(
+                        "GitHub sends this app's webhooks to {shown}, which Kubeify didn't set, so Kubeify left it alone. Update it if GitHub should deliver to {expected}."
+                    )),
+                    None,
+                )
+            }
+            Action::Change => match client::set_hook_url(state, a, &expected).await {
+                Ok(()) => (Some(current.clone()), "updated", None, Some(current)),
+                Err(e) => (
+                    Some(current),
+                    "failed",
+                    Some(format!(
+                        "Kubeify couldn't change the app's webhook URL on GitHub to {expected}: {e}"
+                    )),
+                    None,
+                ),
+            },
         },
     };
+    // GitHub now has Kubeify's URL (found or set): the one start-up may
+    // change later. A failed or foreign check keeps the recorded one.
+    let own = matches!(outcome, "ok" | "updated").then_some(expected.as_str());
     let sync = gdb::put_webhook_sync(
         &state.pool,
         a.id,
@@ -124,6 +150,7 @@ pub async fn check(
         github.as_deref(),
         outcome,
         message.as_deref(),
+        own,
     )
     .await?;
     Ok(sync.map(|sync| Checked { sync, replaced }))
@@ -175,6 +202,7 @@ async fn startup(state: &AppState) {
                     None,
                     "failed",
                     Some("Kubeify couldn't reach GitHub in time to check the app's webhook URL."),
+                    None,
                 )
                 .await;
             }
@@ -221,28 +249,30 @@ pub fn audit_entry(a: &GithubApp, c: &Checked, trigger: &str) -> crate::audit::A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
+    /// n84 follow-up: at start-up only the URL Kubeify gave GitHub itself
+    /// is replaced; a relay that keeps Kubeify's path under another host is
+    /// not. An admin replaces anything.
     #[test]
-    fn own_urls_are_recognised_under_any_base() {
+    fn only_kubeify_s_own_url_is_replaced_at_start_up() {
+        use Trigger::{Admin, Startup};
         let id = Uuid::from_u128(7);
-        for own in [
-            format!("https://cloud.example.com:8443/api/v1/github/webhooks/{id}"),
-            format!("https://cloud.example.com/api/v1/github/webhooks/{id}/"),
-            format!("https://example.com/kubeify/api/v1/github/webhooks/{id}"),
-        ] {
-            assert!(is_own_url(&own, id), "{own}");
-        }
-        for other in [
-            String::new(),
-            "https://relay.example.com/hooks/github".to_owned(),
-            format!(
-                "https://x.example/api/v1/github/webhooks/{}",
-                Uuid::from_u128(8)
-            ),
-            format!("https://x.example/api/v1/github/webhooks/{id}x"),
-            "not a url".to_owned(),
-        ] {
-            assert!(!is_own_url(&other, id), "{other}");
+        let path = format!("/api/v1/github/webhooks/{id}");
+        let expected = format!("https://cloud.example.com{path}");
+        let old = format!("https://cloud.example.com:8443{path}");
+        let relay = format!("https://relay.example.com{path}");
+        assert_eq!(decide(&expected, &expected, None, Startup), Action::Keep);
+        assert_eq!(decide(&old, &expected, Some(&old), Startup), Action::Change);
+        assert_eq!(
+            decide(&relay, &expected, Some(&old), Startup),
+            Action::Leave
+        );
+        // Nothing recorded yet (apps from before 1.4.6): reported only.
+        assert_eq!(decide(&old, &expected, None, Startup), Action::Leave);
+        assert_eq!(decide("", &expected, Some(&old), Startup), Action::Leave);
+        for current in [&old, &relay, &String::new()] {
+            assert_eq!(decide(current, &expected, None, Admin), Action::Change);
         }
     }
 }
