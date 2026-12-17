@@ -148,6 +148,9 @@ pub struct SessionHandle {
     /// instance's NOTIFY listener both revoke a removed server, often at
     /// the same moment, and only one of them may record the event.
     decommissioned: Arc<AtomicBool>,
+    /// Woken when a finished command may have changed which host ports
+    /// are in use: the facts loop re-collects host facts right away.
+    facts_stale: Arc<tokio::sync::Notify>,
 }
 
 /// An envelope with a fresh message ID and the current time.
@@ -171,7 +174,15 @@ impl SessionHandle {
             closed: CancellationToken::new(),
             close_status: Arc::new(Mutex::new(None)),
             decommissioned: Arc::new(AtomicBool::new(false)),
+            facts_stale: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Asks the facts loop to re-collect host facts soon (coalesced): a
+    /// finished command started or stopped something that listens on the
+    /// host, so the stored listening ports may be stale.
+    pub fn facts_changed(&self) {
+        self.facts_stale.notify_one();
     }
 
     async fn send(&self, env: pb::Envelope) -> Result<(), CommandError> {
@@ -1359,7 +1370,13 @@ async fn collect_mesh(hub: &AgentHub, handle: &SessionHandle) {
 /// connects always does.
 pub const DOCKER_DISK_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// The facts and metrics loop of [`collect`]; ends when the agent is gone.
+/// How long the facts loop waits after [`SessionHandle::facts_changed`]
+/// before collecting, so a burst of finished commands costs one collection.
+const FACTS_SETTLE: Duration = Duration::from_millis(500);
+
+/// The facts and metrics loop of [`collect`] (host facts also right after a
+/// command that may have changed the host's listening ports); ends when
+/// the agent is gone.
 async fn collect_samples(hub: &AgentHub, handle: &SessionHandle) {
     let cfg = hub.config().clone();
     let docker_every =
@@ -1369,7 +1386,18 @@ async fn collect_samples(hub: &AgentHub, handle: &SessionHandle) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut n: u64 = 0;
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = handle.facts_stale.notified() => {
+                // Commands often finish in bursts (a rollout, then its
+                // edge routing): collect once after they settle.
+                tokio::time::sleep(FACTS_SETTLE).await;
+                if let Err(e) = refresh_facts(hub, handle).await {
+                    tracing::debug!(server = %handle.server_id, error = %e, "host facts unavailable");
+                }
+                continue;
+            }
+        }
         if n.is_multiple_of(facts_every)
             && let Err(e) = refresh_facts(hub, handle).await
         {
@@ -1397,11 +1425,8 @@ async fn collect_samples(hub: &AgentHub, handle: &SessionHandle) {
     }
 }
 
-/// Asks the agent for host facts and stores them.
-pub async fn refresh_facts(
-    hub: &AgentHub,
-    handle: &SessionHandle,
-) -> Result<HostFactsView, CommandError> {
+/// Asks the agent for host facts (not stored).
+pub async fn fetch_facts(handle: &SessionHandle) -> Result<pb::HostFacts, CommandError> {
     let r = handle
         .request(&AgentCommand::HostFacts, Duration::from_secs(60))
         .await?;
@@ -1411,6 +1436,15 @@ pub async fn refresh_facts(
             r.error_message
         )));
     };
+    Ok(f)
+}
+
+/// Asks the agent for host facts and stores them.
+pub async fn refresh_facts(
+    hub: &AgentHub,
+    handle: &SessionHandle,
+) -> Result<HostFactsView, CommandError> {
+    let f = fetch_facts(handle).await?;
     let view = HostFactsView::from(&f);
     let mut json =
         serde_json::to_value(&view).map_err(|e| CommandError::Protocol(e.to_string()))?;

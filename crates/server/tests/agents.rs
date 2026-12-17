@@ -2024,3 +2024,145 @@ async fn agent_resends_the_edge_status_on_every_connect() {
     let _ = task.await;
     s.shutdown().await;
 }
+
+/// Known issue (2026-12-16): after a deployment freed a host port, the
+/// stored host facts kept it "in use" until the agent restarted (facts
+/// were collected hourly), so a deploy asking for it was refused. Before a
+/// requested port is refused only because of the stored facts, the agent
+/// is asked what listens now; and a finished command that can start or
+/// stop a listener has the facts collected again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_listening_ports_are_checked_live() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let control_ep = format!("127.0.0.1:{}", ports.control);
+    let s = server(&db, &common::master_key(), &ports, &control_ep).await;
+    let api = Api::new(&s, Some(&owner));
+    let token = create_token(&api, json!({"server_name": "ports-1"})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, &NoMesh, false)
+        .await
+        .unwrap();
+    let server_id: ServerId = enrolled.server_id.parse().unwrap();
+    let (stop, task) = spawn_agent(&p);
+    wait_for("online with facts", Duration::from_secs(30), || async {
+        let v = server_json(&api, &enrolled.server_id).await;
+        v["status"] == "online" && v["facts"].is_object()
+    })
+    .await;
+    let project = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Ports"}),
+        )
+        .await,
+        201,
+    );
+    let env = project["environments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let app = |slug: &str, host_port: u16| {
+        json!({"name": slug, "slug": slug, "kind": "app",
+               "placement": {"server_id": enrolled.server_id},
+               "spec": {"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1.29-alpine"},
+                        "ports": [{"container_port": 80, "publish": {"host_port": host_port}}]}})
+    };
+    let pool = &db.pool;
+    let stale = |port: u16| async move {
+        sqlx::query(
+            "UPDATE servers SET facts = jsonb_set(facts, '{listening_ports}', $2) WHERE id = $1",
+        )
+        .bind(server_id.as_uuid())
+        .bind(json!([{"port": port, "protocol": "tcp"}]))
+        .execute(pool)
+        .await
+        .unwrap();
+    };
+    let free = || {
+        std::net::TcpListener::bind("0.0.0.0:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+
+    // The stored facts say a port that nothing listens on any more is in
+    // use: the agent's live answer wins.
+    let freed = free();
+    stale(freed).await;
+    expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            app("freed", freed),
+        )
+        .await,
+        201,
+    );
+    // A port something really listens on is still refused.
+    let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let held_port = held.local_addr().unwrap().port();
+    stale(held_port).await;
+    let refused = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            app("held", held_port),
+        )
+        .await,
+        409,
+    );
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("another program"),
+        "{refused}"
+    );
+
+    // A finished command that can free a port (here a stop, which fails
+    // without Docker: a failed one may have stopped something too) has the
+    // facts collected again, not an hour later.
+    let gone = free();
+    stale(gone).await;
+    let _ = hub(&s)
+        .run(
+            server_id,
+            &AgentCommand::DockerStopResource(Box::new(
+                kubeify_proto::agent::v1::DockerStopResource {
+                    resource_id: uuid::Uuid::now_v7().to_string(),
+                    stop_grace_seconds: 1,
+                    edge: None,
+                },
+            )),
+            &DispatchOptions::default(),
+        )
+        .await
+        .unwrap();
+    wait_for(
+        "the facts collected again",
+        Duration::from_secs(20),
+        || async {
+            let v = server_json(&api, &enrolled.server_id).await;
+            v["facts"]["listening_ports"]
+                .as_array()
+                .is_some_and(|a| !a.iter().any(|p| p["port"] == gone))
+        },
+    )
+    .await;
+    // ... and they are the live ones.
+    let v = server_json(&api, &enrolled.server_id).await;
+    assert!(
+        v["facts"]["listening_ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["port"] == held_port && p["protocol"] == "tcp"),
+        "{v}"
+    );
+    drop(held);
+    stop.cancel();
+    let _ = task.await;
+    s.shutdown().await;
+}

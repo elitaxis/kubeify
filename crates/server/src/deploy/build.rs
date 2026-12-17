@@ -1546,11 +1546,8 @@ pub async fn sync_compose_ports(
         .collect();
     // What is in use on the host itself (as for single-container
     // resources).
-    let in_use: BTreeSet<(String, u16)> = super::placement::host_ports_in_use(&mut tx, server)
-        .await?
-        .into_iter()
-        .filter(|p| !own.contains(p))
-        .collect();
+    let mut in_use =
+        super::placement::HostPortsInUse::load(&mut tx, state.agents.as_ref(), server, own).await?;
     for (name, proto, cp, host) in wanted {
         if current.iter().any(|c| {
             c.component == name && c.protocol == proto && c.container_port == i32::from(cp)
@@ -1562,20 +1559,25 @@ pub async fn sync_compose_ports(
             .filter(|(p, _)| *p == proto)
             .map(|(_, x)| *x)
             .collect();
-        let host_proto: BTreeSet<u16> = in_use
-            .iter()
-            .filter(|(p, _)| *p == proto)
-            .map(|(_, x)| *x)
-            .collect();
-        let port = match host {
-            Some(h) => core_ports::check_explicit_on_host(h, &same, &host_proto).map(|()| h),
+        let pick = |in_use: &super::placement::HostPortsInUse<'_>| match host {
+            Some(h) => core_ports::check_explicit_on_host(h, &same, &in_use.of(&proto)).map(|()| h),
             None => core_ports::pick_on_host(
                 u16::try_from(start).unwrap_or(core_ports::DEFAULT_RANGE.0),
                 u16::try_from(end).unwrap_or(core_ports::DEFAULT_RANGE.1),
                 &same,
-                &host_proto,
+                &in_use.of(&proto),
             ),
         };
+        let mut port = pick(&in_use);
+        // Refused only because of the stored listening ports: ask the
+        // agent what listens now (they can be stale).
+        if matches!(
+            port,
+            Err(PortAllocError::InUseOnHost(_) | PortAllocError::Exhausted(..))
+        ) && in_use.rescan(&mut tx).await?
+        {
+            port = pick(&in_use);
+        }
         let port = match port {
             Ok(p) => p,
             Err(PortAllocError::Taken(p) | PortAllocError::InUseOnHost(p)) => {

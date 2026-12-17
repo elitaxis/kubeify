@@ -733,7 +733,7 @@ async fn copy_resource(
         },
     )
     .await?;
-    crate::deploy::placement::sync_ports(conn, id, r.server_id, &spec)
+    crate::deploy::placement::sync_ports(conn, state.agents.as_ref(), id, r.server_id, &spec)
         .await
         .map_err(|e| CoreError::Conflict(e.to_problem().detail.unwrap_or_default()))?;
     // Files.
