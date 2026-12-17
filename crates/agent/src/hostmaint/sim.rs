@@ -80,6 +80,11 @@ pub struct SimState {
     /// Packages downloaded into the package manager's cache (`name=ver`).
     #[serde(default)]
     pub cached: BTreeSet<String>,
+    /// The next dnf transactions that fail because another program took
+    /// rpm's transaction lock right after the agent saw it free (each one
+    /// counts down; nothing changes).
+    #[serde(default)]
+    pub rpm_lock_races: u32,
 }
 
 /// One package change of a simulated transaction.
@@ -935,6 +940,14 @@ impl SimHost {
                 }
             }
             return out(0, String::new(), "");
+        }
+        if f.rpm_lock_races > 0 {
+            f.rpm_lock_races -= 1;
+            return out(
+                1,
+                String::new(),
+                "error: can't create transaction lock on /var/lib/rpm/.rpm.lock (Resource temporarily unavailable)\nError: Could not run transaction.",
+            );
         }
         if argv.contains(&"-C")
             && let Some((n, _)) = rows.iter().find(|(n, op)| {

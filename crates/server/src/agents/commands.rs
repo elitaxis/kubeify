@@ -176,6 +176,29 @@ pub enum AgentCommand {
     GithubRunnerMaintenance(pb::GithubRunnerMaintenance),
 }
 
+/// Whether a command of this kind (see [`AgentCommand::kind`]) can start
+/// or stop something that listens on a host port: when one finishes, the
+/// server's stored listening ports (host facts) are collected again, so
+/// a port it freed can be handed out without waiting for the hourly
+/// collection.
+#[must_use]
+pub fn changes_host_ports(kind: &str) -> bool {
+    matches!(
+        kind,
+        "docker_rollout"
+            | "docker_stop_resource"
+            | "docker_remove_resource"
+            | "docker_container_action"
+            | "edge_apply_routing"
+            | "host_workloads"
+            | "host_update_apply"
+            | "registry_ensure"
+            | "backup_store_configure"
+            | "k3s_install"
+            | "k3s_uninstall"
+    )
+}
+
 impl AgentCommand {
     /// Stable kind name (stored, logged).
     #[must_use]

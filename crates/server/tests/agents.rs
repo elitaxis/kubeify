@@ -2024,3 +2024,243 @@ async fn agent_resends_the_edge_status_on_every_connect() {
     let _ = task.await;
     s.shutdown().await;
 }
+
+/// Known issue (2026-12-16): after a deployment freed a host port, the
+/// stored host facts kept it "in use" until the agent restarted (facts
+/// were collected hourly), so a deploy asking for it was refused. Before a
+/// requested port is refused only because of the stored facts, the agent
+/// is asked what listens now; and a finished command that can start or
+/// stop a listener has the facts collected again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_listening_ports_are_checked_live() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let control_ep = format!("127.0.0.1:{}", ports.control);
+    let s = server(&db, &common::master_key(), &ports, &control_ep).await;
+    let api = Api::new(&s, Some(&owner));
+    let token = create_token(&api, json!({"server_name": "ports-1"})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, &NoMesh, false)
+        .await
+        .unwrap();
+    let server_id: ServerId = enrolled.server_id.parse().unwrap();
+    let (stop, task) = spawn_agent(&p);
+    wait_for("online with facts", Duration::from_secs(30), || async {
+        let v = server_json(&api, &enrolled.server_id).await;
+        v["status"] == "online" && v["facts"].is_object()
+    })
+    .await;
+    let project = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Ports"}),
+        )
+        .await,
+        201,
+    );
+    let env = project["environments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let app = |slug: &str, host_port: u16| {
+        json!({"name": slug, "slug": slug, "kind": "app",
+               "placement": {"server_id": enrolled.server_id},
+               "spec": {"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1.29-alpine"},
+                        "ports": [{"container_port": 80, "publish": {"host_port": host_port}}]}})
+    };
+    let pool = &db.pool;
+    let stale = |port: u16| async move {
+        sqlx::query(
+            "UPDATE servers SET facts = jsonb_set(facts, '{listening_ports}', $2) WHERE id = $1",
+        )
+        .bind(server_id.as_uuid())
+        .bind(json!([{"port": port, "protocol": "tcp"}]))
+        .execute(pool)
+        .await
+        .unwrap();
+    };
+    let free = || {
+        std::net::TcpListener::bind("0.0.0.0:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+
+    // The stored facts say a port that nothing listens on any more is in
+    // use: the agent's live answer wins.
+    let freed = free();
+    stale(freed).await;
+    expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            app("freed", freed),
+        )
+        .await,
+        201,
+    );
+    // A port something really listens on is still refused.
+    let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let held_port = held.local_addr().unwrap().port();
+    stale(held_port).await;
+    let refused = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            app("held", held_port),
+        )
+        .await,
+        409,
+    );
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("another program"),
+        "{refused}"
+    );
+
+    // A finished command that can free a port (here a stop, which fails
+    // without Docker: a failed one may have stopped something too) has the
+    // facts collected again, not an hour later.
+    let gone = free();
+    stale(gone).await;
+    let _ = hub(&s)
+        .run(
+            server_id,
+            &AgentCommand::DockerStopResource(Box::new(
+                kubeify_proto::agent::v1::DockerStopResource {
+                    resource_id: uuid::Uuid::now_v7().to_string(),
+                    stop_grace_seconds: 1,
+                    edge: None,
+                },
+            )),
+            &DispatchOptions::default(),
+        )
+        .await
+        .unwrap();
+    wait_for(
+        "the facts collected again",
+        Duration::from_secs(20),
+        || async {
+            let v = server_json(&api, &enrolled.server_id).await;
+            v["facts"]["listening_ports"]
+                .as_array()
+                .is_some_and(|a| !a.iter().any(|p| p["port"] == gone))
+        },
+    )
+    .await;
+    // ... and they are the live ones.
+    let v = server_json(&api, &enrolled.server_id).await;
+    assert!(
+        v["facts"]["listening_ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["port"] == held_port && p["protocol"] == "tcp"),
+        "{v}"
+    );
+    drop(held);
+    stop.cancel();
+    let _ = task.await;
+    s.shutdown().await;
+}
+
+/// Known issue (2026-12-16): the join command defaulted to the panel's
+/// domain even when Cloudflare proxies it, and agents cannot join through
+/// Cloudflare's proxy (mTLS to the join endpoint). Then the default is a
+/// control-plane host's public address, and the dashboard says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_address_avoids_a_cloudflare_proxied_panel_domain() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let enroll = format!("127.0.0.1:{}", ports.enroll);
+    let control = format!("127.0.0.1:{}", ports.control);
+    // No agent.join_address: the default comes from the public URL (a
+    // name that does not resolve: a lookup is no evidence).
+    let host = "panel.kubeify-join.test";
+    let base = format!("https://{host}");
+    let env = [
+        ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll.as_str()),
+        ("KUBEIFY_AGENT_CONTROL_LISTEN", control.as_str()),
+        ("KUBEIFY_AGENT_CONTROL_ENDPOINTS", control.as_str()),
+        ("KUBEIFY_SERVER_PUBLIC_BASE_URL", base.as_str()),
+    ];
+    let s = Box::pin(common::start_with_key(&db, &common::master_key(), &env)).await;
+    let api = Api::new(&s, Some(&owner));
+    let created = |body: Value| {
+        let api = &api;
+        async move { expect(&api.post("/api/v1/join-tokens", body).await, 201) }
+    };
+
+    let t = created(json!({})).await;
+    assert_eq!(t["join_address"], format!("{host}:443"), "{t}");
+    assert_eq!(t["join_address_source"], "panel_domain", "{t}");
+    assert!(
+        t["command"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--server '{host}:443'"))
+    );
+
+    // Cloudflare proxies the domain (evidence: it resolves only to
+    // Cloudflare's addresses), and no control-plane address is known yet:
+    // the domain stays, and the reason says what to do.
+    kubeify_db::cloudflare_dns::put_evidence(&db.pool, host, true, &["104.16.0.1".to_owned()])
+        .await
+        .unwrap();
+    let t = created(json!({})).await;
+    assert_eq!(t["join_address"], format!("{host}:443"), "{t}");
+    let reason = t["join_address_reason"].as_str().unwrap();
+    assert!(reason.contains("Cloudflare"), "{reason}");
+    assert!(reason.contains("public address is not known"), "{reason}");
+
+    // With the control-plane host's public address known, that is the
+    // default.
+    let token = t["secret"].as_str().unwrap().to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let enrolled =
+        kubeify_agent::enroll::enroll(&paths(dir.path()), &token, Some(&enroll), &NoMesh, false)
+            .await
+            .unwrap();
+    let id = uuid::Uuid::parse_str(&enrolled.server_id).unwrap();
+    sqlx::query("UPDATE servers SET is_control_plane = true WHERE id = $1")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO server_routing (server_id, public_address) VALUES ($1, '45.33.1.2')")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let t = created(json!({})).await;
+    assert_eq!(t["join_address"], "45.33.1.2:443", "{t}");
+    assert_eq!(t["join_address_source"], "public_address", "{t}");
+    let reason = t["join_address_reason"].as_str().unwrap();
+    assert!(
+        reason.contains(host) && reason.contains("Cloudflare's proxy"),
+        "{reason}"
+    );
+    assert!(
+        t["command"]
+            .as_str()
+            .unwrap()
+            .contains("--server '45.33.1.2:443'")
+    );
+
+    // A join address given with the request wins.
+    let t = created(json!({"join_address": "join.example.com:8443"})).await;
+    assert_eq!(t["join_address"], "join.example.com:8443", "{t}");
+    assert_eq!(t["join_address_source"], "requested", "{t}");
+
+    // Not proxied any more: the domain again.
+    kubeify_db::cloudflare_dns::put_evidence(&db.pool, host, false, &["45.33.1.2".to_owned()])
+        .await
+        .unwrap();
+    let t = created(json!({})).await;
+    assert_eq!(t["join_address"], format!("{host}:443"), "{t}");
+    s.shutdown().await;
+}

@@ -10029,6 +10029,10 @@ export interface components {
         CreatedJoinToken: components["schemas"]["JoinToken"] & {
             /** @description The one-line command to run on the new server as root. */
             command: string;
+            /** @description Why the join address was picked (shown with the command). */
+            join_address_reason: string;
+            /** @description Where the join address came from. */
+            join_address_source: components["schemas"]["JoinAddressSource"];
             /** @description The token (`kbj1_...`). Shown once. */
             secret: string;
             /**
@@ -13677,6 +13681,11 @@ export interface components {
             /** @enum {string} */
             type: "progress";
         };
+        /**
+         * @description Where a join token's address came from.
+         * @enum {string}
+         */
+        JoinAddressSource: "requested" | "configured" | "panel_domain" | "public_address";
         /** @description A join token (never the secret). */
         JoinToken: {
             /** @description CA fingerprint the agent pins (`AB:CD:...`). */
@@ -20374,6 +20383,7 @@ export type SchemaInviteStatus = components['schemas']['InviteStatus'];
 export type SchemaJob = components['schemas']['Job'];
 export type SchemaJobState = components['schemas']['JobState'];
 export type SchemaJobStreamMessage = components['schemas']['JobStreamMessage'];
+export type SchemaJoinAddressSource = components['schemas']['JoinAddressSource'];
 export type SchemaJoinToken = components['schemas']['JoinToken'];
 export type SchemaJoinTokenState = components['schemas']['JoinTokenState'];
 export type SchemaK3sVersions = components['schemas']['K3sVersions'];

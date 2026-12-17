@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n84`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n85`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -4648,3 +4648,26 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   - Not done: a periodic re-check (the URL only changes with a restart), and
     following the panel domain (webhooks stay on the configured URL, as in
     `public_url`).
+- <a id="n85"></a>**2026-12-16, spec §1 (servers, join) / n77: the default join
+  address avoids a name Cloudflare proxies.**
+  Agents speak mTLS to the join endpoint, which Cloudflare's proxy cannot
+  pass, yet a new join command defaulted to the panel's domain on 443 (the
+  host of `server.public_base_url`) even when Cloudflare proxied it (found
+  on production: the owner had to pass the host's address by hand).
+  - **Order.** A `join_address` given with the request, else
+    `agent.join_address`, else the panel's domain on the join port, unless
+    that domain counts as proxied: its record is one Kubeify's Cloudflare
+    connection manages as proxied (live or meant to be, n78), the evidence
+    lookup found only Cloudflare's addresses (n77), or a lookup now does
+    (a failed lookup is not evidence). Then the default is a control-plane
+    host's public address (its routing override, else the observed one;
+    public addresses only, IPv4 first) on the join port.
+  - **Without a known public address** the domain stays (the conservative
+    choice: nothing guessed), and the reason says that servers cannot join
+    through Cloudflare and how to fix it.
+  - **Shown.** `POST /join-tokens` returns `join_address_source`
+    (`requested`, `configured`, `panel_domain`, `public_address`) and
+    `join_address_reason`; the Add server dialog shows the address and the
+    reason under the command. `agent.join_address`, when set, always wins
+    (an operator's explicit choice), and `kubeify-server issue-join-token`
+    keeps using it or the domain.

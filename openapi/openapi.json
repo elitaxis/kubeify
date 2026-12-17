@@ -32819,12 +32819,22 @@
             "required": [
               "secret",
               "command",
-              "shared"
+              "shared",
+              "join_address_source",
+              "join_address_reason"
             ],
             "properties": {
               "command": {
                 "type": "string",
                 "description": "The one-line command to run on the new server as root."
+              },
+              "join_address_reason": {
+                "type": "string",
+                "description": "Why the join address was picked (shown with the command)."
+              },
+              "join_address_source": {
+                "$ref": "#/components/schemas/JoinAddressSource",
+                "description": "Where the join address came from."
               },
               "secret": {
                 "type": "string",
@@ -40143,6 +40153,16 @@
           }
         ],
         "description": "A message on the job event WebSocket (server → client, JSON text frames).\n\nThe first message is always a `snapshot`. `state` and `progress` follow\nas they happen; another `snapshot` is sent whenever the server re-reads\nthe job (after missed events). After a terminal `state` (or a terminal\nsnapshot) the server closes with code 1000; on shutdown with 1001."
+      },
+      "JoinAddressSource": {
+        "type": "string",
+        "description": "Where a join token's address came from.",
+        "enum": [
+          "requested",
+          "configured",
+          "panel_domain",
+          "public_address"
+        ]
       },
       "JoinToken": {
         "type": "object",

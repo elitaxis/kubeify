@@ -513,7 +513,7 @@ pub async fn create_database(
     )
     .await
     .map_err(|e| conflict_on_unique(e, "resource", slug.as_str()))?;
-    placement::sync_ports(m.conn(), r.id, server, &spec).await?;
+    placement::sync_ports(m.conn(), state.agents.as_ref(), r.id, server, &spec).await?;
     db::insert_database(
         m.conn(),
         r.id.as_uuid(),
@@ -748,7 +748,7 @@ pub(crate) async fn apply_exposure(
     let spec_json =
         serde_json::to_value(&spec).map_err(|e| ApiError::from(CoreError::internal(e)))?;
     ddb::set_spec(&mut *conn, r.id, &spec_json).await?;
-    placement::sync_ports(&mut *conn, r.id, r.server_id, &spec).await?;
+    placement::sync_ports(&mut *conn, state.agents.as_ref(), r.id, r.server_id, &spec).await?;
     db::update_database(&mut *conn, r.id.as_uuid(), &s.version, e.public).await?;
     if !e.public {
         dbs::drop_tls(&mut *conn, r).await?;

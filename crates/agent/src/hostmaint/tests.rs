@@ -2075,3 +2075,67 @@ async fn packages_are_downloaded_before_the_lock() {
         assert_eq!(host.version("curl"), "1");
     }
 }
+
+/// PR #26 follow-up: rpm's transaction lock can only be seen free before
+/// dnf starts, and rpm does not wait for it without a terminal. Another
+/// dnf, PackageKit or rpm taking it in between failed the update. The
+/// agent waits for the lock and runs the transaction again (bounded), and
+/// says why when it gives up; nothing changes meanwhile.
+#[tokio::test]
+async fn dnf_waits_out_a_race_for_the_rpm_lock() {
+    let cmd = pb::HostUpdateApply {
+        packages: vec![target("curl", "2")],
+        rollback_on_failure: true,
+        run_id: "run-rpm-lock".into(),
+        ..Default::default()
+    };
+    let lock_failures = |host: &FakeHost| {
+        writes(host)
+            .iter()
+            .filter(|c| c.starts_with("dnf -y -C"))
+            .count()
+    };
+
+    // Lost twice, then the transaction runs.
+    let host = FakeHost::dnf().with("curl", "1", Some(("2", "updates")));
+    host.edit(|s| s.rpm_lock_races = 2);
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let sink = Sink::default();
+    let out = hm.apply(None, &cmd, &sink, &CancellationToken::new()).await;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(host.version("curl"), "2");
+    assert_eq!(lock_failures(&host), 3, "{:?}", host.calls());
+    let logs = sink.0.lock().unwrap().join("\n");
+    assert!(logs.contains("took rpm's transaction lock"), "{logs}");
+    assert!(logs.contains("retry 2 of 5"), "{logs}");
+
+    // Lost every time: the update fails and says so; nothing changed.
+    let host = FakeHost::dnf().with("curl", "1", Some(("2", "updates")));
+    host.edit(|s| s.rpm_lock_races = 100);
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let out = hm
+        .apply(None, &cmd, &Sink::default(), &CancellationToken::new())
+        .await;
+    let err = out.error.expect("fails");
+    assert_eq!(err.code, "package_install_failed");
+    assert!(
+        err.message.contains("kept taking rpm's transaction lock"),
+        "{}",
+        err.message
+    );
+    assert_eq!(host.version("curl"), "1");
+    assert_eq!(lock_failures(&host), 6, "{:?}", host.calls());
+
+    // Any other failure is not retried.
+    let host = FakeHost::dnf().with("curl", "1", Some(("2", "updates")));
+    host.edit(|s| s.fail_install = Some("curl".into()));
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let out = hm
+        .apply(None, &cmd, &Sink::default(), &CancellationToken::new())
+        .await;
+    assert!(out.error.is_some());
+    assert_eq!(lock_failures(&host), 1, "{:?}", host.calls());
+}

@@ -2,6 +2,7 @@
 //! database.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use kubeify_core::deploy::build::ServerPurpose;
 use kubeify_core::deploy::placement::{self, Candidate};
@@ -9,9 +10,11 @@ use kubeify_core::deploy::ports::{self as core_ports, PortAllocError};
 use kubeify_core::deploy::spec::{Placement, ResourceSpec};
 use kubeify_core::{Error as CoreError, ResourceId, ServerId};
 use kubeify_db::deploy as db;
-use kubeify_db::servers::{self as servers_db, ServerStatus};
+use kubeify_db::servers::{self as servers_db, CommandState, ServerStatus};
 use sqlx::PgConnection;
 
+use crate::agents::AgentHub;
+use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
 use crate::error::ApiError;
 
 fn conflict(msg: impl Into<String>) -> ApiError {
@@ -163,6 +166,17 @@ pub async fn host_ports_in_use(
             }
         }
     }
+    out.extend(kubeify_host_ports(conn, server).await?);
+    Ok(out)
+}
+
+/// The WireGuard port and, on the server that runs it, the managed
+/// registry's port (part of [`host_ports_in_use`]).
+async fn kubeify_host_ports(
+    conn: &mut PgConnection,
+    server: ServerId,
+) -> Result<BTreeSet<(String, u16)>, kubeify_db::DbError> {
+    let mut out = BTreeSet::new();
     if let Some(m) = kubeify_db::mesh::settings(&mut *conn).await?
         && let Ok(port) = u16::try_from(m.listen_port)
     {
@@ -177,11 +191,131 @@ pub async fn host_ports_in_use(
     Ok(out)
 }
 
+/// How long refusing a port may wait for the agent's live listening ports.
+pub const RESCAN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Asks the server's agent which ports listen on the host right now.
+/// `None` when the agent cannot answer within [`RESCAN_TIMEOUT`].
+///
+/// Nothing is stored here: callers hold a transaction that may share-lock
+/// the server's row ([`pick`]), which storing facts would wait for. The
+/// facts loop of the agent's session stores fresh ones afterwards.
+pub async fn live_listening_ports(
+    agents: &AgentHub,
+    server: ServerId,
+) -> Option<BTreeSet<(String, u16)>> {
+    let fetch = async {
+        if let Some(handle) = agents.session(server) {
+            let f = crate::agents::session::fetch_facts(&handle).await.ok()?;
+            handle.facts_changed();
+            Some(crate::agents::facts::HostFactsView::from(&f))
+        } else {
+            // Connected to another instance (or not at all): ask through
+            // the command queue.
+            let opts = DispatchOptions {
+                deliver_within: Duration::from_secs(5),
+                timeout: Some(RESCAN_TIMEOUT),
+                requested_by: "system:port-allocation".to_owned(),
+                ..DispatchOptions::default()
+            };
+            let out = agents
+                .run(server, &AgentCommand::HostFacts, &opts)
+                .await
+                .ok()?;
+            match out.output {
+                Some(CommandOutput::HostFacts(v)) if out.state == CommandState::Succeeded => {
+                    Some(*v)
+                }
+                _ => None,
+            }
+        }
+    };
+    let view = tokio::time::timeout(RESCAN_TIMEOUT, fetch).await.ok()??;
+    Some(
+        view.listening_ports
+            .iter()
+            .map(|p| (p.protocol.clone(), p.port))
+            .collect(),
+    )
+}
+
+/// What is in use on a server's host ([`host_ports_in_use`]) apart from a
+/// resource's own ports. The stored listening ports are collected hourly
+/// and after commands that change them, so they can still name a port
+/// that was freed a moment ago: before a requested port is refused only
+/// because of them, [`Self::rescan`] asks the agent once.
+#[derive(Debug)]
+pub struct HostPortsInUse<'a> {
+    agents: Option<&'a AgentHub>,
+    server: ServerId,
+    own: BTreeSet<(String, u16)>,
+    ports: BTreeSet<(String, u16)>,
+    rescanned: bool,
+}
+
+impl<'a> HostPortsInUse<'a> {
+    /// From the stored facts. `own`: ports the resource already held on
+    /// this server (the edge listens on them for it).
+    pub async fn load(
+        conn: &mut PgConnection,
+        agents: Option<&'a AgentHub>,
+        server: ServerId,
+        own: BTreeSet<(String, u16)>,
+    ) -> Result<Self, kubeify_db::DbError> {
+        let ports = host_ports_in_use(conn, server)
+            .await?
+            .into_iter()
+            .filter(|p| !own.contains(p))
+            .collect();
+        Ok(Self {
+            agents,
+            server,
+            own,
+            ports,
+            rescanned: false,
+        })
+    }
+
+    /// The ports of one protocol.
+    #[must_use]
+    pub fn of(&self, proto: &str) -> BTreeSet<u16> {
+        self.ports
+            .iter()
+            .filter(|(p, _)| p == proto)
+            .map(|(_, port)| *port)
+            .collect()
+    }
+
+    /// Replaces the stored listening ports with the agent's live ones,
+    /// once. `true` when they were replaced (check again); `false` when
+    /// already done or the agent cannot answer (keep the refusal).
+    pub async fn rescan(&mut self, conn: &mut PgConnection) -> Result<bool, kubeify_db::DbError> {
+        if self.rescanned {
+            return Ok(false);
+        }
+        self.rescanned = true;
+        let Some(agents) = self.agents else {
+            return Ok(false);
+        };
+        let Some(live) = live_listening_ports(agents, self.server).await else {
+            return Ok(false);
+        };
+        let mut ports = kubeify_host_ports(conn, self.server).await?;
+        ports.extend(live);
+        self.ports = ports
+            .into_iter()
+            .filter(|p| !self.own.contains(p))
+            .collect();
+        Ok(true)
+    }
+}
+
 /// Makes the resource's host port allocations match its spec on
 /// `server` (keeping ports it already holds), all inside the caller's
 /// transaction. Conflicts are `409`.
 pub async fn sync_ports(
     conn: &mut PgConnection,
+    agents: Option<&AgentHub>,
     resource: ResourceId,
     server: Option<ServerId>,
     spec: &ResourceSpec,
@@ -247,11 +381,7 @@ pub async fn sync_ports(
         .filter(|a| a.server_id == server)
         .filter_map(|a| Some((a.protocol.clone(), u16::try_from(a.host_port).ok()?)))
         .collect();
-    let in_use: BTreeSet<(String, u16)> = host_ports_in_use(&mut *conn, server)
-        .await?
-        .into_iter()
-        .filter(|p| !own.contains(p))
-        .collect();
+    let mut in_use = HostPortsInUse::load(&mut *conn, agents, server, own).await?;
     for (cp, proto, host) in wanted {
         if keep
             .iter()
@@ -264,16 +394,26 @@ pub async fn sync_ports(
             .filter(|(p, _)| p == proto)
             .map(|(_, port)| *port)
             .collect();
-        let host_proto: BTreeSet<u16> = in_use
-            .iter()
-            .filter(|(p, _)| p == proto)
-            .map(|(_, port)| *port)
-            .collect();
-        let port = match host {
-            Some(h) => core_ports::check_explicit_on_host(h, &same_proto, &host_proto).map(|()| h),
-            None => core_ports::pick_on_host(start, end, &same_proto, &host_proto),
+        let mut port = match host {
+            Some(h) => {
+                core_ports::check_explicit_on_host(h, &same_proto, &in_use.of(proto)).map(|()| h)
+            }
+            None => core_ports::pick_on_host(start, end, &same_proto, &in_use.of(proto)),
+        };
+        // Refused only because of the stored listening ports (or the
+        // range looks full because of them): ask the agent what listens now.
+        if matches!(
+            port,
+            Err(PortAllocError::InUseOnHost(_) | PortAllocError::Exhausted(..))
+        ) && in_use.rescan(&mut *conn).await?
+        {
+            port = match host {
+                Some(h) => core_ports::check_explicit_on_host(h, &same_proto, &in_use.of(proto))
+                    .map(|()| h),
+                None => core_ports::pick_on_host(start, end, &same_proto, &in_use.of(proto)),
+            };
         }
-        .map_err(|e| match e {
+        let port = port.map_err(|e| match e {
             PortAllocError::Taken(p) => conflict(format!(
                 "host port {p}/{proto} is already in use on this server"
             )),
