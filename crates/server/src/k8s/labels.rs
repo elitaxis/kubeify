@@ -129,6 +129,12 @@ pub fn hook_job(slug: &str, phase: &str, deployment: Uuid) -> String {
     format!("{}-{phase}-{}", cut(slug, 40), short_id(deployment))
 }
 
+/// [`hook_job`] as named until 1.4.5.
+#[must_use]
+pub fn legacy_hook_job(slug: &str, phase: &str, deployment: Uuid) -> String {
+    format!("{}-{phase}-{}", cut(slug, 40), legacy_short_id(deployment))
+}
+
 /// Name of a resource's PersistentVolumeClaim for a private volume.
 #[must_use]
 pub fn private_claim(slug: &str, volume: &str) -> String {
@@ -211,6 +217,11 @@ mod tests {
         assert!(is_dns_label(&domain("web", id)));
         assert!(cron_job(&slug, id).len() == legacy_cron_job(&slug, id).len());
         assert!(domain("web", id).len() == legacy_domain("web", id).len());
+        assert!(hook_job(&slug, "pre", id).len() == legacy_hook_job(&slug, "pre", id).len());
+        assert_eq!(
+            legacy_hook_job("web", "pre", id),
+            format!("web-pre-{}", &id.simple().to_string()[..8])
+        );
     }
 
     #[test]
