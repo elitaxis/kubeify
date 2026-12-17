@@ -2043,7 +2043,8 @@ values are zeroized when a prepared set is dropped; the automaton's
 transition table holds a copy of their bytes and is freed without being
 wiped. A release whose secrets come to more than 4 MiB (each line of a
 multi-line secret counted too) is not prepared: every line it would mask
-is stored as `[redacted]` whole. An agent
+is stored as `[redacted]` whole, and its deployment log starts with one
+line saying so (it names no value). An agent
 can only add lines for resources placed on its own server (checked per
 line). Logs are `log:read`; retention and size caps bound what is kept.
 Job output is masked by the agent the same way before it leaves the host

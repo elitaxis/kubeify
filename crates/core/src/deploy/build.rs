@@ -871,6 +871,12 @@ pub const MIN_SCRUB_LEN: usize = 4;
 /// standard Aho-Corasick automaton grows with the product of overlapping
 /// values' sizes). Past [`crate::ops::logs::MAX_SECRET_BYTES`] of values
 /// every line is masked whole.
+/// The log line that says why every other line is `[redacted]`
+/// ([`Scrubber::masks_everything`]). It names no value.
+pub const MASKED_WHOLE_NOTICE: &str = "This release's secret values come to more than 4 MiB, \
+     too many to look for in log lines, so its build, hook and container output is shown as \
+     [redacted] line by line. Fewer or smaller secret values make it readable again.";
+
 #[derive(Debug, Clone, Default)]
 pub struct Scrubber {
     secrets: std::sync::Arc<crate::ops::logs::Secrets>,
@@ -905,6 +911,14 @@ impl Scrubber {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.secrets.values().is_empty() && !self.secrets.masks_everything()
+    }
+
+    /// Whether every line is masked whole: the values come to more than
+    /// [`crate::ops::logs::MAX_SECRET_BYTES`] (fail closed). The log then
+    /// says why once ([`MASKED_WHOLE_NOTICE`]).
+    #[must_use]
+    pub fn masks_everything(&self) -> bool {
+        self.secrets.masks_everything()
     }
 
     /// Length in bytes of the longest value masked (0 when none, or when
@@ -1272,6 +1286,12 @@ mod tests {
             .collect();
         let s = Scrubber::new(&values);
         assert!(!s.is_empty());
+        assert!(s.masks_everything());
+        assert!(!Scrubber::new(["a-secret-value"]).masks_everything());
+        assert!(!Scrubber::default().masks_everything());
+        // The notice says why without any value in it.
+        assert!(MASKED_WHOLE_NOTICE.contains("4 MiB"));
+        assert!(!MASKED_WHOLE_NOTICE.contains("  "));
         assert_eq!(s.max_len(), 0);
         assert_eq!(s.scrub("nothing secret here"), "[redacted]");
         assert_eq!(s.scrub(""), "[redacted]");
