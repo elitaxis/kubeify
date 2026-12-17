@@ -244,7 +244,8 @@ pub struct MeshManager {
     wg: Arc<wireguard::WireguardDriver>,
     ts: Arc<tailscale::TailscaleDriver>,
     firewall: Option<Arc<firewall::Manager>>,
-    /// [`address_is_local`] (replaced in tests).
+    /// [`address_is_local`] (replaced by [`Self::with_local_check`] in
+    /// tests).
     is_local: fn(IpAddr) -> bool,
 }
 
@@ -274,10 +275,12 @@ impl MeshManager {
         }
     }
 
-    /// Replaces the local-address check (tests).
-    #[cfg(test)]
+    /// Replaces the check of whether the mesh address is on this host
+    /// ([`address_is_local`]), which the reported mesh status depends on.
+    /// For tests and fake drivers only: their overlay addresses are never
+    /// on a real interface, so the real check would report the mesh down.
     #[must_use]
-    fn with_local_check(mut self, is_local: fn(IpAddr) -> bool) -> Self {
+    pub fn with_local_check(mut self, is_local: fn(IpAddr) -> bool) -> Self {
         self.is_local = is_local;
         self
     }
