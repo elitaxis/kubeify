@@ -16,9 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use kubeify_core::ops::logs::{
-    Level, Secrets, level_of, prepare_secrets, scrub_all, secret_values,
-};
+use kubeify_core::ops::logs::{Level, Secrets, level_of, prepare_exact, scrub_all, secret_values};
 use kubeify_core::{DeploymentId, ResourceId, ServerId};
 use kubeify_db::ops as db;
 use kubeify_db::{DbError, PgPool};
@@ -217,7 +215,7 @@ async fn placement(pool: &PgPool, resource: Uuid) -> Result<Option<Placement>, D
 }
 
 /// Every secret value of a sealed bundle, as [`secret_values`] lists them
-/// (give it to [`prepare_secrets`] to mask lines): runtime
+/// (already normalized: give it to [`prepare_exact`] to mask lines): runtime
 /// and build variables, secret files and compose services' variables
 /// (which may interpolate build-only secrets), as deployment logs are
 /// scrubbed.
@@ -276,7 +274,9 @@ pub async fn release_secrets_checked(
         ),
     };
     let set = Arc::new(
-        tokio::task::spawn_blocking(move || prepare_secrets(values))
+        // `bundle_secrets` normalized them already (`prepare_secrets` would
+        // split, sort and deduplicate them a second time, to the same set).
+        tokio::task::spawn_blocking(move || prepare_exact(values))
             .await
             .ok()?,
     );
@@ -581,18 +581,32 @@ mod tests {
             .insert("DB_PASSWORD".into(), "compose-secret-db-2".into());
         svc.secret_env.push("DB_PASSWORD".into());
         b.services.insert("web".into(), svc);
+        b.env.insert(
+            "KEY".into(),
+            "-----BEGIN KEY-----\n  line-one-xyz  \r\nline-two-xyz\n".into(),
+        );
+        b.secret_env.push("KEY".into());
         let secrets = super::bundle_secrets(&b);
+        // Preparing them as listed gives the set preparing the raw values
+        // does (they are normalized once, not twice).
+        let raw: Vec<String> = b.secret_values().iter().map(|v| v.to_string()).collect();
+        assert_eq!(
+            prepare_exact(secrets.clone()).values(),
+            prepare_secrets(raw).values()
+        );
+        assert_eq!(secret_values(secrets.clone()), secrets);
         // What ingest stores for each line (`scrub` with the release's set).
         assert_eq!(
             kubeify_core::ops::logs::scrub(
-                "npm build-secret-npm-1, db compose-secret-db-2, public-build-arg",
-                &prepare_secrets(secrets)
+                "npm build-secret-npm-1, db compose-secret-db-2, public-build-arg, line-one-xyz",
+                &prepare_exact(secrets)
             ),
-            "npm [redacted], db [redacted], public-build-arg"
+            "npm [redacted], db [redacted], public-build-arg, [redacted]"
         );
     }
 
     use super::*;
+    use kubeify_core::ops::logs::prepare_secrets;
 
     /// The cache of prepared sets stays within its byte bound by dropping
     /// the oldest sets; a set cached first is the one returned; a set larger
