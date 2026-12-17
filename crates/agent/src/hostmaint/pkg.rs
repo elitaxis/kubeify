@@ -46,6 +46,23 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 /// Longest list refresh or query.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
+/// How often a dnf write that found rpm's transaction lock taken runs
+/// again ([`Manager::write`]).
+const RPM_LOCK_RETRIES: u32 = 5;
+/// How long each of those waits for rpm's lock to be free.
+const RPM_LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// Whether a failed dnf run could not take rpm's transaction lock (rpm:
+/// `can't create transaction lock on …`; dnf 5: `Failed to obtain rpm
+/// transaction lock`): it changed nothing.
+fn rpm_lock_taken(out: &super::host::Output) -> bool {
+    [&out.stdout, &out.stderr].iter().any(|t| {
+        let t = t.to_ascii_lowercase();
+        t.contains("can't create transaction lock")
+            || t.contains("failed to obtain rpm transaction lock")
+    })
+}
+
 /// dnf: no weak dependencies (the apt equivalent is
 /// `--no-install-recommends`).
 const WEAK_DEPS_OFF: &str = "--setopt=install_weak_deps=False";
@@ -962,17 +979,51 @@ impl Manager {
         log: &(dyn Fn(String) + Send + Sync),
     ) -> Result<(), String> {
         let cmd = cmd.timeout(INSTALL_TIMEOUT);
-        log(format!("$ {}", cmd.display()));
-        let out = host.run(&cmd).await?;
-        for line in out.stdout.lines().chain(out.stderr.lines()) {
-            if !line.trim().is_empty() {
-                log(line.to_owned());
+        let dnf = cmd.argv.first().is_some_and(|p| p == "dnf");
+        let mut retries = 0;
+        loop {
+            log(format!("$ {}", cmd.display()));
+            let out = host.run(&cmd).await?;
+            for line in out.stdout.lines().chain(out.stderr.lines()) {
+                if !line.trim().is_empty() {
+                    log(line.to_owned());
+                }
             }
-        }
-        if out.success() {
-            Ok(())
-        } else {
-            Err(format!("{} failed: {}", cmd.display(), out.tail()))
+            if out.success() {
+                return Ok(());
+            }
+            // rpm's transaction lock can only be probed before dnf starts
+            // (dnf takes it itself), and rpm does not wait for it without a
+            // terminal: another dnf, PackageKit or rpm that took it in
+            // between fails the transaction before it changes anything.
+            // Wait for the lock and run it again, a bounded number of times.
+            if !(dnf && rpm_lock_taken(&out)) {
+                return Err(format!("{} failed: {}", cmd.display(), out.tail()));
+            }
+            if retries == RPM_LOCK_RETRIES {
+                return Err(format!(
+                    "another program (dnf, PackageKit or rpm) kept taking rpm's transaction \
+                     lock: dnf could not start its transaction {} times, and nothing was \
+                     installed",
+                    RPM_LOCK_RETRIES + 1
+                ));
+            }
+            retries += 1;
+            log(format!(
+                "another program (dnf, PackageKit or rpm) took rpm's transaction lock as dnf \
+                 started; nothing was changed; waiting for it (retry {retries} of \
+                 {RPM_LOCK_RETRIES})"
+            ));
+            match host.lock_packages(false, RPM_LOCK_WAIT).await? {
+                Some(_) => {}
+                None => {
+                    return Err(format!(
+                        "another program (dnf, PackageKit or rpm) held rpm's transaction lock \
+                         for {} s; nothing was installed",
+                        RPM_LOCK_WAIT.as_secs()
+                    ));
+                }
+            }
         }
     }
 
@@ -1147,17 +1198,7 @@ impl Manager {
         let Some(cmd) = self.install_cmd(Some(lock), resolved, false)? else {
             return Ok(());
         };
-        let cmd = cmd.timeout(INSTALL_TIMEOUT);
-        log(format!("$ {}", cmd.display()));
-        let out = host.run(&cmd).await?;
-        for line in out.stdout.lines().chain(out.stderr.lines()) {
-            if !line.trim().is_empty() {
-                log(line.to_owned());
-            }
-        }
-        if !out.success() {
-            return Err(format!("{} failed: {}", cmd.display(), out.tail()));
-        }
+        Self::write(host, cmd, log).await?;
         let deps: Vec<String> = resolved
             .iter()
             .filter(|c| c.action == Action::Dependency)
