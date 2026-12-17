@@ -427,17 +427,24 @@ pub async fn remove(al: &AgentLayout) -> Result<()> {
             _ => return Ok(()),
         }
     }
-    Err(Error::Unhealthy {
+    Err(still_applied(left.as_ref()))
+}
+
+/// [`remove`]'s error when the agent still reports Kubeify's firewall.
+fn still_applied(left: Option<&LiveFirewall>) -> Error {
+    Error::Unhealthy {
         name: "firewall".into(),
         detail: format!(
-            "Kubeify's host firewall is still applied after `kubeify-agent firewall revert`              ({}); check `kubeify-agent firewall status` and re-run `kubeify install              --firewall=skip`",
+            "Kubeify's host firewall is still applied after `kubeify-agent firewall revert` \
+             ({}); check `kubeify-agent firewall status` and re-run `kubeify install \
+             --firewall=skip`",
             left.map_or_else(String::new, |l| if l.backend.is_empty() {
                 "managed".to_owned()
             } else {
-                l.backend
+                l.backend.clone()
             })
         ),
-    })
+    }
 }
 
 /// Whether `kubeify-agent firewall confirm` confirmed a pending apply (it
@@ -475,6 +482,18 @@ fn indent(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_removal_reads_as_one_line() {
+        let e = still_applied(Some(&LiveFirewall {
+            managed: true,
+            backend: "nftables".into(),
+            ..LiveFirewall::default()
+        }))
+        .to_string();
+        assert!(!e.contains('\n') && !e.contains("  "), "{e}");
+        assert!(e.contains("revert` (nftables); check"), "{e}");
+    }
 
     #[test]
     fn plan_port_check() {
