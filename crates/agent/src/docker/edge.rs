@@ -1158,13 +1158,6 @@ fn merge_tcp(routing: &mut Value, tcp: Value) {
     }
 }
 
-/// Whether `ip` is assigned to this host (Docker can only publish ports on
-/// it then; an edge whose mesh address is gone would not start at all, so
-/// the mesh entrypoints are left out until it is back).
-fn address_is_local(ip: std::net::IpAddr) -> bool {
-    std::net::TcpListener::bind((ip, 0)).is_ok()
-}
-
 // --------------------------------------------------------- convergence
 
 /// Everything the edge should serve, derived from the state files.
@@ -1196,7 +1189,9 @@ impl Desired {
         if let Some(m) = routing
             .mesh
             .as_ref()
-            .filter(|m| !address_is_local(m.address))
+            // Docker cannot publish ports on an address the host does not
+            // have (the mesh status reports the mesh down the same way).
+            .filter(|m| !crate::mesh::address_is_local(m.address))
         {
             tracing::warn!("the mesh address is not on this host: serving local routes only");
             mesh_warning = Some(format!(
@@ -2636,8 +2631,10 @@ mod tests {
         let mut empty = json!({});
         merge_tcp(&mut empty, json!({"routers": {"b": 2}}));
         assert_eq!(empty["tcp"]["routers"]["b"], 2);
-        assert!(address_is_local("127.0.0.1".parse().unwrap()));
-        assert!(!address_is_local("192.0.2.77".parse().unwrap()));
+        assert!(crate::mesh::address_is_local("127.0.0.1".parse().unwrap()));
+        assert!(!crate::mesh::address_is_local(
+            "192.0.2.77".parse().unwrap()
+        ));
     }
 
     /// Mesh ports another program holds leave the mesh out (the edge
