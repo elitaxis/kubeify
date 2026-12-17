@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test"
-import { Api, defaultOrg, inviteMember, roleId } from "./support/backend"
+import { Api, defaultOrg, inviteMember, roleId, sql, unique } from "./support/backend"
 import { installSampleApi, sampleIds } from "./support/sample-api"
 import { review } from "./support/ui"
 
@@ -374,6 +374,68 @@ test("a reply that cannot be rendered as Markdown leaves the chat usable", async
     await author.reload()
     await expect(log.getByText("Thinking level:")).toBeVisible()
     await expect(composer).toBeEditable()
+  } finally {
+    await context.close()
+  }
+})
+
+// The thinking level is the account's: a save started in one organization's chat keeps every organization's composer
+// waiting, and its failure is reported only where it started.
+test("a thinking save in flight holds the composer across an organization switch", async ({ page, browser, baseURL }, testInfo) => {
+  const owner = Api.forPage(page)
+  const org = await defaultOrg(owner)
+  const member = await inviteMember(owner, org.id, await roleId(owner, org.id, "maintainer"), "chat-orgs", testInfo.outputPath("chat-orgs.json"), baseURL!)
+  const second = await owner.send<{ id: string; name: string }>("POST", "/orgs", { name: unique("Chat second") })
+  const invite = await owner.send<{ token: string }>("POST", `/orgs/${second.id}/invites`, { email: member.email, role_id: await roleId(owner, second.id, "maintainer"), send_email: false })
+  sql(`UPDATE users SET email_verified_at = now() WHERE lower(email) = lower('${member.email}')`)
+  const memberApi = await Api.as(member.statePath, baseURL!)
+  await memberApi.send("POST", "/me/invites/accept", { token: invite.token })
+  await memberApi.dispose()
+  const context = await browser.newContext({ storageState: member.statePath, baseURL })
+  try {
+    const author = await context.newPage()
+    await author.goto("/chat")
+    await author.getByRole("button", { name: "Model settings" }).click()
+    const dialog = author.getByRole("dialog", { name: "Model settings" })
+    await dialog.getByRole("radio", { name: "OpenAI-compatible endpoint" }).click()
+    await dialog.getByLabel("Base URL").fill(`http://127.0.0.1:${process.env.E2E_PORT ?? 3100}/__e2e/ai/v1`)
+    await dialog.getByLabel("Model ID").fill("test-model")
+    await dialog.getByLabel("API key").fill("test-provider-key")
+    await dialog.getByRole("radio", { name: "Medium" }).click()
+    await dialog.getByRole("button", { name: "Save settings" }).click()
+    await expect(dialog).toBeHidden()
+
+    const thinkingRoute = "**/api/v1/account/ai/thinking"
+    let land!: () => void
+    const held = new Promise<void>((resolve) => { land = resolve })
+    await author.route(thinkingRoute, async (route) => {
+      await held
+      await route.fulfill({ status: 500, contentType: "application/json", body: "{}" })
+    })
+    await author.getByRole("button", { name: "Thinking: Medium" }).click()
+    await author.getByRole("menuitemradio", { name: /^High/ }).click()
+    await expect(author.getByRole("button", { name: "Thinking: High" })).toBeDisabled()
+
+    // Another organization while the save is in flight: its composer waits too.
+    await author.getByRole("button", { name: /Switch organization/ }).click()
+    await author.getByRole("menuitem", { name: second.name }).click()
+    await expect(author.getByRole("button", { name: `Organization: ${second.name}. Switch organization` })).toBeVisible()
+    const composer = author.getByRole("textbox", { name: "Message" })
+    await composer.fill("Which thinking level?")
+    await expect(author.getByRole("button", { name: "Send" })).toBeDisabled()
+    await expect(author.getByRole("button", { name: "Thinking: High" })).toBeDisabled()
+    await expect(author.getByRole("button", { name: "Model settings" })).toBeDisabled()
+
+    // It fails: the level goes back, and the failure is not reported in this organization's chat.
+    land()
+    await expect(author.getByRole("button", { name: "Thinking: Medium" })).toBeEnabled()
+    await expect(author.getByRole("button", { name: "Send" })).toBeEnabled()
+    await expect(author.getByText("Couldn’t change the thinking level")).toHaveCount(0)
+    await author.unroute(thinkingRoute)
+    expect((await (await author.request.get("/api/v1/account/ai")).json()).thinking).toBe("medium")
+    await composer.press("Enter")
+    const log = author.getByRole("log", { name: "Conversation" })
+    await expect(log.getByText("Thinking level:")).toContainText("medium")
   } finally {
     await context.close()
   }
