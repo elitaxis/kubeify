@@ -26,7 +26,7 @@ import { LoadError } from "@/features/shared/load-error"
 import { api, apiFetch, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { GithubApp, GithubDelivery, GithubDeliveryList, GithubInstallation, GithubRepositoryView, ItemList, ManifestFlow } from "@/lib/api/types"
-import { apiKey, invalidate, useApi } from "@/lib/data"
+import { apiKey, invalidate, setCached, useApi } from "@/lib/data"
 import { formatDateTime, formatRelative } from "@/lib/format"
 import { useLocationParams } from "@/lib/location"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
@@ -66,8 +66,20 @@ export function PublicAddressFix() {
   )
 }
 
+// A server message as a sentence (GitHub's own wording may end without a full stop).
+function sentence(text: string) {
+  return /[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`
+}
+
+// GitHub's webhook URL for the app isn't Kubeify's (the last check failed, or it points somewhere Kubeify didn't set).
+function webhookOff(app: GithubApp) {
+  const outcome = app.webhook_sync?.outcome
+  return outcome === "failed" || outcome === "foreign"
+}
+
 function appStatus(app: GithubApp): { tone: Tone; label: string } {
-  return app.state === "active" ? { tone: "success", label: "Connected" } : { tone: "pending", label: "Waiting for GitHub" }
+  if (app.state !== "active") return { tone: "pending", label: "Waiting for GitHub" }
+  return webhookOff(app) ? { tone: "warning", label: "Check webhook URL" } : { tone: "success", label: "Connected" }
 }
 
 function useGithubPermissions() {
@@ -605,9 +617,42 @@ function RepositoriesPanel({ installation, canManage, onClose }: { installation:
 const deliveryTones: Record<string, Tone> = { processed: "success", ignored: "idle", failed: "danger", queued: "pending" }
 
 function Webhook({ app, canManage, permsLoading }: { app: GithubApp; canManage: boolean; permsLoading: boolean }) {
+  const [updating, setUpdating] = useState(false)
+  const sync = app.webhook_sync
+  async function update() {
+    setUpdating(true)
+    try {
+      const next = await api.post<GithubApp>(`/github/apps/${app.id}/webhook/sync`)
+      setCached(`/github/apps/${app.id}`, next)
+      await invalidate(`/orgs/${app.org_id}/github/apps`)
+      if (next.webhook_sync?.outcome === "failed") notify.error("Couldn’t update the webhook URL", { description: next.webhook_sync.message ?? undefined })
+      else notify.success("GitHub delivers to Kubeify’s webhook URL")
+    } catch (caught) {
+      notify.error("Couldn’t update the webhook URL", { description: errorMessage(caught) })
+    } finally {
+      setUpdating(false)
+    }
+  }
   return (
     <Section id="webhook" title="Webhook" description={app.webhook_url ? undefined : "needs a public URL"}>
       <div className={styles.stack}>
+        {sync && webhookOff(app) ? (
+          <Notice
+            tone="warning"
+            title={sync.outcome === "failed" ? "GitHub may still deliver to an old webhook URL" : "GitHub delivers this app’s webhooks elsewhere"}
+            action={
+              canManage ? (
+                <Button size="sm" disabled={updating} aria-busy={updating || undefined} onClick={() => void update()}>
+                  <RefreshCw aria-hidden="true" />
+                  Update webhook URL
+                </Button>
+              ) : undefined
+            }
+          >
+            {sentence(sync.message ?? "Pushes may not reach Kubeify.")} {canManage ? null : "Ask an owner or admin to update it. "}
+            Last checked: {formatRelative(sync.checked_at)}.
+          </Notice>
+        ) : null}
         {app.webhook_url ? <Copyable value={app.webhook_url} label="Webhook URL" variant="block" /> : <Notice tone="warning" title="No webhook URL">Set the panel’s public URL so GitHub can deliver events.</Notice>}
         <PublicUrlHint />
       </div>

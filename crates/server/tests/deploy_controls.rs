@@ -1936,3 +1936,202 @@ async fn an_image_update_request_pruned_by_the_previous_release_is_asked_again()
     assert!(created);
     assert_ne!(request.id, id);
 }
+
+/// PR #26 follow-up: the watch records that a digest set was started in
+/// the transaction that creates the deployment (or the approval request),
+/// not afterwards. A crash between the two could otherwise lose the record
+/// (the next check starts the set again) or, after a skip freed it in the
+/// meantime, mark a set that never rolled out.
+#[tokio::test]
+async fn an_image_update_is_recorded_with_its_deployment() {
+    use kubeify_core::ResourceId;
+    use kubeify_core::authz::Actor;
+    use kubeify_core::deploy::Trigger;
+    use kubeify_server::actor::{Caller, RequestMeta};
+    use kubeify_server::deploy::image_updates::{ImagePin, request_key};
+    use kubeify_server::deploy::ops::{self, Outcome, Request};
+
+    let caller = Caller::new(
+        Actor::system(),
+        "system:image-updates",
+        RequestMeta::default(),
+    );
+    for protected in [false, true] {
+        let db = TestDatabase::migrated().await.unwrap();
+        let (owner, org) = common::first_owner(&db).await;
+        let s = common::start(&db, &[]).await;
+        let o = Api::new(&s, Some(&owner));
+        let state = s.state();
+        let (rid, server, spec) =
+            watched_image_resource(&o, &db, &org.to_string(), protected).await;
+        insert_release(&db, rid, server, 1, &spec, 1).await;
+        sqlx::query(
+            "INSERT INTO image_update_watches (resource_id, org_id, enabled, last_result)
+             SELECT id, org_id, true, 'up_to_date' FROM resources WHERE id = $1",
+        )
+        .bind(rid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let r = kubeify_db::deploy::get_resource(&state.pool, ResourceId::from_uuid(rid))
+            .await
+            .unwrap()
+            .unwrap();
+        let p = kubeify_db::tenancy::get_project(&state.pool, r.project_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let e = kubeify_db::tenancy::get_environment(&state.pool, r.environment_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let checked = format!("sha256:{}", "a".repeat(64));
+        let key = format!("={checked}");
+        let req = || Request {
+            only_if_running: true,
+            idempotency_key: Some(request_key(&key)),
+            image_pins: vec![ImagePin {
+                service: None,
+                image: "nginx:stable".into(),
+                digest: checked.clone(),
+            }],
+            image_update_key: Some(key.clone()),
+            ..Request::new(Trigger::Deploy)
+        };
+        let outcome = ops::start(state, &caller, &r, &p, &e, req()).await.unwrap();
+        let deployment = match &outcome {
+            Outcome::Queued { deployment, .. } => {
+                assert!(!protected);
+                Some(deployment.id.as_uuid())
+            }
+            Outcome::AwaitingApproval { .. } => {
+                assert!(protected);
+                None
+            }
+        };
+        // Recorded by `start` itself (nothing else ran).
+        let (triggered, last_deployment): (Option<String>, Option<uuid::Uuid>) = sqlx::query_as(
+            "SELECT last_triggered, last_deployment_id FROM image_update_watches
+              WHERE resource_id = $1",
+        )
+        .bind(rid)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            triggered.as_deref(),
+            Some(key.as_str()),
+            "protected={protected}"
+        );
+        assert_eq!(last_deployment, deployment, "protected={protected}");
+        // Starting the same set again (a check that did not see the record)
+        // answers with the same deployment or request: nothing new.
+        let again = ops::start(state, &caller, &r, &p, &e, req()).await.unwrap();
+        match (&outcome, &again) {
+            (
+                Outcome::Queued { deployment: a, .. },
+                Outcome::Queued {
+                    deployment: b,
+                    created,
+                },
+            ) => {
+                assert_eq!(a.id, b.id);
+                assert!(!created);
+            }
+            (
+                Outcome::AwaitingApproval { request: a, .. },
+                Outcome::AwaitingApproval {
+                    request: b,
+                    created,
+                },
+            ) => {
+                assert_eq!(a.id, b.id);
+                assert!(!created);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Review follow-up: a restart or redeploy of a release an image update
+/// made reuses its snapshot, which keeps the update's watch key. It must
+/// not mark that digest set as being rolled out again (after a skip freed
+/// it, the next check would otherwise not offer it).
+#[tokio::test]
+async fn reusing_an_image_update_release_does_not_mark_its_digest_set() {
+    use kubeify_core::ResourceId;
+    use kubeify_core::authz::Actor;
+    use kubeify_core::deploy::Trigger;
+    use kubeify_server::actor::{Caller, RequestMeta};
+    use kubeify_server::deploy::ops::{self, Outcome, Request};
+
+    let caller = Caller::new(
+        Actor::system(),
+        "system:image-updates",
+        RequestMeta::default(),
+    );
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let state = s.state();
+    let (rid, server, spec) = watched_image_resource(&o, &db, &org.to_string(), false).await;
+    let release = insert_release(&db, rid, server, 1, &spec, 1).await;
+    // The release an image update made: its snapshot keeps the key.
+    let key = format!("=sha256:{}", "a".repeat(64));
+    sqlx::query(
+        "UPDATE deployments SET config = jsonb_set(config, '{image_update}', $2) WHERE id = $1",
+    )
+    .bind(release)
+    .bind(json!({"key": key, "base": null, "pins": [{"service": null,
+        "image": "nginx:stable", "digest": format!("sha256:{}", "a".repeat(64))}]}))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // A skip freed the set since.
+    sqlx::query(
+        "INSERT INTO image_update_watches (resource_id, org_id, enabled, last_result)
+         SELECT id, org_id, true, 'skipped' FROM resources WHERE id = $1",
+    )
+    .bind(rid)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let r = kubeify_db::deploy::get_resource(&state.pool, ResourceId::from_uuid(rid))
+        .await
+        .unwrap()
+        .unwrap();
+    let p = kubeify_db::tenancy::get_project(&state.pool, r.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let e = kubeify_db::tenancy::get_environment(&state.pool, r.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    for trigger in [Trigger::Restart, Trigger::Redeploy] {
+        let outcome = ops::start(state, &caller, &r, &p, &e, Request::new(trigger))
+            .await
+            .unwrap();
+        let Outcome::Queued { deployment, .. } = outcome else {
+            panic!("{trigger:?}: {outcome:?}");
+        };
+        // Finished, so the next operation can start.
+        sqlx::query(
+            "UPDATE deployments SET state = 'succeeded', finished_at = now() WHERE id = $1",
+        )
+        .bind(deployment.id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let (triggered, result): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT last_triggered, last_result FROM image_update_watches WHERE resource_id = $1",
+        )
+        .bind(rid)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(triggered, None, "{trigger:?}");
+        assert_eq!(result.as_deref(), Some("skipped"), "{trigger:?}");
+    }
+}

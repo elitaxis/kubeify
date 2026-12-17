@@ -761,6 +761,7 @@ mod tests {
             namespace: Some("ns".into()),
             body,
             sensitive: false,
+            legacy_name: None,
         };
         let good = vec![
             o(Kind::Secret, "web-secret-env", json!({})),
@@ -825,6 +826,7 @@ mod tests {
                 namespace: Some("ns".into()),
                 body: json!({"spec": {"template": {"spec": pod}}}),
                 sensitive: false,
+                legacy_name: None,
             }]
         };
         let ok = deployment(json!({

@@ -505,6 +505,12 @@ fn print_report(r: &Report, note: Option<&str>) {
                         format!(", last apply FAILED: {}", f.error)
                     }
                 )),
+                (Some(_), _) | (None, Some(false)) if s.firewall_skipped() => {
+                    out.push_str(
+                        "  Firewall:    not managed by Kubeify (--firewall=skip or declined: you \
+                         manage it)\n",
+                    );
+                }
                 (Some(_), _) | (None, Some(false)) => {
                     out.push_str("  Firewall:    not managed by Kubeify\n");
                 }

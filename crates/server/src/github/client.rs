@@ -394,6 +394,47 @@ pub async fn get_app(state: &AppState, app: &GithubApp) -> Result<Value, GithubE
     send(state, Method::GET, &api(app, "/app"), Some(&jwt), None).await
 }
 
+/// The app's webhook URL at GitHub (`GET /app/hook/config`, app JWT).
+pub async fn hook_url(state: &AppState, app: &GithubApp) -> Result<String, GithubError> {
+    let creds = super::app::open(state, app)
+        .await
+        .map_err(|e| GithubError::Other(e.to_string()))?;
+    let jwt = app_jwt(app, &creds)?;
+    let v = send(
+        state,
+        Method::GET,
+        &api(app, "/app/hook/config"),
+        Some(&jwt),
+        None,
+    )
+    .await?;
+    Ok(v["url"].as_str().unwrap_or_default().to_owned())
+}
+
+/// Points the app's webhook at `url` (`PATCH /app/hook/config`, app JWT;
+/// only the URL changes: the secret, content type and TLS check stay).
+pub async fn set_hook_url(state: &AppState, app: &GithubApp, url: &str) -> Result<(), GithubError> {
+    let creds = super::app::open(state, app)
+        .await
+        .map_err(|e| GithubError::Other(e.to_string()))?;
+    let jwt = app_jwt(app, &creds)?;
+    let body = serde_json::json!({ "url": url });
+    let v = send(
+        state,
+        Method::PATCH,
+        &api(app, "/app/hook/config"),
+        Some(&jwt),
+        Some(&body),
+    )
+    .await?;
+    match v["url"].as_str() {
+        Some(now) if now != url => Err(GithubError::Other(format!(
+            "GitHub kept the webhook URL {now}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// The app's installations (`GET /app/installations`).
 pub async fn list_app_installations(
     state: &AppState,

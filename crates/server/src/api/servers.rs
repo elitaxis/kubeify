@@ -1099,6 +1099,152 @@ pub struct CreatedJoinToken {
     /// Whether the command joins the server as shared between orgs
     /// (`--shared`).
     pub shared: bool,
+    /// Where the join address came from.
+    pub join_address_source: JoinAddressSource,
+    /// Why the join address was picked (shown with the command).
+    pub join_address_reason: String,
+}
+
+/// Where a join token's address came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinAddressSource {
+    /// Passed with the request.
+    Requested,
+    /// The `agent.join_address` setting.
+    Configured,
+    /// The host of the panel's public URL.
+    PanelDomain,
+    /// A control-plane host's public address: the panel's domain goes
+    /// through Cloudflare's proxy, which agents cannot join through.
+    PublicAddress,
+}
+
+/// A join token's address and why it was picked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinAddressChoice {
+    /// The address (`None`: none known).
+    pub address: Option<String>,
+    /// Where it came from.
+    pub source: JoinAddressSource,
+    /// Why (one sentence for the dashboard).
+    pub reason: String,
+}
+
+/// Why `host` counts as going through Cloudflare's proxy, if it does: its
+/// record is one Kubeify manages as proxied (decision n78), the evidence
+/// lookup found only Cloudflare addresses (n77), or it resolves only to
+/// Cloudflare's addresses now. A failed lookup is not evidence.
+async fn cloudflare_proxied(
+    state: &AppState,
+    host: &str,
+) -> Result<Option<&'static str>, ApiError> {
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    let proxied = crate::cloudflare::proxied::Proxied::load_all(&mut conn).await?;
+    drop(conn);
+    if proxied.entry(host).is_some_and(|e| e.live || e.wanted) {
+        return Ok(Some("Kubeify's Cloudflare connection proxies its record"));
+    }
+    if proxied.counts_proxied(host) {
+        return Ok(Some("it resolves only to Cloudflare's addresses"));
+    }
+    let resolved = crate::routing::dns::resolve_checked(host).await;
+    let cf = state.cloudflare_ranges.get();
+    Ok(resolved
+        .is_some_and(|r| crate::cloudflare::evidence::proxied_by(&cf, &r))
+        .then_some("it resolves only to Cloudflare's addresses"))
+}
+
+/// A control-plane host's public address (the first one known, public
+/// addresses only; IPv4 first).
+async fn control_plane_public_address(
+    state: &AppState,
+) -> Result<Option<std::net::IpAddr>, ApiError> {
+    let mut found = Vec::new();
+    for cp in kubeify_db::routing::control_plane_servers(&state.pool).await? {
+        if let Some(ip) = crate::routing::public_address(state, cp)
+            .await
+            .filter(|ip| kubeify_core::routing::names::sslip_usable(*ip))
+        {
+            found.push(ip);
+        }
+    }
+    Ok(found
+        .iter()
+        .find(|ip| ip.is_ipv4())
+        .or(found.first())
+        .copied())
+}
+
+/// The join address for a new token: the requested one, else
+/// `agent.join_address`, else the panel's domain on the join port, unless
+/// Cloudflare proxies that domain (agents speak mTLS to the join endpoint,
+/// which Cloudflare's proxy cannot pass): then a control-plane host's
+/// public address on the join port.
+pub async fn choose_join_address(
+    state: &AppState,
+    hub: &AgentHub,
+    requested: Option<&str>,
+) -> Result<JoinAddressChoice, ApiError> {
+    if let Some(a) = requested {
+        return Ok(JoinAddressChoice {
+            address: Some(a.to_owned()),
+            source: JoinAddressSource::Requested,
+            reason: "the join address given with the request".into(),
+        });
+    }
+    if let Some(a) = &hub.config().join_address {
+        return Ok(JoinAddressChoice {
+            address: Some(a.clone()),
+            source: JoinAddressSource::Configured,
+            reason: "the agent.join_address setting".into(),
+        });
+    }
+    let domain = hub.default_join_address();
+    let host = domain
+        .as_deref()
+        .and_then(|a| a.rsplit_once(':'))
+        .map(|(h, _)| h.to_owned())
+        .filter(|h| !h.starts_with('[') && h.parse::<std::net::IpAddr>().is_err());
+    let Some(host) = host else {
+        return Ok(JoinAddressChoice {
+            address: domain,
+            source: JoinAddressSource::PanelDomain,
+            reason: "the address of the panel's public URL".into(),
+        });
+    };
+    let Some(why) = cloudflare_proxied(state, &host).await? else {
+        return Ok(JoinAddressChoice {
+            address: domain,
+            source: JoinAddressSource::PanelDomain,
+            reason: format!("the panel's domain {host}"),
+        });
+    };
+    let port = kubeify_core::join_token::DEFAULT_JOIN_PORT;
+    Ok(match control_plane_public_address(state).await? {
+        Some(ip) => JoinAddressChoice {
+            address: Some(std::net::SocketAddr::new(ip, port).to_string()),
+            source: JoinAddressSource::PublicAddress,
+            reason: format!(
+                "the control-plane host's public address: the panel's domain {host} goes \
+                 through Cloudflare's proxy ({why}), and servers cannot join through it"
+            ),
+        },
+        None => JoinAddressChoice {
+            address: domain,
+            source: JoinAddressSource::PanelDomain,
+            reason: format!(
+                "the panel's domain {host}, but it goes through Cloudflare's proxy ({why}) and \
+                 servers cannot join through it: the control-plane host's public address is \
+                 not known, so set it in the server's routing settings, or edit the command's \
+                 --server to the host's address and port {port}"
+            ),
+        },
+    })
 }
 
 /// The `install.sh` URL of this release.
@@ -1279,15 +1425,15 @@ pub async fn create_join_token(
         control_plane: false,
         purpose: req.purpose,
     };
+    // Decided before the transaction (it may look the panel's domain up).
+    let choice = choose_join_address(&state, hub, opts.join_address.as_deref()).await?;
+    let defaults = TokenDefaults {
+        join_address: choice.address.clone(),
+        ..TokenDefaults::of(hub)
+    };
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    let (row, secret) = issue_join_token(
-        m.conn(),
-        hub.ca(),
-        &TokenDefaults::of(hub),
-        caller.user_id(),
-        &opts,
-    )
-    .await?;
+    let (row, secret) =
+        issue_join_token(m.conn(), hub.ca(), &defaults, caller.user_id(), &opts).await?;
     // The agent falls back to it when the join command has no `--shared`.
     db::set_token_shared(m.conn(), row.id, shared).await?;
     let view = JoinTokenView::from(&row);
@@ -1325,6 +1471,8 @@ pub async fn create_join_token(
             secret: secret.expose().to_owned(),
             shared,
             command,
+            join_address_source: choice.source,
+            join_address_reason: choice.reason,
         }),
     ))
 }

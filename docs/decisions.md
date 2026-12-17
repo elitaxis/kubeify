@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n81`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n85`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement (done or a recorded deviation; no open gaps remain, the ones
@@ -4554,3 +4554,154 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     release's installer, which does not know the field: the server goes
     back to the dashboard URL and the next `install.json` drops it. Set it
     again after moving forward.
+- <a id="n82"></a>**2026-12-16, D7 / spec §2 (installer): a re-run keeps a
+  mesh route that is verified live.**
+  Since Phase 2 council round 3 (see n4) every `kubeify install` re-run
+  (repair, upgrade, and the swap of `kubeify update`) started from the
+  public control route without the mesh entrypoint and switched back in
+  step 10. On a control-plane host whose agent is on the mesh that
+  recreated `kubeify-traefik` twice per run (about 12 s without the panel,
+  and without the apps on that host, whose traffic enters through it) and
+  flipped the control route to public and back.
+  - **Rule.** Before the plan, the installer asks this host's agent: when
+    the mesh is up on exactly the recorded address and the agent is
+    connected through the mesh endpoint on it, and the address can be bound
+    on this host (the agent's checks miss a removed address: an established
+    connection outlives it and `mesh status` reports the assignment), the
+    rollout keeps the mesh entrypoint and the mesh-only control route, so
+    Traefik is kept when nothing else about it changed. A verified route
+    whose address is gone makes the run a repair (not up to date). The address is checked again after the
+    confirmation prompt (nothing is changed if it is gone) and right before
+    Traefik is (re)started in step 8 (WireGuard may drop it while images
+    pull); when it is gone then, or Traefik does not start with the mesh
+    entrypoint, the run writes the public control route back, stops
+    claiming the address, rebuilds the stack without the entrypoint and
+    applies it once more, ending where the fallback path below does. Step
+    10 only confirms that the agent still connects through the mesh
+    endpoint.
+  - **Fallbacks (unchanged safety).** A mesh that is down, cannot be
+    asked, or is up on another address, or an agent connected some other
+    way, keeps the old path: public route first, mesh entrypoint published
+    only after step 10 verified it. Docker cannot publish a port on an
+    address the host no longer has, so a stale address would keep Traefik
+    from starting. If the kept route fails in step 10 the full switch runs
+    (public route back first); if the mesh is gone by then, the public
+    route comes back and the entrypoint is withdrawn. `kubeify restore`
+    always takes the old path.
+  - **Static configuration.** `traefik.yml` is read only at start, so a
+    run whose static configuration differs from the file on the host
+    recreates Traefik even when its container spec is unchanged (the
+    dynamic directory, the bootstrap routes and certificate included, is
+    reloaded without a restart).
+- <a id="n83"></a>**2026-12-16, D7 / spec §1 (installer): `--firewall=skip` is
+  remembered.**
+  Until 1.4.5, `kubeify install --firewall=skip` acted only on the run
+  that had the flag. Every later run without it — a repair, `kubeify
+  install` used as an upgrade, and the `install --yes` that `kubeify
+  update` and the panel's self-update run — offered Kubeify's firewall,
+  and `--yes` applied it (an `inet kubeify` nftables table next to the
+  admin's own ufw/nftables rules).
+  - **Rule.** `install.json` records the choice (`firewall_skip`), and
+    every run without `--firewall` follows it; only the flag changes it.
+    `--firewall=skip` records skip; `--firewall=ask` records "Kubeify may
+    manage it" and offers the firewall again (`--yes` applies it). A
+    declined or failed offer is not a skip: the next run asks again, as
+    before.
+  - **Explicit skip removes Kubeify's firewall.** `--firewall=skip` on a
+    host where Kubeify's firewall is applied (or the agent cannot tell)
+    runs `kubeify-agent firewall revert` (the table, the ufw/firewalld
+    rules it added, the ufw default it set) and records skip; the run is a
+    repair, not "up to date". 1.4.5 and earlier left such a firewall in
+    place. The revert now writes `managed = false` to `agent.toml` before
+    removing anything, so the running agent's refresh and drift watcher
+    (which re-applies a missing table while the firewall is managed) do
+    not put it back, also after a restart. A remembered skip (no flag)
+    never removes anything: a Kubeify firewall applied by hand
+    (`kubeify-agent firewall apply`) is reported, not undone.
+    A removal that fails stays pending (`firewall_remove_pending` in
+    `install.json`): the run fails and says to re-run `kubeify install
+    --firewall=skip`, and until a removal succeeds every run without
+    `--firewall` (also `kubeify update`'s) tries it again instead of only
+    leaving the firewall alone; `--firewall=ask` cancels it. A revert that
+    fails sets `managed` back to what it was, so meanwhile the agent keeps
+    the firewall whole (it re-applies a half-removed table) rather than
+    leaving part of it behind.
+  - **Older states.** Without the field, `firewall: false` counts as skip
+    (it was a skip or a declined offer; either way no Kubeify firewall is
+    in force, so none is applied without `--firewall=ask`), and the next
+    run writes the field. `firewall: true` counts as managed: a deliberate
+    opt-in cannot be told from a run that forgot the skip, so hosts
+    already in that state (like a host installed with `--firewall=skip`
+    and re-run without it) are not migrated; the admin runs `kubeify
+    install --firewall=skip` once (`docs/install.md`).
+  - **Not changed.** `kubeify join` keeps its per-run `--firewall`
+    (updates never re-run it); `kubeify restore` keeps its own `--firewall`
+    (default `ask`), and a backup does not carry the choice.
+  - **A declined offer is remembered too (follow-up).** The rule above
+    first kept a declined offer open, so the `install --yes` of `kubeify
+    update` offered the firewall again and applied it after the admin had
+    said no. Now an interactive "no" to "Apply this firewall now?" (or to
+    setting ufw's default to deny) is recorded like `--firewall=skip`
+    (`firewall: false`, `firewall_skip: true`): later runs without
+    `--firewall` neither offer nor apply it, and `--firewall=ask` offers
+    it again. Nothing is removed, since nothing was applied; declining a
+    re-offer while an earlier Kubeify firewall is still in force (drift, a
+    failed apply) keeps it managed and offered. Not applying it for other
+    reasons stays open as before: no `nft`, a failed plan, an accepted
+    change that was reverted (also the "can you still log in?" no), and an
+    unconfirmed `--yes` apply. A host that declined on 1.4.5 already
+    counts as skip (older states, above). `kubeify join` is unchanged.
+- <a id="n84"></a>**2026-12-16, n81 follow-up: GitHub Apps' webhook URLs
+  follow `server.public_base_url`.**
+  The manifest flow registers `<public_base_url>/api/v1/github/webhooks/<app>`
+  at GitHub, and since n81 the public URL can change, after which GitHub
+  kept delivering to the old one.
+  - **At start-up** every server instance reads each active app's webhook
+    configuration (`GET /app/hook/config`, app JWT). When GitHub's URL is
+    the one Kubeify itself last gave GitHub or found there as its own
+    (`own_url` of the stored check: the URL the manifest registered, one
+    Kubeify changed GitHub's to, or the expected URL a check found), it is
+    changed to the current one (`PATCH /app/hook/config`, URL only; the
+    secret, content type and TLS check stay). Instances starting together
+    may send the same change twice, which is harmless.
+  - **Conservative default:** any other URL is not changed automatically,
+    only reported (`foreign`): a relay or proxy of the owner's, also one
+    that keeps Kubeify's webhook path under another host (production once
+    ran such an nginx relay), or an imported app's own receiver. A failed
+    or foreign check keeps the recorded own URL. Apps from before 1.4.6
+    have none until a check finds GitHub on Kubeify's URL, so a URL left
+    on an older public URL is reported once and replaced by the admin. An
+    owner or admin (`provider:manage`) can replace any URL with Kubeify's
+    from the app's page (`POST /github/apps/{id}/webhook/sync`).
+  - **Visible outcome.** Each check is stored per app
+    (`github_app_webhook_sync`: ok, updated, foreign, failed) and returned
+    as `webhook_sync` on the app; the dashboard marks the app "Check webhook
+    URL" and explains on its page when the last check failed or the URL
+    points elsewhere. Changes are audited (`github_app.webhook_url_update`,
+    actor `system` at start-up). No public URL: nothing is checked.
+  - Not done: a periodic re-check (the URL only changes with a restart), and
+    following the panel domain (webhooks stay on the configured URL, as in
+    `public_url`).
+- <a id="n85"></a>**2026-12-16, spec §1 (servers, join) / n77: the default join
+  address avoids a name Cloudflare proxies.**
+  Agents speak mTLS to the join endpoint, which Cloudflare's proxy cannot
+  pass, yet a new join command defaulted to the panel's domain on 443 (the
+  host of `server.public_base_url`) even when Cloudflare proxied it (found
+  on production: the owner had to pass the host's address by hand).
+  - **Order.** A `join_address` given with the request, else
+    `agent.join_address`, else the panel's domain on the join port, unless
+    that domain counts as proxied: its record is one Kubeify's Cloudflare
+    connection manages as proxied (live or meant to be, n78), the evidence
+    lookup found only Cloudflare's addresses (n77), or a lookup now does
+    (a failed lookup is not evidence). Then the default is a control-plane
+    host's public address (its routing override, else the observed one;
+    public addresses only, IPv4 first) on the join port.
+  - **Without a known public address** the domain stays (the conservative
+    choice: nothing guessed), and the reason says that servers cannot join
+    through Cloudflare and how to fix it.
+  - **Shown.** `POST /join-tokens` returns `join_address_source`
+    (`requested`, `configured`, `panel_domain`, `public_address`) and
+    `join_address_reason`; the Add server dialog shows the address and the
+    reason under the command. `agent.join_address`, when set, always wins
+    (an operator's explicit choice), and `kubeify-server issue-join-token`
+    keeps using it or the domain.

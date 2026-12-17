@@ -148,6 +148,9 @@ pub struct SessionHandle {
     /// instance's NOTIFY listener both revoke a removed server, often at
     /// the same moment, and only one of them may record the event.
     decommissioned: Arc<AtomicBool>,
+    /// Woken when a finished command may have changed which host ports
+    /// are in use: the facts loop re-collects host facts right away.
+    facts_stale: Arc<tokio::sync::Notify>,
 }
 
 /// An envelope with a fresh message ID and the current time.
@@ -171,7 +174,15 @@ impl SessionHandle {
             closed: CancellationToken::new(),
             close_status: Arc::new(Mutex::new(None)),
             decommissioned: Arc::new(AtomicBool::new(false)),
+            facts_stale: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Asks the facts loop to re-collect host facts soon (coalesced): a
+    /// finished command started or stopped something that listens on the
+    /// host, so the stored listening ports may be stale.
+    pub fn facts_changed(&self) {
+        self.facts_stale.notify_one();
     }
 
     async fn send(&self, env: pb::Envelope) -> Result<(), CommandError> {
@@ -1332,9 +1343,10 @@ async fn run(
 
 /// Samples metrics every `agent.metrics_interval` and host facts every
 /// `agent.facts_interval` (and both right away), and the mesh status every
-/// `agent.metrics_interval` on its own schedule: the allocator and the
-/// control endpoints depend on it, and it must not wait behind facts and
-/// metrics, which can take minutes on a slow Docker daemon (`system df`).
+/// `agent.metrics_interval`, each on its own schedule: the allocator and the
+/// control endpoints depend on the mesh status and the host facts, and they
+/// must not wait behind metrics, which can take minutes on a slow Docker
+/// daemon (`system df`).
 async fn collect(hub: AgentHub, handle: SessionHandle) {
     tokio::select! {
         () = collect_samples(&hub, &handle) => {}
@@ -1359,24 +1371,22 @@ async fn collect_mesh(hub: &AgentHub, handle: &SessionHandle) {
 /// connects always does.
 pub const DOCKER_DISK_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// The facts and metrics loop of [`collect`]; ends when the agent is gone.
+/// How long the facts loop waits after [`SessionHandle::facts_changed`]
+/// before collecting, so a burst of finished commands costs one collection.
+const FACTS_SETTLE: Duration = Duration::from_millis(500);
+
+/// The facts and metrics loops of [`collect`]; ends when the agent is gone.
+///
+/// They run side by side: a metrics sample that includes Docker disk usage
+/// waits on `docker system df` (up to a minute, the first time after the
+/// agent connects and then hourly), and the facts collected again after a
+/// command that may have changed the host's listening ports must not wait
+/// behind it.
 async fn collect_samples(hub: &AgentHub, handle: &SessionHandle) {
-    let cfg = hub.config().clone();
-    let docker_every =
-        (DOCKER_DISK_INTERVAL.as_secs() / cfg.metrics_interval.as_secs().max(1)).max(1);
-    let facts_every = (cfg.facts_interval.as_secs() / cfg.metrics_interval.as_secs().max(1)).max(1);
-    let mut tick = tokio::time::interval(cfg.metrics_interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut n: u64 = 0;
-    loop {
-        tick.tick().await;
-        if n.is_multiple_of(facts_every)
-            && let Err(e) = refresh_facts(hub, handle).await
-        {
-            tracing::debug!(server = %handle.server_id, error = %e, "host facts unavailable");
-        }
+    let cfg = hub.config();
+    let metrics = metrics_loop(cfg.metrics_interval, |include_docker_disk| async move {
         let cmd = AgentCommand::Metrics {
-            include_docker_disk: n.is_multiple_of(docker_every),
+            include_docker_disk,
         };
         match handle.request(&cmd, Duration::from_secs(60)).await {
             Ok(r) => {
@@ -1387,21 +1397,73 @@ async fn collect_samples(hub: &AgentHub, handle: &SessionHandle) {
                         tracing::warn!(error = %e, "cannot store a metrics sample");
                     }
                 }
+                true
             }
-            Err(CommandError::Disconnected) => return,
+            Err(CommandError::Disconnected) => false,
             Err(e) => {
-                tracing::debug!(server = %handle.server_id, error = %e, "metrics unavailable")
+                tracing::debug!(server = %handle.server_id, error = %e, "metrics unavailable");
+                true
             }
+        }
+    });
+    let facts = facts_loop(cfg.facts_interval, &handle.facts_stale, || async move {
+        if let Err(e) = refresh_facts(hub, handle).await {
+            tracing::debug!(server = %handle.server_id, error = %e, "host facts unavailable");
+        }
+    });
+    tokio::select! {
+        () = metrics => {}
+        () = facts => {}
+    }
+}
+
+/// Calls `sample(include_docker_disk)` right away and then every `every`
+/// (Docker disk usage the first time and every [`DOCKER_DISK_INTERVAL`]);
+/// ends when `sample` returns false (the agent is gone).
+async fn metrics_loop<F, Fut>(every: Duration, mut sample: F)
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let docker_every = (DOCKER_DISK_INTERVAL.as_secs() / every.as_secs().max(1)).max(1);
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut n: u64 = 0;
+    loop {
+        tick.tick().await;
+        if !sample(n.is_multiple_of(docker_every)).await {
+            return;
         }
         n = n.wrapping_add(1);
     }
 }
 
-/// Asks the agent for host facts and stores them.
-pub async fn refresh_facts(
-    hub: &AgentHub,
-    handle: &SessionHandle,
-) -> Result<HostFactsView, CommandError> {
+/// Calls `refresh` right away and then every `every`, and also
+/// [`FACTS_SETTLE`] after `stale` is notified. Notifications that arrive
+/// while a refresh is already pending or running are coalesced into one
+/// more refresh, not one each.
+async fn facts_loop<F, Fut>(every: Duration, stale: &tokio::sync::Notify, mut refresh: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = stale.notified() => {
+                // Commands often finish in bursts (a rollout, then its
+                // edge routing): collect once after they settle.
+                tokio::time::sleep(FACTS_SETTLE).await;
+            }
+        }
+        refresh().await;
+    }
+}
+
+/// Asks the agent for host facts (not stored).
+pub async fn fetch_facts(handle: &SessionHandle) -> Result<pb::HostFacts, CommandError> {
     let r = handle
         .request(&AgentCommand::HostFacts, Duration::from_secs(60))
         .await?;
@@ -1411,6 +1473,15 @@ pub async fn refresh_facts(
             r.error_message
         )));
     };
+    Ok(f)
+}
+
+/// Asks the agent for host facts and stores them.
+pub async fn refresh_facts(
+    hub: &AgentHub,
+    handle: &SessionHandle,
+) -> Result<HostFactsView, CommandError> {
+    let f = fetch_facts(handle).await?;
     let view = HostFactsView::from(&f);
     let mut json =
         serde_json::to_value(&view).map_err(|e| CommandError::Protocol(e.to_string()))?;
@@ -1595,5 +1666,91 @@ mod decommission_tests {
         let h = SessionHandle::new(ServerId::from_uuid(Uuid::now_v7()), tx);
         h.close("superseded");
         assert!(!h.decommission("removed"));
+    }
+}
+
+#[cfg(test)]
+mod collect_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::sync::{Notify, mpsc};
+    use tokio::time::Instant;
+
+    /// `docker system df` can take minutes (90 s on a Docker Desktop with
+    /// 1118 volumes); a facts refresh asked for meanwhile must not wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_facts_refresh_does_not_wait_behind_docker_disk_usage() {
+        const DISK: Duration = Duration::from_secs(90);
+        let stale = Notify::new();
+        let (disk_tx, mut disk_rx) = mpsc::unbounded_channel();
+        let (facts_tx, mut facts_rx) = mpsc::unbounded_channel();
+        let metrics = metrics_loop(Duration::from_secs(60), |include_docker_disk| {
+            let tx = disk_tx.clone();
+            async move {
+                if include_docker_disk {
+                    let _ = tx.send(Instant::now());
+                    tokio::time::sleep(DISK).await;
+                }
+                true
+            }
+        });
+        let facts = facts_loop(Duration::from_secs(3600), &stale, || {
+            let tx = facts_tx.clone();
+            async move {
+                let _ = tx.send(Instant::now());
+            }
+        });
+        let test = async {
+            // The first sample after connecting includes disk usage.
+            let disk_started = disk_rx.recv().await.unwrap();
+            facts_rx.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let asked = Instant::now();
+            stale.notify_one();
+            let refreshed = facts_rx.recv().await.unwrap();
+            assert!(
+                refreshed - asked <= FACTS_SETTLE + Duration::from_millis(50),
+                "the refresh took {:?}",
+                refreshed - asked
+            );
+            assert!(
+                refreshed < disk_started + DISK,
+                "it waited for the disk usage"
+            );
+        };
+        tokio::select! {
+            () = metrics => panic!("the metrics loop ended"),
+            () = facts => panic!("the facts loop ended"),
+            () = test => {}
+        }
+    }
+
+    /// Commands finishing during a refresh cost one more refresh, not one
+    /// each, and nothing more until the next interval.
+    #[tokio::test(start_paused = true)]
+    async fn stale_facts_notifications_are_coalesced() {
+        let stale = Notify::new();
+        let refreshes = AtomicU32::new(0);
+        let facts = facts_loop(Duration::from_secs(3600), &stale, || {
+            let n = refreshes.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        });
+        let test = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+            for _ in 0..5 {
+                stale.notify_one();
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+        };
+        tokio::select! {
+            () = facts => panic!("the facts loop ended"),
+            () = test => {}
+        }
     }
 }

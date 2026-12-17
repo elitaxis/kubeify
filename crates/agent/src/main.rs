@@ -675,7 +675,13 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
                 (None, true) => firewall::RevertMode::Pending,
                 (None, false) => firewall::RevertMode::All,
             };
-            match fw.revert(mode).await {
+            // A full revert stops managing first (`stop_managing`), so the
+            // running service's watcher does not put the table back.
+            let reverted = match mode {
+                firewall::RevertMode::All => fw.stop_managing().await,
+                m => fw.revert(m).await,
+            };
+            match reverted {
                 Ok(firewall::Reverted::Removed) => {
                     if let Ok(mut c) = kubeify_agent::config::AgentConfig::load(paths) {
                         c.firewall.managed = false;

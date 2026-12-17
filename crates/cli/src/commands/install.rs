@@ -748,6 +748,81 @@ fn unverified(settings: &Settings) -> Settings {
     s
 }
 
+/// The remembered mesh address, when this host's mesh route is verified
+/// live right now: the mesh is up on exactly that address and this host's
+/// agent is connected through the mesh endpoint on it (so Traefik
+/// publishes it and the mesh-only control route works). Then a re-run
+/// keeps Traefik's mesh entrypoint and the mesh control route instead of
+/// starting from [`unverified`] settings, which would recreate Traefik
+/// twice (without the entrypoint, then with it in step 10) and flip the
+/// control route to public and back. A mesh that is down, or up on
+/// another address, is not trusted: Docker could not publish the mesh
+/// entrypoint on an address the host no longer has, so Traefik would not
+/// start.
+fn verified_mesh_route(p: &InstallState, live: &super::status::LiveChecks) -> Option<String> {
+    let addr = p.mesh_address.as_ref()?;
+    p.local_agent.as_ref()?;
+    let mesh = live.mesh.as_ref()?;
+    let agent = live.agent.as_ref()?;
+    let endpoint = format!("{addr}:{}", kubeify_core::mesh::MESH_CONTROL_PORT);
+    (mesh.up
+        && mesh.address.as_ref() == Some(addr)
+        && agent.state == "connected"
+        && agent.endpoint == endpoint)
+        .then(|| addr.clone())
+}
+
+/// Whether `addr` is an address of this host now (a socket can be bound
+/// on it), so Docker can publish Traefik's mesh entrypoint there.
+fn address_on_host(addr: &str) -> bool {
+    addr.parse::<IpAddr>()
+        .is_ok_and(|ip| host::port_free(ip, 0))
+}
+
+/// Whether `traefik.yml` on the host differs from what this run writes
+/// (step 6). Traefik reads it only when it starts; unreadable (a non-root
+/// run) counts as unchanged.
+fn static_config_changed(layout: &Layout, settings: &Settings) -> bool {
+    let want = traefik::static_config_trusting(traefik::websecure_proxy_trust(
+        settings.join_port,
+        settings.port,
+        &settings.edge_subnet,
+    ));
+    match host::read_optional(&layout.traefik_dir().join("traefik.yml")) {
+        Ok(Some(have)) => have != want.as_bytes(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+/// A new static configuration recreates a Traefik container that the
+/// plan would keep (or just start).
+fn restart_for_static_config(plan: &mut Plan, traefik: &str) {
+    for (name, action) in &mut plan.containers {
+        if name == traefik && matches!(action, ContainerAction::Keep | ContainerAction::Start) {
+            *action = ContainerAction::Recreate("static configuration changed".into());
+        }
+    }
+}
+
+/// Whether the agent control route has the relay entrypoint
+/// ([`traefik::AgentRouting`]): WireGuard meshes only.
+fn relay(settings: &Settings) -> bool {
+    settings.mesh.provider == Mesh::Wireguard
+}
+
+/// The agent control route a host change writes in step 6: mesh-only when
+/// the rollout keeps the verified mesh entrypoint (`settings.mesh.address`
+/// is set only then, [`verified_mesh_route`]), otherwise public.
+fn control_routing(settings: &Settings) -> traefik::AgentRouting {
+    match settings.mesh.address {
+        Some(_) => traefik::AgentRouting::Mesh {
+            relay: relay(settings),
+        },
+        None => traefik::AgentRouting::Public,
+    }
+}
+
 /// Built-in job classes of `kubeify-server` (`crates/server/src/jobs.rs`).
 const BUILTIN_JOB_CLASSES: [&str; 7] = [
     "control",
@@ -1395,6 +1470,7 @@ async fn install(
         }
         Err(e) => return Err(e.in_step(s)),
     };
+    let fw_choice = firewall_choice(args, previous.as_ref());
     // An unfinished `kubeify restore` must finish first: installing now
     // would start the server on an empty database.
     if root && hook.is_none() {
@@ -1581,16 +1657,44 @@ async fn install(
 
     let images =
         Images::from_manifest(&manifest, settings.registry.as_deref()).map_err(|e| e.in_step(s))?;
-    // `kept`: the stack as it should look with the remembered mesh address
-    // (only for the up-to-date check). A host change starts from the
-    // public control route (see `unverified`); step 10 moves it to the
-    // mesh once that is verified live.
+    // `kept`: the stack as it should look with the remembered mesh address.
+    // A host change keeps it only while this host's mesh route is verified
+    // live right now (`verified_mesh_route`): then Traefik keeps its mesh
+    // entrypoint and the control route stays on the mesh. Otherwise it
+    // starts from the public control route (see `unverified`) and step 10
+    // moves it to the mesh once that is verified live.
+    let live = (root && agent::systemd_available())
+        .then(|| super::status::LiveChecks::probe(&AgentLayout::default()));
+    let agent_verified = match (&previous, &live) {
+        (Some(p), Some(l)) if hook.is_none() => verified_mesh_route(p, l),
+        _ => None,
+    };
+    // The agent's checks do not see the address itself: an established
+    // connection outlives it and `mesh status` reports the assignment.
+    let mesh_route = agent_verified.clone().filter(|a| address_on_host(a));
+    let mesh_lost = agent_verified.is_some() && mesh_route.is_none();
+    if let Some(addr) = agent_verified.as_ref().filter(|_| mesh_lost) {
+        ui::detail(&format!(
+            "the mesh address {addr} is not on this host now: starting from the public control \
+             route"
+        ));
+    }
     let cfg = settings.stack_config(&prefix, layout, &manifest.version, target.database.mode());
     let kept = stack::build(&cfg, &images);
-    let kept_plan = reconcile::plan(&engine, &kept)
+    let mut kept_plan = reconcile::plan(&engine, &kept)
         .await
         .map_err(|e| e.in_step(s))?;
-    let change_settings = unverified(&settings);
+    let traefik_name = names.container("traefik");
+    // traefik.yml is read at start only (the dynamic directory is
+    // watched): a new static configuration restarts Traefik.
+    let static_changed = static_config_changed(layout, &settings);
+    if static_changed {
+        restart_for_static_config(&mut kept_plan, &traefik_name);
+    }
+    let change_settings = match &mesh_route {
+        Some(_) => settings.clone(),
+        None => unverified(&settings),
+    };
     let (desired, plan) = if change_settings.mesh.address == settings.mesh.address {
         (kept, kept_plan.clone())
     } else {
@@ -1601,12 +1705,21 @@ async fn install(
             target.database.mode(),
         );
         let desired = stack::build(&cfg, &images);
-        let plan = reconcile::plan(&engine, &desired)
+        let mut plan = reconcile::plan(&engine, &desired)
             .await
             .map_err(|e| e.in_step(s))?;
+        if static_changed {
+            restart_for_static_config(&mut plan, &traefik_name);
+        }
         (desired, plan)
     };
-    let traefik_name = names.container("traefik");
+    if let Some(addr) = &mesh_route {
+        ui::detail(&format!(
+            "this host's agent is connected through the mesh endpoint {addr}:{}: the control \
+             route stays on the mesh",
+            kubeify_core::mesh::MESH_CONTROL_PORT
+        ));
+    }
     let traefik_kept = plan
         .containers
         .iter()
@@ -1669,7 +1782,8 @@ async fn install(
                 || issue_token
                 || !installed_now.is_empty()
                 || local_agent_pending(root)
-                || network_pending(previous.as_ref(), root, skip_firewall(args)),
+                || mesh_lost
+                || network_pending(previous.as_ref(), live.as_ref(), fw_choice),
             now,
         },
     );
@@ -1705,6 +1819,20 @@ async fn install(
     };
     if !prompt::confirm(answer, question).map_err(|e| e.in_step(s))? {
         return Err(Error::Aborted("cancelled; nothing was changed".into()).in_step(s));
+    }
+    // The plan keeps Traefik's mesh entrypoint on this address: it must
+    // still exist (Docker cannot publish a port on a missing address), also
+    // after a long wait at the prompt. Step 8 checks it again right before
+    // Traefik starts (`start_with_kept_route`).
+    if let Some(addr) = &mesh_route
+        && (agent::mesh_address(&AgentLayout::default()).as_ref() != Some(addr)
+            || !address_on_host(addr))
+    {
+        return Err(Error::Conflict(format!(
+            "this host's mesh address {addr} is not up any more; nothing was changed. Run \
+             `kubeify install` again (it starts from the public control route then)"
+        ))
+        .in_step(s));
     }
     // A plain upgrade replaces this host's control plane: one host
     // replacement at a time, never during an update run (DS 7–8 N4). The
@@ -1784,13 +1912,18 @@ async fn install(
         join_port: Some(settings.join_port),
         local_agent: previous.as_ref().and_then(|p| p.local_agent.clone()),
         mesh_cidr: (!settings.mesh.cidr.is_empty()).then(|| settings.mesh.cidr.clone()),
-        // Claimed again only once step 10 verified the mesh route live.
-        mesh_address: None,
+        // Kept when the mesh route was verified live before the plan
+        // (`verified_mesh_route`); otherwise claimed again only once step
+        // 10 verified it live.
+        mesh_address: change_settings.mesh.address.clone(),
         mesh_joined: previous.as_ref().is_some_and(mesh_joined),
         tailscale_login_server: settings.mesh.tailscale_login_server.clone(),
         mesh_port: settings.mesh.listen_port,
         firewall: previous.as_ref().and_then(|p| p.firewall),
         firewall_pending: previous.as_ref().is_some_and(|p| p.firewall_pending),
+        firewall_skip: Some(fw_choice.skips()),
+        // Cleared in step 10 once Kubeify's firewall is gone.
+        firewall_remove_pending: fw_choice == FirewallChoice::Remove,
         jobs_classes: settings.jobs_classes.clone(),
         jobs_class_kinds: settings.jobs_class_kinds.clone(),
         database_allow_insecure_tls: target.database_allow_insecure_tls,
@@ -1825,9 +1958,10 @@ async fn install(
             root,
             tailscale_auth_key: tailscale_key.as_deref(),
             kms: &kms,
-            no_firewall: skip_firewall(args),
+            firewall: fw_choice,
             answer,
             before_start: hook,
+            restart_traefik: static_changed,
         },
         &mut st,
         now,
@@ -1983,12 +2117,16 @@ struct HostChange<'a> {
     tailscale_auth_key: Option<&'a str>,
     /// `--master-key-provider` and the Vault settings.
     kms: &'a crate::kms::Resolved,
-    /// `--no-firewall`.
-    no_firewall: bool,
+    /// What this run does with the host firewall (`--firewall`, else the
+    /// remembered choice).
+    firewall: FirewallChoice,
     /// `--yes`.
     answer: Answer,
     /// `kubeify restore`: runs before step 8.
     before_start: Option<&'a dyn BeforeStart>,
+    /// Traefik's static configuration changes: recreate it even when its
+    /// container spec is unchanged ([`restart_for_static_config`]).
+    restart_traefik: bool,
 }
 
 /// Upgrading from a release with the separate dashboard container
@@ -2023,9 +2161,45 @@ async fn move_dashboard_to_server(
     Ok(())
 }
 
-/// `--firewall=skip` (or the older `--no-firewall`).
-fn skip_firewall(args: &InstallArgs) -> bool {
-    args.no_firewall || args.firewall == FirewallMode::Skip
+/// What a run does with the host firewall (n83).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirewallChoice {
+    /// Offer Kubeify's firewall (keep it when it is already in force).
+    Offer,
+    /// The remembered `--firewall=skip`: the admin manages the firewall;
+    /// nothing is applied or removed.
+    Skip,
+    /// `--firewall=skip` passed on this run: as [`Self::Skip`], and a
+    /// firewall Kubeify applied earlier is removed.
+    Remove,
+}
+
+impl FirewallChoice {
+    /// The admin manages the firewall.
+    const fn skips(self) -> bool {
+        matches!(self, Self::Skip | Self::Remove)
+    }
+}
+
+/// `--firewall` (`--no-firewall` is the old spelling of `skip`), else the
+/// choice `install.json` remembers ([`InstallState::firewall_skipped`]),
+/// else offer. Only the flag changes what is remembered: every later run —
+/// a repair, `kubeify install` as an upgrade, the `install --yes` of
+/// `kubeify update` and the panel's self-update — keeps it.
+fn firewall_choice(args: &InstallArgs, previous: Option<&InstallState>) -> FirewallChoice {
+    match (args.no_firewall, args.firewall) {
+        (true, _) | (false, Some(FirewallMode::Skip)) => FirewallChoice::Remove,
+        (false, Some(FirewallMode::Ask)) => FirewallChoice::Offer,
+        // A removal an earlier `--firewall=skip` asked for has not
+        // succeeded yet: keep trying.
+        (false, None) if previous.is_some_and(|p| p.firewall_remove_pending) => {
+            FirewallChoice::Remove
+        }
+        (false, None) if previous.is_some_and(InstallState::firewall_skipped) => {
+            FirewallChoice::Skip
+        }
+        (false, None) => FirewallChoice::Offer,
+    }
 }
 
 async fn change_host(
@@ -2074,8 +2248,9 @@ async fn change_host(
             now,
             c.database,
             // Public until step 10 verified the mesh route live (F1: a
-            // remembered mesh address may be down now).
-            traefik::AgentRouting::Public,
+            // remembered mesh address may be down now), unless it was
+            // verified live before the plan (`verified_mesh_route`).
+            control_routing(c.settings),
             &upstreams,
             traefik::websecure_proxy_trust(
                 c.settings.join_port,
@@ -2166,11 +2341,15 @@ async fn change_host(
         pulls: Vec::new(),
         ..replanned.unwrap_or_else(|| c.plan.clone())
     };
+    if c.restart_traefik {
+        restart_for_static_config(&mut rest, &Names::new(c.prefix).container("traefik"));
+    }
     // The old dashboard container goes only once the new server serves the
     // dashboard (below).
     rest.remove_containers
         .retain(|name| !replaces_web || *name != legacy_web);
-    match c.database {
+    let legacy = replaces_web.then_some(legacy_web.as_str());
+    let fallback = match c.database {
         // The database first, then its least-privilege role (created, or
         // repaired after an upgrade or a restore), then the server that
         // logs in as that role.
@@ -2192,20 +2371,31 @@ async fn change_host(
                 "the server uses the database role {} (no superuser rights)",
                 stack::SERVER_ROLE
             ));
-            reconcile::apply(docker, c.desired, &others, ApplyOptions::default(), &|m| {
-                ui::detail(m)
-            })
-            .await
-            .map_err(|e| e.in_step(s))?;
+            start_with_kept_route(docker, writer, layout, c, &others, st, legacy)
+                .await
+                .map_err(|e| e.in_step(s))?
         }
         DatabaseSetting::External { .. } => {
-            reconcile::apply(docker, c.desired, &rest, ApplyOptions::default(), &|m| {
-                ui::detail(m)
-            })
-            .await
-            .map_err(|e| e.in_step(s))?;
+            start_with_kept_route(docker, writer, layout, c, &rest, st, legacy)
+                .await
+                .map_err(|e| e.in_step(s))?
         }
-    }
+    };
+    // From here on the run continues as one that started from the public
+    // control route (step 10 moves it to the mesh once verified live).
+    let fallback_change;
+    let c = match &fallback {
+        Some(fb) => {
+            fallback_change = HostChange {
+                settings: &fb.settings,
+                desired: &fb.desired,
+                plan: &fb.plan,
+                ..*c
+            };
+            &fallback_change
+        }
+        None => c,
+    };
     let local = c.settings.local_url();
     if replaces_web {
         move_dashboard_to_server(docker, writer, layout, &local, &legacy_web)
@@ -2237,9 +2427,13 @@ async fn change_host(
     // The server runs with the new master key provider: drop the copy the
     // other provider used.
     crate::kms::cleanup_after_rollout(docker, layout, c.prefix, c.kms.target.is_some()).await;
-    // Step 6 wrote the public control route (F1); the control plane
-    // reports what is actually routed (F5).
-    report_control_route(docker, c.prefix, ControlRoute::Public).await;
+    // Step 6 wrote the public control route (F1), or kept the verified
+    // mesh route; the control plane reports what is actually routed (F5).
+    let route = match c.settings.mesh.address {
+        Some(_) => ControlRoute::Mesh,
+        None => ControlRoute::Public,
+    };
+    report_control_route(docker, c.prefix, route).await;
 
     let s = STEPS[8];
     ui::step(9, total, s);
@@ -2271,19 +2465,166 @@ async fn change_host(
     Ok(token)
 }
 
+/// Where a run that kept the verified mesh route (n82) continues from
+/// after falling back to the public control route ([`start_with_kept_route`]).
+struct PublicFallback {
+    settings: Settings,
+    desired: stack::Stack,
+    plan: Plan,
+}
+
+/// What [`kept_route_apply`] did.
+#[derive(Debug, PartialEq, Eq)]
+enum KeptApply {
+    /// The plan is applied.
+    Applied,
+    /// Traefik cannot (or did not) start with its mesh entrypoint: fall
+    /// back to the public control route.
+    FallBack,
+}
+
+/// Applies `part` (step 8's containers, Traefik among them). A run that
+/// kept the verified mesh route (`kept`, n82) publishes Traefik's mesh
+/// entrypoint on that address, which Docker refuses once the address is
+/// gone (WireGuard may drop it while images pull, after the check at the
+/// prompt): it is checked again (`mesh_up`) right before Traefik is
+/// (re)started, and a rollout that fails while Traefik is not running is a
+/// fallback too. Any other failure is returned.
+async fn kept_route_apply(
+    docker: &dyn DockerApi,
+    desired: &stack::Stack,
+    part: &Plan,
+    kept: Option<&str>,
+    traefik: &str,
+    mesh_up: &dyn Fn(&str) -> bool,
+) -> Result<KeptApply> {
+    let report = |m: &str| ui::detail(m);
+    let Some(addr) = kept else {
+        reconcile::apply(docker, desired, part, ApplyOptions::default(), &report).await?;
+        return Ok(KeptApply::Applied);
+    };
+    let starts_traefik = part
+        .containers
+        .iter()
+        .any(|(n, a)| n == traefik && *a != ContainerAction::Keep);
+    if starts_traefik && !mesh_up(addr) {
+        ui::warn(&format!(
+            "this host's mesh address {addr} is gone (Traefik cannot publish the mesh \
+             entrypoint on it): continuing from the public control route"
+        ));
+        return Ok(KeptApply::FallBack);
+    }
+    let Err(e) = reconcile::apply(docker, desired, part, ApplyOptions::default(), &report).await
+    else {
+        return Ok(KeptApply::Applied);
+    };
+    let running = matches!(
+        docker.container(traefik).await,
+        Ok(Some(i)) if i.state == crate::docker::RunState::Running
+    );
+    if running {
+        return Err(e);
+    }
+    ui::warn(&format!(
+        "Traefik did not start with the mesh entrypoint on {addr} ({e}); retrying from the \
+         public control route"
+    ));
+    Ok(KeptApply::FallBack)
+}
+
+/// [`kept_route_apply`] on this host, with the fallback: the public control
+/// route is written, the mesh address is no longer claimed, and the stack
+/// is rebuilt from [`unverified`] settings (no mesh entrypoint) and applied
+/// once more, so the run ends where one that started from the public route
+/// does (step 10 moves the route to the mesh once verified live).
+async fn start_with_kept_route(
+    docker: &dyn DockerApi,
+    writer: &FileWriter,
+    layout: &Layout,
+    c: &HostChange<'_>,
+    part: &Plan,
+    st: &mut InstallState,
+    legacy_web: Option<&str>,
+) -> Result<Option<PublicFallback>> {
+    let traefik_name = Names::new(c.prefix).container("traefik");
+    let kept = c.settings.mesh.address.as_deref();
+    let mesh_up = |addr: &str| {
+        agent::mesh_address(&AgentLayout::default()).as_deref() == Some(addr)
+            && address_on_host(addr)
+    };
+    if kept_route_apply(docker, c.desired, part, kept, &traefik_name, &mesh_up).await?
+        == KeptApply::Applied
+    {
+        return Ok(None);
+    }
+    let settings = unverified(c.settings);
+    writer.write(
+        &layout.traefik_dir().join("dynamic/agents.yml"),
+        traefik::agent_routes("server", control_routing(&settings)).as_bytes(),
+        0o400,
+        Some((NONROOT_UID, NONROOT_UID)),
+    )?;
+    st.mesh_address = None;
+    state::save(writer, layout, st)?;
+    let images = Images::from_manifest(c.manifest, settings.registry.as_deref())?;
+    let cfg = settings.stack_config(c.prefix, layout, &c.manifest.version, c.database.mode());
+    let desired = stack::build(&cfg, &images);
+    let plan = public_fallback_plan(
+        docker,
+        &desired,
+        &traefik_name,
+        c.restart_traefik,
+        legacy_web,
+    )
+    .await?;
+    reconcile::apply(docker, &desired, &plan, ApplyOptions::default(), &|m| {
+        ui::detail(m)
+    })
+    .await?;
+    Ok(Some(PublicFallback {
+        settings,
+        desired,
+        plan,
+    }))
+}
+
+/// The plan of [`start_with_kept_route`]'s fallback, against what exists
+/// now (a failed attempt may have replaced part of the stack): as step 8's,
+/// the old dashboard container stays until the new server serves it.
+async fn public_fallback_plan(
+    docker: &dyn DockerApi,
+    desired: &stack::Stack,
+    traefik_name: &str,
+    restart_traefik: bool,
+    legacy_web: Option<&str>,
+) -> Result<Plan> {
+    let mut plan = reconcile::plan(docker, desired).await?;
+    if restart_traefik {
+        restart_for_static_config(&mut plan, traefik_name);
+    }
+    if let Some(l) = legacy_web {
+        plan.remove_containers.retain(|n| n != l);
+    }
+    Ok(plan)
+}
+
 /// Whether the mesh switch or the firewall question is still open, or
 /// the recorded network state is not live any more: then a re-run repairs
 /// it (public route until the mesh works again; the firewall question is
 /// asked again).
-fn network_pending(previous: Option<&InstallState>, root: bool, no_firewall: bool) -> bool {
-    root && agent::systemd_available()
-        && previous.is_some_and(|p| {
-            needs_network_repair(
-                p,
-                no_firewall,
-                &super::status::LiveChecks::probe(&AgentLayout::default()),
-            )
-        })
+/// `live`: this host's live checks (`None` when not root or without
+/// systemd: nothing to repair here).
+fn network_pending(
+    previous: Option<&InstallState>,
+    live: Option<&super::status::LiveChecks>,
+    firewall: FirewallChoice,
+) -> bool {
+    match (previous, live) {
+        (Some(p), Some(l)) => needs_network_repair(p, firewall, l),
+        // The remembered firewall choice changes.
+        (Some(p), None) => p.firewall_skip != Some(firewall.skips()),
+        _ => false,
+    }
 }
 
 /// [`network_pending`] for a given live state: the mesh switch or the
@@ -2291,14 +2632,25 @@ fn network_pending(previous: Option<&InstallState>, root: bool, no_firewall: boo
 /// recorded one, or the checks `kubeify status` degrades on fail (the
 /// agent is not connected through the recorded mesh endpoint, the mesh
 /// cannot be verified, the firewall Kubeify was let manage is reverted or
-/// unconfirmed — [`super::status::live_problems`]).
+/// unconfirmed — [`super::status::live_problems`]), the remembered
+/// firewall choice changes, or `--firewall=skip` finds a Kubeify firewall
+/// to remove (or cannot tell).
 fn needs_network_repair(
     p: &InstallState,
-    no_firewall: bool,
+    firewall: FirewallChoice,
     live: &super::status::LiveChecks,
 ) -> bool {
+    let no_firewall = firewall.skips();
     let live_address = live.mesh.as_ref().and_then(|m| m.address.clone());
     p.mesh_address.is_none()
+        || p.firewall_skip != Some(no_firewall)
+        || (p.firewall_remove_pending && firewall == FirewallChoice::Remove)
+        || (firewall == FirewallChoice::Remove
+            && p.local_agent.is_some()
+            && live
+                .firewall
+                .as_ref()
+                .is_none_or(crate::firewall::LiveFirewall::present))
         || (p.firewall.is_none() && !no_firewall)
         || live_address != p.mesh_address
         || !super::status::link_problems(p, live).is_empty()
@@ -2328,6 +2680,11 @@ async fn mesh_and_firewall(
     st: &mut InstallState,
 ) -> Result<()> {
     if !c.root || !agent::systemd_available() || st.local_agent.is_none() {
+        // Without this host's agent there is no Kubeify firewall here to
+        // remove (a non-root run leaves the removal to the next root run).
+        if c.root && st.local_agent.is_none() {
+            st.firewall_remove_pending = false;
+        }
         ui::detail("skipped (this host's agent is not running)");
         return Ok(());
     }
@@ -2338,6 +2695,16 @@ async fn mesh_and_firewall(
             .await
             .map_err(|e| Error::Invalid(format!("wait task failed: {e}")))?
     };
+    // The mesh route this run's rollout kept (`verified_mesh_route`).
+    let kept = c.settings.mesh.address.as_deref();
+    let mut sw = HostRouteSwitch {
+        docker,
+        writer,
+        layout,
+        c,
+        al: al.clone(),
+        endpoint: String::new(),
+    };
     match found {
         Ok(ip) => {
             ui::detail(&format!(
@@ -2345,16 +2712,8 @@ async fn mesh_and_firewall(
                 st.mesh.as_str()
             ));
             let endpoint = format!("{ip}:{}", kubeify_core::mesh::MESH_CONTROL_PORT);
-            let relay = c.settings.mesh.provider == Mesh::Wireguard;
-            let mut sw = HostRouteSwitch {
-                docker,
-                writer,
-                layout,
-                c,
-                al: al.clone(),
-                endpoint: endpoint.clone(),
-            };
-            let switched = switch_to_mesh(&mut sw, &ip, relay).await;
+            sw.endpoint.clone_from(&endpoint);
+            let switched = keep_or_switch(&mut sw, kept, &ip, relay(c.settings)).await;
             match switched {
                 Ok(()) => {
                     // Recorded here first: only a route install.json knows
@@ -2365,10 +2724,18 @@ async fn mesh_and_firewall(
                     st.mesh_joined = true;
                     state::save(writer, layout, st)?;
                     report_control_route(docker, c.prefix, ControlRoute::Mesh).await;
-                    ui::detail(&format!(
-                        "agents now reach the control plane over the mesh ({endpoint}); the \
-                         public control route is gone (only the join endpoint stays public)"
-                    ));
+                    if kept == Some(ip.as_str()) {
+                        ui::detail(&format!(
+                            "agents still reach the control plane over the mesh ({endpoint}); \
+                             Traefik and the control route were kept"
+                        ));
+                    } else {
+                        ui::detail(&format!(
+                            "agents now reach the control plane over the mesh ({endpoint}); \
+                             the public control route is gone (only the join endpoint stays \
+                             public)"
+                        ));
+                    }
                 }
                 Err(e) => {
                     // The public route is back (switch_to_mesh restored it).
@@ -2381,9 +2748,19 @@ async fn mesh_and_firewall(
         }
         Err(e) => {
             // Never claim the mesh route: the public one is in place (step
-            // 6 wrote it; the mesh entrypoint is not published).
+            // 6 wrote it; the mesh entrypoint is not published), or comes
+            // back now when the rollout kept the mesh route that went down
+            // since.
+            let restored = match kept {
+                Some(_) => restore_public(&mut sw).await,
+                None => Ok(()),
+            };
             st.mesh_address = None;
             state::save(writer, layout, st)?;
+            if kept.is_some() {
+                report_control_route(docker, c.prefix, ControlRoute::Public).await;
+            }
+            restored?;
             ui::warn(&format!(
                 "{e}.\n\
              SECURITY: until this host's mesh is up, the agent control endpoint stays PUBLIC: \
@@ -2394,17 +2771,42 @@ async fn mesh_and_firewall(
             ));
         }
     }
-    if c.no_firewall {
-        let live = crate::firewall::read_live(&al).await;
+    if c.firewall.skips() {
+        let mut live = crate::firewall::read_live(&al).await;
+        // `--firewall=skip` on this run: a firewall an earlier run applied
+        // (also one a run without the flag applied before the choice was
+        // remembered, n83) is removed, and the agent stops managing it.
+        if c.firewall == FirewallChoice::Remove
+            && live
+                .as_ref()
+                .is_none_or(crate::firewall::LiveFirewall::present)
+        {
+            let had = live
+                .as_ref()
+                .is_some_and(crate::firewall::LiveFirewall::present);
+            crate::firewall::remove(&al).await?;
+            if had {
+                ui::detail(
+                    "host firewall: Kubeify's rules were removed and the agent no longer \
+                     manages it (--firewall=skip)",
+                );
+            }
+            live = crate::firewall::read_live(&al).await;
+        }
+        // Removed, or nothing to remove (a failed removal returned above
+        // and stays pending, n83).
+        st.firewall_remove_pending = false;
         skip_firewall_state(st, live.as_ref());
         if st.firewall == Some(true) {
             ui::detail(
-                "host firewall: still managed by Kubeify (an earlier run applied it); \
-                 --firewall=skip leaves it in place (`kubeify-agent firewall revert` hands it \
-                 back to you)",
+                "host firewall: still managed by Kubeify (applied outside the installer); \
+                 `kubeify install --firewall=skip` removes it",
             );
         } else {
-            ui::detail("host firewall: not managed (--firewall=skip); you manage it");
+            ui::detail(
+                "host firewall: not managed (--firewall=skip or a declined offer, remembered); \
+                 you manage it (`kubeify install --firewall=ask` offers Kubeify's again)",
+            );
         }
         state::save(writer, layout, st)?;
         return Ok(());
@@ -2412,20 +2814,32 @@ async fn mesh_and_firewall(
     let ports = public_tcp_ports(c.settings);
     // What the agent reports afterwards (N3): a reverted or unconfirmed
     // firewall is re-offered by the next run.
-    let fw = crate::firewall::offer(&al, &ports, c.answer, st.firewall).await?;
+    let fw = crate::firewall::offer(&al, &ports, c.answer, st.firewall, FIREWALL_DECLINED).await?;
     record_firewall(st, fw);
     state::save(writer, layout, st)?;
     Ok(())
 }
 
+/// What the installer says after the admin declines the firewall offer
+/// ([`record_firewall`] remembers it).
+const FIREWALL_DECLINED: &str = "remembered like --firewall=skip: later runs and updates leave \
+     the host firewall to you; `kubeify install --firewall=ask` offers it again";
+
 /// Records [`crate::firewall::offer`]'s outcome. Accepted but reverted
 /// before it was confirmed (F1) is neither managed nor declined: the
 /// question stays open (`firewall: None`, so the next run asks again) and
-/// `firewall_pending` makes `kubeify status` say why.
+/// `firewall_pending` makes `kubeify status` say why. A declined offer is
+/// remembered like `--firewall=skip` (n83): later runs without
+/// `--firewall`, the `install --yes` of `kubeify update` too, neither offer
+/// nor apply it. Nothing to remove: it was never applied.
 fn record_firewall(st: &mut InstallState, fw: crate::firewall::Outcome) {
     if fw.unsettled {
         st.firewall = None;
         st.firewall_pending = true;
+    } else if fw.declined && !fw.managed {
+        st.firewall = Some(false);
+        st.firewall_pending = false;
+        st.firewall_skip = Some(true);
     } else {
         st.firewall = Some(fw.managed);
         st.firewall_pending = fw.pending;
@@ -2463,8 +2877,10 @@ trait RouteSwitch {
 /// routes loaded); only once this host's agent is connected through the
 /// mesh endpoint is the public route removed. Any failure on the way
 /// restores [`traefik::AgentRouting::Public`] and withdraws the mesh
-/// entrypoint. The host change always starts from the public route without
-/// the mesh entrypoint (`unverified`), so the switch always publishes it.
+/// entrypoint. A host change without a verified mesh route starts from the
+/// public route without the mesh entrypoint (`unverified`), so the switch
+/// publishes it; one that kept the verified route ([`keep_or_switch`])
+/// only gets here when that route stopped working or the address changed.
 ///
 /// The order matters (verified on a real host): the `mesh` entrypoint is
 /// defined in Traefik's static configuration, so a route may reference it
@@ -2491,6 +2907,41 @@ async fn switch_to_mesh(sw: &mut impl RouteSwitch, address: &str, relay: bool) -
         return Err(e);
     }
     Ok(())
+}
+
+/// Step 10 with the mesh address `address` found live. When the rollout
+/// kept the mesh route on that address (`kept`, [`verified_mesh_route`]),
+/// it is only confirmed: this host's agent connects through the mesh
+/// endpoint, and Traefik and the routes stay untouched. Otherwise (no kept
+/// route, another address now, or the kept route stopped working) the
+/// route moves to the mesh with [`switch_to_mesh`], which writes the
+/// public route back first.
+async fn keep_or_switch(
+    sw: &mut impl RouteSwitch,
+    kept: Option<&str>,
+    address: &str,
+    relay: bool,
+) -> Result<()> {
+    if kept == Some(address) {
+        match sw.verify().await {
+            Ok(()) => return Ok(()),
+            Err(e) => ui::warn(&format!(
+                "the mesh control route this run kept does not work ({e}); moving it to the \
+                 mesh again"
+            )),
+        }
+    }
+    switch_to_mesh(sw, address, relay).await
+}
+
+/// The mesh is gone after a rollout that kept the mesh route: the public
+/// control route comes back and the mesh entrypoint is withdrawn (its
+/// address may not exist any more). Both are attempted; the first failure
+/// is returned.
+async fn restore_public(sw: &mut impl RouteSwitch) -> Result<()> {
+    let routes = sw.write_routes(traefik::AgentRouting::Public);
+    let published = sw.publish(None).await;
+    routes.and(published)
 }
 
 /// [`RouteSwitch`] on this host: Traefik's dynamic routes, the stack and
@@ -3032,6 +3483,306 @@ mod tests {
         );
     }
 
+    /// Step 10 after a rollout that kept the verified mesh route: only a
+    /// check that this host's agent still connects through it — Traefik is
+    /// not republished and the routes are not rewritten. Anything else
+    /// falls back to the full switch (public route first).
+    #[tokio::test]
+    async fn a_kept_mesh_route_is_only_confirmed() {
+        use traefik::AgentRouting::{Mesh as M, Public, Transition};
+        let ip = "10.213.128.1";
+        let mut kept = FakeSwitch::default();
+        keep_or_switch(&mut kept, Some(ip), ip, true).await.unwrap();
+        assert_eq!(kept.steps, vec![Step::Verify]);
+        // Kept, but it stopped working: the full switch, public first.
+        let mut broken = FakeSwitch {
+            fail_verify: true,
+            ..FakeSwitch::default()
+        };
+        assert!(
+            keep_or_switch(&mut broken, Some(ip), ip, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            broken.steps,
+            vec![
+                Step::Verify,
+                Step::Routes(Transition { relay: true }),
+                Step::Publish(Some(ip.into())),
+                Step::Verify,
+                Step::Routes(Public),
+                Step::Publish(None),
+            ]
+        );
+        // The mesh came up on another address: switched there.
+        let mut moved = FakeSwitch::default();
+        keep_or_switch(&mut moved, Some("10.213.128.9"), ip, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            moved.steps,
+            vec![
+                Step::Routes(Transition { relay: false }),
+                Step::Publish(Some(ip.into())),
+                Step::Verify,
+                Step::Routes(M { relay: false }),
+            ]
+        );
+        // Nothing kept (the unverified fallback): the full switch.
+        let mut fresh = FakeSwitch::default();
+        keep_or_switch(&mut fresh, None, ip, true).await.unwrap();
+        assert_eq!(fresh.steps[0], Step::Routes(Transition { relay: true }));
+        // The mesh is gone after the rollout kept it: public again and
+        // the entrypoint withdrawn, even when the routes cannot be written.
+        let mut gone = FakeSwitch::default();
+        restore_public(&mut gone).await.unwrap();
+        assert_eq!(gone.steps, vec![Step::Routes(Public), Step::Publish(None)]);
+    }
+
+    /// n82 follow-up: a run that kept the mesh route checks the address
+    /// again right before Traefik is (re)started; when it is gone, or
+    /// Traefik does not start with the mesh entrypoint, the run falls back
+    /// to the public control route instead of leaving Traefik down.
+    #[tokio::test]
+    async fn a_kept_mesh_route_falls_back_when_traefik_cannot_start() {
+        use crate::reconcile::tests::FakeDocker;
+        use crate::stack::tests::{config, images};
+        let addr = "10.213.128.1";
+        let mut cfg = config("kubeify");
+        cfg.mesh.address = Some(addr.into());
+        let desired = stack::build(&cfg, &images());
+        let up = |_: &str| true;
+        let gone = |_: &str| false;
+
+        // The address is gone before Traefik starts: nothing is started.
+        let d = FakeDocker::default();
+        let plan = reconcile::plan(&d, &desired).await.unwrap();
+        let r = kept_route_apply(&d, &desired, &plan, Some(addr), "kubeify-traefik", &gone)
+            .await
+            .unwrap();
+        assert_eq!(r, KeptApply::FallBack);
+        assert!(d.calls().is_empty());
+        // Not on the kept path: the address is not looked at.
+        let r = kept_route_apply(&d, &desired, &plan, None, "kubeify-traefik", &gone)
+            .await
+            .unwrap();
+        assert_eq!(r, KeptApply::Applied);
+        // Traefik kept: nothing to publish, applied as planned.
+        let plan = reconcile::plan(&d, &desired).await.unwrap();
+        let r = kept_route_apply(&d, &desired, &plan, Some(addr), "kubeify-traefik", &gone)
+            .await
+            .unwrap();
+        assert_eq!(r, KeptApply::Applied);
+
+        // Docker refuses to start Traefik on the missing address.
+        let d = FakeDocker::default();
+        d.0.lock()
+            .unwrap()
+            .fail_start
+            .insert("kubeify-traefik".into());
+        let plan = reconcile::plan(&d, &desired).await.unwrap();
+        let r = kept_route_apply(&d, &desired, &plan, Some(addr), "kubeify-traefik", &up)
+            .await
+            .unwrap();
+        assert_eq!(r, KeptApply::FallBack);
+        // The fallback's stack has no mesh entrypoint and replaces the
+        // Traefik that did not start; it then starts.
+        d.0.lock().unwrap().fail_start.clear();
+        cfg.mesh.address = None;
+        let public = stack::build(&cfg, &images());
+        let plan = public_fallback_plan(&d, &public, "kubeify-traefik", false, None)
+            .await
+            .unwrap();
+        assert!(
+            plan.containers
+                .iter()
+                .any(|(n, a)| n == "kubeify-traefik" && *a != ContainerAction::Keep),
+            "{plan}"
+        );
+        reconcile::apply(&d, &public, &plan, ApplyOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        let t =
+            d.0.lock()
+                .unwrap()
+                .containers
+                .get("kubeify-traefik")
+                .cloned()
+                .unwrap();
+        assert_eq!(t.state, crate::docker::RunState::Running);
+
+        // Another container fails while Traefik runs: an error, no fallback.
+        let d = FakeDocker::default();
+        reconcile::apply(
+            &d,
+            &desired,
+            &reconcile::plan(&d, &desired).await.unwrap(),
+            ApplyOptions::default(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        d.0.lock()
+            .unwrap()
+            .fail_start
+            .insert("kubeify-server".into());
+        let mut plan = reconcile::plan(&d, &desired).await.unwrap();
+        for (n, a) in &mut plan.containers {
+            if n == "kubeify-server" {
+                *a = ContainerAction::Recreate("test".into());
+            }
+        }
+        assert!(
+            kept_route_apply(&d, &desired, &plan, Some(addr), "kubeify-traefik", &up)
+                .await
+                .is_err()
+        );
+    }
+
+    /// The fast path of a re-run: the remembered mesh route is kept only
+    /// while it is verified live — the mesh up on that address and this
+    /// host's agent connected through the mesh endpoint on it.
+    #[test]
+    fn only_a_live_mesh_route_is_kept() {
+        use super::super::status::{AgentCheck, LiveChecks, MeshCheck};
+        let addr = "10.213.128.1";
+        let mut p = installed("1.0.0");
+        p.mesh = Mesh::Wireguard;
+        p.mesh_cidr = Some("10.213.128.0/17".into());
+        p.local_agent = Some("srv".into());
+        p.mesh_address = Some(addr.into());
+        let healthy = || LiveChecks {
+            mesh: Some(MeshCheck::from_agent(Ok(
+                r#"{"overlay_address":"10.213.128.1/17","error":""}"#,
+            ))),
+            agent: Some(AgentCheck {
+                state: "connected".into(),
+                endpoint: format!("{addr}:{}", kubeify_core::mesh::MESH_CONTROL_PORT),
+                last_error: None,
+            }),
+            firewall: None,
+        };
+        assert_eq!(verified_mesh_route(&p, &healthy()).as_deref(), Some(addr));
+        // The mesh is down.
+        let mut l = healthy();
+        l.mesh = Some(MeshCheck::from_agent(Ok(
+            r#"{"overlay_address":"10.213.128.1/17","error":"wg0 is down"}"#,
+        )));
+        assert_eq!(verified_mesh_route(&p, &l), None);
+        // The agent cannot be asked.
+        let mut l = healthy();
+        l.mesh = None;
+        assert_eq!(verified_mesh_route(&p, &l), None);
+        // Up on another address.
+        let mut l = healthy();
+        l.mesh = Some(MeshCheck::from_agent(Ok(
+            r#"{"overlay_address":"10.213.128.9/17","error":""}"#,
+        )));
+        assert_eq!(verified_mesh_route(&p, &l), None);
+        // Connected, but not through the mesh endpoint (or not connected).
+        let mut l = healthy();
+        if let Some(a) = l.agent.as_mut() {
+            a.endpoint = "203.0.113.7:443".into();
+        }
+        assert_eq!(verified_mesh_route(&p, &l), None);
+        let mut l = healthy();
+        if let Some(a) = l.agent.as_mut() {
+            a.state = "connecting".into();
+        }
+        assert_eq!(verified_mesh_route(&p, &l), None);
+        // Nothing remembered, or no local agent.
+        let mut q = p.clone();
+        q.mesh_address = None;
+        assert_eq!(verified_mesh_route(&q, &healthy()), None);
+        let mut q = p.clone();
+        q.local_agent = None;
+        assert_eq!(verified_mesh_route(&q, &healthy()), None);
+
+        // Kept: the stack publishes the mesh entrypoint as before and the
+        // control route stays mesh-only; the fallback starts public.
+        let a = args();
+        let s = resolve(&a, Some(&p), None, None).unwrap();
+        assert_eq!(s.mesh.address.as_deref(), Some(addr));
+        assert_eq!(
+            control_routing(&s),
+            traefik::AgentRouting::Mesh { relay: true }
+        );
+        assert_eq!(
+            control_routing(&unverified(&s)),
+            traefik::AgentRouting::Public
+        );
+        let t = target(&a, Some(&p));
+        let layout = Layout::new(Path::new("/etc/kubeify"));
+        let v: Version = "1.0.0".parse().unwrap();
+        let traefik = |s: &Settings| {
+            stack::traefik_container(
+                &s.stack_config("kubeify", &layout, &v, t.database.mode()),
+                "traefik@sha256:aa",
+            )
+        };
+        assert!(
+            traefik(&s)
+                .ports
+                .iter()
+                .any(|p| p.container == traefik::MESH_PORT && p.host_ip == addr)
+        );
+        assert_ne!(
+            traefik(&s).config_hash(),
+            traefik(&unverified(&s)).config_hash()
+        );
+
+        // The address must also exist on this host (Docker binds it): the
+        // agent's checks miss a removed address (verified on a real host).
+        assert!(address_on_host("127.0.0.1"));
+        assert!(!address_on_host("192.0.2.123"));
+        assert!(!address_on_host("not-an-address"));
+    }
+
+    /// Traefik reads traefik.yml only at start: a new static configuration
+    /// recreates a Traefik the plan would keep; an unchanged one does not.
+    #[test]
+    fn a_new_static_configuration_restarts_traefik() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        let a = args();
+        let s = resolve(&a, None, Some("203.0.113.7".into()), None).unwrap();
+        // No file yet (first install, or deleted).
+        assert!(static_config_changed(&layout, &s));
+        std::fs::create_dir_all(layout.traefik_dir()).unwrap();
+        let path = layout.traefik_dir().join("traefik.yml");
+        let current = traefik::static_config_trusting(traefik::websecure_proxy_trust(
+            s.join_port,
+            s.port,
+            &s.edge_subnet,
+        ));
+        std::fs::write(&path, &current).unwrap();
+        assert!(!static_config_changed(&layout, &s));
+        std::fs::write(&path, format!("{current}# older release\n")).unwrap();
+        assert!(static_config_changed(&layout, &s));
+
+        let mut plan = Plan {
+            containers: vec![
+                ("kubeify-server".into(), ContainerAction::Keep),
+                ("kubeify-traefik".into(), ContainerAction::Keep),
+            ],
+            ..Plan::default()
+        };
+        restart_for_static_config(&mut plan, "kubeify-traefik");
+        assert_eq!(plan.containers[0].1, ContainerAction::Keep);
+        assert_eq!(
+            plan.containers[1].1,
+            ContainerAction::Recreate("static configuration changed".into())
+        );
+        // A recreate or create stays what it is.
+        let mut plan = Plan {
+            containers: vec![("kubeify-traefik".into(), ContainerAction::Create)],
+            ..Plan::default()
+        };
+        restart_for_static_config(&mut plan, "kubeify-traefik");
+        assert_eq!(plan.containers[0].1, ContainerAction::Create);
+    }
+
     #[test]
     fn the_control_route_is_reported_to_the_server() {
         assert_eq!(
@@ -3096,10 +3847,16 @@ mod tests {
     fn a_rerun_repairs_what_the_live_checks_find() {
         use super::super::status::{AgentCheck, LiveChecks, MeshCheck};
         use crate::firewall::LiveFirewall;
+        use FirewallChoice::{Offer, Skip};
+        let skipped = |p: &InstallState| InstallState {
+            firewall_skip: Some(true),
+            ..p.clone()
+        };
         let mut p = installed("1.0.0");
         p.local_agent = Some("srv".into());
         p.mesh_address = Some("10.213.128.1".into());
         p.firewall = Some(true);
+        p.firewall_skip = Some(false);
         let healthy = || LiveChecks {
             mesh: Some(MeshCheck::from_agent(Ok(
                 r#"{"overlay_address":"10.213.128.1/17","error":""}"#,
@@ -3115,33 +3872,33 @@ mod tests {
                 ..LiveFirewall::default()
             }),
         };
-        assert!(!needs_network_repair(&p, false, &healthy()));
+        assert!(!needs_network_repair(&p, Offer, &healthy()));
         let mut l = healthy();
         if let Some(a) = l.agent.as_mut() {
             a.endpoint = "203.0.113.7:443".into();
         }
-        assert!(needs_network_repair(&p, false, &l));
+        assert!(needs_network_repair(&p, Offer, &l));
         let mut l = healthy();
         l.mesh = None;
-        assert!(needs_network_repair(&p, false, &l));
+        assert!(needs_network_repair(&p, Offer, &l));
         // The unconfirmed `--yes` install's firewall was reverted.
         let mut l = healthy();
         l.firewall = Some(LiveFirewall::default());
-        assert!(needs_network_repair(&p, false, &l));
+        assert!(needs_network_repair(&p, Offer, &l));
         let mut q = p.clone();
         q.firewall_pending = true;
-        assert!(needs_network_repair(&q, false, &healthy()));
+        assert!(needs_network_repair(&q, Offer, &healthy()));
         // Declined: not asked again.
         let mut q = p.clone();
         q.firewall = Some(false);
-        assert!(!needs_network_repair(&q, false, &l));
+        assert!(!needs_network_repair(&q, Offer, &l));
         // Never asked (and not skipped).
         q.firewall = None;
-        assert!(needs_network_repair(&q, false, &healthy()));
-        assert!(!needs_network_repair(&q, true, &healthy()));
+        assert!(needs_network_repair(&q, Offer, &healthy()));
+        assert!(!needs_network_repair(&skipped(&q), Skip, &healthy()));
         // F3 (P2 R5): `--firewall=skip` converges: a reverted, unconfirmed,
         // failing or unreadable firewall never makes a skip re-run repair.
-        assert!(!needs_network_repair(&p, true, &l));
+        assert!(!needs_network_repair(&skipped(&p), Skip, &l));
         let mut failing = healthy();
         failing.firewall = Some(LiveFirewall {
             managed: true,
@@ -3149,15 +3906,108 @@ mod tests {
             error: "nft failed".into(),
             ..LiveFirewall::default()
         });
-        assert!(needs_network_repair(&p, false, &failing));
-        assert!(!needs_network_repair(&p, true, &failing));
+        assert!(needs_network_repair(&p, Offer, &failing));
+        assert!(!needs_network_repair(&skipped(&p), Skip, &failing));
         let mut unreadable = healthy();
         unreadable.firewall = None;
-        assert!(!needs_network_repair(&p, true, &unreadable));
+        assert!(!needs_network_repair(&skipped(&p), Skip, &unreadable));
         // ...while the mesh part still counts.
         let mut l = healthy();
         l.mesh = None;
-        assert!(needs_network_repair(&p, true, &l));
+        assert!(needs_network_repair(&skipped(&p), Skip, &l));
+    }
+
+    /// n83: the remembered firewall choice. Changing it, or
+    /// `--firewall=skip` finding a Kubeify firewall to remove (or not being
+    /// able to tell), makes a re-run repair; a remembered skip with nothing
+    /// to remove does not.
+    #[test]
+    fn a_rerun_repairs_a_changed_firewall_choice() {
+        use super::super::status::{AgentCheck, LiveChecks, MeshCheck};
+        use crate::firewall::LiveFirewall;
+        use FirewallChoice::{Offer, Remove, Skip};
+        let mut p = installed("1.4.5");
+        p.local_agent = Some("srv".into());
+        p.mesh_address = Some("10.213.128.1".into());
+        p.firewall = Some(false);
+        p.firewall_skip = Some(true);
+        let live = |fw: Option<LiveFirewall>| LiveChecks {
+            mesh: Some(MeshCheck::from_agent(Ok(
+                r#"{"overlay_address":"10.213.128.1/17","error":""}"#,
+            ))),
+            agent: Some(AgentCheck {
+                state: "connected".into(),
+                endpoint: format!("10.213.128.1:{}", kubeify_core::mesh::MESH_CONTROL_PORT),
+                last_error: None,
+            }),
+            firewall: fw,
+        };
+        let none = live(Some(LiveFirewall::default()));
+        let applied = live(Some(LiveFirewall {
+            managed: true,
+            backend: "nftables".into(),
+            ..LiveFirewall::default()
+        }));
+        assert!(!needs_network_repair(&p, Skip, &none));
+        assert!(!needs_network_repair(&p, Remove, &none));
+        // A remembered skip never removes on its own.
+        assert!(!needs_network_repair(&p, Skip, &applied));
+        assert!(needs_network_repair(&p, Remove, &applied));
+        assert!(needs_network_repair(&p, Remove, &live(None)));
+        // `--firewall=ask` switches back.
+        assert!(needs_network_repair(&p, Offer, &none));
+        // A state from before the choice was recorded is written once.
+        let mut old = p.clone();
+        old.firewall_skip = None;
+        assert!(needs_network_repair(&old, Skip, &none));
+        assert!(network_pending(Some(&old), None, Skip));
+        assert!(!network_pending(Some(&p), None, Skip));
+        // A removal that failed stays pending: the next run (the choice is
+        // Remove again, `firewall_choice`) repairs, also once the agent
+        // reports nothing left (it settles the state).
+        let mut failed = p.clone();
+        failed.firewall_remove_pending = true;
+        assert!(needs_network_repair(&failed, Remove, &applied));
+        assert!(needs_network_repair(&failed, Remove, &none));
+    }
+
+    /// n83: `--firewall` wins; without it the remembered choice applies
+    /// (`kubeify update` runs `install --yes` without the flag).
+    #[test]
+    fn the_firewall_choice_is_remembered() {
+        use FirewallChoice::{Offer, Remove, Skip};
+        let mut a = args();
+        let mut st = installed("1.4.5");
+        assert_eq!(firewall_choice(&a, None), Offer, "first install");
+        assert_eq!(firewall_choice(&a, Some(&st)), Offer, "never asked");
+        st.firewall_skip = Some(true);
+        assert_eq!(firewall_choice(&a, Some(&st)), Skip);
+        // States from before n83: `firewall: false` (a skip or a declined
+        // offer) is kept as skip; `firewall: true` cannot tell an opt-in
+        // from a run that forgot the skip.
+        st.firewall_skip = None;
+        st.firewall = Some(false);
+        assert_eq!(firewall_choice(&a, Some(&st)), Skip);
+        st.firewall = Some(true);
+        assert_eq!(firewall_choice(&a, Some(&st)), Offer);
+        a.firewall = Some(FirewallMode::Skip);
+        assert_eq!(firewall_choice(&a, Some(&st)), Remove);
+        st.firewall_skip = Some(true);
+        a.firewall = Some(FirewallMode::Ask);
+        assert_eq!(firewall_choice(&a, Some(&st)), Offer, "switches back");
+        a.firewall = None;
+        a.no_firewall = true;
+        assert_eq!(firewall_choice(&a, Some(&st)), Remove, "old spelling");
+        assert!(Remove.skips() && Skip.skips() && !Offer.skips());
+        // A removal `--firewall=skip` asked for that did not succeed is
+        // tried again by runs without the flag (`kubeify update` too), not
+        // just left alone; `--firewall=ask` still wins.
+        a.no_firewall = false;
+        st.firewall_skip = Some(true);
+        st.firewall_remove_pending = true;
+        assert_eq!(firewall_choice(&a, Some(&st)), Remove);
+        a.firewall = Some(FirewallMode::Ask);
+        assert_eq!(firewall_choice(&a, Some(&st)), Offer);
     }
 
     /// F1/F3 (P2 R5): what a run records about the firewall.
@@ -3177,9 +4027,10 @@ mod tests {
         assert_eq!((st.firewall, st.firewall_pending), (None, true));
         // ...so the re-run asks again (the question is open).
         st.mesh_address = Some("10.213.128.1".into());
+        st.firewall_skip = Some(false);
         assert!(needs_network_repair(
             &st,
-            false,
+            FirewallChoice::Offer,
             &super::super::status::LiveChecks::default()
         ));
         record_firewall(
@@ -3215,6 +4066,93 @@ mod tests {
         assert_eq!(st.firewall, Some(false));
     }
 
+    /// n83: an interactive "no" to the firewall is remembered like
+    /// `--firewall=skip`: the `install --yes` of `kubeify update` neither
+    /// offers nor applies it, and nothing is repaired over and over;
+    /// `--firewall=ask` offers it again. Not applying it for another reason
+    /// (no `nft`, a failed plan, a reverted or unconfirmed change) stays
+    /// open.
+    #[test]
+    fn a_declined_firewall_is_remembered() {
+        use super::super::status::{AgentCheck, LiveChecks, MeshCheck};
+        use crate::firewall::{LiveFirewall, Outcome};
+        use FirewallChoice::{Offer, Skip};
+        let live = LiveChecks {
+            mesh: Some(MeshCheck::from_agent(Ok(
+                r#"{"overlay_address":"10.213.128.1/17","error":""}"#,
+            ))),
+            agent: Some(AgentCheck {
+                state: "connected".into(),
+                endpoint: format!("10.213.128.1:{}", kubeify_core::mesh::MESH_CONTROL_PORT),
+                last_error: None,
+            }),
+            firewall: Some(LiveFirewall::default()),
+        };
+        // The first, interactive install offered it (`firewall_skip` is
+        // what that run wrote before step 10).
+        let mut st = installed("1.4.6");
+        st.local_agent = Some("srv".into());
+        st.mesh_address = Some("10.213.128.1".into());
+        st.firewall_skip = Some(false);
+        let asked = st.clone();
+        record_firewall(
+            &mut st,
+            Outcome {
+                declined: true,
+                ..Outcome::default()
+            },
+        );
+        assert_eq!(
+            (st.firewall, st.firewall_pending, st.firewall_skip),
+            (Some(false), false, Some(true))
+        );
+        assert!(st.firewall_skipped());
+        // `kubeify update` runs `install --yes` without `--firewall`.
+        let mut yes = args();
+        yes.yes = true;
+        assert_eq!(firewall_choice(&yes, Some(&st)), Skip);
+        assert!(!needs_network_repair(&st, Skip, &live));
+        assert!(!network_pending(Some(&st), Some(&live), Skip));
+        assert!(!network_pending(Some(&st), None, Skip));
+        // `--firewall=ask` offers it again.
+        let mut ask = args();
+        ask.firewall = Some(FirewallMode::Ask);
+        assert_eq!(firewall_choice(&ask, Some(&st)), Offer);
+        assert!(needs_network_repair(&st, Offer, &live));
+        // Not applied for another reason: asked again by the next run.
+        for open in [
+            // No `nft`, a failed plan, or the "can you still log in?" no.
+            Outcome::default(),
+            // Accepted, but reverted before it was confirmed.
+            Outcome {
+                unsettled: true,
+                ..Outcome::default()
+            },
+            // `--yes` without SSH proof: armed to revert.
+            Outcome {
+                managed: true,
+                pending: true,
+                ..Outcome::default()
+            },
+        ] {
+            let mut st = asked.clone();
+            record_firewall(&mut st, open);
+            assert_eq!(st.firewall_skip, Some(false), "{open:?}");
+            assert!(!st.firewall_skipped(), "{open:?}");
+            assert_eq!(firewall_choice(&yes, Some(&st)), Offer, "{open:?}");
+        }
+        // Declined on 1.4.5 (`firewall: false`, no `firewall_skip`): skip,
+        // written once by the first run, then settled.
+        let mut old = st.clone();
+        old.firewall_skip = None;
+        assert_eq!(firewall_choice(&yes, Some(&old)), Skip);
+        assert!(needs_network_repair(&old, Skip, &live));
+        old.firewall_skip = Some(Skip.skips());
+        skip_firewall_state(&mut old, live.firewall.as_ref());
+        assert_eq!(old, st);
+        assert!(!needs_network_repair(&old, Skip, &live));
+    }
+
     fn args() -> InstallArgs {
         InstallArgs {
             yes: false,
@@ -3233,7 +4171,7 @@ mod tests {
             headscale_url: None,
             tailscale_auth_key_file: None,
             no_firewall: false,
-            firewall: FirewallMode::Ask,
+            firewall: None,
             mesh_port: None,
             join_port: None,
             jobs_classes: vec![],
@@ -3340,10 +4278,6 @@ mod tests {
         let s = resolve(&a, None, None, None).unwrap();
         assert_eq!(s.mesh.listen_port, Some(51999));
         a.mesh_port = None;
-        assert!(!skip_firewall(&a));
-        a.firewall = FirewallMode::Skip;
-        assert!(skip_firewall(&a));
-        a.firewall = FirewallMode::Ask;
         // Tailscale-only flags are refused for WireGuard.
         a.headscale_url = Some("https://hs.example".into());
         assert!(resolve(&a, None, None, None).is_err());
@@ -3404,6 +4338,8 @@ mod tests {
             mesh_port: None,
             firewall: None,
             firewall_pending: false,
+            firewall_skip: None,
+            firewall_remove_pending: false,
             jobs_classes: vec![],
             jobs_class_kinds: vec![],
             database_allow_insecure_tls: false,

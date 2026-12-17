@@ -8,7 +8,12 @@
 //!
 //!   The helper is attached to every environment network on the server,
 //!   so an HTTP probe sends **one fixed request** ([`http_request`]) and
-//!   reads only the status line ([`parse_status`]): it never follows a
+//!   reads only the status line ([`parse_status`]). The request goes to
+//!   `nc` on the exec's stdin, which stays open until the answer arrives:
+//!   at end of input `nc` half-closes the connection, and servers that do
+//!   not support half-closed connections (hyper's default, so most Rust
+//!   servers, e.g. the Convex backend) drop such a request unanswered.
+//!   The probe never follows a
 //!   redirect (busybox `wget` would, and has no flag against it — a
 //!   tenant's app could send it to another org's container), counts 2xx
 //!   and 3xx as healthy, and its failure text carries only the status code
@@ -175,14 +180,12 @@ pub async fn probe_once(
     }
 }
 
-/// The shell run in the probe helper for an HTTP probe: `$1` (the
-/// request) goes to `$3:$4` as is, with `$2` seconds to connect and
-/// answer; only the first line of the answer comes back. The values are
-/// positional arguments, never part of the script.
-const HTTP_SCRIPT: &str = r#"printf '%s' "$1" | timeout "$2" nc -w "$2" "$3" "$4" | head -n 1"#;
+/// Most bytes of an answer read for its status line.
+const STATUS_LINE_LIMIT: usize = 1024;
 
 /// The bytes of an HTTP probe of `path` on `host:port`: a fixed
-/// `GET … HTTP/1.0` with `Host`, `User-Agent` and `Connection: close`.
+/// `GET … HTTP/1.1` with `Host`, `User-Agent` and `Connection: close`
+/// (HTTP/1.1: some proxies, e.g. Envoy, refuse HTTP/1.0 with `426`).
 /// Refuses a host that is not a plain name or address and a path that is
 /// not an absolute path without spaces or control characters (CR/LF would
 /// inject request lines).
@@ -215,7 +218,7 @@ pub fn http_request(host: &str, port: u16, path: &str) -> Result<String, String>
         format!("{host}:{port}")
     };
     Ok(format!(
-        "GET {path} HTTP/1.0\r\nHost: {authority}\r\nUser-Agent: kubeify-probe\r\n\
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: kubeify-probe\r\n\
          Accept: */*\r\nConnection: close\r\n\r\n"
     ))
 }
@@ -271,24 +274,106 @@ pub async fn http_via(
 ) -> Result<(), String> {
     let request = http_request(host, port, path)?;
     let t = timeout_seconds.clamp(1, 60);
-    let out = exec(
-        docker,
-        helper,
-        vec![
-            "sh".into(),
-            "-c".into(),
-            HTTP_SCRIPT.into(),
-            "probe".into(),
-            request,
-            t.to_string(),
-            host.to_owned(),
-            port.to_string(),
-        ],
-        Duration::from_secs(u64::from(t) + 2),
-    )
-    .await
-    .map_err(|e| e.message)?;
-    judge(path, port, parse_status(&out.output))
+    let answer = nc_exchange(docker, helper, host, port, &request, t).await?;
+    judge(path, port, parse_status(&answer))
+}
+
+/// Sends `request` to `host:port` with `nc` in `helper` and returns the
+/// answer's first line (at most [`STATUS_LINE_LIMIT`] bytes; empty when
+/// there was none within `t` seconds).
+///
+/// The request is written to the exec's stdin, which is **not** closed
+/// before the answer arrives: `nc` half-closes the connection at end of
+/// input, and a server that does not support half-closed connections
+/// (hyper's default) drops the request without an answer. Dropping the
+/// attachment afterwards ends `nc`; `timeout` bounds it in any case.
+async fn nc_exchange(
+    docker: &Docker,
+    helper: &str,
+    host: &str,
+    port: u16,
+    request: &str,
+    t: u32,
+) -> Result<String, String> {
+    use bollard::container::LogOutput;
+    use bollard::exec::StartExecResults;
+    use futures::StreamExt;
+
+    let created = docker
+        .create_exec(
+            helper,
+            bollard::models::ExecConfig {
+                cmd: Some(vec![
+                    "timeout".into(),
+                    t.to_string(),
+                    "nc".into(),
+                    "-w".into(),
+                    t.to_string(),
+                    host.to_owned(),
+                    port.to_string(),
+                ]),
+                attach_stdin: Some(true),
+                attach_stdout: Some(true),
+                attach_stderr: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| format!("probe exec: {e}"))?;
+    let started = docker
+        .start_exec(&created.id, None)
+        .await
+        .map_err(|e| format!("probe exec: {e}"))?;
+    let StartExecResults::Attached {
+        mut output,
+        mut input,
+    } = started
+    else {
+        return Err("probe exec did not attach".to_owned());
+    };
+    let mut answer = Vec::new();
+    let exchange = async {
+        input
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| format!("probe exec: {e}"))?;
+        input
+            .flush()
+            .await
+            .map_err(|e| format!("probe exec: {e}"))?;
+        while let Some(chunk) = output.next().await {
+            // Only `nc`'s stdout is the answer.
+            let Ok(LogOutput::StdOut { message } | LogOutput::Console { message }) = chunk else {
+                if chunk.is_err() {
+                    break;
+                }
+                continue;
+            };
+            let room = STATUS_LINE_LIMIT.saturating_sub(answer.len());
+            answer.extend_from_slice(&message[..message.len().min(room)]);
+            if answer.contains(&b'\n') || answer.len() >= STATUS_LINE_LIMIT {
+                break;
+            }
+        }
+        Ok::<(), String>(())
+    };
+    // No answer in time is a failed probe (an empty answer), not an error
+    // of the probe itself.
+    if let Ok(r) = tokio::time::timeout(Duration::from_secs(u64::from(t) + 2), exchange).await {
+        r?;
+    }
+    drop(input);
+    drop(output);
+    Ok(first_line(&answer))
+}
+
+/// The first line of `bytes` (lossy UTF-8).
+fn first_line(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|b| *b == b'\n')
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 async fn http_local(port: u16, path: &str, timeout: Duration) -> Result<(), String> {
@@ -300,13 +385,18 @@ async fn http_local(port: u16, path: &str, timeout: Duration) -> Result<(), Stri
         s.write_all(request.as_bytes())
             .await
             .map_err(|e| e.to_string())?;
-        let mut buf = vec![0_u8; 64];
-        let n = s.read(&mut buf).await.map_err(|e| e.to_string())?;
-        judge(
-            path,
-            port,
-            parse_status(&String::from_utf8_lossy(&buf[..n])),
-        )
+        // Until the status line is complete (a read may return less);
+        // the write side stays open (see [`nc_exchange`]).
+        let mut answer = Vec::new();
+        let mut buf = [0_u8; 256];
+        while !answer.contains(&b'\n') && answer.len() < STATUS_LINE_LIMIT {
+            let n = s.read(&mut buf).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            answer.extend_from_slice(&buf[..n]);
+        }
+        judge(path, port, parse_status(&first_line(&answer)))
     };
     tokio::time::timeout(timeout, work)
         .await
@@ -505,12 +595,12 @@ mod tests {
     fn request_is_fixed() {
         assert_eq!(
             http_request("kubeify-web-abc", 8080, "/healthz?x=1").unwrap(),
-            "GET /healthz?x=1 HTTP/1.0\r\nHost: kubeify-web-abc:8080\r\nUser-Agent: kubeify-probe\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+            "GET /healthz?x=1 HTTP/1.1\r\nHost: kubeify-web-abc:8080\r\nUser-Agent: kubeify-probe\r\nAccept: */*\r\nConnection: close\r\n\r\n"
         );
         assert!(
             http_request("web", 80, "/")
                 .unwrap()
-                .starts_with("GET / HTTP/1.0\r\nHost: web\r\n")
+                .starts_with("GET / HTTP/1.1\r\nHost: web\r\n")
         );
     }
 
@@ -568,5 +658,87 @@ mod tests {
             none.starts_with("GET /h on port 8080: no HTTP answer"),
             "{none}"
         );
+    }
+
+    /// A hyper HTTP/1 server with its defaults (no half-closed
+    /// connections, like axum and the Convex backend) whose handler awaits
+    /// before answering.
+    async fn hyper_server() -> u16 {
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req| async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Full::new(bytes::Bytes::from_static(b"1.0.0")),
+                        ))
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(s), svc)
+                        .await;
+                });
+            }
+        });
+        port
+    }
+
+    async fn exchange(port: u16, half_close: bool) -> String {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        s.write_all(http_request("app", port, "/version").unwrap().as_bytes())
+            .await
+            .unwrap();
+        if half_close {
+            s.shutdown().await.unwrap();
+        }
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await;
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Why the request must not be followed by end of input (what busybox
+    /// `nc` does when its stdin ends): hyper drops such a request.
+    #[tokio::test]
+    async fn hyper_drops_a_half_closed_request() {
+        let port = hyper_server().await;
+        assert_eq!(exchange(port, true).await, "", "dropped unanswered");
+        assert_eq!(parse_status(&exchange(port, false).await), Some(200));
+    }
+
+    /// Host-network replicas: probed directly, the write side open.
+    #[tokio::test]
+    async fn local_http_probe_answers_from_hyper() {
+        let port = hyper_server().await;
+        assert_eq!(
+            http_local(port, "/version", Duration::from_secs(5)).await,
+            Ok(())
+        );
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert!(
+            http_local(closed, "/", Duration::from_secs(5))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn first_line_of_an_answer() {
+        assert_eq!(
+            first_line(b"HTTP/1.1 200 OK\r\nx: y\r\n"),
+            "HTTP/1.1 200 OK\r"
+        );
+        assert_eq!(parse_status(&first_line(b"HTTP/1.1 204 No")), Some(204));
+        assert_eq!(first_line(b""), "");
     }
 }

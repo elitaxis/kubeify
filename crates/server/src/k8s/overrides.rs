@@ -682,7 +682,12 @@ pub fn apply(
     let mut out = objects.to_vec();
     for (i, p) in patches.iter().enumerate() {
         let f = |s: &str| format!("patches/{i}/{s}");
-        let Some(obj) = out.iter_mut().find(|o| o.key() == p.target) else {
+        // A patch saved against a name used until 1.4.5 (domain routes,
+        // TLS Secrets, CronJobs) still finds its object.
+        let Some(obj) = out
+            .iter_mut()
+            .find(|o| o.key() == p.target || o.legacy_key().as_deref() == Some(&p.target))
+        else {
             problems.push(err(
                 f("target"),
                 "target_unknown",

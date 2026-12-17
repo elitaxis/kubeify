@@ -399,6 +399,8 @@ pub(crate) mod tests {
         pub(crate) calls: Vec<String>,
         /// Scripted reply of `exec`.
         pub(crate) exec_reply: Option<crate::docker::ExecOutput>,
+        /// Containers whose start fails (they stay created).
+        pub(crate) fail_start: BTreeSet<String>,
     }
 
     #[derive(Default)]
@@ -517,6 +519,12 @@ pub(crate) mod tests {
         async fn start_container(&self, name: &str) -> Result<(), DockerError> {
             self.with(|s| {
                 s.calls.push(format!("start {name}"));
+                if s.fail_start.contains(name) {
+                    return Err(DockerError::Api {
+                        op: format!("start {name}"),
+                        message: "cannot assign requested address".into(),
+                    });
+                }
                 let health = s
                     .health_on_start
                     .get(name)
@@ -631,6 +639,51 @@ pub(crate) mod tests {
         let calls = d.calls();
         assert!(!calls.iter().any(|c| c.starts_with("remove-volume")));
         assert!(calls.contains(&"remove kubeify-server".to_owned()));
+    }
+
+    /// An upgrade that changes only the server image keeps Traefik, also
+    /// with the mesh entrypoint published, as long as the plan keeps the
+    /// mesh address (`install::verified_mesh_route`); planning without it
+    /// (the unverified fallback) recreates Traefik.
+    #[tokio::test]
+    async fn a_server_upgrade_keeps_traefik_with_its_mesh_entrypoint() {
+        let d = FakeDocker::default();
+        let mut cfg = config("kubeify");
+        cfg.version = "1.4.5".into();
+        cfg.mesh.address = Some("10.213.128.1".into());
+        let s = stack::build(&cfg, &images());
+        apply(&d, &s, &plan(&d, &s).await.unwrap(), FAST, &noop)
+            .await
+            .unwrap();
+        d.calls();
+
+        let mut imgs = images();
+        imgs.server = "ghcr.io/elitaxis/kubeify-server@sha256:ee".into();
+        cfg.version = "1.4.6".into();
+        let p = plan(&d, &stack::build(&cfg, &imgs)).await.unwrap();
+        assert!(
+            p.containers
+                .contains(&("kubeify-traefik".into(), ContainerAction::Keep)),
+            "{p}"
+        );
+        assert!(
+            p.containers.contains(&(
+                "kubeify-server".into(),
+                ContainerAction::Recreate("new image".into())
+            )),
+            "{p}"
+        );
+
+        let mut unverified = cfg.clone();
+        unverified.mesh.address = None;
+        let p = plan(&d, &stack::build(&unverified, &imgs)).await.unwrap();
+        assert!(
+            p.containers.contains(&(
+                "kubeify-traefik".into(),
+                ContainerAction::Recreate("configuration changed".into())
+            )),
+            "{p}"
+        );
     }
 
     #[tokio::test]

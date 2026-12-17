@@ -519,7 +519,7 @@ impl Host for RealHost<'_> {
             mesh_cidr: st.mesh_cidr.clone(),
             headscale_url: st.tailscale_login_server.clone(),
             tailscale_auth_key_file: None,
-            firewall: self.args.firewall,
+            firewall: Some(self.args.firewall),
             no_firewall: false,
             mesh_port: st.mesh_port,
             // Empty: the restored state's lists are kept.

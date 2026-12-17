@@ -1072,7 +1072,7 @@ pub async fn create_resource(
     )
     .await
     .map_err(|e| conflict_on_unique(e, "resource", slug.as_str()))?;
-    placement::sync_ports(m.conn(), r.id, server, &spec).await?;
+    placement::sync_ports(m.conn(), state.agents.as_ref(), r.id, server, &spec).await?;
     store_files(&state, m.conn(), &r, &spec, req.files, &[]).await?;
     if let Some(creds) = req.registry {
         let mut f = Fields::default();
@@ -1336,7 +1336,7 @@ pub async fn update_resource(
     .await
     .map_err(|e| conflict_on_unique(e, "resource", slug.as_str()))?
     .ok_or_else(|| not_found("resource", r.id))?;
-    placement::sync_ports(m.conn(), r.id, server, &spec).await?;
+    placement::sync_ports(m.conn(), state.agents.as_ref(), r.id, server, &spec).await?;
     let files_changed: Vec<String> = req.files.iter().map(|f| f.path.clone()).collect();
     store_files(&state, m.conn(), &updated, &spec, req.files, &existing).await?;
     if server != locked.server_id {

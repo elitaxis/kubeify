@@ -683,6 +683,7 @@ fn github_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(github::complete_manifest))
         .routes(routes!(github::get_app, github::delete_app))
         .routes(routes!(github::rotate_credentials))
+        .routes(routes!(github::sync_webhook_url))
         .routes(routes!(github::list_installations))
         .routes(routes!(github::sync_installations))
         .routes(routes!(github::list_repositories))

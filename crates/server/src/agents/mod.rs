@@ -1208,6 +1208,11 @@ impl AgentHub {
                     let message =
                         (!result.error_message.is_empty()).then_some(result.error_message.as_str());
                     self.finish(id, state, Some(&bytes), code, message).await;
+                    // Even a failed one may have stopped or started a
+                    // listener before it failed.
+                    if commands::changes_host_ports(&record.kind) {
+                        handle.facts_changed();
+                    }
                     return;
                 }
                 // The stream closed before the agent acknowledged the

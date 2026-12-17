@@ -172,6 +172,18 @@ pub struct InstallState {
     /// re-offers) it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub firewall_pending: bool,
+    /// The admin manages the host firewall (`--firewall=skip`, or an
+    /// interactive "no" to the firewall offer): every later
+    /// run — repairs, upgrades, the `install --yes` of `kubeify update` —
+    /// leaves it alone until `--firewall=ask` (n83). `None`: written before
+    /// this was recorded ([`Self::firewall_skipped`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall_skip: Option<bool>,
+    /// `--firewall=skip` asked to remove Kubeify's firewall and that has not
+    /// succeeded yet: later runs without `--firewall` keep trying (as with
+    /// the flag) until it does, instead of only leaving it alone (n83).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub firewall_remove_pending: bool,
     /// `--jobs-class` entries passed to the server as `jobs.classes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs_classes: Vec<String>,
@@ -192,6 +204,20 @@ pub struct InstallState {
     /// Last change.
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+}
+
+impl InstallState {
+    /// Whether the admin manages the host firewall (`--firewall=skip`
+    /// recorded). States written before that was recorded (n83) count
+    /// `firewall: false` as skip: it was a skip or a declined (or failed)
+    /// offer, and both mean no Kubeify firewall, so none is applied
+    /// without an explicit `--firewall=ask`. A recorded `firewall: true`
+    /// cannot tell an opt-in from a run that forgot the skip: not skipped.
+    #[must_use]
+    pub fn firewall_skipped(&self) -> bool {
+        self.firewall_skip
+            .unwrap_or(self.firewall == Some(false) && !self.firewall_pending)
+    }
 }
 
 /// Loads the state if present.
@@ -271,6 +297,8 @@ mod tests {
             mesh_port: None,
             firewall: None,
             firewall_pending: false,
+            firewall_skip: Some(true),
+            firewall_remove_pending: true,
             jobs_classes: vec!["workload=8/3".into()],
             jobs_class_kinds: vec![],
             database_allow_insecure_tls: false,
@@ -304,6 +332,41 @@ mod tests {
         assert_eq!(s.database, DatabaseState::Bundled);
         assert_eq!(s.master_key_created_at, None);
         assert_eq!(s.public_url, None, "states from before --public-url");
+        assert_eq!(s.firewall_skip, None);
+        assert!(!s.firewall_remove_pending);
+        assert!(!s.firewall_skipped(), "the firewall question is still open");
+    }
+
+    /// n83: states from before `firewall_skip` was recorded still load; a
+    /// recorded `firewall: false` (a skip, or a declined offer) counts as
+    /// skip, `firewall: true` does not (an opt-in cannot be told from a
+    /// run that forgot the skip).
+    #[test]
+    fn firewall_skip_of_older_states() {
+        let with = |extra: &str| -> InstallState {
+            serde_json::from_str(&format!(
+                r#"{{"schema":1,"status":"installed","version":"1.4.5","prefix":"kubeify",
+                "port":8443,"bind":"0.0.0.0","host":"h","download_url":"https://x",
+                "dashboard_url":"https://h:8443","tls":null,"postgres_major":16,
+                "installed_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"{extra}}}"#
+            ))
+            .unwrap()
+        };
+        assert!(with(r#","firewall":false"#).firewall_skipped());
+        assert!(!with(r#","firewall":true"#).firewall_skipped());
+        assert!(!with(r#","firewall_pending":true"#).firewall_skipped());
+        // Recorded: the record wins.
+        assert!(with(r#","firewall":true,"firewall_skip":true"#).firewall_skipped());
+        assert!(!with(r#","firewall":false,"firewall_skip":false"#).firewall_skipped());
+        // Written only once recorded (older CLIs read the file too).
+        let mut s = with(r#","firewall":false"#);
+        assert!(!serde_json::to_string(&s).unwrap().contains("firewall_skip"));
+        s.firewall_skip = Some(true);
+        assert!(
+            serde_json::to_string(&s)
+                .unwrap()
+                .contains(r#""firewall_skip":true"#)
+        );
     }
 
     /// The default public URL is not written (old CLIs read the file too).

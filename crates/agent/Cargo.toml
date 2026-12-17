@@ -83,6 +83,8 @@ hostmaint-sim = []
 
 [dev-dependencies]
 kubeify-backup = { workspace = true, features = ["test-local-roots"] }
+# A real hyper server for the HTTP probe tests (half-closed connections).
+hyper = { workspace = true, features = ["server", "http1"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

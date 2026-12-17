@@ -1,0 +1,105 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO github_app_webhook_sync\n               (app_id, expected_url, github_url, outcome, message, checked_at, own_url)\n           SELECT id, $2, $3, $4, $5, now(), $6 FROM github_apps WHERE id = $1\n           ON CONFLICT (app_id) DO UPDATE SET\n               expected_url = EXCLUDED.expected_url, github_url = EXCLUDED.github_url,\n               outcome = EXCLUDED.outcome, message = EXCLUDED.message,\n               checked_at = EXCLUDED.checked_at,\n               own_url = COALESCE(EXCLUDED.own_url, github_app_webhook_sync.own_url)\n           RETURNING app_id, expected_url, github_url, outcome, message, checked_at, own_url",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "app_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "app_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "expected_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "expected_url"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "github_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "github_url"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "outcome",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "outcome"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "message"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "checked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "checked_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "own_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_app_webhook_sync",
+            "name": "own_url"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "5c3db30bdb7ade664ca2e708941b04c1d37a2270605bc88d21dcfeac11940cb4"
+}

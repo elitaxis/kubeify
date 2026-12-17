@@ -1,7 +1,9 @@
 //! Placement (D11) and host port allocation (spec §6) against the
 //! database.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use kubeify_core::deploy::build::ServerPurpose;
 use kubeify_core::deploy::placement::{self, Candidate};
@@ -9,9 +11,11 @@ use kubeify_core::deploy::ports::{self as core_ports, PortAllocError};
 use kubeify_core::deploy::spec::{Placement, ResourceSpec};
 use kubeify_core::{Error as CoreError, ResourceId, ServerId};
 use kubeify_db::deploy as db;
-use kubeify_db::servers::{self as servers_db, ServerStatus};
+use kubeify_db::servers::{self as servers_db, CommandState, ServerStatus};
 use sqlx::PgConnection;
 
+use crate::agents::AgentHub;
+use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
 use crate::error::ApiError;
 
 fn conflict(msg: impl Into<String>) -> ApiError {
@@ -163,6 +167,17 @@ pub async fn host_ports_in_use(
             }
         }
     }
+    out.extend(kubeify_host_ports(conn, server).await?);
+    Ok(out)
+}
+
+/// The WireGuard port and, on the server that runs it, the managed
+/// registry's port (part of [`host_ports_in_use`]).
+async fn kubeify_host_ports(
+    conn: &mut PgConnection,
+    server: ServerId,
+) -> Result<BTreeSet<(String, u16)>, kubeify_db::DbError> {
+    let mut out = BTreeSet::new();
     if let Some(m) = kubeify_db::mesh::settings(&mut *conn).await?
         && let Ok(port) = u16::try_from(m.listen_port)
     {
@@ -177,11 +192,200 @@ pub async fn host_ports_in_use(
     Ok(out)
 }
 
+/// How long refusing a port may wait for the agent's live listening ports.
+///
+/// Callers hold a mutation's transaction (and row locks) while they wait,
+/// so this stays short; see also [`RESCAN_BACKOFF`].
+pub const RESCAN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// After an agent could not answer, how long other port checks on that
+/// server keep the stored listening ports without asking it again (a slow
+/// agent then delays one mutation, not every one).
+pub const RESCAN_BACKOFF: Duration = Duration::from_secs(30);
+
+type PortSet = BTreeSet<(String, u16)>;
+
+/// Per server: one live scan at a time, and when the last one failed.
+#[derive(Debug, Default)]
+struct ScanSlot {
+    /// When the last scan finished, and its result (`None`: no answer).
+    last: Option<(Instant, Option<PortSet>)>,
+}
+
+/// Live scans, one in flight per server (process-wide; server ids are
+/// unique).
+#[derive(Debug, Default)]
+struct LiveScans {
+    slots: std::sync::Mutex<HashMap<ServerId, Arc<tokio::sync::Mutex<ScanSlot>>>>,
+}
+
+impl LiveScans {
+    fn slot(&self, server: ServerId) -> Arc<tokio::sync::Mutex<ScanSlot>> {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(slots.entry(server).or_default())
+    }
+
+    /// Runs `fetch` (bounded by `timeout`) unless a scan of `server` is
+    /// already in flight, whose result is then shared (it finished after
+    /// this call started, like a scan of its own would have). A
+    /// failed scan within `backoff` is reused as a failure without asking
+    /// again.
+    async fn scan<F>(
+        &self,
+        server: ServerId,
+        timeout: Duration,
+        backoff: Duration,
+        fetch: F,
+    ) -> Option<PortSet>
+    where
+        F: std::future::Future<Output = Option<PortSet>>,
+    {
+        let asked = Instant::now();
+        let slot = self.slot(server);
+        let mut slot = slot.lock().await;
+        if let Some((at, result)) = &slot.last {
+            if *at >= asked {
+                return result.clone();
+            }
+            if result.is_none() && at.elapsed() < backoff {
+                return None;
+            }
+        }
+        let result = tokio::time::timeout(timeout, fetch).await.ok().flatten();
+        slot.last = Some((Instant::now(), result.clone()));
+        result
+    }
+}
+
+fn live_scans() -> &'static LiveScans {
+    static S: std::sync::OnceLock<LiveScans> = std::sync::OnceLock::new();
+    S.get_or_init(LiveScans::default)
+}
+
+/// Asks the server's agent which ports listen on the host right now.
+/// `None` when the agent cannot answer within [`RESCAN_TIMEOUT`], or did
+/// not answer the last time, less than [`RESCAN_BACKOFF`] ago. Concurrent
+/// callers for one server share one request.
+///
+/// Nothing is stored here: callers hold a transaction that may share-lock
+/// the server's row ([`pick`]), which storing facts would wait for. The
+/// facts loop of the agent's session stores fresh ones afterwards.
+pub async fn live_listening_ports(agents: &AgentHub, server: ServerId) -> Option<PortSet> {
+    let fetch = async {
+        let view = if let Some(handle) = agents.session(server) {
+            let f = crate::agents::session::fetch_facts(&handle).await.ok()?;
+            handle.facts_changed();
+            crate::agents::facts::HostFactsView::from(&f)
+        } else {
+            // Connected to another instance (or not at all): ask through
+            // the command queue.
+            let opts = DispatchOptions {
+                deliver_within: RESCAN_TIMEOUT,
+                timeout: Some(RESCAN_TIMEOUT),
+                requested_by: "system:port-allocation".to_owned(),
+                ..DispatchOptions::default()
+            };
+            let out = agents
+                .run(server, &AgentCommand::HostFacts, &opts)
+                .await
+                .ok()?;
+            match out.output {
+                Some(CommandOutput::HostFacts(v)) if out.state == CommandState::Succeeded => *v,
+                _ => return None,
+            }
+        };
+        Some(
+            view.listening_ports
+                .iter()
+                .map(|p| (p.protocol.clone(), p.port))
+                .collect(),
+        )
+    };
+    live_scans()
+        .scan(server, RESCAN_TIMEOUT, RESCAN_BACKOFF, fetch)
+        .await
+}
+
+/// What is in use on a server's host ([`host_ports_in_use`]) apart from a
+/// resource's own ports. The stored listening ports are collected hourly
+/// and after commands that change them, so they can still name a port
+/// that was freed a moment ago: before a requested port is refused only
+/// because of them, [`Self::rescan`] asks the agent once.
+#[derive(Debug)]
+pub struct HostPortsInUse<'a> {
+    agents: Option<&'a AgentHub>,
+    server: ServerId,
+    own: BTreeSet<(String, u16)>,
+    ports: BTreeSet<(String, u16)>,
+    rescanned: bool,
+}
+
+impl<'a> HostPortsInUse<'a> {
+    /// From the stored facts. `own`: ports the resource already held on
+    /// this server (the edge listens on them for it).
+    pub async fn load(
+        conn: &mut PgConnection,
+        agents: Option<&'a AgentHub>,
+        server: ServerId,
+        own: BTreeSet<(String, u16)>,
+    ) -> Result<Self, kubeify_db::DbError> {
+        let ports = host_ports_in_use(conn, server)
+            .await?
+            .into_iter()
+            .filter(|p| !own.contains(p))
+            .collect();
+        Ok(Self {
+            agents,
+            server,
+            own,
+            ports,
+            rescanned: false,
+        })
+    }
+
+    /// The ports of one protocol.
+    #[must_use]
+    pub fn of(&self, proto: &str) -> BTreeSet<u16> {
+        self.ports
+            .iter()
+            .filter(|(p, _)| p == proto)
+            .map(|(_, port)| *port)
+            .collect()
+    }
+
+    /// Replaces the stored listening ports with the agent's live ones,
+    /// once. `true` when they were replaced (check again); `false` when
+    /// already done or the agent cannot answer (keep the refusal).
+    pub async fn rescan(&mut self, conn: &mut PgConnection) -> Result<bool, kubeify_db::DbError> {
+        if self.rescanned {
+            return Ok(false);
+        }
+        self.rescanned = true;
+        let Some(agents) = self.agents else {
+            return Ok(false);
+        };
+        let Some(live) = live_listening_ports(agents, self.server).await else {
+            return Ok(false);
+        };
+        let mut ports = kubeify_host_ports(conn, self.server).await?;
+        ports.extend(live);
+        self.ports = ports
+            .into_iter()
+            .filter(|p| !self.own.contains(p))
+            .collect();
+        Ok(true)
+    }
+}
+
 /// Makes the resource's host port allocations match its spec on
 /// `server` (keeping ports it already holds), all inside the caller's
 /// transaction. Conflicts are `409`.
 pub async fn sync_ports(
     conn: &mut PgConnection,
+    agents: Option<&AgentHub>,
     resource: ResourceId,
     server: Option<ServerId>,
     spec: &ResourceSpec,
@@ -247,11 +451,7 @@ pub async fn sync_ports(
         .filter(|a| a.server_id == server)
         .filter_map(|a| Some((a.protocol.clone(), u16::try_from(a.host_port).ok()?)))
         .collect();
-    let in_use: BTreeSet<(String, u16)> = host_ports_in_use(&mut *conn, server)
-        .await?
-        .into_iter()
-        .filter(|p| !own.contains(p))
-        .collect();
+    let mut in_use = HostPortsInUse::load(&mut *conn, agents, server, own).await?;
     for (cp, proto, host) in wanted {
         if keep
             .iter()
@@ -264,16 +464,26 @@ pub async fn sync_ports(
             .filter(|(p, _)| p == proto)
             .map(|(_, port)| *port)
             .collect();
-        let host_proto: BTreeSet<u16> = in_use
-            .iter()
-            .filter(|(p, _)| p == proto)
-            .map(|(_, port)| *port)
-            .collect();
-        let port = match host {
-            Some(h) => core_ports::check_explicit_on_host(h, &same_proto, &host_proto).map(|()| h),
-            None => core_ports::pick_on_host(start, end, &same_proto, &host_proto),
+        let mut port = match host {
+            Some(h) => {
+                core_ports::check_explicit_on_host(h, &same_proto, &in_use.of(proto)).map(|()| h)
+            }
+            None => core_ports::pick_on_host(start, end, &same_proto, &in_use.of(proto)),
+        };
+        // Refused only because of the stored listening ports (or the
+        // range looks full because of them): ask the agent what listens now.
+        if matches!(
+            port,
+            Err(PortAllocError::InUseOnHost(_) | PortAllocError::Exhausted(..))
+        ) && in_use.rescan(&mut *conn).await?
+        {
+            port = match host {
+                Some(h) => core_ports::check_explicit_on_host(h, &same_proto, &in_use.of(proto))
+                    .map(|()| h),
+                None => core_ports::pick_on_host(start, end, &same_proto, &in_use.of(proto)),
+            };
         }
-        .map_err(|e| match e {
+        let port = port.map_err(|e| match e {
             PortAllocError::Taken(p) => conflict(format!(
                 "host port {p}/{proto} is already in use on this server"
             )),
@@ -300,4 +510,76 @@ pub async fn sync_ports(
         taken.insert((proto.to_owned(), port));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn ports(p: &[u16]) -> PortSet {
+        p.iter().map(|p| ("tcp".to_owned(), *p)).collect()
+    }
+
+    #[tokio::test]
+    async fn concurrent_scans_of_one_server_share_one_request() {
+        let scans = LiveScans::default();
+        let server = ServerId::generate();
+        let calls = AtomicUsize::new(0);
+        let fetch = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Some(ports(&[80]))
+        };
+        let t = Duration::from_secs(2);
+        let b = Duration::from_secs(30);
+        let (a, c) = tokio::join!(
+            scans.scan(server, t, b, fetch()),
+            scans.scan(server, t, b, fetch())
+        );
+        assert_eq!(a, Some(ports(&[80])));
+        assert_eq!(c, Some(ports(&[80])));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // A later check asks again: a live answer is not cached.
+        assert_eq!(scans.scan(server, t, b, fetch()).await, Some(ports(&[80])));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_slow_agent_is_waited_for_once_per_backoff() {
+        let scans = LiveScans::default();
+        let server = ServerId::generate();
+        let calls = AtomicUsize::new(0);
+        let slow = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Some(ports(&[80]))
+        };
+        let t = Duration::from_millis(100);
+        let started = Instant::now();
+        assert_eq!(
+            scans.scan(server, t, Duration::from_secs(30), slow()).await,
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Within the backoff: no new request, no wait.
+        let again = Instant::now();
+        assert_eq!(
+            scans.scan(server, t, Duration::from_secs(30), slow()).await,
+            None
+        );
+        assert!(again.elapsed() < Duration::from_millis(50));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // After it: asked again. Another server is not held back.
+        assert_eq!(scans.scan(server, t, Duration::ZERO, slow()).await, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            scans
+                .scan(ServerId::generate(), t, Duration::from_secs(30), async {
+                    Some(ports(&[443]))
+                })
+                .await,
+            Some(ports(&[443]))
+        );
+    }
 }

@@ -847,7 +847,10 @@ impl Run<'_> {
         layout: &Layout,
         prune: bool,
     ) -> Result<String, String> {
-        let objects = self.ctx.render(releases, layout)?;
+        let mut objects = self.ctx.render(releases, layout)?;
+        apply::hold_renamed_cron_jobs(&self.client, self.ns(), &mut objects)
+            .await
+            .map_err(|e| format!("checking renamed cron jobs: {e}"))?;
         // Allowed sources once more on what runs (the rendered images are
         // the releases' images, `check_rendered`): pulled images only —
         // built ones came from a repository the deploy entry checked.
@@ -1013,15 +1016,37 @@ impl Run<'_> {
         apply::apply_all(&self.client, &config, false)
             .await
             .map_err(|(k, e)| format!("applying {k}: {e}"))?;
-        apply::apply_all(&self.client, std::slice::from_ref(&job), false)
-            .await
-            .map_err(|(k, e)| format!("applying {k}: {e}"))?;
+        // A deployment job runs again from the start when its server
+        // stopped (a Kubeify upgrade restarts it): its hook Job is then
+        // found by name and waited for, never started twice. One started
+        // before the upgrade has its 1.4.5 name (hook Jobs were renamed in
+        // 1.4.6): wait for that one too, so a migration does not run twice.
+        let legacy = l::legacy_hook_job(&self.ctx.resource.slug, phase, self.d.id.as_uuid());
+        let started_before = legacy != job.name
+            && apply::api_for(&self.client, Kind::Job, Some(self.ns()))
+                .get_opt(&legacy)
+                .await
+                .map_err(|e| format!("checking for the {phase}-deploy hook Job {legacy}: {e}"))?
+                .is_some();
+        let job_name = if started_before {
+            self.log(&format!(
+                "the {phase}-deploy hook Job {legacy} started before Kubeify was upgraded: \
+                 waiting for it instead of starting another"
+            ))
+            .await;
+            legacy
+        } else {
+            apply::apply_all(&self.client, std::slice::from_ref(&job), false)
+                .await
+                .map_err(|(k, e)| format!("applying {k}: {e}"))?;
+            job.name.clone()
+        };
         let timeout = Duration::from_secs(u64::from(hook.timeout_seconds) + 120);
-        let p = apply::wait_job(&self.client, self.ns(), &job.name, timeout, &self.cancel).await;
+        let p = apply::wait_job(&self.client, self.ns(), &job_name, timeout, &self.cancel).await;
         // Hook output joins the deployment log, scrubbed of the release's
         // secret values.
         let scrub = crate::deploy::job::scrubber(self.state, self.d).await;
-        for line in apply::job_logs(&self.client, self.ns(), &job.name).await {
+        for line in apply::job_logs(&self.client, self.ns(), &job_name).await {
             log(self.state, self.d.id, "stdout", &scrub.scrub(&line)).await;
         }
         // The hook's own configuration objects are not part of the release.
@@ -2374,6 +2399,7 @@ mod tests {
             namespace: Some("ns".into()),
             body: json!({}),
             sensitive: false,
+            legacy_name: None,
         };
         let objects = vec![
             obj(Kind::PersistentVolumeClaim, "files-data"),
@@ -2426,6 +2452,7 @@ mod tests {
             namespace: None,
             body: json!({}),
             sensitive: false,
+            legacy_name: None,
         };
         let out = expand_overrides(
             std::slice::from_ref(&p),

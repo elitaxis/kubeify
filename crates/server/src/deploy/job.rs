@@ -589,6 +589,17 @@ impl DeployHandler {
         }
         if ctx.attempt() == 1 {
             log(state, d.id, "system", &first_line(state, &d, trigger).await).await;
+            // Too many secret bytes to search for: every line is masked
+            // whole (fail closed); say so once, unmasked (it names no value).
+            if scrubber(state, &d).await.masks_everything() {
+                log(
+                    state,
+                    d.id,
+                    "system",
+                    kubeify_core::deploy::build::MASKED_WHOLE_NOTICE,
+                )
+                .await;
+            }
         }
         let timeout = state.config.deploy.rollout_timeout;
         let edge = edge_settings(&state.config.deploy);

@@ -1590,6 +1590,44 @@ impl Manager {
         Ok(Reverted::Restored)
     }
 
+    /// `kubeify-agent firewall revert` without a mode (`kubeify install
+    /// --firewall=skip` runs it, n83): stops managing the firewall, then
+    /// restores the host's own rules ([`RevertMode::All`]). "Not managed"
+    /// is written to `agent.toml` first: the service reads it before every
+    /// refresh, so neither a refresh nor its drift watcher (which re-applies
+    /// a missing table while the firewall is managed) puts back what this
+    /// removes. If the revert fails, the earlier setting is restored.
+    pub async fn stop_managing(&self) -> Result<Reverted, FirewallError> {
+        let before = self.set_managed(false)?;
+        let r = self.revert(RevertMode::All).await;
+        if r.is_err()
+            && let Some(m) = before
+        {
+            let _ = self.set_managed(m);
+        }
+        r
+    }
+
+    /// Sets `firewall.managed` in `agent.toml` and in memory; returns the
+    /// value it had (`None`: no `agent.toml`, only memory changed).
+    fn set_managed(&self, managed: bool) -> Result<Option<bool>, FirewallError> {
+        let was = match crate::config::AgentConfig::load(&self.paths) {
+            Ok(mut c) => {
+                let was = c.firewall.managed;
+                if was != managed {
+                    c.firewall.managed = managed;
+                    c.save(&self.paths)?;
+                }
+                Some(was)
+            }
+            Err(_) => None,
+        };
+        if let Ok(mut s) = self.settings.try_lock() {
+            s.managed = managed;
+        }
+        Ok(was)
+    }
+
     async fn undo(&self, st: &mut Applied) -> Result<(), FirewallError> {
         if let Some(before) = st.ufw_default_before.take() {
             let r = self
@@ -2269,6 +2307,69 @@ mod tests {
         exec.fail.lock().unwrap().push("nft list tables".into());
         *exec.table.lock().unwrap() = None;
         assert!(!m.table_missing().await);
+    }
+
+    /// n83: `kubeify-agent firewall revert` (what `kubeify install
+    /// --firewall=skip` runs) stops managing before it removes the table,
+    /// so the running service neither heals nor refreshes it back — not
+    /// even after a restart (a new manager reads `agent.toml`).
+    #[tokio::test]
+    async fn stop_managing_keeps_the_table_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        crate::config::AgentConfig {
+            server_id: "s".into(),
+            server_name: "n".into(),
+            join_address: "cp:443".into(),
+            control_endpoints: vec![],
+            control_server_name: "control.kubeify.internal".into(),
+            ca_fingerprint: String::new(),
+            docker_socket: "/var/run/docker.sock".into(),
+            docker_certs_dir: None,
+            mesh_endpoint: None,
+            mesh_listen_port: None,
+            firewall: settings(),
+            allow_host_shell: true,
+            allow_privileged_workloads: true,
+        }
+        .save(&p)
+        .unwrap();
+        let exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            sshd_t: Some("port 22\n".into()),
+            ..FakeExec::default()
+        });
+        // The service applied the firewall.
+        let svc = Manager::new(&p, exec.clone(), Settings::default());
+        assert!(svc.settings().await.managed);
+        assert!(svc.update_mesh(&mesh()).await.unwrap());
+        assert!(exec.table.lock().unwrap().is_some());
+
+        // The CLI process reverts.
+        let cli = Manager::new(&p, exec.clone(), Settings::default());
+        assert_eq!(cli.stop_managing().await.unwrap(), Reverted::Removed);
+        assert!(exec.table.lock().unwrap().is_none());
+        assert!(
+            !crate::config::AgentConfig::load(&p)
+                .unwrap()
+                .firewall
+                .managed
+        );
+
+        // The running service: no heal, no refresh brings it back.
+        assert!(!svc.table_missing().await);
+        assert!(!svc.heal().await.unwrap());
+        assert!(!svc.refresh().await.unwrap());
+        assert!(!svc.update_mesh(&mesh()).await.unwrap());
+        assert!(exec.table.lock().unwrap().is_none());
+        let st = svc.status().await;
+        assert!(!st.managed && st.backend.is_empty(), "{st:?}");
+        // After a restart either.
+        let restarted = Manager::new(&p, exec.clone(), Settings::default());
+        assert!(!restarted.refresh().await.unwrap());
+        assert!(exec.table.lock().unwrap().is_none());
+        // Nothing left: a second revert is a no-op that succeeds.
+        assert_eq!(cli.stop_managing().await.unwrap(), Reverted::Removed);
     }
 
     #[tokio::test]

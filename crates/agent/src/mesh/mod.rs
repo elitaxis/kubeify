@@ -157,9 +157,37 @@ pub fn hint(error: &str) -> Option<&'static str> {
         )
     } else if e.contains("tailscale is not installed") {
         Some("install Tailscale (https://tailscale.com/download/linux)")
+    } else if e.contains(ADDRESS_GONE) {
+        Some("re-apply the mesh: `kubeify-agent network up` (or `systemctl restart kubeify-agent`)")
     } else {
         None
     }
+}
+
+/// Part of the error [`MeshManager`]'s status reports when the mesh
+/// address is not on this host ([`address_gone`]).
+const ADDRESS_GONE: &str = "is not on this host";
+
+/// Whether `ip` is assigned to this host: a socket can be bound to it.
+/// Docker can publish ports only on such an address (the edge leaves the
+/// mesh entrypoints out without it), and an established connection or the
+/// recorded assignment do not tell.
+#[must_use]
+pub fn address_is_local(ip: IpAddr) -> bool {
+    std::net::TcpListener::bind((ip, 0)).is_ok()
+}
+
+/// Why a mesh status whose overlay address `is_local` does not find on
+/// this host is down (`None`: no address, or it is there).
+fn address_gone(s: &pb::MeshStatus, is_local: impl Fn(IpAddr) -> bool) -> Option<String> {
+    let ip: IpAddr = s.overlay_address.split('/').next()?.parse().ok()?;
+    (!is_local(ip)).then(|| {
+        format!(
+            "the mesh address {ip} {ADDRESS_GONE} (it is no longer on the {} interface), so \
+             the mesh is down here",
+            s.interface
+        )
+    })
 }
 
 /// Parses the WireGuard config of an assignment.
@@ -216,6 +244,9 @@ pub struct MeshManager {
     wg: Arc<wireguard::WireguardDriver>,
     ts: Arc<tailscale::TailscaleDriver>,
     firewall: Option<Arc<firewall::Manager>>,
+    /// [`address_is_local`] (replaced by [`Self::with_local_check`] in
+    /// tests).
+    is_local: fn(IpAddr) -> bool,
 }
 
 impl fmt::Debug for MeshManager {
@@ -240,7 +271,18 @@ impl MeshManager {
             wg,
             ts,
             firewall,
+            is_local: address_is_local,
         }
+    }
+
+    /// Replaces the check of whether the mesh address is on this host
+    /// ([`address_is_local`]), which the reported mesh status depends on.
+    /// For tests and fake drivers only: their overlay addresses are never
+    /// on a real interface, so the real check would report the mesh down.
+    #[must_use]
+    pub fn with_local_check(mut self, is_local: fn(IpAddr) -> bool) -> Self {
+        self.is_local = is_local;
+        self
     }
 
     /// The WireGuard driver.
@@ -467,6 +509,15 @@ impl MeshAgent for MeshManager {
         {
             s.error = e;
         }
+        // The assignment and the interface's peers say nothing about the
+        // address itself: removed from the interface (`ip addr del`, a
+        // network manager), the mesh is down although an established
+        // connection over it may outlive it. Same check as the edge's.
+        if s.error.is_empty()
+            && let Some(e) = address_gone(&s, self.is_local)
+        {
+            s.error = e;
+        }
         Some(s)
     }
 
@@ -560,6 +611,94 @@ mod tests {
     use super::*;
     use kubeify_core::mesh::{PublicKey, WgPeer};
     use wg::WgBackend as _;
+
+    /// The mesh is down when its address is no longer on this host
+    /// (removed from the interface): `kubeify-agent mesh status` and the
+    /// status sent to the control plane say so, with a hint; while the
+    /// address is there nothing changes.
+    #[tokio::test]
+    async fn status_reports_a_mesh_address_gone_from_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("etc"),
+            state_dir: dir.path().join("var"),
+        };
+        let manager = |is_local: fn(IpAddr) -> bool| {
+            MeshManager::new(
+                &paths,
+                Arc::new(wireguard::WireguardDriver::new(
+                    &paths,
+                    Arc::new(wg::FakeWg::default()),
+                    None,
+                    None,
+                    51820,
+                )),
+                Arc::new(tailscale::TailscaleDriver::new(
+                    &paths,
+                    Arc::new(tailscale::FakeTailscale::default()),
+                )),
+                None,
+            )
+            .with_local_check(is_local)
+        };
+        let m = manager(|_| true);
+        let adv = m.advertisement().await.unwrap().unwrap();
+        let cfg = WgConfig {
+            revision: 1,
+            server_id: "me".into(),
+            self_public_key: PublicKey::from_slice(&adv.provider_data[pkeys::WG_PUBLIC_KEY])
+                .unwrap(),
+            address: "10.213.128.3/17".into(),
+            listen_port: 51820,
+            mtu: 1420,
+            peers: vec![],
+            relay: None,
+            allowed_sources: vec![],
+            open_port: false,
+        };
+        m.apply(&MeshAssignment {
+            provider: "wireguard".into(),
+            overlay_address: cfg.address.clone(),
+            provider_data: [(
+                pkeys::WG_CONFIG.to_owned(),
+                serde_json::to_vec(&cfg).unwrap(),
+            )]
+            .into(),
+        })
+        .await
+        .unwrap();
+        let up = m.status().await.unwrap();
+        assert_eq!(up.overlay_address, "10.213.128.3/17");
+        assert!(up.error.is_empty(), "{}", up.error);
+
+        fn only_loopback(ip: IpAddr) -> bool {
+            ip.is_loopback()
+        }
+        let gone = manager(only_loopback).status().await.unwrap();
+        assert!(
+            gone.error.contains("10.213.128.3 is not on this host"),
+            "{}",
+            gone.error
+        );
+        assert!(gone.error.contains(INTERFACE), "{}", gone.error);
+        assert!(hint(&gone.error).is_some_and(|h| h.contains("network up")));
+        // The address is still reported (what the assignment says).
+        assert_eq!(gone.overlay_address, "10.213.128.3/17");
+
+        // Nothing to check without an address; Tailscale's is checked too.
+        let none = pb::MeshStatus::default();
+        assert_eq!(address_gone(&none, |_| false), None);
+        let other = pb::MeshStatus {
+            overlay_address: "100.64.0.7/32".into(),
+            interface: TAILSCALE_INTERFACE.into(),
+            ..pb::MeshStatus::default()
+        };
+        assert!(address_gone(&other, |_| true).is_none());
+        assert!(
+            address_gone(&other, |_| false)
+                .is_some_and(|e| e.contains("100.64.0.7") && e.contains(TAILSCALE_INTERFACE))
+        );
+    }
 
     #[tokio::test]
     async fn manager_persists_restores_and_strips_secrets() {

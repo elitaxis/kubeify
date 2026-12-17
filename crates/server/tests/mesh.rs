@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -118,6 +118,12 @@ fn connector(p: &Paths, relay_port: u16) -> RelayConnector {
     })
 }
 
+/// The fake drivers' overlay addresses are never on a real interface:
+/// treat every address as this host's, or the agents report the mesh down.
+fn on_host(_: IpAddr) -> bool {
+    true
+}
+
 struct Node {
     _dir: tempfile::TempDir,
     paths: Paths,
@@ -145,7 +151,7 @@ async fn join(api: &Api, s: &RunningServer, ports: &Ports, name: &str, host: &st
         51820,
     ));
     let ts = Arc::new(TailscaleDriver::new(&p, Arc::new(FakeTailscale::default())));
-    let mesh = Arc::new(MeshManager::new(&p, wgd, ts, None));
+    let mesh = Arc::new(MeshManager::new(&p, wgd, ts, None).with_local_check(on_host));
     let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, mesh.as_ref(), false)
         .await
         .unwrap();
@@ -511,7 +517,7 @@ async fn wireguard_mesh_allocation_push_removal_rotation_and_relay() {
         &ep,
         Arc::new(FakeTailscale::default()),
     ));
-    let evil_mesh = MeshManager::new(&ep, evil_wg, evil_ts, None);
+    let evil_mesh = MeshManager::new(&ep, evil_wg, evil_ts, None).with_local_check(on_host);
     let err = kubeify_agent::enroll::enroll(&ep, &token, None, &evil_mesh, false)
         .await
         .unwrap_err();
@@ -628,7 +634,7 @@ async fn tailscale_addresses_and_auth_key_delivery() {
                 51820,
             ));
             let ts = Arc::new(TailscaleDriver::new(&p, fake.clone()));
-            let mesh = Arc::new(MeshManager::new(&p, wgd, ts, None));
+            let mesh = Arc::new(MeshManager::new(&p, wgd, ts, None).with_local_check(on_host));
             let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, mesh.as_ref(), false)
                 .await
                 .unwrap();
@@ -1210,7 +1216,7 @@ async fn a_tailscale_host_rejoins_after_uninstall_and_rekey() {
             51820,
         ));
         let ts = Arc::new(TailscaleDriver::new(&p, fake));
-        Arc::new(MeshManager::new(&p, wgd, ts, None))
+        Arc::new(MeshManager::new(&p, wgd, ts, None).with_local_check(on_host))
     };
     let fake1 = Arc::new(FakeTailscale {
         assign: "100.64.0.7".to_owned(),

@@ -41,7 +41,7 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-d-00000000-auth
+  name: web-d-4585a15a-auth
   namespace: shop-prod-abcdef
 type: Opaque
 ---
@@ -112,7 +112,7 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-tls-00000000
+  name: web-tls-ce05c8da
   namespace: shop-prod-abcdef
 type: kubernetes.io/tls
 ---
@@ -411,7 +411,7 @@ metadata:
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/role: cron
     kubeify.dev/scope: resource
-  name: web-c-00000000
+  name: web-c-39581025
   namespace: shop-prod-abcdef
 spec:
   concurrencyPolicy: Forbid
@@ -552,7 +552,7 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-d-00000000-allow
+  name: web-d-4585a15a-allow
   namespace: shop-prod-abcdef
 spec:
   ipAllowList:
@@ -570,13 +570,13 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-d-00000000-auth
+  name: web-d-4585a15a-auth
   namespace: shop-prod-abcdef
 spec:
   basicAuth:
     realm: shop.example.com
     removeHeader: true
-    secret: web-d-00000000-auth
+    secret: web-d-4585a15a-auth
 ---
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
@@ -589,7 +589,7 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-d-00000000-hdr
+  name: web-d-4585a15a-hdr
   namespace: shop-prod-abcdef
 spec:
   headers:
@@ -607,7 +607,7 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-d-00000000-https
+  name: web-d-4585a15a-https
   namespace: shop-prod-abcdef
 spec:
   redirectScheme:
@@ -625,7 +625,7 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-d-00000000-rl
+  name: web-d-4585a15a-rl
   namespace: shop-prod-abcdef
 spec:
   rateLimit:
@@ -644,7 +644,7 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-d-00000000-www
+  name: web-d-4585a15a-www
   namespace: shop-prod-abcdef
 spec:
   redirectRegex:
@@ -663,7 +663,7 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-d-00000000-www-web
+  name: web-d-4585a15a-www-web
   namespace: shop-prod-abcdef
 spec:
   redirectRegex:
@@ -682,7 +682,7 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-d-00000000
+  name: web-d-4585a15a
   namespace: shop-prod-abcdef
 spec:
   entryPoints:
@@ -691,16 +691,16 @@ spec:
   - kind: Rule
     match: Host(`shop.example.com`)
     middlewares:
-    - name: web-d-00000000-allow
-    - name: web-d-00000000-rl
-    - name: web-d-00000000-auth
-    - name: web-d-00000000-hdr
+    - name: web-d-4585a15a-allow
+    - name: web-d-4585a15a-rl
+    - name: web-d-4585a15a-auth
+    - name: web-d-4585a15a-hdr
     priority: 200001
     services:
     - name: web
       port: 8080
   tls:
-    secretName: web-tls-00000000
+    secretName: web-tls-ce05c8da
 ---
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
@@ -713,7 +713,7 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-d-00000000-alias
+  name: web-d-4585a15a-alias
   namespace: shop-prod-abcdef
 spec:
   entryPoints:
@@ -722,7 +722,7 @@ spec:
   - kind: Rule
     match: Host(`www.shop.example.com`)
     middlewares:
-    - name: web-d-00000000-www
+    - name: web-d-4585a15a-www
     priority: 200001
     services:
     - kind: TraefikService
@@ -740,7 +740,7 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-d-00000000-alias-web
+  name: web-d-4585a15a-alias-web
   namespace: shop-prod-abcdef
 spec:
   entryPoints:
@@ -749,7 +749,7 @@ spec:
   - kind: Rule
     match: Host(`www.shop.example.com`)
     middlewares:
-    - name: web-d-00000000-www-web
+    - name: web-d-4585a15a-www-web
     priority: 200001
     services:
     - kind: TraefikService
@@ -766,7 +766,7 @@ metadata:
     kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
     kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
     kubeify.dev/scope: resource
-  name: web-d-00000000-web
+  name: web-d-4585a15a-web
   namespace: shop-prod-abcdef
 spec:
   entryPoints:
@@ -775,7 +775,7 @@ spec:
   - kind: Rule
     match: Host(`shop.example.com`)
     middlewares:
-    - name: web-d-00000000-https
+    - name: web-d-4585a15a-https
     priority: 200001
     services:
     - name: web

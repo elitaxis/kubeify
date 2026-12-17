@@ -99,6 +99,13 @@ impl LiveFirewall {
         self.managed && !self.pending
     }
 
+    /// Anything of Kubeify's firewall is left: managed, an unconfirmed
+    /// apply, or rules a backend applied.
+    #[must_use]
+    pub fn present(&self) -> bool {
+        self.managed || self.pending || !self.backend.is_empty()
+    }
+
     /// In force, applied by a backend, without drift and without a failed
     /// apply: nothing for a re-run to do.
     #[must_use]
@@ -119,6 +126,12 @@ pub struct Outcome {
     /// Neither "managed" nor "declined": the question stays open (the next
     /// `kubeify install` asks again).
     pub unsettled: bool,
+    /// The admin answered no to applying it (or to ufw's default-deny),
+    /// and nothing of Kubeify's is in force. `kubeify install` remembers
+    /// that like `--firewall=skip` (n83); the other reasons for "not
+    /// changed" (no `nft`, a failed plan, a reverted change) are not a
+    /// decline and stay open.
+    pub declined: bool,
 }
 
 /// `kubeify-agent firewall plan --json`.
@@ -189,10 +202,13 @@ fn settled(live: Option<&LiveFirewall>, assumed: Outcome) -> Outcome {
     match live {
         _ if assumed.unsettled => unsettled,
         Some(l) if assumed.managed && !l.managed => unsettled,
+        // A decline leaves an earlier Kubeify firewall in force when there
+        // is one: that is still managed, not declined.
         Some(l) => Outcome {
             managed: l.managed,
             pending: l.pending,
             unsettled: false,
+            declined: assumed.declined && !l.managed,
         },
         None => Outcome {
             pending: assumed.managed,
@@ -204,17 +220,19 @@ fn settled(live: Option<&LiveFirewall>, assumed: Outcome) -> Outcome {
 /// Offers the firewall; returns its state as the agent reports it
 /// afterwards. `previous`: the earlier answer (`Some(true)`: already
 /// managed — kept without asking again when it is confirmed and nothing
-/// drifted).
+/// drifted). `if_declined`: what happens after the admin answers no (the
+/// end of the "not changed" line).
 pub async fn offer(
     al: &AgentLayout,
     public_tcp: &[u16],
     answer: Answer,
     previous: Option<bool>,
+    if_declined: &str,
 ) -> Result<Outcome> {
-    let assumed = offer_inner(al, public_tcp, answer, previous).await?;
+    let assumed = offer_inner(al, public_tcp, answer, previous, if_declined).await?;
     let live = read_live(al).await;
     let out = settled(live.as_ref(), assumed);
-    if live.is_none() {
+    if live.is_none() && !out.declined {
         ui::warn(
             "cannot read the host firewall state back from the agent (kubeify-agent firewall \
              status); the next `kubeify install` checks it again",
@@ -235,8 +253,13 @@ async fn offer_inner(
     public_tcp: &[u16],
     answer: Answer,
     previous: Option<bool>,
+    if_declined: &str,
 ) -> Result<Outcome> {
     let not_changed = Outcome::default();
+    let declined = Outcome {
+        declined: true,
+        ..Outcome::default()
+    };
     let ports = ports_arg(public_tcp);
     if previous == Some(true)
         && let Some(l) = read_live(al).await
@@ -304,11 +327,11 @@ async fn offer_inner(
              anything. Let Kubeify set it to deny? (restored when Kubeify is uninstalled)"
         );
         if !prompt::confirm(answer, &q)? {
-            ui::detail(
-                "host firewall: not changed (ufw must deny incoming traffic by default; run \
-                 `ufw default deny incoming` yourself or re-run to be asked again)",
-            );
-            return Ok(not_changed);
+            ui::detail(&format!(
+                "host firewall: not changed (ufw must deny incoming traffic by default: run \
+                 `ufw default deny incoming` yourself; {if_declined})"
+            ));
+            return Ok(declined);
         }
         extra.push("--ufw-default-deny".into());
     }
@@ -317,8 +340,8 @@ async fn offer_inner(
          unless the change is confirmed)"
     );
     if !prompt::confirm(answer, &question)? {
-        ui::detail("host firewall: not changed (re-run to be asked again)");
-        return Ok(not_changed);
+        ui::detail(&format!("host firewall: not changed ({if_declined})"));
+        return Ok(declined);
     }
     let mut argv = vec![
         "firewall".into(),
@@ -367,7 +390,7 @@ async fn offer_inner(
                 return Ok(Outcome {
                     managed: true,
                     pending: true,
-                    unsettled: false,
+                    ..Outcome::default()
                 });
             }
         },
@@ -400,6 +423,52 @@ async fn offer_inner(
         managed: true,
         ..Outcome::default()
     })
+}
+
+/// `kubeify install --firewall=skip` (n83): removes Kubeify's firewall
+/// (`kubeify-agent firewall revert`: its nft table, the ufw/firewalld rules
+/// it added and the ufw default policy it set) and stops the agent from
+/// managing it, then checks that the agent reports nothing left. Tried a
+/// few times: a refresh the running agent had already started when the
+/// revert ran can put the rules back once.
+pub async fn remove(al: &AgentLayout) -> Result<()> {
+    let mut left = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        agent_cmd(al, vec!["firewall".into(), "revert".into()])
+            .await
+            .map_err(|e| {
+                Error::Invalid(format!(
+                    "`kubeify-agent firewall revert` failed: {e}; Kubeify's host firewall stays \
+                     until it is removed: fix the cause and re-run `kubeify install \
+                     --firewall=skip` (every `kubeify install` retries it until then)"
+                ))
+            })?;
+        match read_live(al).await {
+            Some(l) if l.present() => left = Some(l),
+            _ => return Ok(()),
+        }
+    }
+    Err(still_applied(left.as_ref()))
+}
+
+/// [`remove`]'s error when the agent still reports Kubeify's firewall.
+fn still_applied(left: Option<&LiveFirewall>) -> Error {
+    Error::Unhealthy {
+        name: "firewall".into(),
+        detail: format!(
+            "Kubeify's host firewall is still applied after `kubeify-agent firewall revert` \
+             ({}); check `kubeify-agent firewall status` and re-run `kubeify install \
+             --firewall=skip` (every `kubeify install` retries it until then)",
+            left.map_or_else(String::new, |l| if l.backend.is_empty() {
+                "managed".to_owned()
+            } else {
+                l.backend.clone()
+            })
+        ),
+    }
 }
 
 /// Whether `kubeify-agent firewall confirm` confirmed a pending apply (it
@@ -437,6 +506,18 @@ fn indent(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_removal_reads_as_one_line() {
+        let e = still_applied(Some(&LiveFirewall {
+            managed: true,
+            backend: "nftables".into(),
+            ..LiveFirewall::default()
+        }))
+        .to_string();
+        assert!(!e.contains('\n') && !e.contains("  "), "{e}");
+        assert!(e.contains("revert` (nftables); check"), "{e}");
+    }
 
     #[test]
     fn plan_port_check() {
@@ -493,7 +574,7 @@ mod tests {
         let o = |managed, pending| Outcome {
             managed,
             pending,
-            unsettled: false,
+            ..Outcome::default()
         };
         let confirmed = o(true, false);
         let live = LiveFirewall::parse(
@@ -517,6 +598,21 @@ mod tests {
             settled(Some(&unmanaged), Outcome::default()),
             Outcome::default()
         );
+        let declined = Outcome {
+            declined: true,
+            ..Outcome::default()
+        };
+        assert_eq!(settled(Some(&unmanaged), declined), declined);
+        assert_eq!(settled(None, declined), declined);
+        // Declining a re-offer leaves an earlier Kubeify firewall (drifted
+        // here) in force: managed, not declined (offered again).
+        let drifted = LiveFirewall {
+            managed: true,
+            backend: "nftables".into(),
+            drift: true,
+            ..LiveFirewall::default()
+        };
+        assert_eq!(settled(Some(&drifted), declined), o(true, false));
     }
 
     /// F1 (P2 R5): accepted, but reverted before the confirmation — by the
@@ -549,6 +645,28 @@ mod tests {
         assert!(confirmation_took("firewall confirmed\n"));
         assert!(!confirmation_took("nothing to confirm\n"));
         assert!(!confirmation_took(""));
+    }
+
+    /// n83: what `kubeify install --firewall=skip` removes.
+    #[test]
+    fn anything_applied_or_managed_is_present() {
+        assert!(!LiveFirewall::default().present());
+        for l in [
+            LiveFirewall {
+                managed: true,
+                ..LiveFirewall::default()
+            },
+            LiveFirewall {
+                pending: true,
+                ..LiveFirewall::default()
+            },
+            LiveFirewall {
+                backend: "nftables".into(),
+                ..LiveFirewall::default()
+            },
+        ] {
+            assert!(l.present(), "{l:?}");
+        }
     }
 
     /// F2 (P2 R5): a firewall with a failed apply or without a backend is

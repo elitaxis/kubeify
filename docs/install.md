@@ -201,7 +201,7 @@ systemctl enable --now docker
 | `--headscale-url URL` | Tailscale's | `--mesh=tailscale`: your Headscale (or other control server). |
 | `--tailscale-auth-key-file FILE` | | `--mesh=tailscale`: auth key servers join the tailnet with (stored encrypted; changeable later in the API). |
 | `--mesh-port PORT` | `51820` | WireGuard UDP port on every server (`--mesh=wireguard`). Fixed after the first install; every node is told to use it and firewalls follow. |
-| `--firewall ask\|skip` | `ask` | `ask`: show the host firewall rule set and ask (`--yes` agrees). `skip`: you manage the firewall yourself; Kubeify never touches it (`--no-firewall` is the old spelling). |
+| `--firewall ask\|skip` | remembered, else `ask` | `ask`: show the host firewall rule set and ask (`--yes` agrees). `skip`: you manage the firewall yourself; a firewall Kubeify applied earlier is removed and Kubeify never touches it again (`--no-firewall` is the old spelling). The choice is remembered in `install.json`: re-runs, upgrades and `kubeify update` keep it until you pass the other value ([n83](decisions.md#n83)). |
 | `--port PORT` | `8443` | HTTPS port for the dashboard (the bootstrap entrypoint, decision D8). |
 | `--domain DOMAIN` | | Panel domain, stored for later: once DNS points here and you enable it in Settings, Traefik serves it on 443 with Let's Encrypt. |
 | `--public-url URL` | `https://<host>:<port>` | Kubeify's public URL (`server.public_base_url`), e.g. `https://cloud.example.com` once the panel domain serves the dashboard on 443. Used for new GitHub Apps' webhook and callback URLs, the dashboard origin, passkeys and links when no panel domain is set. `https://`, host and optional port only. Remembered across repairs, upgrades and restores; `--public-url ""` returns to the default. See [Public URL](#public-url). |
@@ -575,11 +575,14 @@ mesh endpoint while keeping the public route, waits until this host's agent
 is connected through the mesh endpoint (the control plane advertises it
 only once that agent reports its mesh working), and only then removes the
 public route; if anything fails on the way, the public route comes back.
-A re-run (repair, upgrade) never trusts the mesh address it remembered:
-it starts from the public route without the mesh endpoint and switches
-again only after the same live check, so a mesh that went down keeps (or
-gets back) the public route and the install state stops claiming the
-mesh. A re-run is also triggered when the recorded mesh route is no
+A re-run (repair, upgrade) never trusts the mesh address it remembered
+on its own: it keeps the mesh route (and Traefik, untouched, with its mesh
+endpoint) only when, before it changes anything, the mesh is up on exactly
+that address and this host's agent is connected through the mesh endpoint
+on it, and checks the agent's connection again afterwards. Otherwise it
+starts from the public route without the mesh endpoint and switches again
+only after the same live check, so a mesh that went down keeps (or gets
+back) the public route and the install state stops claiming the mesh. A re-run is also triggered when the recorded mesh route is no
 longer live. `kubeify status` asks this host's agent live (the same check
 as `kubeify-agent self-check`: an assignment, an address and no error) and
 reports the install as degraded — with the reason — when the mesh is down,
@@ -594,7 +597,8 @@ the control plane (`kubeify-server agent control-route`), which the API
 reports as `control_endpoint_public` / `control_route`.
 
 **Host firewall.** After the mesh step the installer shows the rule set the
-agent would apply and asks (`--yes` agrees, `--firewall=skip` skips):
+agent would apply and asks (`--yes` agrees, `--firewall=skip` skips;
+answering no is remembered like `--firewall=skip`, see below):
 
 - inbound is dropped except SSH (every port sshd listens on — also a
   socket-activated sshd (`ssh.socket`) — including the one you are
@@ -627,10 +631,17 @@ session — or let it revert. If you answer after the 3 minutes (the timer
 already restored the old rules), the installer says so instead of
 "confirmed" and records the question as still open: `kubeify status`
 reports it and the next `kubeify install` asks again. With
-`--firewall=skip` the installer records that you manage the firewall
-(a Kubeify firewall still in force from an earlier run stays and is
-reported; `kubeify-agent firewall revert` hands it back) and the firewall
-never makes a re-run repair anything. `kubeify status` also degrades when
+`--firewall=skip` the installer records that you manage the firewall,
+removes a Kubeify firewall an earlier run applied (`kubeify-agent
+firewall revert`: the agent stops managing it, so it does not come back),
+and the firewall never makes a re-run repair anything. The choice is
+remembered: every later run without `--firewall` — a repair, `kubeify
+install` as an upgrade, `kubeify update` and the panel's self-update —
+leaves the firewall alone; `--firewall=ask` hands it back to Kubeify
+(offered again; `--yes` applies it). Answering no to the firewall (or to
+ufw's default-deny question) is remembered the same way, so `kubeify
+update` does not apply it later; without `nft`, or after a change that was
+reverted or left unconfirmed, the next run asks again. `kubeify status` also degrades when
 the agent reports a failed apply or no backend. If an apply fails, the agent keeps the
 previous rules, retries every 30 s and reports the error
 (`kubeify-agent firewall status`, `GET /servers/{id}/firewall` →
@@ -643,6 +654,27 @@ If sshd no longer listens on one of them, remove it there and run
 `kubeify-agent firewall status` / `kubeify-agent firewall revert`;
 `kubeify uninstall` restores the original rules. `kubeify join` asks the
 same question (ports 80/443 and SSH).
+
+**Recovery: a skipped firewall that was applied anyway.** Up to 1.4.5 the
+skip was not remembered, so a host installed with `--firewall=skip` got
+Kubeify's firewall from any later run without the flag (a repair, an
+upgrade, `kubeify update`): `install.json` then says `"firewall": true` and
+`nft list tables` shows `table inet kubeify`. The installer cannot tell
+that from a deliberate opt-in, so it does not undo it on its own. On such
+a host, with 1.4.6 or later, run once:
+
+```sh
+kubeify install --firewall=skip
+```
+
+It removes Kubeify's table (and any ufw/firewalld rules it added), stops
+the agent from managing the firewall and records `"firewall_skip": true`;
+your own rules are not touched. Check with `nft list tables` (no `inet
+kubeify`) and `kubeify-agent firewall status` (not managed). Later updates
+keep the skip. If the removal fails, the run fails and says so; the agent keeps
+managing the firewall, and every later `kubeify install` (and `kubeify
+update`) tries the removal again until it succeeds. Fix the cause shown and
+re-run `kubeify install --firewall=skip`.
 
 ### Publishing a port
 
@@ -664,6 +696,14 @@ reboots; the apply arms the usual revert timer (`kubeify-agent firewall
 confirm`). Containers can always reach each other and the host. Apps
 deployed through Kubeify are routed by Traefik on 80/443 and need no extra
 port.
+
+A port published from the dashboard ("Publish on the server" on a
+resource's port) is opened in the firewall for you. Turning it on or off,
+or changing its host port, restarts that server's edge router
+(`kubeify-edge`, which owns every published host port; Docker cannot change
+the ports of a running container), so every site on that server is
+unreachable for a few seconds (sites behind Cloudflare show a 525
+meanwhile).
 
 ### The bootstrap certificate
 
@@ -785,11 +825,11 @@ one. Sign-in from the bootstrap address keeps working only while it has
 the same host name as the panel domain (the browser-binding cookie is per
 host).
 
-GitHub Apps already created keep the webhook URL registered at GitHub
-(built from `server.public_base_url`, the bootstrap URL by default); new
-apps also use `server.public_base_url`. To move webhooks to the panel
-domain, set the public URL to it before creating the app (see
-[Public URL](#public-url)), or change the app's webhook URL at GitHub.
+GitHub Apps' webhook URLs are built from `server.public_base_url` (the
+bootstrap URL by default), not from the panel domain. To move webhooks to
+the panel domain, set the public URL to it (see [Public URL](#public-url)):
+when the server restarts it points each app's webhook at the new URL on
+GitHub (see [Connecting GitHub](#connecting-github)).
 
 **Changing the panel domain** while the bootstrap port is disabled: the new
 name does not replace the current one until it works. Saving it keeps it as
@@ -877,7 +917,7 @@ makes registered passkeys stop working, so the installer refuses that
 (also a `--host` change that would move it) unless you add
 `--allow-passkey-domain-change`; users then sign in with their password or
 a provider and register new passkeys. GitHub Apps created before a change
-keep their old webhook URL.
+are pointed at the new webhook URL when the server restarts.
 
 ## TLS certificates
 
@@ -1469,6 +1509,17 @@ requests, installations). That needs:
    `<public_base_url>/api/v1/github/webhooks/<app id>` and the manifest flow
    redirects the browser to `<public_base_url>/settings/integrations/github/callback`.
    Starting the flow without it fails with `409`.
+
+   When the public URL changes (`kubeify install --public-url`), GitHub
+   keeps the URL the app was registered with. At start-up the server reads
+   each app's webhook settings on GitHub (with the app's own key) and, when
+   GitHub still has a Kubeify webhook URL of that app under another address,
+   changes it to the current one. A URL Kubeify did not set (a relay of your
+   own) is left alone. Either way, and when GitHub can't be reached, the
+   app's page under Settings → Integrations → GitHub shows a warning, and
+   owners and admins can point the app at Kubeify's URL from there
+   (**Update webhook URL**, `POST /api/v1/github/apps/{id}/webhook/sync`).
+   Decision [n82](decisions.md#n82).
 2. **A route on 443.** The installer routes exactly one HTTP path on the
    public `websecure` entrypoint (host port 443): `POST
    /api/v1/github/webhooks/*`, rate limited by Traefik (20/s average, burst

@@ -243,6 +243,14 @@ pub async fn create(
             e.into()
         }
     })?;
+    crate::deploy::image_updates::started_in(
+        m.conn(),
+        resource.id,
+        n.trigger,
+        &n.source.config,
+        None,
+    )
+    .await?;
     let mut entries = Vec::new();
     for old in &superseded {
         if dc::decide_request(m.conn(), *old, "superseded", None, None, Some(id)).await?

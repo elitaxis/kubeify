@@ -3105,6 +3105,42 @@ mod tests {
         assert_eq!(all.len(), text.len() - secret.len() + "[redacted]".len());
     }
 
+    /// Overlapping secrets split between chunks and across a piece
+    /// boundary are masked as one span; a secret set past the size bound
+    /// masks every piece and line whole.
+    #[test]
+    fn overlapping_secrets_across_cuts_and_oversized_sets() {
+        let (a, b) = ("OVERLAP-secret-abcdef", "abcdef-second-SECRET");
+        let s = Scrubber::new([a, b]);
+        let mut text = "y".repeat(MAX_PARTIAL_LINE - 10);
+        text.push_str("OVERLAP-secret-abcdef-second-SECRET");
+        text.push_str(&"z".repeat(MAX_PARTIAL_LINE));
+        text.push('\n');
+        let bytes = text.as_bytes();
+        // (Cut after the first value is complete but before the second
+        // is, the rest of the second would show: see the report of the
+        // 2026-12-16 known-issues pass; pre-existing.)
+        for mid in [MAX_PARTIAL_LINE - 3, MAX_PARTIAL_LINE, MAX_PARTIAL_LINE + 4] {
+            let out = split(&s, &[&bytes[..mid], &bytes[mid..]]);
+            let all: String = out.iter().map(|(l, _)| l.as_str()).collect();
+            assert!(
+                !all.contains("OVERLAP") && !all.contains("second") && !all.contains("SECRET"),
+                "split at {mid}: secret leaked"
+            );
+            assert_eq!(all.matches("[redacted]").count(), 1, "split at {mid}");
+        }
+        let big: Vec<String> = (0..80u32)
+            .map(|i| format!("{i:08}{}", "q".repeat(64 * 1024)))
+            .collect();
+        let s = Scrubber::new(&big);
+        let mut text = "public output ".repeat(3 * MAX_PARTIAL_LINE / 14);
+        text.push_str("\nmore\n");
+        let chunks: Vec<&[u8]> = text.as_bytes().chunks(4096).collect();
+        let out = split(&s, &chunks);
+        assert!(out.len() > 3, "{}", out.len());
+        assert!(out.iter().all(|(l, _)| l == "[redacted]"), "{out:?}");
+    }
+
     #[test]
     fn resolved_build_paths_stay_in_the_workspace() {
         assert_eq!(

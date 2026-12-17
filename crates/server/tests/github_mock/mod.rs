@@ -40,6 +40,12 @@ pub(crate) struct Seen {
     pub(crate) comments: Vec<(String, i64, String)>,
     pub(crate) comment_edits: Vec<(i64, String)>,
     pub(crate) bad_auth: usize,
+    /// The app's webhook URL (`/app/hook/config`).
+    pub(crate) hook_url: String,
+    /// URLs `PATCH /app/hook/config` was sent.
+    pub(crate) hook_patches: Vec<String>,
+    /// `PATCH /app/hook/config` answers 500.
+    pub(crate) fail_hook_patch: bool,
 }
 
 #[derive(Clone)]
@@ -145,6 +151,42 @@ fn api_router(m: &Mock) -> Router {
                                 "client_id": "Iv1.abc", "owner": {"login": "acme"}})),
                 )
             }),
+        )
+        .route(
+            "/app/hook/config",
+            get(|State(m): State<Mock>, h: HeaderMap| async move {
+                if !verify_jwt(&m, &h) {
+                    m.seen.lock().unwrap().bad_auth += 1;
+                    return (StatusCode::UNAUTHORIZED, Json(json!({"message": "bad jwt"})));
+                }
+                let url = m.seen.lock().unwrap().hook_url.clone();
+                (
+                    StatusCode::OK,
+                    Json(json!({"url": url, "content_type": "json", "insecure_ssl": "0"})),
+                )
+            })
+            .patch(
+                |State(m): State<Mock>, h: HeaderMap, Json(body): Json<Value>| async move {
+                    if !verify_jwt(&m, &h) {
+                        m.seen.lock().unwrap().bad_auth += 1;
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"message": "bad jwt"})));
+                    }
+                    let mut seen = m.seen.lock().unwrap();
+                    if seen.fail_hook_patch {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"message": "Server Error"})),
+                        );
+                    }
+                    let url = body["url"].as_str().unwrap_or_default().to_owned();
+                    seen.hook_patches.push(url.clone());
+                    seen.hook_url = url.clone();
+                    (
+                        StatusCode::OK,
+                        Json(json!({"url": url, "content_type": "json", "insecure_ssl": "0"})),
+                    )
+                },
+            ),
         )
         .route(
             "/app/installations",
@@ -397,6 +439,10 @@ async fn manifest_page(
         o.insert("kubeify_test_state".into(), json!(q.state));
     }
     m.manifests.lock().unwrap().push(recorded);
+    // The app GitHub creates delivers to the manifest's webhook URL.
+    if let Some(url) = manifest["hook_attributes"]["url"].as_str() {
+        m.seen.lock().unwrap().hook_url = url.to_owned();
+    }
     (
         StatusCode::OK,
         html(

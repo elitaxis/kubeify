@@ -30,7 +30,8 @@
 //! origin stays valid, and same-host requests to the panel already pass),
 //! `routing::public_base_host` (the installer's own name kept on its
 //! Traefik), the agents' join address, and GitHub App webhook and manifest
-//! URLs (registered at GitHub when the app was created).
+//! URLs (registered at GitHub; [`crate::github::hook`] moves existing apps'
+//! webhooks to a changed configured URL at start-up).
 
 use std::sync::{PoisonError, RwLock};
 use std::time::Duration;

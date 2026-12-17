@@ -2592,7 +2592,24 @@ sends (rendered and patched); fields it leaves out — the HPA's replica count,
 other controllers' annotations — stay with their managers. After a
 successful rollout, objects of the resource of the pruned kinds selected by
 `managed-by=kubeify,kubeify.dev/resource-id=<id>` that were not rendered
-are deleted. Claims, hook Jobs and namespaces are never pruned.
+are deleted, in the reverse of the apply order (routes before the
+Middlewares and Secrets they use). Claims, hook Jobs and namespaces are
+never pruned.
+
+**Object IDs in names.** `<id>`, `<cert>` and `<deployment>` above are 8 hex
+digits of a SHA-256 of the whole UUID (`k8s::labels::short_id`). Until 1.4.5
+they were the UUID's first 8 hex digits, which for a UUIDv7 is the top of its
+millisecond timestamp, so two domains made within ~65 s shared a name. After
+an upgrade the first pass applies the new names (TLS Secrets before the
+routes that use them), then prunes the old ones by label; override patches
+saved against an old name (`Object::legacy_name`) still find their object.
+A CronJob's run history starts over once, with the new CronJob. An old-named
+CronJob with a run in progress is suspended, not deleted (that would delete
+its running Job), and a `Forbid` cron's new CronJob is applied suspended
+until that run is over (`apply::hold_renamed_cron_jobs`); the first pass
+after it resumes the new one and deletes the old one. A hook Job started
+under its old name before the upgrade (the deployment job runs again after
+the restart) is waited for instead of being started a second time.
 
 **Reconciler** (`k8s/reconcile.rs`, leader role `k8s`). Every
 `clusters.reconcile_interval` (60 s), for each cluster and each resource

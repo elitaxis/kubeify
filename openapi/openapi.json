@@ -10,7 +10,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "1.4.5"
+    "version": "1.4.6"
   },
   "paths": {
     "/api/v1/account/ai": {
@@ -8320,6 +8320,69 @@
           },
           "503": {
             "description": "GitHub is unreachable or refused.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/apps/{app_id}/webhook/sync": {
+      "post": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Checks the app's webhook URL at GitHub and points it at Kubeify's\n(`provider:manage`; app JWT, `PATCH /app/hook/config`). Unlike the\nstart-up check, a URL Kubeify didn't set is replaced too. A GitHub\nfailure is recorded and returned in `webhook_sync` (`failed`).",
+        "operationId": "syncGithubWebhookUrl",
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "path",
+            "description": "Kubeify GitHub App ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The app with the check's outcome in `webhook_sync`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubAppView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such app (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The app is not registered yet, or server.public_base_url is not set.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -32756,12 +32819,22 @@
             "required": [
               "secret",
               "command",
-              "shared"
+              "shared",
+              "join_address_source",
+              "join_address_reason"
             ],
             "properties": {
               "command": {
                 "type": "string",
                 "description": "The one-line command to run on the new server as root."
+              },
+              "join_address_reason": {
+                "type": "string",
+                "description": "Why the join address was picked (shown with the command)."
+              },
+              "join_address_source": {
+                "$ref": "#/components/schemas/JoinAddressSource",
+                "description": "Where the join address came from."
               },
               "secret": {
                 "type": "string",
@@ -37582,6 +37655,17 @@
             "type": "string",
             "description": "GitHub (or GitHub Enterprise Server) URL."
           },
+          "webhook_sync": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WebhookSyncView",
+                "description": "The last check of the app's webhook URL at GitHub against\n`webhook_url` (at start-up, or `POST …/webhook/sync`); none yet."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "webhook_url": {
             "type": [
               "string",
@@ -40069,6 +40153,16 @@
           }
         ],
         "description": "A message on the job event WebSocket (server → client, JSON text frames).\n\nThe first message is always a `snapshot`. `state` and `progress` follow\nas they happen; another `snapshot` is sent whenever the server re-reads\nthe job (after missed events). After a terminal `state` (or a terminal\nsnapshot) the server closes with code 1000; on shutdown with 1001."
+      },
+      "JoinAddressSource": {
+        "type": "string",
+        "description": "Where a join token's address came from.",
+        "enum": [
+          "requested",
+          "configured",
+          "panel_domain",
+          "public_address"
+        ]
       },
       "JoinToken": {
         "type": "object",
@@ -53428,6 +53522,43 @@
           "result": {
             "type": "string",
             "description": "`queued`, `duplicate`, `ignored` or `pong`."
+          }
+        }
+      },
+      "WebhookSyncView": {
+        "type": "object",
+        "description": "The last check of an app's webhook URL at GitHub.",
+        "required": [
+          "outcome",
+          "expected_url",
+          "checked_at"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": "string",
+            "description": "When."
+          },
+          "expected_url": {
+            "type": "string",
+            "description": "The URL Kubeify serves the app's webhooks on."
+          },
+          "github_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The URL GitHub had before the check (none: it couldn't be read)."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What went wrong (failed, foreign)."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`ok` (GitHub had Kubeify's URL), `updated` (Kubeify changed it),\n`foreign` (it points somewhere Kubeify didn't set; left alone) or\n`failed` (not read or not changed): warn on the last two."
           }
         }
       },

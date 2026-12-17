@@ -345,6 +345,52 @@ pub async fn skipped(state: &AppState, id: ResourceId, message: &str, key: Optio
     }
 }
 
+/// Records that an image update started the digest set of `config` (the
+/// snapshot of the deployment or request being created, with its
+/// `trigger`; nothing when it is not an image update — a restart, stop,
+/// scale, redeploy or rollback reuses a release's snapshot, which keeps the
+/// key of the image update that made it), in the transaction that creates
+/// it: a crash
+/// between creating the deployment and recording this could otherwise
+/// lose the record (the next check starts the digest set again; replayed
+/// by its idempotency key, but then a skip in between leaves it marked) or
+/// keep it after the deployment was rolled back. Both or neither persist.
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn started_in(
+    conn: &mut sqlx::PgConnection,
+    id: ResourceId,
+    trigger: Trigger,
+    config: &Value,
+    deployment: Option<DeploymentId>,
+) -> Result<(), DbError> {
+    let Some(key) = started_key(trigger, config) else {
+        return Ok(());
+    };
+    watches::record(
+        &mut *conn,
+        id,
+        &CheckResult {
+            result: "update_found",
+            message: Some("a new digest is being rolled out"),
+            latest: None,
+            triggered: Some(&key),
+            deployment,
+        },
+    )
+    .await
+}
+
+/// The watch key `config` starts as an image update: only a deploy with
+/// pins is one (see [`started_in`]).
+fn started_key(trigger: Trigger, config: &Value) -> Option<String> {
+    (trigger == Trigger::Deploy && pins_of(config).is_some())
+        .then(|| key_of(config))
+        .flatten()
+}
+
 /// [`skipped`] in `conn`'s transaction: called in the transaction that
 /// ends the deployment or request (Sol R4 L2), so a crash between the two
 /// cannot leave the digest set marked as rolled out.
@@ -1029,7 +1075,10 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
                     result: "update_found",
                     message: Some(&msg),
                     latest: Some(&latest),
-                    triggered: Some(&fingerprint),
+                    // Recorded with the deployment or request itself
+                    // ([`started_in`]); setting it again here could undo a
+                    // skip that freed it meanwhile.
+                    triggered: None,
                     deployment: d.0,
                 },
             )
@@ -1208,6 +1257,29 @@ pub async fn current(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an image update starts a digest set; operations reusing its
+    /// release's snapshot (which keeps the key) do not.
+    #[test]
+    fn only_an_image_update_starts_its_digest_set() {
+        let config = json!({"image_update": {"key": "=sha256:aa", "base": null,
+            "pins": [{"service": null, "image": "nginx:stable", "digest": "sha256:aa"}]}});
+        assert_eq!(
+            started_key(Trigger::Deploy, &config).as_deref(),
+            Some("=sha256:aa")
+        );
+        for t in [
+            Trigger::Redeploy,
+            Trigger::Rollback,
+            Trigger::Restart,
+            Trigger::Start,
+            Trigger::Stop,
+            Trigger::Scale,
+        ] {
+            assert_eq!(started_key(t, &config), None, "{t:?}");
+        }
+        assert_eq!(started_key(Trigger::Deploy, &json!({})), None);
+    }
 
     #[test]
     fn challenges_parse() {
