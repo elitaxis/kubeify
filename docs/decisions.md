@@ -4571,8 +4571,14 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     rollout keeps the mesh entrypoint and the mesh-only control route, so
     Traefik is kept when nothing else about it changed. A verified route
     whose address is gone makes the run a repair (not up to date). The address is checked again after the
-    confirmation prompt (nothing is changed if it is gone), and step 10
-    only confirms that the agent still connects through the mesh endpoint.
+    confirmation prompt (nothing is changed if it is gone) and right before
+    Traefik is (re)started in step 8 (WireGuard may drop it while images
+    pull); when it is gone then, or Traefik does not start with the mesh
+    entrypoint, the run writes the public control route back, stops
+    claiming the address, rebuilds the stack without the entrypoint and
+    applies it once more, ending where the fallback path below does. Step
+    10 only confirms that the agent still connects through the mesh
+    endpoint.
   - **Fallbacks (unchanged safety).** A mesh that is down, cannot be
     asked, or is up on another address, or an agent connected some other
     way, keeps the old path: public route first, mesh entrypoint published

@@ -1822,7 +1822,8 @@ async fn install(
     }
     // The plan keeps Traefik's mesh entrypoint on this address: it must
     // still exist (Docker cannot publish a port on a missing address), also
-    // after a long wait at the prompt.
+    // after a long wait at the prompt. Step 8 checks it again right before
+    // Traefik starts (`start_with_kept_route`).
     if let Some(addr) = &mesh_route
         && (agent::mesh_address(&AgentLayout::default()).as_ref() != Some(addr)
             || !address_on_host(addr))
@@ -2340,7 +2341,8 @@ async fn change_host(
     // dashboard (below).
     rest.remove_containers
         .retain(|name| !replaces_web || *name != legacy_web);
-    match c.database {
+    let legacy = replaces_web.then_some(legacy_web.as_str());
+    let fallback = match c.database {
         // The database first, then its least-privilege role (created, or
         // repaired after an upgrade or a restore), then the server that
         // logs in as that role.
@@ -2362,20 +2364,31 @@ async fn change_host(
                 "the server uses the database role {} (no superuser rights)",
                 stack::SERVER_ROLE
             ));
-            reconcile::apply(docker, c.desired, &others, ApplyOptions::default(), &|m| {
-                ui::detail(m)
-            })
-            .await
-            .map_err(|e| e.in_step(s))?;
+            start_with_kept_route(docker, writer, layout, c, &others, st, legacy)
+                .await
+                .map_err(|e| e.in_step(s))?
         }
         DatabaseSetting::External { .. } => {
-            reconcile::apply(docker, c.desired, &rest, ApplyOptions::default(), &|m| {
-                ui::detail(m)
-            })
-            .await
-            .map_err(|e| e.in_step(s))?;
+            start_with_kept_route(docker, writer, layout, c, &rest, st, legacy)
+                .await
+                .map_err(|e| e.in_step(s))?
         }
-    }
+    };
+    // From here on the run continues as one that started from the public
+    // control route (step 10 moves it to the mesh once verified live).
+    let fallback_change;
+    let c = match &fallback {
+        Some(fb) => {
+            fallback_change = HostChange {
+                settings: &fb.settings,
+                desired: &fb.desired,
+                plan: &fb.plan,
+                ..*c
+            };
+            &fallback_change
+        }
+        None => c,
+    };
     let local = c.settings.local_url();
     if replaces_web {
         move_dashboard_to_server(docker, writer, layout, &local, &legacy_web)
@@ -2443,6 +2456,149 @@ async fn change_host(
         .map(|i| i.postgres);
     super::backup::record_install(docker, st, pg).await;
     Ok(token)
+}
+
+/// Where a run that kept the verified mesh route (n82) continues from
+/// after falling back to the public control route ([`start_with_kept_route`]).
+struct PublicFallback {
+    settings: Settings,
+    desired: stack::Stack,
+    plan: Plan,
+}
+
+/// What [`kept_route_apply`] did.
+#[derive(Debug, PartialEq, Eq)]
+enum KeptApply {
+    /// The plan is applied.
+    Applied,
+    /// Traefik cannot (or did not) start with its mesh entrypoint: fall
+    /// back to the public control route.
+    FallBack,
+}
+
+/// Applies `part` (step 8's containers, Traefik among them). A run that
+/// kept the verified mesh route (`kept`, n82) publishes Traefik's mesh
+/// entrypoint on that address, which Docker refuses once the address is
+/// gone (WireGuard may drop it while images pull, after the check at the
+/// prompt): it is checked again (`mesh_up`) right before Traefik is
+/// (re)started, and a rollout that fails while Traefik is not running is a
+/// fallback too. Any other failure is returned.
+async fn kept_route_apply(
+    docker: &dyn DockerApi,
+    desired: &stack::Stack,
+    part: &Plan,
+    kept: Option<&str>,
+    traefik: &str,
+    mesh_up: &dyn Fn(&str) -> bool,
+) -> Result<KeptApply> {
+    let report = |m: &str| ui::detail(m);
+    let Some(addr) = kept else {
+        reconcile::apply(docker, desired, part, ApplyOptions::default(), &report).await?;
+        return Ok(KeptApply::Applied);
+    };
+    let starts_traefik = part
+        .containers
+        .iter()
+        .any(|(n, a)| n == traefik && *a != ContainerAction::Keep);
+    if starts_traefik && !mesh_up(addr) {
+        ui::warn(&format!(
+            "this host's mesh address {addr} is gone (Traefik cannot publish the mesh \
+             entrypoint on it): continuing from the public control route"
+        ));
+        return Ok(KeptApply::FallBack);
+    }
+    let Err(e) = reconcile::apply(docker, desired, part, ApplyOptions::default(), &report).await
+    else {
+        return Ok(KeptApply::Applied);
+    };
+    let running = matches!(
+        docker.container(traefik).await,
+        Ok(Some(i)) if i.state == crate::docker::RunState::Running
+    );
+    if running {
+        return Err(e);
+    }
+    ui::warn(&format!(
+        "Traefik did not start with the mesh entrypoint on {addr} ({e}); retrying from the \
+         public control route"
+    ));
+    Ok(KeptApply::FallBack)
+}
+
+/// [`kept_route_apply`] on this host, with the fallback: the public control
+/// route is written, the mesh address is no longer claimed, and the stack
+/// is rebuilt from [`unverified`] settings (no mesh entrypoint) and applied
+/// once more, so the run ends where one that started from the public route
+/// does (step 10 moves the route to the mesh once verified live).
+async fn start_with_kept_route(
+    docker: &dyn DockerApi,
+    writer: &FileWriter,
+    layout: &Layout,
+    c: &HostChange<'_>,
+    part: &Plan,
+    st: &mut InstallState,
+    legacy_web: Option<&str>,
+) -> Result<Option<PublicFallback>> {
+    let traefik_name = Names::new(c.prefix).container("traefik");
+    let kept = c.settings.mesh.address.as_deref();
+    let mesh_up = |addr: &str| {
+        agent::mesh_address(&AgentLayout::default()).as_deref() == Some(addr)
+            && address_on_host(addr)
+    };
+    if kept_route_apply(docker, c.desired, part, kept, &traefik_name, &mesh_up).await?
+        == KeptApply::Applied
+    {
+        return Ok(None);
+    }
+    let settings = unverified(c.settings);
+    writer.write(
+        &layout.traefik_dir().join("dynamic/agents.yml"),
+        traefik::agent_routes("server", control_routing(&settings)).as_bytes(),
+        0o400,
+        Some((NONROOT_UID, NONROOT_UID)),
+    )?;
+    st.mesh_address = None;
+    state::save(writer, layout, st)?;
+    let images = Images::from_manifest(c.manifest, settings.registry.as_deref())?;
+    let cfg = settings.stack_config(c.prefix, layout, &c.manifest.version, c.database.mode());
+    let desired = stack::build(&cfg, &images);
+    let plan = public_fallback_plan(
+        docker,
+        &desired,
+        &traefik_name,
+        c.restart_traefik,
+        legacy_web,
+    )
+    .await?;
+    reconcile::apply(docker, &desired, &plan, ApplyOptions::default(), &|m| {
+        ui::detail(m)
+    })
+    .await?;
+    Ok(Some(PublicFallback {
+        settings,
+        desired,
+        plan,
+    }))
+}
+
+/// The plan of [`start_with_kept_route`]'s fallback, against what exists
+/// now (a failed attempt may have replaced part of the stack): as step 8's,
+/// the old dashboard container stays until the new server serves it.
+async fn public_fallback_plan(
+    docker: &dyn DockerApi,
+    desired: &stack::Stack,
+    traefik_name: &str,
+    restart_traefik: bool,
+    legacy_web: Option<&str>,
+) -> Result<Plan> {
+    let mut plan = reconcile::plan(docker, desired).await?;
+    if restart_traefik {
+        restart_for_static_config(&mut plan, traefik_name);
+    }
+    if let Some(l) = legacy_web {
+        plan.remove_containers.retain(|n| n != l);
+    }
+    Ok(plan)
 }
 
 /// Whether the mesh switch or the firewall question is still open, or
@@ -3354,6 +3510,106 @@ mod tests {
         let mut gone = FakeSwitch::default();
         restore_public(&mut gone).await.unwrap();
         assert_eq!(gone.steps, vec![Step::Routes(Public), Step::Publish(None)]);
+    }
+
+    /// n82 follow-up: a run that kept the mesh route checks the address
+    /// again right before Traefik is (re)started; when it is gone, or
+    /// Traefik does not start with the mesh entrypoint, the run falls back
+    /// to the public control route instead of leaving Traefik down.
+    #[tokio::test]
+    async fn a_kept_mesh_route_falls_back_when_traefik_cannot_start() {
+        use crate::reconcile::tests::FakeDocker;
+        use crate::stack::tests::{config, images};
+        let addr = "10.213.128.1";
+        let mut cfg = config("kubeify");
+        cfg.mesh.address = Some(addr.into());
+        let desired = stack::build(&cfg, &images());
+        let up = |_: &str| true;
+        let gone = |_: &str| false;
+
+        // The address is gone before Traefik starts: nothing is started.
+        let d = FakeDocker::default();
+        let plan = reconcile::plan(&d, &desired).await.unwrap();
+        let r = kept_route_apply(&d, &desired, &plan, Some(addr), "kubeify-traefik", &gone)
+            .await
+            .unwrap();
+        assert_eq!(r, KeptApply::FallBack);
+        assert!(d.calls().is_empty());
+        // Not on the kept path: the address is not looked at.
+        let r = kept_route_apply(&d, &desired, &plan, None, "kubeify-traefik", &gone)
+            .await
+            .unwrap();
+        assert_eq!(r, KeptApply::Applied);
+        // Traefik kept: nothing to publish, applied as planned.
+        let plan = reconcile::plan(&d, &desired).await.unwrap();
+        let r = kept_route_apply(&d, &desired, &plan, Some(addr), "kubeify-traefik", &gone)
+            .await
+            .unwrap();
+        assert_eq!(r, KeptApply::Applied);
+
+        // Docker refuses to start Traefik on the missing address.
+        let d = FakeDocker::default();
+        d.0.lock()
+            .unwrap()
+            .fail_start
+            .insert("kubeify-traefik".into());
+        let plan = reconcile::plan(&d, &desired).await.unwrap();
+        let r = kept_route_apply(&d, &desired, &plan, Some(addr), "kubeify-traefik", &up)
+            .await
+            .unwrap();
+        assert_eq!(r, KeptApply::FallBack);
+        // The fallback's stack has no mesh entrypoint and replaces the
+        // Traefik that did not start; it then starts.
+        d.0.lock().unwrap().fail_start.clear();
+        cfg.mesh.address = None;
+        let public = stack::build(&cfg, &images());
+        let plan = public_fallback_plan(&d, &public, "kubeify-traefik", false, None)
+            .await
+            .unwrap();
+        assert!(
+            plan.containers
+                .iter()
+                .any(|(n, a)| n == "kubeify-traefik" && *a != ContainerAction::Keep),
+            "{plan}"
+        );
+        reconcile::apply(&d, &public, &plan, ApplyOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        let t =
+            d.0.lock()
+                .unwrap()
+                .containers
+                .get("kubeify-traefik")
+                .cloned()
+                .unwrap();
+        assert_eq!(t.state, crate::docker::RunState::Running);
+
+        // Another container fails while Traefik runs: an error, no fallback.
+        let d = FakeDocker::default();
+        reconcile::apply(
+            &d,
+            &desired,
+            &reconcile::plan(&d, &desired).await.unwrap(),
+            ApplyOptions::default(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        d.0.lock()
+            .unwrap()
+            .fail_start
+            .insert("kubeify-server".into());
+        let mut plan = reconcile::plan(&d, &desired).await.unwrap();
+        for (n, a) in &mut plan.containers {
+            if n == "kubeify-server" {
+                *a = ContainerAction::Recreate("test".into());
+            }
+        }
+        assert!(
+            kept_route_apply(&d, &desired, &plan, Some(addr), "kubeify-traefik", &up)
+                .await
+                .is_err()
+        );
     }
 
     /// The fast path of a re-run: the remembered mesh route is kept only

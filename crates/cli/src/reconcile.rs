@@ -399,6 +399,8 @@ pub(crate) mod tests {
         pub(crate) calls: Vec<String>,
         /// Scripted reply of `exec`.
         pub(crate) exec_reply: Option<crate::docker::ExecOutput>,
+        /// Containers whose start fails (they stay created).
+        pub(crate) fail_start: BTreeSet<String>,
     }
 
     #[derive(Default)]
@@ -517,6 +519,12 @@ pub(crate) mod tests {
         async fn start_container(&self, name: &str) -> Result<(), DockerError> {
             self.with(|s| {
                 s.calls.push(format!("start {name}"));
+                if s.fail_start.contains(name) {
+                    return Err(DockerError::Api {
+                        op: format!("start {name}"),
+                        message: "cannot assign requested address".into(),
+                    });
+                }
                 let health = s
                     .health_on_start
                     .get(name)
