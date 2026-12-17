@@ -697,6 +697,14 @@ confirm`). Containers can always reach each other and the host. Apps
 deployed through Kubeify are routed by Traefik on 80/443 and need no extra
 port.
 
+A port published from the dashboard ("Publish on the server" on a
+resource's port) is opened in the firewall for you. Turning it on or off,
+or changing its host port, restarts that server's edge router
+(`kubeify-edge`, which owns every published host port; Docker cannot change
+the ports of a running container), so every site on that server is
+unreachable for a few seconds (sites behind Cloudflare show a 525
+meanwhile).
+
 ### The bootstrap certificate
 
 The installer uses a self-signed ECDSA certificate for the dashboard host/IP,

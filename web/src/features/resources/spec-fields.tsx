@@ -72,7 +72,7 @@ export function PortsEditor({ value, onChange, errors = {}, allocated = [] }: { 
             <div className={styles.fullRow}>
               <CheckboxField
                 label="Publish on the server"
-                description="Opens a host port for traffic from outside the environment. Other resources reach it by name without this."
+                description="Opens a host port for traffic from outside the environment. Other resources reach it by name without this. Turning it on or off, or changing the host port, restarts the server’s edge router, so sites on that server are unreachable for a few seconds."
                 checked={Boolean(port.publish)}
                 onCheckedChange={(checked) => update(index, { publish: checked ? { host_port: null } : null })}
               />
