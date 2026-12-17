@@ -421,7 +421,15 @@ pub async fn remove(al: &AgentLayout) -> Result<()> {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        agent_cmd(al, vec!["firewall".into(), "revert".into()]).await?;
+        agent_cmd(al, vec!["firewall".into(), "revert".into()])
+            .await
+            .map_err(|e| {
+                Error::Invalid(format!(
+                    "`kubeify-agent firewall revert` failed: {e}; Kubeify's host firewall stays \
+                     until it is removed: fix the cause and re-run `kubeify install \
+                     --firewall=skip` (every `kubeify install` retries it until then)"
+                ))
+            })?;
         match read_live(al).await {
             Some(l) if l.present() => left = Some(l),
             _ => return Ok(()),
@@ -437,7 +445,7 @@ fn still_applied(left: Option<&LiveFirewall>) -> Error {
         detail: format!(
             "Kubeify's host firewall is still applied after `kubeify-agent firewall revert` \
              ({}); check `kubeify-agent firewall status` and re-run `kubeify install \
-             --firewall=skip`",
+             --firewall=skip` (every `kubeify install` retries it until then)",
             left.map_or_else(String::new, |l| if l.backend.is_empty() {
                 "managed".to_owned()
             } else {

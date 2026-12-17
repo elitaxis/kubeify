@@ -4618,6 +4618,14 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     not put it back, also after a restart. A remembered skip (no flag)
     never removes anything: a Kubeify firewall applied by hand
     (`kubeify-agent firewall apply`) is reported, not undone.
+    A removal that fails stays pending (`firewall_remove_pending` in
+    `install.json`): the run fails and says to re-run `kubeify install
+    --firewall=skip`, and until a removal succeeds every run without
+    `--firewall` (also `kubeify update`'s) tries it again instead of only
+    leaving the firewall alone; `--firewall=ask` cancels it. A revert that
+    fails sets `managed` back to what it was, so meanwhile the agent keeps
+    the firewall whole (it re-applies a half-removed table) rather than
+    leaving part of it behind.
   - **Older states.** Without the field, `firewall: false` counts as skip
     (it was a skip or a declined offer; either way no Kubeify firewall is
     in force, so none is applied without `--firewall=ask`), and the next

@@ -659,6 +659,7 @@ pub fn restored_state(
         firewall: None,
         firewall_pending: false,
         firewall_skip: None,
+        firewall_remove_pending: false,
         jobs_classes: install.jobs_classes.clone(),
         jobs_class_kinds: install.jobs_class_kinds.clone(),
         database_allow_insecure_tls: false,

@@ -178,6 +178,11 @@ pub struct InstallState {
     /// this was recorded ([`Self::firewall_skipped`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firewall_skip: Option<bool>,
+    /// `--firewall=skip` asked to remove Kubeify's firewall and that has not
+    /// succeeded yet: later runs without `--firewall` keep trying (as with
+    /// the flag) until it does, instead of only leaving it alone (n83).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub firewall_remove_pending: bool,
     /// `--jobs-class` entries passed to the server as `jobs.classes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs_classes: Vec<String>,
@@ -292,6 +297,7 @@ mod tests {
             firewall: None,
             firewall_pending: false,
             firewall_skip: Some(true),
+            firewall_remove_pending: true,
             jobs_classes: vec!["workload=8/3".into()],
             jobs_class_kinds: vec![],
             database_allow_insecure_tls: false,
@@ -326,6 +332,7 @@ mod tests {
         assert_eq!(s.master_key_created_at, None);
         assert_eq!(s.public_url, None, "states from before --public-url");
         assert_eq!(s.firewall_skip, None);
+        assert!(!s.firewall_remove_pending);
         assert!(!s.firewall_skipped(), "the firewall question is still open");
     }
 

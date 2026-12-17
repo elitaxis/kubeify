@@ -667,7 +667,10 @@ It removes Kubeify's table (and any ufw/firewalld rules it added), stops
 the agent from managing the firewall and records `"firewall_skip": true`;
 your own rules are not touched. Check with `nft list tables` (no `inet
 kubeify`) and `kubeify-agent firewall status` (not managed). Later updates
-keep the skip.
+keep the skip. If the removal fails, the run fails and says so; the agent keeps
+managing the firewall, and every later `kubeify install` (and `kubeify
+update`) tries the removal again until it succeeds. Fix the cause shown and
+re-run `kubeify install --firewall=skip`.
 
 ### Publishing a port
 

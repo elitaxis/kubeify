@@ -1922,6 +1922,8 @@ async fn install(
         firewall: previous.as_ref().and_then(|p| p.firewall),
         firewall_pending: previous.as_ref().is_some_and(|p| p.firewall_pending),
         firewall_skip: Some(fw_choice.skips()),
+        // Cleared in step 10 once Kubeify's firewall is gone.
+        firewall_remove_pending: fw_choice == FirewallChoice::Remove,
         jobs_classes: settings.jobs_classes.clone(),
         jobs_class_kinds: settings.jobs_class_kinds.clone(),
         database_allow_insecure_tls: target.database_allow_insecure_tls,
@@ -2188,6 +2190,11 @@ fn firewall_choice(args: &InstallArgs, previous: Option<&InstallState>) -> Firew
     match (args.no_firewall, args.firewall) {
         (true, _) | (false, Some(FirewallMode::Skip)) => FirewallChoice::Remove,
         (false, Some(FirewallMode::Ask)) => FirewallChoice::Offer,
+        // A removal an earlier `--firewall=skip` asked for has not
+        // succeeded yet: keep trying.
+        (false, None) if previous.is_some_and(|p| p.firewall_remove_pending) => {
+            FirewallChoice::Remove
+        }
         (false, None) if previous.is_some_and(InstallState::firewall_skipped) => {
             FirewallChoice::Skip
         }
@@ -2637,6 +2644,7 @@ fn needs_network_repair(
     let live_address = live.mesh.as_ref().and_then(|m| m.address.clone());
     p.mesh_address.is_none()
         || p.firewall_skip != Some(no_firewall)
+        || (p.firewall_remove_pending && firewall == FirewallChoice::Remove)
         || (firewall == FirewallChoice::Remove
             && p.local_agent.is_some()
             && live
@@ -2672,6 +2680,11 @@ async fn mesh_and_firewall(
     st: &mut InstallState,
 ) -> Result<()> {
     if !c.root || !agent::systemd_available() || st.local_agent.is_none() {
+        // Without this host's agent there is no Kubeify firewall here to
+        // remove (a non-root run leaves the removal to the next root run).
+        if c.root && st.local_agent.is_none() {
+            st.firewall_remove_pending = false;
+        }
         ui::detail("skipped (this host's agent is not running)");
         return Ok(());
     }
@@ -2780,6 +2793,9 @@ async fn mesh_and_firewall(
             }
             live = crate::firewall::read_live(&al).await;
         }
+        // Removed, or nothing to remove (a failed removal returned above
+        // and stays pending, n83).
+        st.firewall_remove_pending = false;
         skip_firewall_state(st, live.as_ref());
         if st.firewall == Some(true) {
             ui::detail(
@@ -3934,6 +3950,13 @@ mod tests {
         assert!(needs_network_repair(&old, Skip, &none));
         assert!(network_pending(Some(&old), None, Skip));
         assert!(!network_pending(Some(&p), None, Skip));
+        // A removal that failed stays pending: the next run (the choice is
+        // Remove again, `firewall_choice`) repairs, also once the agent
+        // reports nothing left (it settles the state).
+        let mut failed = p.clone();
+        failed.firewall_remove_pending = true;
+        assert!(needs_network_repair(&failed, Remove, &applied));
+        assert!(needs_network_repair(&failed, Remove, &none));
     }
 
     /// n83: `--firewall` wins; without it the remembered choice applies
@@ -3964,6 +3987,15 @@ mod tests {
         a.no_firewall = true;
         assert_eq!(firewall_choice(&a, Some(&st)), Remove, "old spelling");
         assert!(Remove.skips() && Skip.skips() && !Offer.skips());
+        // A removal `--firewall=skip` asked for that did not succeed is
+        // tried again by runs without the flag (`kubeify update` too), not
+        // just left alone; `--firewall=ask` still wins.
+        a.no_firewall = false;
+        st.firewall_skip = Some(true);
+        st.firewall_remove_pending = true;
+        assert_eq!(firewall_choice(&a, Some(&st)), Remove);
+        a.firewall = Some(FirewallMode::Ask);
+        assert_eq!(firewall_choice(&a, Some(&st)), Offer);
     }
 
     /// F1/F3 (P2 R5): what a run records about the firewall.
@@ -4208,6 +4240,7 @@ mod tests {
             firewall: None,
             firewall_pending: false,
             firewall_skip: None,
+            firewall_remove_pending: false,
             jobs_classes: vec![],
             jobs_class_kinds: vec![],
             database_allow_insecure_tls: false,
