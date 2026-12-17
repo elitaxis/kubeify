@@ -575,11 +575,14 @@ mesh endpoint while keeping the public route, waits until this host's agent
 is connected through the mesh endpoint (the control plane advertises it
 only once that agent reports its mesh working), and only then removes the
 public route; if anything fails on the way, the public route comes back.
-A re-run (repair, upgrade) never trusts the mesh address it remembered:
-it starts from the public route without the mesh endpoint and switches
-again only after the same live check, so a mesh that went down keeps (or
-gets back) the public route and the install state stops claiming the
-mesh. A re-run is also triggered when the recorded mesh route is no
+A re-run (repair, upgrade) never trusts the mesh address it remembered
+on its own: it keeps the mesh route (and Traefik, untouched, with its mesh
+endpoint) only when, before it changes anything, the mesh is up on exactly
+that address and this host's agent is connected through the mesh endpoint
+on it, and checks the agent's connection again afterwards. Otherwise it
+starts from the public route without the mesh endpoint and switches again
+only after the same live check, so a mesh that went down keeps (or gets
+back) the public route and the install state stops claiming the mesh. A re-run is also triggered when the recorded mesh route is no
 longer live. `kubeify status` asks this host's agent live (the same check
 as `kubeify-agent self-check`: an assignment, an address and no error) and
 reports the install as degraded — with the reason — when the mesh is down,

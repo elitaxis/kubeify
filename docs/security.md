@@ -114,9 +114,12 @@ host :443 (--join-port)  ──▶      │
   only once its agent reports the mesh working on that address, and the
   installer removes the public route only after this host's agent is
   connected through the mesh endpoint. Re-runs never route by a
-  remembered mesh address: they start from the public route and switch
-  only after the same live check, and restore the public route
-  (withdrawing the mesh entrypoint) on any failure. The flag reports the
+  remembered mesh address alone: they keep the mesh route only while it is
+  verified live before the rollout (mesh up on that address, this host's
+  agent connected through it) and confirmed after it; otherwise they start
+  from the public route and switch only after the same live check, and
+  restore the public route (withdrawing the mesh entrypoint) on any
+  failure. The flag reports the
   route the installer last put in place and recorded (`control_route`),
   falling back to the mesh reports only when none was recorded. It does
   not lie about a mesh-only route that went dark: `control_route_healthy`

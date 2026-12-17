@@ -4554,3 +4554,33 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     release's installer, which does not know the field: the server goes
     back to the dashboard URL and the next `install.json` drops it. Set it
     again after moving forward.
+- <a id="n82"></a>**2026-12-16, D7 / spec §2 (installer): a re-run keeps a
+  mesh route that is verified live.**
+  Since Phase 2 council round 3 (see n4) every `kubeify install` re-run
+  (repair, upgrade, and the swap of `kubeify update`) started from the
+  public control route without the mesh entrypoint and switched back in
+  step 10. On a control-plane host whose agent is on the mesh that
+  recreated `kubeify-traefik` twice per run (about 12 s without the panel,
+  and without the apps on that host, whose traffic enters through it) and
+  flipped the control route to public and back.
+  - **Rule.** Before the plan, the installer asks this host's agent: when
+    the mesh is up on exactly the recorded address and the agent is
+    connected through the mesh endpoint on it, the rollout keeps the mesh
+    entrypoint and the mesh-only control route, so Traefik is kept when
+    nothing else about it changed. The address is checked again after the
+    confirmation prompt (nothing is changed if it is gone), and step 10
+    only confirms that the agent still connects through the mesh endpoint.
+  - **Fallbacks (unchanged safety).** A mesh that is down, cannot be
+    asked, or is up on another address, or an agent connected some other
+    way, keeps the old path: public route first, mesh entrypoint published
+    only after step 10 verified it. Docker cannot publish a port on an
+    address the host no longer has, so a stale address would keep Traefik
+    from starting. If the kept route fails in step 10 the full switch runs
+    (public route back first); if the mesh is gone by then, the public
+    route comes back and the entrypoint is withdrawn. `kubeify restore`
+    always takes the old path.
+  - **Static configuration.** `traefik.yml` is read only at start, so a
+    run whose static configuration differs from the file on the host
+    recreates Traefik even when its container spec is unchanged (the
+    dynamic directory, the bootstrap routes and certificate included, is
+    reloaded without a restart).
