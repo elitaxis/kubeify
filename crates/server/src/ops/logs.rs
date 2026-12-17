@@ -40,6 +40,16 @@ pub const CHANNEL_LOGS: &str = "kubeify_logs";
 const CACHE_TTL: Duration = Duration::from_secs(30);
 /// How long a release's prepared secrets are cached for scrubbing.
 const SECRETS_TTL: Duration = Duration::from_secs(300);
+/// Most bytes of secret values the cache of prepared sets holds, each set
+/// counted as its values' bytes plus [`SECRETS_ENTRY_BYTES`] (the automaton
+/// takes some 25 bytes per byte of values on top). Two sets at the per-set
+/// bound ([`kubeify_core::ops::logs::MAX_SECRET_BYTES`]) or thousands of
+/// ordinary releases (kilobytes each). Past it the oldest sets are dropped:
+/// a dropped set is only prepared again when next needed, so masking never
+/// depends on the cache.
+const MAX_CACHED_SECRET_BYTES: usize = 8 * 1024 * 1024;
+/// What one cached set counts for besides its values (an empty set too).
+const SECRETS_ENTRY_BYTES: usize = 1024;
 /// Batches queued per agent stream before new ones are refused (the agent
 /// re-sends unacknowledged batches).
 const INGEST_QUEUE: usize = 8;
@@ -126,17 +136,49 @@ impl Caches {
     }
 
     /// Caches `set` unless another call prepared the same snapshot first;
-    /// returns the one cached.
+    /// returns the one cached. Keeps the cache within
+    /// [`MAX_CACHED_SECRET_BYTES`] by dropping the oldest sets.
     fn insert_secrets(&mut self, deployment: SnapshotKey, set: Arc<Secrets>) -> Arc<Secrets> {
-        self.secrets.retain(|_, (at, _)| at.elapsed() < SECRETS_TTL);
-        Arc::clone(
-            &self
-                .secrets
-                .entry(deployment)
-                .or_insert_with(|| (Instant::now(), set))
-                .1,
-        )
+        self.insert_secrets_within(deployment, set, MAX_CACHED_SECRET_BYTES)
     }
+
+    fn insert_secrets_within(
+        &mut self,
+        deployment: SnapshotKey,
+        set: Arc<Secrets>,
+        cap: usize,
+    ) -> Arc<Secrets> {
+        self.secrets.retain(|_, (at, _)| at.elapsed() < SECRETS_TTL);
+        if let Some((_, cached)) = self.secrets.get(&deployment) {
+            return Arc::clone(cached);
+        }
+        let need = cached_weight(&set);
+        if need > cap {
+            return set;
+        }
+        let mut held: usize = self.secrets.values().map(|(_, s)| cached_weight(s)).sum();
+        while held + need > cap {
+            let Some(oldest) = self
+                .secrets
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, s)) = self.secrets.remove(&oldest) {
+                held = held.saturating_sub(cached_weight(&s));
+            }
+        }
+        self.secrets
+            .insert(deployment, (Instant::now(), Arc::clone(&set)));
+        set
+    }
+}
+
+/// What a prepared set counts for in the cache.
+fn cached_weight(s: &Secrets) -> usize {
+    SECRETS_ENTRY_BYTES + s.values().iter().map(String::len).sum::<usize>()
 }
 
 fn caches() -> &'static Mutex<Caches> {
@@ -551,6 +593,46 @@ mod tests {
     }
 
     use super::*;
+
+    /// The cache of prepared sets stays within its byte bound by dropping
+    /// the oldest sets; a set cached first is the one returned; a set larger
+    /// than the bound is used without being cached.
+    #[test]
+    fn secret_cache_is_bounded() {
+        let set = |c: char| Arc::new(prepare_secrets(vec![c.to_string().repeat(3000)]));
+        let key = |n: u128| (Uuid::from_u128(n), "fp".to_owned());
+        let cap = 2 * (3000 + SECRETS_ENTRY_BYTES) + 10;
+        let mut c = Caches::default();
+        let a = set('a');
+        let got = c.insert_secrets_within(key(1), Arc::clone(&a), cap);
+        assert!(Arc::ptr_eq(&got, &a));
+        // The same snapshot again: the first set is kept.
+        let got = c.insert_secrets_within(key(1), set('z'), cap);
+        assert!(Arc::ptr_eq(&got, &a));
+        std::thread::sleep(Duration::from_millis(2));
+        c.insert_secrets_within(key(2), set('b'), cap);
+        std::thread::sleep(Duration::from_millis(2));
+        // A third set does not fit: the oldest goes.
+        c.insert_secrets_within(key(3), set('c'), cap);
+        assert!(!c.secrets.contains_key(&key(1)));
+        assert!(c.secrets.contains_key(&key(2)) && c.secrets.contains_key(&key(3)));
+        let held: usize = c.secrets.values().map(|(_, s)| cached_weight(s)).sum();
+        assert!(held <= cap);
+        // Too large to cache at all: returned, nothing dropped for it.
+        let big = Arc::new(prepare_secrets(vec!["d".repeat(cap)]));
+        let got = c.insert_secrets_within(key(4), Arc::clone(&big), cap);
+        assert!(Arc::ptr_eq(&got, &big));
+        assert_eq!(c.secrets.len(), 2);
+        // The real bound holds many ordinary sets.
+        let mut c = Caches::default();
+        for n in 0..100 {
+            c.insert_secrets(
+                key(n),
+                Arc::new(prepare_secrets(vec![format!("secret-{n}")])),
+            );
+        }
+        assert_eq!(c.secrets.len(), 100);
+    }
 
     #[test]
     fn partitions_name_days() {
