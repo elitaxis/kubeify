@@ -847,7 +847,10 @@ impl Run<'_> {
         layout: &Layout,
         prune: bool,
     ) -> Result<String, String> {
-        let objects = self.ctx.render(releases, layout)?;
+        let mut objects = self.ctx.render(releases, layout)?;
+        apply::hold_renamed_cron_jobs(&self.client, self.ns(), &mut objects)
+            .await
+            .map_err(|e| format!("checking renamed cron jobs: {e}"))?;
         // Allowed sources once more on what runs (the rendered images are
         // the releases' images, `check_rendered`): pulled images only —
         // built ones came from a repository the deploy entry checked.

@@ -1183,6 +1183,148 @@ async fn crash_looping_first_release(w: &World) {
     .await;
 }
 
+/// Upgrade from 1.4.5 (CronJob names changed, n-known-issues): the cron's
+/// CronJob still exists under its old name with a run in progress. The
+/// pass must not delete it (that deletes its running Job, killing the
+/// run) and, as the cron forbids concurrent runs, holds the new CronJob
+/// suspended; once the run is over the next pass resumes the new one and
+/// deletes the old one.
+async fn cron_rename_keeps_a_running_job(
+    kube: &kube::Client,
+    s: &kubeify_server::RunningServer,
+    ns: &str,
+    res: &kubeify_db::deploy::Resource,
+    cron_id: &str,
+) {
+    use k8s_openapi::api::batch::v1::{CronJob, Job};
+    use kubeify_server::k8s::labels as l;
+    let cron_id: Uuid = cron_id.parse().unwrap();
+    let crons: Api<CronJob> = Api::namespaced(kube.clone(), ns);
+    let jobs: Api<Job> = Api::namespaced(kube.clone(), ns);
+    let (name, legacy) = (
+        l::cron_job("web", cron_id),
+        l::legacy_cron_job("web", cron_id),
+    );
+    // The old CronJob (suspended: only the run below), and its run. It
+    // gets the resource's label last, so a background pass cannot prune it
+    // before its run is recorded.
+    let mut old = crons.get(&name).await.unwrap();
+    let mut labels = old.metadata.labels.clone().unwrap();
+    let resource_label = labels.remove(l::RESOURCE).unwrap();
+    old.metadata = kube::api::ObjectMeta {
+        name: Some(legacy.clone()),
+        labels: Some(labels),
+        ..kube::api::ObjectMeta::default()
+    };
+    old.status = None;
+    let spec = old.spec.as_mut().unwrap();
+    spec.suspend = Some(true);
+    let mut job_spec = spec.job_template.spec.clone().unwrap();
+    let c = &mut job_spec.template.spec.as_mut().unwrap().containers[0];
+    c.command = Some(vec!["sh".into(), "-c".into(), "sleep 25".into()]);
+    c.args = None;
+    let old = crons
+        .create(&kube::api::PostParams::default(), &old)
+        .await
+        .unwrap();
+    let run_name = format!("{legacy}-run");
+    let run = Job {
+        metadata: kube::api::ObjectMeta {
+            name: Some(run_name.clone()),
+            labels: old
+                .spec
+                .as_ref()
+                .unwrap()
+                .job_template
+                .metadata
+                .as_ref()
+                .and_then(|m| m.labels.clone()),
+            owner_references: Some(vec![
+                k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
+                    api_version: "batch/v1".into(),
+                    kind: "CronJob".into(),
+                    name: legacy.clone(),
+                    uid: old.metadata.uid.clone().unwrap(),
+                    controller: Some(true),
+                    block_owner_deletion: Some(true),
+                },
+            ]),
+            ..kube::api::ObjectMeta::default()
+        },
+        spec: Some(job_spec),
+        status: None,
+    };
+    let run = jobs
+        .create(&kube::api::PostParams::default(), &run)
+        .await
+        .unwrap();
+    // What the CronJob controller records for a run it started.
+    crons
+        .patch_status(
+            &legacy,
+            &kube::api::PatchParams::default(),
+            &kube::api::Patch::Merge(json!({"status": {"active": [{
+                "apiVersion": "batch/v1", "kind": "Job", "namespace": ns,
+                "name": run_name, "uid": run.metadata.uid}]}})),
+        )
+        .await
+        .unwrap();
+    crons
+        .patch(
+            &legacy,
+            &kube::api::PatchParams::default(),
+            &kube::api::Patch::Merge(
+                json!({"metadata": {"labels": {l::RESOURCE: resource_label}}}),
+            ),
+        )
+        .await
+        .unwrap();
+    let pass = || async {
+        Box::pin(kubeify_server::k8s::reconcile::reconcile_resource(
+            s.state(),
+            res,
+        ))
+        .await
+        .unwrap()
+    };
+    let suspended = |c: &CronJob| c.spec.as_ref().and_then(|s| s.suspend) == Some(true);
+
+    // During the run: the old CronJob and its Job stay, the new one waits.
+    let p = pass().await;
+    assert!(!p.pruned.iter().any(|k| k.contains(&legacy)), "{p:?}");
+    assert!(crons.get_opt(&legacy).await.unwrap().is_some());
+    let j = jobs.get(&run_name).await.unwrap();
+    assert!(
+        j.metadata.deletion_timestamp.is_none(),
+        "the run was not deleted"
+    );
+    assert!(
+        suspended(&crons.get(&name).await.unwrap()),
+        "the new CronJob waits"
+    );
+
+    // After the run (the controller drops it from `active`): resumed, and
+    // the old CronJob is gone.
+    wait_for(
+        "the old CronJob's run over and pruned",
+        Duration::from_secs(120),
+        || async {
+            let p = pass().await;
+            p.pruned.iter().any(|k| k == &format!("CronJob/{legacy}"))
+        },
+    )
+    .await;
+    let j = jobs.get_opt(&run_name).await.unwrap();
+    assert!(
+        j.is_none_or(|j| j.status.and_then(|s| s.succeeded) == Some(1)),
+        "the run finished"
+    );
+    assert!(
+        !suspended(&crons.get(&name).await.unwrap()),
+        "the new CronJob resumed"
+    );
+}
+
 async fn cron_storage_and_isolation() {
     let Some(w) = World::start().await else {
         return;
@@ -1368,6 +1510,9 @@ async fn cron_storage_and_isolation() {
             .any(|r| r["state"] == "succeeded")
     })
     .await;
+
+    // ------------------------------- cron renamed in 1.4.6, run in progress
+    cron_rename_keeps_a_running_job(&kube, s, &ns_prod, &res, &job_id).await;
 
     // -------------------------------------------------------------- drift
     svcs.delete("web", &DeleteParams::default()).await.unwrap();

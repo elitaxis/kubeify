@@ -194,6 +194,11 @@ pub async fn apply_all(
 /// old IngressRoute is gone before its old Middlewares and TLS Secret,
 /// and the new ones were applied, Secrets first, before anything is
 /// pruned.
+///
+/// A CronJob under the name a kept one had until 1.4.5 that still has a
+/// run in progress is suspended instead (deleting it would delete its
+/// running Jobs and kill the run); a later pass deletes it once the run
+/// is over ([`hold_renamed_cron_jobs`]).
 pub async fn prune(
     client: &kube::Client,
     namespace: &str,
@@ -201,6 +206,12 @@ pub async fn prune(
     kinds: &[Kind],
     keep: &[Object],
 ) -> Result<Vec<String>, kube::Error> {
+    // The names kept CronJobs had until 1.4.5.
+    let renamed: BTreeSet<String> = keep
+        .iter()
+        .filter(|o| o.kind == Kind::CronJob)
+        .filter_map(|o| o.legacy_name.clone())
+        .collect();
     let keep: BTreeSet<String> = keep.iter().map(Object::key).collect();
     let mut deleted = Vec::new();
     for kind in prune_order(kinds) {
@@ -219,6 +230,20 @@ pub async fn prune(
             if keep.contains(&key) {
                 continue;
             }
+            if kind == Kind::CronJob && renamed.contains(&name) && cron_running(&o.data) {
+                if !cron_suspended(&o.data) {
+                    let body = serde_json::json!({"spec": {"suspend": true}});
+                    match api
+                        .patch(&name, &PatchParams::default(), &Patch::Merge(&body))
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(kube::Error::Api(e)) if e.code == 404 => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                continue;
+            }
             let dp = DeleteParams::background();
             match api.delete(&name, &dp).await {
                 Ok(_) => deleted.push(key),
@@ -228,6 +253,78 @@ pub async fn prune(
         }
     }
     Ok(deleted)
+}
+
+/// CronJobs were renamed in 1.4.6 ([`super::labels::short_id`]). While
+/// the CronJob under a cron's old name still has a run in progress, its
+/// new CronJob is applied suspended when the cron forbids concurrent runs
+/// (a CronJob does not see the old one's Jobs, so it would start a second
+/// run): [`prune`] keeps the old one (suspended) until the run is over,
+/// and the reconciler's next pass after that applies the new one as
+/// rendered and deletes the old one. Changes `objects` in place, so the
+/// applied set's hash is the held one (resuming is not drift).
+///
+/// # Errors
+///
+/// API errors.
+pub async fn hold_renamed_cron_jobs(
+    client: &kube::Client,
+    namespace: &str,
+    objects: &mut [Object],
+) -> Result<(), kube::Error> {
+    let api = api_for(client, Kind::CronJob, Some(namespace));
+    for o in objects.iter_mut().filter(|o| o.kind == Kind::CronJob) {
+        let Some(legacy) = o.legacy_name.clone().filter(|n| *n != o.name) else {
+            continue;
+        };
+        if !forbids_concurrent_runs(&o.body) {
+            continue;
+        }
+        let Some(old) = api.get_opt(&legacy).await? else {
+            continue;
+        };
+        let label = |labels: Option<&std::collections::BTreeMap<String, String>>| {
+            labels.and_then(|l| l.get(super::labels::RESOURCE)).cloned()
+        };
+        let mine = o
+            .body
+            .pointer("/metadata/labels")
+            .and_then(|l| l.get(super::labels::RESOURCE))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if mine.is_none() || label(old.metadata.labels.as_ref()) != mine {
+            continue;
+        }
+        if cron_running(&old.data)
+            && let Some(spec) = o.body.get_mut("spec").and_then(Value::as_object_mut)
+        {
+            spec.insert("suspend".into(), Value::Bool(true));
+        }
+    }
+    Ok(())
+}
+
+/// A CronJob (its body, or a listed object's `data`) has active Jobs.
+fn cron_running(cron: &Value) -> bool {
+    cron.pointer("/status/active")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+}
+
+/// A CronJob is suspended.
+fn cron_suspended(cron: &Value) -> bool {
+    cron.pointer("/spec/suspend")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// A rendered CronJob that runs on its schedule with `Forbid`.
+fn forbids_concurrent_runs(cron: &Value) -> bool {
+    !cron_suspended(cron)
+        && cron
+            .pointer("/spec/concurrencyPolicy")
+            .and_then(Value::as_str)
+            == Some("Forbid")
 }
 
 /// `kinds` in the reverse of [`Kind::ALL`] (the apply order).
@@ -752,6 +849,25 @@ pub async fn job_logs(client: &kube::Client, ns: &str, job: &str) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A renamed CronJob's old run is waited for (1.4.6 names).
+    #[test]
+    fn renamed_cron_jobs_wait_for_a_running_job() {
+        let running = serde_json::json!({"spec": {"concurrencyPolicy": "Forbid"},
+            "status": {"active": [{"name": "web-c-019b2a6e-29000000"}]}});
+        assert!(cron_running(&running));
+        assert!(!cron_running(
+            &serde_json::json!({"status": {"active": []}})
+        ));
+        assert!(!cron_running(&serde_json::json!({"status": {}})));
+        assert!(forbids_concurrent_runs(&running));
+        assert!(!forbids_concurrent_runs(&serde_json::json!({
+            "spec": {"concurrencyPolicy": "Allow"}})));
+        let disabled =
+            serde_json::json!({"spec": {"concurrencyPolicy": "Forbid", "suspend": true}});
+        assert!(cron_suspended(&disabled));
+        assert!(!forbids_concurrent_runs(&disabled));
+    }
 
     /// An IngressRoute is pruned before the Middlewares and the TLS
     /// Secret it may still reference.

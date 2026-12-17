@@ -77,7 +77,7 @@ async fn reconcile_one(
         .await
         .map_err(|e| e.to_string())?;
     // Boxed: these futures are large (rendering inputs, certificates).
-    let (ctx, _, objects) = Box::pin(super::deploy::current_objects(
+    let (ctx, _, mut objects) = Box::pin(super::deploy::current_objects(
         state,
         resource,
         target.clone(),
@@ -85,6 +85,11 @@ async fn reconcile_one(
     ))
     .await
     .map_err(|e| e.to_string())?;
+    // A cron's CronJob under its 1.4.5 name still running: the new one
+    // waits (resumed by the first pass after the run).
+    apply::hold_renamed_cron_jobs(&client, &target.namespace, &mut objects)
+        .await
+        .map_err(|e| format!("checking renamed cron jobs: {e}"))?;
     if environment {
         let env = ctx.environment_objects();
         apply::apply_all(&client, &env, false)
