@@ -772,6 +772,13 @@ fn verified_mesh_route(p: &InstallState, live: &super::status::LiveChecks) -> Op
         .then(|| addr.clone())
 }
 
+/// Whether `addr` is an address of this host now (a socket can be bound
+/// on it), so Docker can publish Traefik's mesh entrypoint there.
+fn address_on_host(addr: &str) -> bool {
+    addr.parse::<IpAddr>()
+        .is_ok_and(|ip| host::port_free(ip, 0))
+}
+
 /// Whether `traefik.yml` on the host differs from what this run writes
 /// (step 6). Traefik reads it only when it starts; unreadable (a non-root
 /// run) counts as unchanged.
@@ -1657,10 +1664,20 @@ async fn install(
     // moves it to the mesh once that is verified live.
     let live = (root && agent::systemd_available())
         .then(|| super::status::LiveChecks::probe(&AgentLayout::default()));
-    let mesh_route = match (&previous, &live) {
+    let agent_verified = match (&previous, &live) {
         (Some(p), Some(l)) if hook.is_none() => verified_mesh_route(p, l),
         _ => None,
     };
+    // The agent's checks do not see the address itself: an established
+    // connection outlives it and `mesh status` reports the assignment.
+    let mesh_route = agent_verified.clone().filter(|a| address_on_host(a));
+    let mesh_lost = agent_verified.is_some() && mesh_route.is_none();
+    if let Some(addr) = agent_verified.as_ref().filter(|_| mesh_lost) {
+        ui::detail(&format!(
+            "the mesh address {addr} is not on this host now: starting from the public control \
+             route"
+        ));
+    }
     let cfg = settings.stack_config(&prefix, layout, &manifest.version, target.database.mode());
     let kept = stack::build(&cfg, &images);
     let mut kept_plan = reconcile::plan(&engine, &kept)
@@ -1764,6 +1781,7 @@ async fn install(
                 || issue_token
                 || !installed_now.is_empty()
                 || local_agent_pending(root)
+                || mesh_lost
                 || network_pending(previous.as_ref(), live.as_ref(), skip_firewall(args)),
             now,
         },
@@ -1805,7 +1823,8 @@ async fn install(
     // still exist (Docker cannot publish a port on a missing address), also
     // after a long wait at the prompt.
     if let Some(addr) = &mesh_route
-        && agent::mesh_address(&AgentLayout::default()).as_ref() != Some(addr)
+        && (agent::mesh_address(&AgentLayout::default()).as_ref() != Some(addr)
+            || !address_on_host(addr))
     {
         return Err(Error::Conflict(format!(
             "this host's mesh address {addr} is not up any more; nothing was changed. Run \
@@ -3360,6 +3379,12 @@ mod tests {
             traefik(&s).config_hash(),
             traefik(&unverified(&s)).config_hash()
         );
+
+        // The address must also exist on this host (Docker binds it): the
+        // agent's checks miss a removed address (verified on a real host).
+        assert!(address_on_host("127.0.0.1"));
+        assert!(!address_on_host("192.0.2.123"));
+        assert!(!address_on_host("not-an-address"));
     }
 
     /// Traefik reads traefik.yml only at start: a new static configuration

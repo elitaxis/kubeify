@@ -4565,9 +4565,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   flipped the control route to public and back.
   - **Rule.** Before the plan, the installer asks this host's agent: when
     the mesh is up on exactly the recorded address and the agent is
-    connected through the mesh endpoint on it, the rollout keeps the mesh
-    entrypoint and the mesh-only control route, so Traefik is kept when
-    nothing else about it changed. The address is checked again after the
+    connected through the mesh endpoint on it, and the address can be bound
+    on this host (the agent's checks miss a removed address: an established
+    connection outlives it and `mesh status` reports the assignment), the
+    rollout keeps the mesh entrypoint and the mesh-only control route, so
+    Traefik is kept when nothing else about it changed. A verified route
+    whose address is gone makes the run a repair (not up to date). The address is checked again after the
     confirmation prompt (nothing is changed if it is gone), and step 10
     only confirms that the agent still connects through the mesh endpoint.
   - **Fallbacks (unchanged safety).** A mesh that is down, cannot be
