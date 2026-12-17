@@ -598,9 +598,12 @@ pub struct InstallArgs {
 
     /// Host firewall: `ask` (show the rule set and ask; `--yes` accepts,
     /// confirming on its own only with proof that your SSH port stays
-    /// open) or `skip` (you manage the firewall yourself).
-    #[arg(long, value_enum, default_value_t = FirewallMode::Ask, value_name = "MODE")]
-    pub firewall: FirewallMode,
+    /// open) or `skip` (you manage the firewall yourself; removes a
+    /// firewall Kubeify applied earlier). Remembered: later runs, upgrades
+    /// and `kubeify update` keep the choice until you pass the other one
+    /// [default: the remembered choice, else ask].
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub firewall: Option<FirewallMode>,
     /// Same as `--firewall=skip`.
     #[arg(long, hide = true)]
     pub no_firewall: bool,
@@ -807,6 +810,32 @@ mod tests {
         assert_eq!(a.internal_subnet.as_deref(), Some("10.50.0.0/24"));
         assert_eq!(a.jobs_classes, vec!["workload=8/3", "control=6"]);
         assert_eq!(a.jobs_class_kinds, vec!["cron.run=maintenance"]);
+        assert_eq!(a.firewall, None, "no flag: the remembered choice (n83)");
+    }
+
+    /// n83: `--firewall` is only set when passed (`kubeify update` runs
+    /// `install --yes` without it: the remembered choice applies).
+    #[test]
+    fn install_firewall_flag_is_explicit() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["kubeify", "install"];
+            argv.extend_from_slice(extra);
+            let Command::Install(a) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!("not install")
+            };
+            a
+        };
+        assert_eq!(parse(&[]).firewall, None);
+        assert_eq!(
+            parse(&["--firewall=skip"]).firewall,
+            Some(FirewallMode::Skip)
+        );
+        assert_eq!(
+            parse(&["--firewall", "ask"]).firewall,
+            Some(FirewallMode::Ask)
+        );
+        assert!(parse(&["--no-firewall"]).no_firewall);
+        assert!(Cli::try_parse_from(["kubeify", "install", "--firewall"]).is_err());
     }
 
     /// `kubeify install --version X` names a release (vps3 KMS rehearsal):

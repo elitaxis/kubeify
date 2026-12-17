@@ -4587,3 +4587,39 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     recreates Traefik even when its container spec is unchanged (the
     dynamic directory, the bootstrap routes and certificate included, is
     reloaded without a restart).
+- <a id="n83"></a>**2026-12-16, D7 / spec §1 (installer): `--firewall=skip` is
+  remembered.**
+  Until 1.4.5, `kubeify install --firewall=skip` acted only on the run
+  that had the flag. Every later run without it — a repair, `kubeify
+  install` used as an upgrade, and the `install --yes` that `kubeify
+  update` and the panel's self-update run — offered Kubeify's firewall,
+  and `--yes` applied it (an `inet kubeify` nftables table next to the
+  admin's own ufw/nftables rules).
+  - **Rule.** `install.json` records the choice (`firewall_skip`), and
+    every run without `--firewall` follows it; only the flag changes it.
+    `--firewall=skip` records skip; `--firewall=ask` records "Kubeify may
+    manage it" and offers the firewall again (`--yes` applies it). A
+    declined or failed offer is not a skip: the next run asks again, as
+    before.
+  - **Explicit skip removes Kubeify's firewall.** `--firewall=skip` on a
+    host where Kubeify's firewall is applied (or the agent cannot tell)
+    runs `kubeify-agent firewall revert` (the table, the ufw/firewalld
+    rules it added, the ufw default it set) and records skip; the run is a
+    repair, not "up to date". 1.4.5 and earlier left such a firewall in
+    place. The revert now writes `managed = false` to `agent.toml` before
+    removing anything, so the running agent's refresh and drift watcher
+    (which re-applies a missing table while the firewall is managed) do
+    not put it back, also after a restart. A remembered skip (no flag)
+    never removes anything: a Kubeify firewall applied by hand
+    (`kubeify-agent firewall apply`) is reported, not undone.
+  - **Older states.** Without the field, `firewall: false` counts as skip
+    (it was a skip or a declined offer; either way no Kubeify firewall is
+    in force, so none is applied without `--firewall=ask`), and the next
+    run writes the field. `firewall: true` counts as managed: a deliberate
+    opt-in cannot be told from a run that forgot the skip, so hosts
+    already in that state (like a host installed with `--firewall=skip`
+    and re-run without it) are not migrated; the admin runs `kubeify
+    install --firewall=skip` once (`docs/install.md`).
+  - **Not changed.** `kubeify join` keeps its per-run `--firewall`
+    (updates never re-run it); `kubeify restore` keeps its own `--firewall`
+    (default `ask`), and a backup does not carry the choice.

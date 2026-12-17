@@ -201,7 +201,7 @@ systemctl enable --now docker
 | `--headscale-url URL` | Tailscale's | `--mesh=tailscale`: your Headscale (or other control server). |
 | `--tailscale-auth-key-file FILE` | | `--mesh=tailscale`: auth key servers join the tailnet with (stored encrypted; changeable later in the API). |
 | `--mesh-port PORT` | `51820` | WireGuard UDP port on every server (`--mesh=wireguard`). Fixed after the first install; every node is told to use it and firewalls follow. |
-| `--firewall ask\|skip` | `ask` | `ask`: show the host firewall rule set and ask (`--yes` agrees). `skip`: you manage the firewall yourself; Kubeify never touches it (`--no-firewall` is the old spelling). |
+| `--firewall ask\|skip` | remembered, else `ask` | `ask`: show the host firewall rule set and ask (`--yes` agrees). `skip`: you manage the firewall yourself; a firewall Kubeify applied earlier is removed and Kubeify never touches it again (`--no-firewall` is the old spelling). The choice is remembered in `install.json`: re-runs, upgrades and `kubeify update` keep it until you pass the other value ([n83](decisions.md#n83)). |
 | `--port PORT` | `8443` | HTTPS port for the dashboard (the bootstrap entrypoint, decision D8). |
 | `--domain DOMAIN` | | Panel domain, stored for later: once DNS points here and you enable it in Settings, Traefik serves it on 443 with Let's Encrypt. |
 | `--public-url URL` | `https://<host>:<port>` | Kubeify's public URL (`server.public_base_url`), e.g. `https://cloud.example.com` once the panel domain serves the dashboard on 443. Used for new GitHub Apps' webhook and callback URLs, the dashboard origin, passkeys and links when no panel domain is set. `https://`, host and optional port only. Remembered across repairs, upgrades and restores; `--public-url ""` returns to the default. See [Public URL](#public-url). |
@@ -630,10 +630,14 @@ session — or let it revert. If you answer after the 3 minutes (the timer
 already restored the old rules), the installer says so instead of
 "confirmed" and records the question as still open: `kubeify status`
 reports it and the next `kubeify install` asks again. With
-`--firewall=skip` the installer records that you manage the firewall
-(a Kubeify firewall still in force from an earlier run stays and is
-reported; `kubeify-agent firewall revert` hands it back) and the firewall
-never makes a re-run repair anything. `kubeify status` also degrades when
+`--firewall=skip` the installer records that you manage the firewall,
+removes a Kubeify firewall an earlier run applied (`kubeify-agent
+firewall revert`: the agent stops managing it, so it does not come back),
+and the firewall never makes a re-run repair anything. The choice is
+remembered: every later run without `--firewall` — a repair, `kubeify
+install` as an upgrade, `kubeify update` and the panel's self-update —
+leaves the firewall alone; `--firewall=ask` hands it back to Kubeify
+(offered again; `--yes` applies it). `kubeify status` also degrades when
 the agent reports a failed apply or no backend. If an apply fails, the agent keeps the
 previous rules, retries every 30 s and reports the error
 (`kubeify-agent firewall status`, `GET /servers/{id}/firewall` →
@@ -646,6 +650,24 @@ If sshd no longer listens on one of them, remove it there and run
 `kubeify-agent firewall status` / `kubeify-agent firewall revert`;
 `kubeify uninstall` restores the original rules. `kubeify join` asks the
 same question (ports 80/443 and SSH).
+
+**Recovery: a skipped firewall that was applied anyway.** Up to 1.4.5 the
+skip was not remembered, so a host installed with `--firewall=skip` got
+Kubeify's firewall from any later run without the flag (a repair, an
+upgrade, `kubeify update`): `install.json` then says `"firewall": true` and
+`nft list tables` shows `table inet kubeify`. The installer cannot tell
+that from a deliberate opt-in, so it does not undo it on its own. On such
+a host, with 1.4.6 or later, run once:
+
+```sh
+kubeify install --firewall=skip
+```
+
+It removes Kubeify's table (and any ufw/firewalld rules it added), stops
+the agent from managing the firewall and records `"firewall_skip": true`;
+your own rules are not touched. Check with `nft list tables` (no `inet
+kubeify`) and `kubeify-agent firewall status` (not managed). Later updates
+keep the skip.
 
 ### Publishing a port
 

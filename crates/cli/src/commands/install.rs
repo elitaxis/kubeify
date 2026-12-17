@@ -1470,6 +1470,7 @@ async fn install(
         }
         Err(e) => return Err(e.in_step(s)),
     };
+    let fw_choice = firewall_choice(args, previous.as_ref());
     // An unfinished `kubeify restore` must finish first: installing now
     // would start the server on an empty database.
     if root && hook.is_none() {
@@ -1782,7 +1783,7 @@ async fn install(
                 || !installed_now.is_empty()
                 || local_agent_pending(root)
                 || mesh_lost
-                || network_pending(previous.as_ref(), live.as_ref(), skip_firewall(args)),
+                || network_pending(previous.as_ref(), live.as_ref(), fw_choice),
             now,
         },
     );
@@ -1919,6 +1920,7 @@ async fn install(
         mesh_port: settings.mesh.listen_port,
         firewall: previous.as_ref().and_then(|p| p.firewall),
         firewall_pending: previous.as_ref().is_some_and(|p| p.firewall_pending),
+        firewall_skip: Some(fw_choice.skips()),
         jobs_classes: settings.jobs_classes.clone(),
         jobs_class_kinds: settings.jobs_class_kinds.clone(),
         database_allow_insecure_tls: target.database_allow_insecure_tls,
@@ -1953,7 +1955,7 @@ async fn install(
             root,
             tailscale_auth_key: tailscale_key.as_deref(),
             kms: &kms,
-            no_firewall: skip_firewall(args),
+            firewall: fw_choice,
             answer,
             before_start: hook,
             restart_traefik: static_changed,
@@ -2112,8 +2114,9 @@ struct HostChange<'a> {
     tailscale_auth_key: Option<&'a str>,
     /// `--master-key-provider` and the Vault settings.
     kms: &'a crate::kms::Resolved,
-    /// `--no-firewall`.
-    no_firewall: bool,
+    /// What this run does with the host firewall (`--firewall`, else the
+    /// remembered choice).
+    firewall: FirewallChoice,
     /// `--yes`.
     answer: Answer,
     /// `kubeify restore`: runs before step 8.
@@ -2155,9 +2158,40 @@ async fn move_dashboard_to_server(
     Ok(())
 }
 
-/// `--firewall=skip` (or the older `--no-firewall`).
-fn skip_firewall(args: &InstallArgs) -> bool {
-    args.no_firewall || args.firewall == FirewallMode::Skip
+/// What a run does with the host firewall (n83).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirewallChoice {
+    /// Offer Kubeify's firewall (keep it when it is already in force).
+    Offer,
+    /// The remembered `--firewall=skip`: the admin manages the firewall;
+    /// nothing is applied or removed.
+    Skip,
+    /// `--firewall=skip` passed on this run: as [`Self::Skip`], and a
+    /// firewall Kubeify applied earlier is removed.
+    Remove,
+}
+
+impl FirewallChoice {
+    /// The admin manages the firewall.
+    const fn skips(self) -> bool {
+        matches!(self, Self::Skip | Self::Remove)
+    }
+}
+
+/// `--firewall` (`--no-firewall` is the old spelling of `skip`), else the
+/// choice `install.json` remembers ([`InstallState::firewall_skipped`]),
+/// else offer. Only the flag changes what is remembered: every later run —
+/// a repair, `kubeify install` as an upgrade, the `install --yes` of
+/// `kubeify update` and the panel's self-update — keeps it.
+fn firewall_choice(args: &InstallArgs, previous: Option<&InstallState>) -> FirewallChoice {
+    match (args.no_firewall, args.firewall) {
+        (true, _) | (false, Some(FirewallMode::Skip)) => FirewallChoice::Remove,
+        (false, Some(FirewallMode::Ask)) => FirewallChoice::Offer,
+        (false, None) if previous.is_some_and(InstallState::firewall_skipped) => {
+            FirewallChoice::Skip
+        }
+        (false, None) => FirewallChoice::Offer,
+    }
 }
 
 async fn change_host(
@@ -2420,10 +2454,12 @@ async fn change_host(
 fn network_pending(
     previous: Option<&InstallState>,
     live: Option<&super::status::LiveChecks>,
-    no_firewall: bool,
+    firewall: FirewallChoice,
 ) -> bool {
     match (previous, live) {
-        (Some(p), Some(l)) => needs_network_repair(p, no_firewall, l),
+        (Some(p), Some(l)) => needs_network_repair(p, firewall, l),
+        // The remembered firewall choice changes.
+        (Some(p), None) => p.firewall_skip != Some(firewall.skips()),
         _ => false,
     }
 }
@@ -2433,14 +2469,24 @@ fn network_pending(
 /// recorded one, or the checks `kubeify status` degrades on fail (the
 /// agent is not connected through the recorded mesh endpoint, the mesh
 /// cannot be verified, the firewall Kubeify was let manage is reverted or
-/// unconfirmed — [`super::status::live_problems`]).
+/// unconfirmed — [`super::status::live_problems`]), the remembered
+/// firewall choice changes, or `--firewall=skip` finds a Kubeify firewall
+/// to remove (or cannot tell).
 fn needs_network_repair(
     p: &InstallState,
-    no_firewall: bool,
+    firewall: FirewallChoice,
     live: &super::status::LiveChecks,
 ) -> bool {
+    let no_firewall = firewall.skips();
     let live_address = live.mesh.as_ref().and_then(|m| m.address.clone());
     p.mesh_address.is_none()
+        || p.firewall_skip != Some(no_firewall)
+        || (firewall == FirewallChoice::Remove
+            && p.local_agent.is_some()
+            && live
+                .firewall
+                .as_ref()
+                .is_none_or(crate::firewall::LiveFirewall::present))
         || (p.firewall.is_none() && !no_firewall)
         || live_address != p.mesh_address
         || !super::status::link_problems(p, live).is_empty()
@@ -2556,17 +2602,39 @@ async fn mesh_and_firewall(
             ));
         }
     }
-    if c.no_firewall {
-        let live = crate::firewall::read_live(&al).await;
+    if c.firewall.skips() {
+        let mut live = crate::firewall::read_live(&al).await;
+        // `--firewall=skip` on this run: a firewall an earlier run applied
+        // (also one a run without the flag applied before the choice was
+        // remembered, n83) is removed, and the agent stops managing it.
+        if c.firewall == FirewallChoice::Remove
+            && live
+                .as_ref()
+                .is_none_or(crate::firewall::LiveFirewall::present)
+        {
+            let had = live
+                .as_ref()
+                .is_some_and(crate::firewall::LiveFirewall::present);
+            crate::firewall::remove(&al).await?;
+            if had {
+                ui::detail(
+                    "host firewall: Kubeify's rules were removed and the agent no longer \
+                     manages it (--firewall=skip)",
+                );
+            }
+            live = crate::firewall::read_live(&al).await;
+        }
         skip_firewall_state(st, live.as_ref());
         if st.firewall == Some(true) {
             ui::detail(
-                "host firewall: still managed by Kubeify (an earlier run applied it); \
-                 --firewall=skip leaves it in place (`kubeify-agent firewall revert` hands it \
-                 back to you)",
+                "host firewall: still managed by Kubeify (applied outside the installer); \
+                 `kubeify install --firewall=skip` removes it",
             );
         } else {
-            ui::detail("host firewall: not managed (--firewall=skip); you manage it");
+            ui::detail(
+                "host firewall: not managed (--firewall=skip, remembered); you manage it \
+                 (`kubeify install --firewall=ask` offers Kubeify's again)",
+            );
         }
         state::save(writer, layout, st)?;
         return Ok(());
@@ -3495,10 +3563,16 @@ mod tests {
     fn a_rerun_repairs_what_the_live_checks_find() {
         use super::super::status::{AgentCheck, LiveChecks, MeshCheck};
         use crate::firewall::LiveFirewall;
+        use FirewallChoice::{Offer, Skip};
+        let skipped = |p: &InstallState| InstallState {
+            firewall_skip: Some(true),
+            ..p.clone()
+        };
         let mut p = installed("1.0.0");
         p.local_agent = Some("srv".into());
         p.mesh_address = Some("10.213.128.1".into());
         p.firewall = Some(true);
+        p.firewall_skip = Some(false);
         let healthy = || LiveChecks {
             mesh: Some(MeshCheck::from_agent(Ok(
                 r#"{"overlay_address":"10.213.128.1/17","error":""}"#,
@@ -3514,33 +3588,33 @@ mod tests {
                 ..LiveFirewall::default()
             }),
         };
-        assert!(!needs_network_repair(&p, false, &healthy()));
+        assert!(!needs_network_repair(&p, Offer, &healthy()));
         let mut l = healthy();
         if let Some(a) = l.agent.as_mut() {
             a.endpoint = "203.0.113.7:443".into();
         }
-        assert!(needs_network_repair(&p, false, &l));
+        assert!(needs_network_repair(&p, Offer, &l));
         let mut l = healthy();
         l.mesh = None;
-        assert!(needs_network_repair(&p, false, &l));
+        assert!(needs_network_repair(&p, Offer, &l));
         // The unconfirmed `--yes` install's firewall was reverted.
         let mut l = healthy();
         l.firewall = Some(LiveFirewall::default());
-        assert!(needs_network_repair(&p, false, &l));
+        assert!(needs_network_repair(&p, Offer, &l));
         let mut q = p.clone();
         q.firewall_pending = true;
-        assert!(needs_network_repair(&q, false, &healthy()));
+        assert!(needs_network_repair(&q, Offer, &healthy()));
         // Declined: not asked again.
         let mut q = p.clone();
         q.firewall = Some(false);
-        assert!(!needs_network_repair(&q, false, &l));
+        assert!(!needs_network_repair(&q, Offer, &l));
         // Never asked (and not skipped).
         q.firewall = None;
-        assert!(needs_network_repair(&q, false, &healthy()));
-        assert!(!needs_network_repair(&q, true, &healthy()));
+        assert!(needs_network_repair(&q, Offer, &healthy()));
+        assert!(!needs_network_repair(&skipped(&q), Skip, &healthy()));
         // F3 (P2 R5): `--firewall=skip` converges: a reverted, unconfirmed,
         // failing or unreadable firewall never makes a skip re-run repair.
-        assert!(!needs_network_repair(&p, true, &l));
+        assert!(!needs_network_repair(&skipped(&p), Skip, &l));
         let mut failing = healthy();
         failing.firewall = Some(LiveFirewall {
             managed: true,
@@ -3548,15 +3622,92 @@ mod tests {
             error: "nft failed".into(),
             ..LiveFirewall::default()
         });
-        assert!(needs_network_repair(&p, false, &failing));
-        assert!(!needs_network_repair(&p, true, &failing));
+        assert!(needs_network_repair(&p, Offer, &failing));
+        assert!(!needs_network_repair(&skipped(&p), Skip, &failing));
         let mut unreadable = healthy();
         unreadable.firewall = None;
-        assert!(!needs_network_repair(&p, true, &unreadable));
+        assert!(!needs_network_repair(&skipped(&p), Skip, &unreadable));
         // ...while the mesh part still counts.
         let mut l = healthy();
         l.mesh = None;
-        assert!(needs_network_repair(&p, true, &l));
+        assert!(needs_network_repair(&skipped(&p), Skip, &l));
+    }
+
+    /// n83: the remembered firewall choice. Changing it, or
+    /// `--firewall=skip` finding a Kubeify firewall to remove (or not being
+    /// able to tell), makes a re-run repair; a remembered skip with nothing
+    /// to remove does not.
+    #[test]
+    fn a_rerun_repairs_a_changed_firewall_choice() {
+        use super::super::status::{AgentCheck, LiveChecks, MeshCheck};
+        use crate::firewall::LiveFirewall;
+        use FirewallChoice::{Offer, Remove, Skip};
+        let mut p = installed("1.4.5");
+        p.local_agent = Some("srv".into());
+        p.mesh_address = Some("10.213.128.1".into());
+        p.firewall = Some(false);
+        p.firewall_skip = Some(true);
+        let live = |fw: Option<LiveFirewall>| LiveChecks {
+            mesh: Some(MeshCheck::from_agent(Ok(
+                r#"{"overlay_address":"10.213.128.1/17","error":""}"#,
+            ))),
+            agent: Some(AgentCheck {
+                state: "connected".into(),
+                endpoint: format!("10.213.128.1:{}", kubeify_core::mesh::MESH_CONTROL_PORT),
+                last_error: None,
+            }),
+            firewall: fw,
+        };
+        let none = live(Some(LiveFirewall::default()));
+        let applied = live(Some(LiveFirewall {
+            managed: true,
+            backend: "nftables".into(),
+            ..LiveFirewall::default()
+        }));
+        assert!(!needs_network_repair(&p, Skip, &none));
+        assert!(!needs_network_repair(&p, Remove, &none));
+        // A remembered skip never removes on its own.
+        assert!(!needs_network_repair(&p, Skip, &applied));
+        assert!(needs_network_repair(&p, Remove, &applied));
+        assert!(needs_network_repair(&p, Remove, &live(None)));
+        // `--firewall=ask` switches back.
+        assert!(needs_network_repair(&p, Offer, &none));
+        // A state from before the choice was recorded is written once.
+        let mut old = p.clone();
+        old.firewall_skip = None;
+        assert!(needs_network_repair(&old, Skip, &none));
+        assert!(network_pending(Some(&old), None, Skip));
+        assert!(!network_pending(Some(&p), None, Skip));
+    }
+
+    /// n83: `--firewall` wins; without it the remembered choice applies
+    /// (`kubeify update` runs `install --yes` without the flag).
+    #[test]
+    fn the_firewall_choice_is_remembered() {
+        use FirewallChoice::{Offer, Remove, Skip};
+        let mut a = args();
+        let mut st = installed("1.4.5");
+        assert_eq!(firewall_choice(&a, None), Offer, "first install");
+        assert_eq!(firewall_choice(&a, Some(&st)), Offer, "never asked");
+        st.firewall_skip = Some(true);
+        assert_eq!(firewall_choice(&a, Some(&st)), Skip);
+        // States from before n83: `firewall: false` (a skip or a declined
+        // offer) is kept as skip; `firewall: true` cannot tell an opt-in
+        // from a run that forgot the skip.
+        st.firewall_skip = None;
+        st.firewall = Some(false);
+        assert_eq!(firewall_choice(&a, Some(&st)), Skip);
+        st.firewall = Some(true);
+        assert_eq!(firewall_choice(&a, Some(&st)), Offer);
+        a.firewall = Some(FirewallMode::Skip);
+        assert_eq!(firewall_choice(&a, Some(&st)), Remove);
+        st.firewall_skip = Some(true);
+        a.firewall = Some(FirewallMode::Ask);
+        assert_eq!(firewall_choice(&a, Some(&st)), Offer, "switches back");
+        a.firewall = None;
+        a.no_firewall = true;
+        assert_eq!(firewall_choice(&a, Some(&st)), Remove, "old spelling");
+        assert!(Remove.skips() && Skip.skips() && !Offer.skips());
     }
 
     /// F1/F3 (P2 R5): what a run records about the firewall.
@@ -3576,9 +3727,10 @@ mod tests {
         assert_eq!((st.firewall, st.firewall_pending), (None, true));
         // ...so the re-run asks again (the question is open).
         st.mesh_address = Some("10.213.128.1".into());
+        st.firewall_skip = Some(false);
         assert!(needs_network_repair(
             &st,
-            false,
+            FirewallChoice::Offer,
             &super::super::status::LiveChecks::default()
         ));
         record_firewall(
@@ -3632,7 +3784,7 @@ mod tests {
             headscale_url: None,
             tailscale_auth_key_file: None,
             no_firewall: false,
-            firewall: FirewallMode::Ask,
+            firewall: None,
             mesh_port: None,
             join_port: None,
             jobs_classes: vec![],
@@ -3739,10 +3891,6 @@ mod tests {
         let s = resolve(&a, None, None, None).unwrap();
         assert_eq!(s.mesh.listen_port, Some(51999));
         a.mesh_port = None;
-        assert!(!skip_firewall(&a));
-        a.firewall = FirewallMode::Skip;
-        assert!(skip_firewall(&a));
-        a.firewall = FirewallMode::Ask;
         // Tailscale-only flags are refused for WireGuard.
         a.headscale_url = Some("https://hs.example".into());
         assert!(resolve(&a, None, None, None).is_err());
@@ -3803,6 +3951,7 @@ mod tests {
             mesh_port: None,
             firewall: None,
             firewall_pending: false,
+            firewall_skip: None,
             jobs_classes: vec![],
             jobs_class_kinds: vec![],
             database_allow_insecure_tls: false,

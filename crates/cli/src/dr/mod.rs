@@ -658,6 +658,7 @@ pub fn restored_state(
         mesh_port: install.mesh_port,
         firewall: None,
         firewall_pending: false,
+        firewall_skip: None,
         jobs_classes: install.jobs_classes.clone(),
         jobs_class_kinds: install.jobs_class_kinds.clone(),
         database_allow_insecure_tls: false,

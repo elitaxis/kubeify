@@ -99,6 +99,13 @@ impl LiveFirewall {
         self.managed && !self.pending
     }
 
+    /// Anything of Kubeify's firewall is left: managed, an unconfirmed
+    /// apply, or rules a backend applied.
+    #[must_use]
+    pub fn present(&self) -> bool {
+        self.managed || self.pending || !self.backend.is_empty()
+    }
+
     /// In force, applied by a backend, without drift and without a failed
     /// apply: nothing for a re-run to do.
     #[must_use]
@@ -402,6 +409,37 @@ async fn offer_inner(
     })
 }
 
+/// `kubeify install --firewall=skip` (n83): removes Kubeify's firewall
+/// (`kubeify-agent firewall revert`: its nft table, the ufw/firewalld rules
+/// it added and the ufw default policy it set) and stops the agent from
+/// managing it, then checks that the agent reports nothing left. Tried a
+/// few times: a refresh the running agent had already started when the
+/// revert ran can put the rules back once.
+pub async fn remove(al: &AgentLayout) -> Result<()> {
+    let mut left = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        agent_cmd(al, vec!["firewall".into(), "revert".into()]).await?;
+        match read_live(al).await {
+            Some(l) if l.present() => left = Some(l),
+            _ => return Ok(()),
+        }
+    }
+    Err(Error::Unhealthy {
+        name: "firewall".into(),
+        detail: format!(
+            "Kubeify's host firewall is still applied after `kubeify-agent firewall revert`              ({}); check `kubeify-agent firewall status` and re-run `kubeify install              --firewall=skip`",
+            left.map_or_else(String::new, |l| if l.backend.is_empty() {
+                "managed".to_owned()
+            } else {
+                l.backend
+            })
+        ),
+    })
+}
+
 /// Whether `kubeify-agent firewall confirm` confirmed a pending apply (it
 /// prints `nothing to confirm` when the revert timer was faster).
 fn confirmation_took(out: &str) -> bool {
@@ -549,6 +587,28 @@ mod tests {
         assert!(confirmation_took("firewall confirmed\n"));
         assert!(!confirmation_took("nothing to confirm\n"));
         assert!(!confirmation_took(""));
+    }
+
+    /// n83: what `kubeify install --firewall=skip` removes.
+    #[test]
+    fn anything_applied_or_managed_is_present() {
+        assert!(!LiveFirewall::default().present());
+        for l in [
+            LiveFirewall {
+                managed: true,
+                ..LiveFirewall::default()
+            },
+            LiveFirewall {
+                pending: true,
+                ..LiveFirewall::default()
+            },
+            LiveFirewall {
+                backend: "nftables".into(),
+                ..LiveFirewall::default()
+            },
+        ] {
+            assert!(l.present(), "{l:?}");
+        }
     }
 
     /// F2 (P2 R5): a firewall with a failed apply or without a backend is
