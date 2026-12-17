@@ -2804,8 +2804,8 @@ async fn mesh_and_firewall(
             );
         } else {
             ui::detail(
-                "host firewall: not managed (--firewall=skip, remembered); you manage it \
-                 (`kubeify install --firewall=ask` offers Kubeify's again)",
+                "host firewall: not managed (--firewall=skip or a declined offer, remembered); \
+                 you manage it (`kubeify install --firewall=ask` offers Kubeify's again)",
             );
         }
         state::save(writer, layout, st)?;
@@ -2814,20 +2814,32 @@ async fn mesh_and_firewall(
     let ports = public_tcp_ports(c.settings);
     // What the agent reports afterwards (N3): a reverted or unconfirmed
     // firewall is re-offered by the next run.
-    let fw = crate::firewall::offer(&al, &ports, c.answer, st.firewall).await?;
+    let fw = crate::firewall::offer(&al, &ports, c.answer, st.firewall, FIREWALL_DECLINED).await?;
     record_firewall(st, fw);
     state::save(writer, layout, st)?;
     Ok(())
 }
 
+/// What the installer says after the admin declines the firewall offer
+/// ([`record_firewall`] remembers it).
+const FIREWALL_DECLINED: &str = "remembered like --firewall=skip: later runs and updates leave \
+     the host firewall to you; `kubeify install --firewall=ask` offers it again";
+
 /// Records [`crate::firewall::offer`]'s outcome. Accepted but reverted
 /// before it was confirmed (F1) is neither managed nor declined: the
 /// question stays open (`firewall: None`, so the next run asks again) and
-/// `firewall_pending` makes `kubeify status` say why.
+/// `firewall_pending` makes `kubeify status` say why. A declined offer is
+/// remembered like `--firewall=skip` (n83): later runs without
+/// `--firewall`, the `install --yes` of `kubeify update` too, neither offer
+/// nor apply it. Nothing to remove: it was never applied.
 fn record_firewall(st: &mut InstallState, fw: crate::firewall::Outcome) {
     if fw.unsettled {
         st.firewall = None;
         st.firewall_pending = true;
+    } else if fw.declined && !fw.managed {
+        st.firewall = Some(false);
+        st.firewall_pending = false;
+        st.firewall_skip = Some(true);
     } else {
         st.firewall = Some(fw.managed);
         st.firewall_pending = fw.pending;
@@ -4052,6 +4064,93 @@ mod tests {
         };
         skip_firewall_state(&mut st, Some(&pending));
         assert_eq!(st.firewall, Some(false));
+    }
+
+    /// n83: an interactive "no" to the firewall is remembered like
+    /// `--firewall=skip`: the `install --yes` of `kubeify update` neither
+    /// offers nor applies it, and nothing is repaired over and over;
+    /// `--firewall=ask` offers it again. Not applying it for another reason
+    /// (no `nft`, a failed plan, a reverted or unconfirmed change) stays
+    /// open.
+    #[test]
+    fn a_declined_firewall_is_remembered() {
+        use super::super::status::{AgentCheck, LiveChecks, MeshCheck};
+        use crate::firewall::{LiveFirewall, Outcome};
+        use FirewallChoice::{Offer, Skip};
+        let live = LiveChecks {
+            mesh: Some(MeshCheck::from_agent(Ok(
+                r#"{"overlay_address":"10.213.128.1/17","error":""}"#,
+            ))),
+            agent: Some(AgentCheck {
+                state: "connected".into(),
+                endpoint: format!("10.213.128.1:{}", kubeify_core::mesh::MESH_CONTROL_PORT),
+                last_error: None,
+            }),
+            firewall: Some(LiveFirewall::default()),
+        };
+        // The first, interactive install offered it (`firewall_skip` is
+        // what that run wrote before step 10).
+        let mut st = installed("1.4.6");
+        st.local_agent = Some("srv".into());
+        st.mesh_address = Some("10.213.128.1".into());
+        st.firewall_skip = Some(false);
+        let asked = st.clone();
+        record_firewall(
+            &mut st,
+            Outcome {
+                declined: true,
+                ..Outcome::default()
+            },
+        );
+        assert_eq!(
+            (st.firewall, st.firewall_pending, st.firewall_skip),
+            (Some(false), false, Some(true))
+        );
+        assert!(st.firewall_skipped());
+        // `kubeify update` runs `install --yes` without `--firewall`.
+        let mut yes = args();
+        yes.yes = true;
+        assert_eq!(firewall_choice(&yes, Some(&st)), Skip);
+        assert!(!needs_network_repair(&st, Skip, &live));
+        assert!(!network_pending(Some(&st), Some(&live), Skip));
+        assert!(!network_pending(Some(&st), None, Skip));
+        // `--firewall=ask` offers it again.
+        let mut ask = args();
+        ask.firewall = Some(FirewallMode::Ask);
+        assert_eq!(firewall_choice(&ask, Some(&st)), Offer);
+        assert!(needs_network_repair(&st, Offer, &live));
+        // Not applied for another reason: asked again by the next run.
+        for open in [
+            // No `nft`, a failed plan, or the "can you still log in?" no.
+            Outcome::default(),
+            // Accepted, but reverted before it was confirmed.
+            Outcome {
+                unsettled: true,
+                ..Outcome::default()
+            },
+            // `--yes` without SSH proof: armed to revert.
+            Outcome {
+                managed: true,
+                pending: true,
+                ..Outcome::default()
+            },
+        ] {
+            let mut st = asked.clone();
+            record_firewall(&mut st, open);
+            assert_eq!(st.firewall_skip, Some(false), "{open:?}");
+            assert!(!st.firewall_skipped(), "{open:?}");
+            assert_eq!(firewall_choice(&yes, Some(&st)), Offer, "{open:?}");
+        }
+        // Declined on 1.4.5 (`firewall: false`, no `firewall_skip`): skip,
+        // written once by the first run, then settled.
+        let mut old = st.clone();
+        old.firewall_skip = None;
+        assert_eq!(firewall_choice(&yes, Some(&old)), Skip);
+        assert!(needs_network_repair(&old, Skip, &live));
+        old.firewall_skip = Some(Skip.skips());
+        skip_firewall_state(&mut old, live.firewall.as_ref());
+        assert_eq!(old, st);
+        assert!(!needs_network_repair(&old, Skip, &live));
     }
 
     fn args() -> InstallArgs {

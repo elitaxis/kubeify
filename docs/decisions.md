@@ -4637,6 +4637,20 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   - **Not changed.** `kubeify join` keeps its per-run `--firewall`
     (updates never re-run it); `kubeify restore` keeps its own `--firewall`
     (default `ask`), and a backup does not carry the choice.
+  - **A declined offer is remembered too (follow-up).** The rule above
+    first kept a declined offer open, so the `install --yes` of `kubeify
+    update` offered the firewall again and applied it after the admin had
+    said no. Now an interactive "no" to "Apply this firewall now?" (or to
+    setting ufw's default to deny) is recorded like `--firewall=skip`
+    (`firewall: false`, `firewall_skip: true`): later runs without
+    `--firewall` neither offer nor apply it, and `--firewall=ask` offers
+    it again. Nothing is removed, since nothing was applied; declining a
+    re-offer while an earlier Kubeify firewall is still in force (drift, a
+    failed apply) keeps it managed and offered. Not applying it for other
+    reasons stays open as before: no `nft`, a failed plan, an accepted
+    change that was reverted (also the "can you still log in?" no), and an
+    unconfirmed `--yes` apply. A host that declined on 1.4.5 already
+    counts as skip (older states, above). `kubeify join` is unchanged.
 - <a id="n84"></a>**2026-12-16, n81 follow-up: GitHub Apps' webhook URLs
   follow `server.public_base_url`.**
   The manifest flow registers `<public_base_url>/api/v1/github/webhooks/<app>`

@@ -172,7 +172,8 @@ pub struct InstallState {
     /// re-offers) it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub firewall_pending: bool,
-    /// The admin manages the host firewall (`--firewall=skip`): every later
+    /// The admin manages the host firewall (`--firewall=skip`, or an
+    /// interactive "no" to the firewall offer): every later
     /// run — repairs, upgrades, the `install --yes` of `kubeify update` —
     /// leaves it alone until `--firewall=ask` (n83). `None`: written before
     /// this was recorded ([`Self::firewall_skipped`]).

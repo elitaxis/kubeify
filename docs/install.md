@@ -597,7 +597,8 @@ the control plane (`kubeify-server agent control-route`), which the API
 reports as `control_endpoint_public` / `control_route`.
 
 **Host firewall.** After the mesh step the installer shows the rule set the
-agent would apply and asks (`--yes` agrees, `--firewall=skip` skips):
+agent would apply and asks (`--yes` agrees, `--firewall=skip` skips;
+answering no is remembered like `--firewall=skip`, see below):
 
 - inbound is dropped except SSH (every port sshd listens on — also a
   socket-activated sshd (`ssh.socket`) — including the one you are
@@ -637,7 +638,10 @@ and the firewall never makes a re-run repair anything. The choice is
 remembered: every later run without `--firewall` — a repair, `kubeify
 install` as an upgrade, `kubeify update` and the panel's self-update —
 leaves the firewall alone; `--firewall=ask` hands it back to Kubeify
-(offered again; `--yes` applies it). `kubeify status` also degrades when
+(offered again; `--yes` applies it). Answering no to the firewall (or to
+ufw's default-deny question) is remembered the same way, so `kubeify
+update` does not apply it later; without `nft`, or after a change that was
+reverted or left unconfirmed, the next run asks again. `kubeify status` also degrades when
 the agent reports a failed apply or no backend. If an apply fails, the agent keeps the
 previous rules, retries every 30 s and reports the error
 (`kubeify-agent firewall status`, `GET /servers/{id}/firewall` →

@@ -391,6 +391,7 @@ install` / `kubeify join` (`--yes` agrees, `--firewall=skip` skips). Policy:
   confirm`). If the installer's SSH session dies, the timer reverts.
   `--firewall=skip` leaves the firewall entirely to the operator (remembered
   for later runs and updates; it removes a firewall Kubeify applied, n83).
+  Declining the offer interactively is remembered the same way.
 - **Persistence and drift**: `kubeify-network.service` re-applies the
   mesh and firewall at boot before Docker; the agent re-applies when the
   peer set changes, re-creates its `inet kubeify` table within 30 s when

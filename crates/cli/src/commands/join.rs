@@ -262,9 +262,15 @@ async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
         } else {
             crate::prompt::Answer::Interactive
         };
-        crate::firewall::offer(&layout, &[80, 443], answer, None)
-            .await
-            .map_err(|e| e.in_step(s))?;
+        crate::firewall::offer(
+            &layout,
+            &[80, 443],
+            answer,
+            None,
+            "re-run to be asked again",
+        )
+        .await
+        .map_err(|e| e.in_step(s))?;
     }
     ui::out(&format!(
         "\nThis server joined Kubeify as {name}.\n\n\
