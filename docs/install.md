@@ -810,11 +810,11 @@ one. Sign-in from the bootstrap address keeps working only while it has
 the same host name as the panel domain (the browser-binding cookie is per
 host).
 
-GitHub Apps already created keep the webhook URL registered at GitHub
-(built from `server.public_base_url`, the bootstrap URL by default); new
-apps also use `server.public_base_url`. To move webhooks to the panel
-domain, set the public URL to it before creating the app (see
-[Public URL](#public-url)), or change the app's webhook URL at GitHub.
+GitHub Apps' webhook URLs are built from `server.public_base_url` (the
+bootstrap URL by default), not from the panel domain. To move webhooks to
+the panel domain, set the public URL to it (see [Public URL](#public-url)):
+when the server restarts it points each app's webhook at the new URL on
+GitHub (see [Connecting GitHub](#connecting-github)).
 
 **Changing the panel domain** while the bootstrap port is disabled: the new
 name does not replace the current one until it works. Saving it keeps it as
@@ -902,7 +902,7 @@ makes registered passkeys stop working, so the installer refuses that
 (also a `--host` change that would move it) unless you add
 `--allow-passkey-domain-change`; users then sign in with their password or
 a provider and register new passkeys. GitHub Apps created before a change
-keep their old webhook URL.
+are pointed at the new webhook URL when the server restarts.
 
 ## TLS certificates
 
@@ -1494,6 +1494,17 @@ requests, installations). That needs:
    `<public_base_url>/api/v1/github/webhooks/<app id>` and the manifest flow
    redirects the browser to `<public_base_url>/settings/integrations/github/callback`.
    Starting the flow without it fails with `409`.
+
+   When the public URL changes (`kubeify install --public-url`), GitHub
+   keeps the URL the app was registered with. At start-up the server reads
+   each app's webhook settings on GitHub (with the app's own key) and, when
+   GitHub still has a Kubeify webhook URL of that app under another address,
+   changes it to the current one. A URL Kubeify did not set (a relay of your
+   own) is left alone. Either way, and when GitHub can't be reached, the
+   app's page under Settings → Integrations → GitHub shows a warning, and
+   owners and admins can point the app at Kubeify's URL from there
+   (**Update webhook URL**, `POST /api/v1/github/apps/{id}/webhook/sync`).
+   Decision [n82](decisions.md#n82).
 2. **A route on 443.** The installer routes exactly one HTTP path on the
    public `websecure` entrypoint (host port 443): `POST
    /api/v1/github/webhooks/*`, rate limited by Traefik (20/s average, burst

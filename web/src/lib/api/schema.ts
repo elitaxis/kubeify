@@ -2460,6 +2460,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/github/apps/{app_id}/webhook/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Checks the app's webhook URL at GitHub and points it at Kubeify's
+         *     (`provider:manage`; app JWT, `PATCH /app/hook/config`). Unlike the
+         *     start-up check, a URL Kubeify didn't set is replaced too. A GitHub
+         *     failure is recorded and returned in `webhook_sync` (`failed`).
+         */
+        post: operations["syncGithubWebhookUrl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/github/deliveries/{delivery_id}": {
         parameters: {
             query?: never;
@@ -12407,6 +12429,7 @@ export interface components {
             state: string;
             /** @description GitHub (or GitHub Enterprise Server) URL. */
             web_url: string;
+            webhook_sync?: components["schemas"]["WebhookSyncView"] | null;
             /** @description Where GitHub delivers webhooks (needs `server.public_base_url`). */
             webhook_url?: string | null;
         };
@@ -19965,6 +19988,23 @@ export interface components {
             /** @description `queued`, `duplicate`, `ignored` or `pong`. */
             result: string;
         };
+        /** @description The last check of an app's webhook URL at GitHub. */
+        WebhookSyncView: {
+            /** @description When. */
+            checked_at: string;
+            /** @description The URL Kubeify serves the app's webhooks on. */
+            expected_url: string;
+            /** @description The URL GitHub had before the check (none: it couldn't be read). */
+            github_url?: string | null;
+            /** @description What went wrong (failed, foreign). */
+            message?: string | null;
+            /**
+             * @description `ok` (GitHub had Kubeify's URL), `updated` (Kubeify changed it),
+             *     `foreign` (it points somewhere Kubeify didn't set; left alone) or
+             *     `failed` (not read or not changed): warn on the last two.
+             */
+            outcome: string;
+        };
         /**
          * @description A day of the week.
          * @enum {string}
@@ -20697,6 +20737,7 @@ export type SchemaVulnerabilityScanPolicy = components['schemas']['Vulnerability
 export type SchemaVulnerabilitySeverity = components['schemas']['VulnerabilitySeverity'];
 export type SchemaWatchedImageView = components['schemas']['WatchedImageView'];
 export type SchemaWebhookAck = components['schemas']['WebhookAck'];
+export type SchemaWebhookSyncView = components['schemas']['WebhookSyncView'];
 export type SchemaWeekday = components['schemas']['Weekday'];
 export type SchemaWouldPublish = components['schemas']['WouldPublish'];
 export type SchemaWouldPublishItem = components['schemas']['WouldPublishItem'];
@@ -26865,6 +26906,56 @@ export interface operations {
             };
             /** @description GitHub is unreachable or refused. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    syncGithubWebhookUrl: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Kubeify GitHub App ID */
+                app_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The app with the check's outcome in `webhook_sync`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubAppView"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such app (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The app is not registered yet, or server.public_base_url is not set. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

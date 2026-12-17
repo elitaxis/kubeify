@@ -39,8 +39,9 @@ use kubeify_agent::control::{self, Exit, Timing};
 use kubeify_agent::mesh::NoMesh;
 use kubeify_core::cluster::ClusterId;
 use kubeify_core::cluster::k3s::{RegistryConfig, RegistryLogin};
-use kubeify_core::{EnvironmentId, Error as CoreError};
+use kubeify_core::{EnvironmentId, Error as CoreError, ResourceId};
 use kubeify_db::testing::TestDatabase;
+use kubeify_server::k8s::labels as l;
 use kubeify_server::k8s::{ClusterAccess, ClusterTarget, EnvironmentTarget};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -1317,7 +1318,60 @@ async fn cluster_http01_certificates_delivered_as_secrets() {
         .or(dom["domain"]["id"].as_str())
         .unwrap()
         .to_owned();
+    // A second domain made right after the first (same certificate: same
+    // host, another path). Until 1.4.6 object names carried the first 8
+    // hex digits of a domain's ID — for a UUIDv7 the top of its millisecond
+    // timestamp — so both domains rendered one IngressRoute name and every
+    // apply of the resource failed.
+    let dom2 = expect(
+        &api.post(
+            &format!("/api/v1/resources/{rid}/domains"),
+            json!({"hostname": host, "path_prefix": "/two", "target_port": 8080}),
+        )
+        .await,
+        201,
+    );
+    let dom2_id: Uuid = dom2["id"]
+        .as_str()
+        .or(dom2["domain"]["id"].as_str())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let dom1_id: Uuid = dom_id.parse().unwrap();
+    if l::legacy_short_id(dom1_id) != l::legacy_short_id(dom2_id) {
+        // Made across a ~65.5 s window boundary (rare): the names would
+        // not have collided anyway; the checks below still hold.
+        eprintln!("the two domain IDs straddle an ID window");
+    }
     deploy_ok(&api, &rid).await;
+    let ingress_routes: Api<kube::api::DynamicObject> = Api::namespaced_with(
+        kube.clone(),
+        &ns,
+        &kube::core::ApiResource::from_gvk_with_plural(
+            &kube::core::GroupVersionKind::gvk("traefik.io", "v1alpha1", "IngressRoute"),
+            "ingressroutes",
+        ),
+    );
+    let route_names = || {
+        let ingress_routes = ingress_routes.clone();
+        async move {
+            ingress_routes
+                .list(&ListParams::default().labels("app.kubernetes.io/managed-by=kubeify"))
+                .await
+                .unwrap()
+                .items
+                .into_iter()
+                .filter_map(|o| o.metadata.name)
+                .collect::<Vec<_>>()
+        }
+    };
+    let (base1, base2) = (l::domain("web", dom1_id), l::domain("web", dom2_id));
+    assert_ne!(base1, base2);
+    let names = route_names().await;
+    for want in [&base1, &base2] {
+        assert!(names.contains(want), "{want} not in {names:?}");
+    }
+    let rid_typed = ResourceId::from_uuid(rid.parse().unwrap());
 
     // The HTTP-01 path through the cluster's Traefik reaches the
     // responder (its plain "not found" for an unknown token, not
@@ -1471,27 +1525,61 @@ async fn cluster_http01_certificates_delivered_as_secrets() {
         .unwrap()
         .parse()
         .unwrap();
-    // Object names carry only the first 8 hex digits of a domain's ID
-    // (`k8s::labels::short_id`): for a UUIDv7 the top of its millisecond
-    // timestamp, shared by IDs made within the same ~65.5 s. Two domains of
-    // one resource made that close render two IngressRoutes under one name
-    // and every pass fails to apply them (a known bug). With 10 s passes
-    // this test gets here within that window, so the second domain waits
-    // for the next one (1 s of margin).
-    let window = |id: &str| u64::from_str_radix(&id.replace('-', "")[..12], 16).unwrap() >> 16;
-    let first_window = window(&dom_id);
+    // Upgrade from 1.4.5: the cluster still holds the domain's route and
+    // TLS Secret under their old names (Kubeify's labels). The next pass
+    // prunes them, and HTTPS keeps working on the new ones.
+    let tls_name = l::tls_secret("web", cert_id.parse().unwrap());
+    let legacy_tls = l::legacy_tls_secret("web", cert_id.parse().unwrap());
+    let legacy_route = l::legacy_domain("web", dom1_id);
+    let mut old_secret = secrets.get(&tls_name).await.unwrap();
+    old_secret.metadata = kube::api::ObjectMeta {
+        name: Some(legacy_tls.clone()),
+        labels: old_secret.metadata.labels.clone(),
+        ..kube::api::ObjectMeta::default()
+    };
+    secrets
+        .create(&kube::api::PostParams::default(), &old_secret)
+        .await
+        .unwrap();
+    let mut old_route = ingress_routes.get(&base1).await.unwrap();
+    old_route.metadata = kube::api::ObjectMeta {
+        name: Some(legacy_route.clone()),
+        labels: old_route.metadata.labels.clone(),
+        annotations: old_route.metadata.annotations.clone(),
+        ..kube::api::ObjectMeta::default()
+    };
+    old_route.data["spec"]["tls"] = json!({"secretName": legacy_tls});
+    ingress_routes
+        .create(&kube::api::PostParams::default(), &old_route)
+        .await
+        .unwrap();
     wait_for(
-        "the next domain ID window",
-        Duration::from_secs(70),
+        "the old-named route and Secret pruned",
+        Duration::from_secs(90),
         || async {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            ingress_routes
+                .get_opt(&legacy_route)
+                .await
                 .unwrap()
-                .as_millis();
-            (u64::try_from(now_ms).unwrap() - 1_000) >> 16 > first_window
+                .is_none()
+                && secrets.get_opt(&legacy_tls).await.unwrap().is_none()
         },
     )
     .await;
+    assert!(secrets.get_opt(&tls_name).await.unwrap().is_some());
+    let names = route_names().await;
+    for want in [&base1, &base2] {
+        assert!(names.contains(want), "{want} not in {names:?}");
+    }
+    let got = https.get(&url).send().await.unwrap().text().await.unwrap();
+    assert_eq!(got.trim(), "hello-tls");
+    // Passes over the resource apply cleanly (no name clash).
+    let w = kubeify_db::k8s::get(&db.pool, rid_typed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(w.last_error, None);
+
     expect(
         &api.post(
             &format!("/api/v1/resources/{rid}/domains"),
@@ -1620,11 +1708,13 @@ async fn cluster_http01_certificates_delivered_as_secrets() {
     )
     .await;
 
-    // Removing the domain removes the Secret and the routed name.
-    expect(
-        &api.delete(&format!("/api/v1/domains/{dom_id}"), None).await,
-        204,
-    );
+    // Removing the domains removes the Secret and the routed name.
+    for id in [dom_id.clone(), dom2_id.to_string()] {
+        expect(
+            &api.delete(&format!("/api/v1/domains/{id}"), None).await,
+            204,
+        );
+    }
     wait_for("the Secret pruned", Duration::from_secs(150), || async {
         tls_secrets().await.is_empty()
     })

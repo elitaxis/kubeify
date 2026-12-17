@@ -217,6 +217,82 @@ pub async fn purge_expired_pending<'e>(e: impl PgExecutor<'e>) -> Result<u64, Db
     .rows_affected())
 }
 
+/// Every active app (all orgs), oldest first.
+pub async fn active_apps<'e>(e: impl PgExecutor<'e>) -> Result<Vec<GithubApp>, DbError> {
+    Ok(sqlx::query_as!(
+        GithubApp,
+        r#"SELECT id, org_id AS "org_id: OrgId", state, name, web_url, api_url, owner_login,
+                  app_id, slug, client_id, html_url, credentials, manifest_state_hash,
+                  manifest_expires_at, created_by AS "created_by: UserId", created_at, updated_at
+           FROM github_apps WHERE state = 'active'
+           ORDER BY created_at, id"#,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// The last check of an app's webhook URL at GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookSync {
+    /// App (Kubeify ID).
+    pub app_id: Uuid,
+    /// The URL Kubeify serves the app's webhooks on.
+    pub expected_url: String,
+    /// The URL GitHub had before the check (None: not read).
+    pub github_url: Option<String>,
+    /// `ok`, `updated`, `foreign` or `failed`.
+    pub outcome: String,
+    /// Plain-language detail.
+    pub message: Option<String>,
+    /// When.
+    pub checked_at: OffsetDateTime,
+}
+
+/// Records the check of an app's webhook URL (replacing the previous one).
+/// Nothing is recorded for an app removed meanwhile.
+pub async fn put_webhook_sync<'e>(
+    e: impl PgExecutor<'e>,
+    app: Uuid,
+    expected_url: &str,
+    github_url: Option<&str>,
+    outcome: &str,
+    message: Option<&str>,
+) -> Result<Option<WebhookSync>, DbError> {
+    Ok(sqlx::query_as!(
+        WebhookSync,
+        r#"INSERT INTO github_app_webhook_sync
+               (app_id, expected_url, github_url, outcome, message, checked_at)
+           SELECT id, $2, $3, $4, $5, now() FROM github_apps WHERE id = $1
+           ON CONFLICT (app_id) DO UPDATE SET
+               expected_url = EXCLUDED.expected_url, github_url = EXCLUDED.github_url,
+               outcome = EXCLUDED.outcome, message = EXCLUDED.message,
+               checked_at = EXCLUDED.checked_at
+           RETURNING app_id, expected_url, github_url, outcome, message, checked_at"#,
+        app,
+        expected_url,
+        github_url,
+        outcome,
+        message,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// The last webhook URL checks of `apps`.
+pub async fn webhook_syncs<'e>(
+    e: impl PgExecutor<'e>,
+    apps: &[Uuid],
+) -> Result<Vec<WebhookSync>, DbError> {
+    Ok(sqlx::query_as!(
+        WebhookSync,
+        r#"SELECT app_id, expected_url, github_url, outcome, message, checked_at
+           FROM github_app_webhook_sync WHERE app_id = ANY($1)"#,
+        apps,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 // ---------------------------------------------------------- installations
 
 /// An installation of an app.

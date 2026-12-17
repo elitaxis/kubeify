@@ -1063,6 +1063,7 @@ mod tests {
             namespace: Some("ns".into()),
             body,
             sensitive: kind == Kind::Secret,
+            legacy_name: None,
         }
     }
 

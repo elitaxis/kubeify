@@ -86,8 +86,52 @@ pub struct GithubAppView {
     pub webhook_url: Option<String>,
     /// Page that installs the app on accounts and repositories.
     pub install_url: Option<String>,
+    /// The last check of the app's webhook URL at GitHub against
+    /// `webhook_url` (at start-up, or `POST …/webhook/sync`); none yet.
+    pub webhook_sync: Option<WebhookSyncView>,
     /// Created.
     pub created_at: String,
+}
+
+/// The last check of an app's webhook URL at GitHub.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct WebhookSyncView {
+    /// `ok` (GitHub had Kubeify's URL), `updated` (Kubeify changed it),
+    /// `foreign` (it points somewhere Kubeify didn't set; left alone) or
+    /// `failed` (not read or not changed): warn on the last two.
+    pub outcome: String,
+    /// The URL GitHub had before the check (none: it couldn't be read).
+    pub github_url: Option<String>,
+    /// The URL Kubeify serves the app's webhooks on.
+    pub expected_url: String,
+    /// What went wrong (failed, foreign).
+    pub message: Option<String>,
+    /// When.
+    pub checked_at: String,
+}
+
+fn sync_view(s: &gdb::WebhookSync) -> WebhookSyncView {
+    WebhookSyncView {
+        outcome: s.outcome.clone(),
+        github_url: s.github_url.clone(),
+        expected_url: s.expected_url.clone(),
+        message: s.message.clone(),
+        checked_at: rfc3339(s.checked_at),
+    }
+}
+
+/// Views of `apps` with their last webhook URL checks.
+async fn app_views(state: &AppState, apps: &[GithubApp]) -> Result<Vec<GithubAppView>, ApiError> {
+    let ids: Vec<Uuid> = apps.iter().map(|a| a.id).collect();
+    let syncs = gdb::webhook_syncs(&state.pool, &ids).await?;
+    Ok(apps
+        .iter()
+        .map(|a| {
+            let mut v = app_view(state, a);
+            v.webhook_sync = syncs.iter().find(|s| s.app_id == a.id).map(sync_view);
+            v
+        })
+        .collect())
 }
 
 fn app_view(state: &AppState, a: &GithubApp) -> GithubAppView {
@@ -113,6 +157,7 @@ fn app_view(state: &AppState, a: &GithubApp) -> GithubAppView {
             .as_deref()
             .map(|b| app::webhook_url(b, a.id)),
         install_url,
+        webhook_sync: None,
         created_at: rfc3339(a.created_at),
     }
 }
@@ -278,12 +323,9 @@ pub async fn list_apps(
 ) -> Result<Json<GithubAppList>, ApiError> {
     let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
     caller.authorize(Permission::OrgRead, &org_target(org.id))?;
+    let apps = gdb::list_apps(&state.pool, org.id).await?;
     Ok(Json(GithubAppList {
-        items: gdb::list_apps(&state.pool, org.id)
-            .await?
-            .iter()
-            .map(|a| app_view(&state, a))
-            .collect(),
+        items: app_views(&state, &apps).await?,
     }))
 }
 
@@ -303,7 +345,54 @@ pub async fn get_app(
 ) -> Result<Json<GithubAppView>, ApiError> {
     let a = load_app(&state, &caller, app_id).await?;
     caller.authorize(Permission::OrgRead, &org_target(a.org_id))?;
-    Ok(Json(app_view(&state, &a)))
+    let mut views = app_views(&state, std::slice::from_ref(&a)).await?;
+    Ok(Json(views.remove(0)))
+}
+
+/// Checks the app's webhook URL at GitHub and points it at Kubeify's
+/// (`provider:manage`; app JWT, `PATCH /app/hook/config`). Unlike the
+/// start-up check, a URL Kubeify didn't set is replaced too. A GitHub
+/// failure is recorded and returned in `webhook_sync` (`failed`).
+#[utoipa::path(
+    post, path = "/api/v1/github/apps/{app_id}/webhook/sync", tag = "github", operation_id = "syncGithubWebhookUrl",
+    params(("app_id" = Uuid, Path, description = "Kubeify GitHub App ID")),
+    responses(
+        (status = 200, description = "The app with the check's outcome in `webhook_sync`.", body = GithubAppView),
+        (status = 403, description = "Missing provider:manage.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such app (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The app is not registered yet, or server.public_base_url is not set.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn sync_webhook_url(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(app_id): ApiPath<Uuid>,
+) -> Result<Json<GithubAppView>, ApiError> {
+    let a = load_app(&state, &caller, app_id).await?;
+    caller.authorize(Permission::ProviderManage, &org_target(a.org_id))?;
+    if a.state != "active" {
+        return Err(CoreError::Conflict("the app is not registered yet".into()).into());
+    }
+    if state.config.server.public_base_url.is_none() {
+        return Err(CoreError::Conflict(
+            "Kubeify has no public URL yet, so there is no webhook URL to give GitHub".into(),
+        )
+        .into());
+    }
+    let checked = crate::github::hook::check(&state, &a, crate::github::hook::Trigger::Admin)
+        .await?
+        .ok_or_else(|| not_found("github_app", a.id))?;
+    let m = Mutation::begin(&state.pool, &caller).await?;
+    let entry = if checked.replaced.is_some() {
+        crate::github::hook::audit_entry(&a, &checked, "admin")
+    } else {
+        AuditEntry::new("github_app.webhook_check", app_audit(&a))
+            .metadata(json!({"outcome": checked.sync.outcome}))
+    };
+    m.commit(entry).await?;
+    let mut v = app_view(&state, &a);
+    v.webhook_sync = Some(sync_view(&checked.sync));
+    Ok(Json(v))
 }
 
 /// Starts the manifest flow.

@@ -1,7 +1,7 @@
 "use client"
 
 import { ArrowUp, Lock, Plus, Settings2 } from "lucide-react"
-import { type ComponentProps, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { type ComponentProps, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { SelectInput } from "@/components/ui/forms"
@@ -31,6 +31,29 @@ const DOCK_RESIZE = "chat-dock-resize"
 // The reader's own controls in the transcript: pressing one leaves the newest message.
 const READER_CONTROLS = "summary, figcaption, button, a, [role=radio], [role=button]"
 
+// The thinking level belongs to the account, not to an organization, so its save is one at a time across every
+// organization's chat: switching organizations mid-save must neither let a message go out before the level the picker
+// shows is saved, nor start a second save that the first one's rollback would then overwrite. The save remembers the
+// organization it started in and reports a failure only while that organization's chat is still open.
+let thinkingSave: { org: string } | null = null
+const thinkingSaveListeners = new Set<() => void>()
+
+function setThinkingSave(next: { org: string } | null) {
+  thinkingSave = next
+  for (const listener of thinkingSaveListeners) listener()
+}
+
+function subscribeThinkingSave(listener: () => void) {
+  thinkingSaveListeners.add(listener)
+  return () => {
+    thinkingSaveListeners.delete(listener)
+  }
+}
+
+function useThinkingSave() {
+  return useSyncExternalStore(subscribeThinkingSave, () => thinkingSave, () => null)
+}
+
 export function ChatScreen() {
   const { org, orgsLoading, orgsError } = useWorkspace()
   if (org) return <OrganizationChat key={org.id} org={org} />
@@ -59,7 +82,15 @@ function OrganizationChat({ org }: { org: Org }) {
   const [other, setOther] = useState<string>()
   const [draft, setDraft] = useState("")
   const [sending, setSending] = useState(false)
-  const [savingThinking, setSavingThinking] = useState(false)
+  const savingThinking = useThinkingSave() !== null
+  // Whether this organization's chat is still open (a switch remounts it under another key).
+  const open = useRef(true)
+  useEffect(() => {
+    open.current = true
+    return () => {
+      open.current = false
+    }
+  }, [])
   const [error, setError] = useState<string>()
   const chats = list.data?.chats.filter((item) => item.mine === mine) ?? []
   // Keep the open conversation steady when new messages move a different chat to the top.
@@ -106,17 +137,17 @@ function OrganizationChat({ org }: { org: Org }) {
   // meanwhile, and a failure puts back only the level, never older copies of the other settings.
   async function saveThinking(thinking: ChatThinking) {
     const current = settings.data
-    if (!current || savingThinking) return
-    setSavingThinking(true)
+    if (!current || thinkingSave) return
+    setThinkingSave({ org: org.id })
     setCached(settingsKey, { ...current, thinking })
     try {
       const body: ChatThinkingInput = { thinking }
       setCached(settingsKey, await api.put<ChatSettings>(`${settingsKey}/thinking`, body))
     } catch (caught) {
       setCached(settingsKey, { ...(getCached<ChatSettings>(settingsKey) ?? current), thinking: current.thinking })
-      notify.error("Couldn’t change the thinking level", { description: errorMessage(caught) })
+      if (open.current) notify.error("Couldn’t change the thinking level", { description: errorMessage(caught) })
     } finally {
-      setSavingThinking(false)
+      setThinkingSave(null)
     }
   }
 

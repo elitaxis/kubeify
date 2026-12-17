@@ -23,6 +23,7 @@
 pub mod app;
 pub mod client;
 pub mod events;
+pub mod hook;
 pub mod preview;
 pub mod report;
 pub mod runners;

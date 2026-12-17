@@ -11,6 +11,7 @@ fn obj(kind: Kind, name: &str, body: Value) -> Object {
         namespace: Some("ns".into()),
         body,
         sensitive: false,
+        legacy_name: None,
     }
 }
 

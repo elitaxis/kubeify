@@ -575,6 +575,56 @@ fn app_objects() {
     );
 }
 
+/// Objects renamed in 1.4.6 (domain routes and middlewares, TLS Secrets,
+/// CronJobs) remember their old names, so override patches saved against
+/// those still apply; other objects have none.
+#[test]
+fn renamed_objects_remember_their_old_names() {
+    let f = Fixture::new(app_spec());
+    let objs = resource(&f.input(ResourceKind::App, RuntimePolicy::default()));
+    let legacy = |kind: Kind, name: &str| {
+        objs.iter()
+            .find(|o| o.kind == kind && o.name == name)
+            .unwrap_or_else(|| panic!("{kind:?}/{name}"))
+            .legacy_name
+            .clone()
+    };
+    let d = Uuid::from_u128(0xd0);
+    let (base, old) = (l::domain("web", d), l::legacy_domain("web", d));
+    assert_ne!(base, old);
+    assert_eq!(legacy(Kind::IngressRoute, &base), Some(old.clone()));
+    assert_eq!(
+        legacy(Kind::IngressRoute, &format!("{base}-web")),
+        Some(format!("{old}-web"))
+    );
+    assert_eq!(
+        legacy(Kind::Middleware, &format!("{base}-allow")),
+        Some(format!("{old}-allow"))
+    );
+    let cert = Uuid::from_u128(0xce);
+    assert_eq!(
+        legacy(Kind::Secret, &l::tls_secret("web", cert)),
+        Some(l::legacy_tls_secret("web", cert))
+    );
+    let cron = Uuid::from_u128(0xc1);
+    assert_eq!(
+        legacy(Kind::CronJob, &l::cron_job("web", cron)),
+        Some(l::legacy_cron_job("web", cron))
+    );
+    assert_eq!(legacy(Kind::Deployment, "web"), None);
+    // A patch saved against the old route name still applies.
+    let patch = crate::k8s::overrides::OverridePatch {
+        target: format!("IngressRoute/{old}"),
+        patch_type: crate::k8s::overrides::PatchType::Merge,
+        patch: json!({"metadata": {"annotations": {"team": "web"}}}),
+    };
+    let out = crate::k8s::overrides::apply(&objs, &[patch], &RuntimePolicy::default()).unwrap();
+    assert_eq!(
+        find(&out, Kind::IngressRoute, &base)["metadata"]["annotations"]["team"],
+        "web"
+    );
+}
+
 #[test]
 fn routes_mirror_the_edge() {
     let f = Fixture::new(app_spec());
@@ -1146,6 +1196,40 @@ fn snapshot_app_yaml() {
         "rendered YAML differs from {}; rerun with KUBEIFY_UPDATE_SNAPSHOTS=1 and review the diff",
         path.display()
     );
+}
+
+/// Two domains (and cron jobs) whose UUIDv7s were made in the same
+/// ~65 s window share their first 8 hex digits; every rendered object
+/// still gets its own name.
+#[test]
+fn ids_made_together_render_distinct_objects() {
+    let mut f = Fixture::new(app_spec());
+    let first = Uuid::parse_str("019b2a6e-1111-7000-8000-000000000001").unwrap();
+    let second = Uuid::parse_str("019b2a6e-2222-7000-8000-000000000002").unwrap();
+    f.routes[0].id = first.to_string();
+    let mut other = f.routes[0].clone();
+    other.id = second.to_string();
+    other.path_prefix = "/two".into();
+    f.routes.push(other);
+    let mut cron = f.crons[0].clone();
+    f.crons[0].id = first;
+    cron.id = second;
+    f.crons.push(cron);
+    let objs = resource(&f.input(ResourceKind::App, RuntimePolicy::default()));
+    let mut keys: Vec<String> = objs.iter().map(Object::key).collect();
+    let all = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), all, "duplicate object names: {keys:?}");
+    for kind in [Kind::IngressRoute, Kind::CronJob] {
+        let names: Vec<&str> = objs
+            .iter()
+            .filter(|o| o.kind == kind && !o.name.ends_with("-web"))
+            .filter(|o| !o.name.contains("-alias"))
+            .map(|o| o.name.as_str())
+            .collect();
+        assert_eq!(names.len(), 2, "{kind:?}: {names:?}");
+    }
 }
 
 #[test]
