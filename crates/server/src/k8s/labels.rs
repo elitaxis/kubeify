@@ -94,9 +94,20 @@ fn cut(s: &str, max: usize) -> &str {
     s.trim_end_matches('-')
 }
 
-/// Short form of an ID for object names (8 hex digits).
+/// Short form of an ID for object names: 8 hex digits of a SHA-256 of
+/// the whole ID. Every bit of the ID counts, so IDs that share a prefix
+/// get different names (a UUIDv7's first 8 hex digits are the top of its
+/// millisecond timestamp, shared by every ID made within ~65 s).
 #[must_use]
 pub fn short_id(id: Uuid) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(&Sha256::digest(id.as_bytes())[..4])
+}
+
+/// The short form names used until 1.4.5: the ID's first 8 hex digits.
+/// Only for recognising objects and override targets named that way.
+#[must_use]
+pub fn legacy_short_id(id: Uuid) -> String {
     id.simple().to_string()[..8].to_owned()
 }
 
@@ -104,6 +115,12 @@ pub fn short_id(id: Uuid) -> String {
 #[must_use]
 pub fn cron_job(slug: &str, cron: Uuid) -> String {
     format!("{}-c-{}", cut(slug, 40), short_id(cron))
+}
+
+/// [`cron_job`] as named until 1.4.5.
+#[must_use]
+pub fn legacy_cron_job(slug: &str, cron: Uuid) -> String {
+    format!("{}-c-{}", cut(slug, 40), legacy_short_id(cron))
 }
 
 /// Name of a pre/post deploy hook Job.
@@ -130,10 +147,22 @@ pub fn tls_secret(slug: &str, cert: Uuid) -> String {
     format!("{slug}-tls-{}", short_id(cert))
 }
 
+/// [`tls_secret`] as named until 1.4.5.
+#[must_use]
+pub fn legacy_tls_secret(slug: &str, cert: Uuid) -> String {
+    format!("{slug}-tls-{}", legacy_short_id(cert))
+}
+
 /// Base name of a domain's IngressRoutes and Middlewares.
 #[must_use]
 pub fn domain(slug: &str, domain: Uuid) -> String {
     format!("{slug}-d-{}", short_id(domain))
+}
+
+/// [`domain`] as named until 1.4.5.
+#[must_use]
+pub fn legacy_domain(slug: &str, domain: Uuid) -> String {
+    format!("{slug}-d-{}", legacy_short_id(domain))
 }
 
 /// Suffixes Kubeify appends to a resource's slug for the objects it
@@ -180,6 +209,31 @@ mod tests {
         assert!(hook_job(&slug, "pre", id).len() <= 63);
         assert!(is_dns_label(&tls_secret("web", id)));
         assert!(is_dns_label(&domain("web", id)));
+        assert!(cron_job(&slug, id).len() == legacy_cron_job(&slug, id).len());
+        assert!(domain("web", id).len() == legacy_domain("web", id).len());
+    }
+
+    #[test]
+    fn ids_made_together_get_different_names() {
+        // Two UUIDv7s of the same millisecond window: same first 8 hex
+        // digits, so the old names collided.
+        let a = Uuid::parse_str("019b2a6e-1111-7000-8000-000000000001").unwrap();
+        let b = Uuid::parse_str("019b2a6e-2222-7000-8000-000000000002").unwrap();
+        assert_eq!(legacy_short_id(a), legacy_short_id(b));
+        assert_ne!(short_id(a), short_id(b));
+        assert_ne!(domain("web", a), domain("web", b));
+        assert_ne!(tls_secret("web", a), tls_secret("web", b));
+        assert_ne!(cron_job("web", a), cron_job("web", b));
+        assert_ne!(hook_job("web", "pre", a), hook_job("web", "pre", b));
+        // Stable across releases (names must not move between passes).
+        assert_eq!(short_id(a), short_id(a));
+        assert_eq!(short_id(a).len(), 8);
+        // Many IDs of one window: no two share a name.
+        let base = a.as_u128();
+        let names: std::collections::BTreeSet<String> = (0..1_000u128)
+            .map(|n| short_id(Uuid::from_u128(base + (n << 64))))
+            .collect();
+        assert_eq!(names.len(), 1_000);
     }
 
     #[test]

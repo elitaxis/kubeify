@@ -188,6 +188,12 @@ pub async fn apply_all(
 
 /// Deletes the resource's (or environment's) objects of the pruned kinds
 /// that `keep` does not contain. Returns the deleted `Kind/name` keys.
+///
+/// Kinds go in the reverse of the apply order, so an object goes before
+/// the objects it uses: when a name changes (the 1.4.6 object names), the
+/// old IngressRoute is gone before its old Middlewares and TLS Secret,
+/// and the new ones were applied, Secrets first, before anything is
+/// pruned.
 pub async fn prune(
     client: &kube::Client,
     namespace: &str,
@@ -197,8 +203,8 @@ pub async fn prune(
 ) -> Result<Vec<String>, kube::Error> {
     let keep: BTreeSet<String> = keep.iter().map(Object::key).collect();
     let mut deleted = Vec::new();
-    for kind in kinds {
-        let api = api_for(client, *kind, Some(namespace));
+    for kind in prune_order(kinds) {
+        let api = api_for(client, kind, Some(namespace));
         let list = match api.list(&ListParams::default().labels(selector)).await {
             Ok(l) => l,
             // A CRD that is not installed (Traefik's): nothing to prune.
@@ -222,6 +228,15 @@ pub async fn prune(
         }
     }
     Ok(deleted)
+}
+
+/// `kinds` in the reverse of [`Kind::ALL`] (the apply order).
+fn prune_order(kinds: &[Kind]) -> Vec<Kind> {
+    let mut out = kinds.to_vec();
+    out.sort_by_key(|k| {
+        std::cmp::Reverse(Kind::ALL.iter().position(|a| a == k).unwrap_or(usize::MAX))
+    });
+    out
 }
 
 /// Rendered objects of `resource` whose names another resource of the
@@ -738,6 +753,18 @@ pub async fn job_logs(client: &kube::Client, ns: &str, job: &str) -> Vec<String>
 mod tests {
     use super::*;
 
+    /// An IngressRoute is pruned before the Middlewares and the TLS
+    /// Secret it may still reference.
+    #[test]
+    fn prune_removes_users_before_what_they_use() {
+        let order = prune_order(&Kind::PRUNED);
+        let at = |k: Kind| order.iter().position(|o| *o == k).unwrap();
+        assert_eq!(order.len(), Kind::PRUNED.len());
+        assert!(at(Kind::IngressRoute) < at(Kind::Middleware));
+        assert!(at(Kind::Middleware) < at(Kind::Secret));
+        assert!(at(Kind::CronJob) < at(Kind::ConfigMap));
+    }
+
     /// Council R2 (DS 6 N5): an object another resource of the namespace
     /// owns under the same name is reported, not taken over; objects
     /// rendered with another resource's label (shared claims) are skipped.
@@ -752,6 +779,7 @@ mod tests {
             body: serde_json::json!({"metadata": {"name": name,
                 "labels": {super::super::labels::RESOURCE: owner}}}),
             sensitive: false,
+            legacy_name: None,
         };
         let rendered = [
             obj(Kind::Deployment, "web", &me),
@@ -861,6 +889,7 @@ mod tests {
             namespace: Some("n".into()),
             body: serde_json::json!({"data": {"x": "1"}}),
             sensitive: false,
+            legacy_name: None,
         };
         let b = Object {
             name: "b".into(),

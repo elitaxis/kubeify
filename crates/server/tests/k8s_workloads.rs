@@ -775,7 +775,7 @@ async fn rollout_sequence(w: &World) {
     let n = ns.get(&ns_prod).await.unwrap();
     let nl = n.metadata.labels.unwrap();
     assert_eq!(nl["pod-security.kubernetes.io/enforce"], "baseline");
-    let route_name = format!("web-d-{}", &dom_id.simple().to_string()[..8]);
+    let route_name = kubeify_server::k8s::labels::domain("web", dom_id);
     let routes = Api::<DynamicObject>::namespaced_with(
         kube.clone(),
         &ns_prod,

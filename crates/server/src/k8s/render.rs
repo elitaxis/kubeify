@@ -231,6 +231,9 @@ pub struct Object {
     pub body: Value,
     /// Holds secret values (masked in the YAML view).
     pub sensitive: bool,
+    /// The name this object had until 1.4.5, when it differs: override
+    /// patches saved against that name still find it.
+    pub legacy_name: Option<String>,
 }
 
 impl Object {
@@ -246,6 +249,7 @@ impl Object {
             namespace: ns.map(str::to_owned),
             body,
             sensitive: false,
+            legacy_name: None,
         }
     }
 
@@ -262,6 +266,7 @@ impl Object {
             namespace: meta.namespace.clone(),
             body,
             sensitive: false,
+            legacy_name: None,
         }
     }
 
@@ -269,6 +274,14 @@ impl Object {
     #[must_use]
     pub fn key(&self) -> String {
         format!("{}/{}", self.kind.as_str(), self.name)
+    }
+
+    /// `Kind/name` under the name used until 1.4.5 (`None`: unchanged).
+    #[must_use]
+    pub fn legacy_key(&self) -> Option<String> {
+        self.legacy_name
+            .as_ref()
+            .map(|n| format!("{}/{n}", self.kind.as_str()))
     }
 
     /// The body with Secret values replaced by `<redacted>`.
@@ -613,6 +626,7 @@ fn egress_policy(labels: &BTreeMap<String, String>, ns: Option<&str>, c: &Cluste
         namespace: ns.map(str::to_owned),
         body,
         sensitive: false,
+        legacy_name: None,
     }
 }
 
@@ -1860,6 +1874,8 @@ fn routes(i: &ResourceInput<'_>, labels: &BTreeMap<String, String>) -> Vec<Objec
         }
         let https = r.upstream.scheme == kubeify_core::routing::UpstreamScheme::Https;
         let base = l::domain(i.slug, domain_id);
+        let legacy_base = l::legacy_domain(i.slug, domain_id);
+        let first = out.len();
         let mut chain = Vec::new();
         let mut add = |suffix: &str, spec: Value, out: &mut Vec<Object>| {
             let name = format!("{base}-{suffix}");
@@ -2047,6 +2063,11 @@ fn routes(i: &ResourceInput<'_>, labels: &BTreeMap<String, String>) -> Vec<Objec
                                    "services": [{"name": "noop@internal", "kind": "TraefikService"}]}]}),
             ));
         }
+        for o in &mut out[first..] {
+            if let Some(rest) = o.name.strip_prefix(base.as_str()) {
+                o.legacy_name = Some(format!("{legacy_base}{rest}"));
+            }
+        }
     }
     for (name, c) in tls_used {
         let mut o = Object::typed(
@@ -2074,6 +2095,7 @@ fn routes(i: &ResourceInput<'_>, labels: &BTreeMap<String, String>) -> Vec<Objec
             },
         );
         o.sensitive = true;
+        o.legacy_name = Some(l::legacy_tls_secret(i.slug, c.certificate_id));
         out.push(o);
     }
     out
@@ -2121,7 +2143,7 @@ fn cron_job(i: &ResourceInput<'_>, t: &Track<'_>, c: &Cron) -> Object {
     let mut labels = i.labels();
     labels.insert(l::CRON.into(), c.id.to_string());
     labels.insert(l::ROLE.into(), "cron".into());
-    Object::typed(
+    let mut o = Object::typed(
         Kind::CronJob,
         &name,
         ns,
@@ -2157,7 +2179,9 @@ fn cron_job(i: &ResourceInput<'_>, t: &Track<'_>, c: &Cron) -> Object {
             }),
             ..CronJob::default()
         },
-    )
+    );
+    o.legacy_name = Some(l::legacy_cron_job(i.slug, c.id));
+    o
 }
 
 /// A pre- or post-deploy hook Job of a release (`phase`: `pre` / `post`):

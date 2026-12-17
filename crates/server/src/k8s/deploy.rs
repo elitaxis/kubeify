@@ -2374,6 +2374,7 @@ mod tests {
             namespace: Some("ns".into()),
             body: json!({}),
             sensitive: false,
+            legacy_name: None,
         };
         let objects = vec![
             obj(Kind::PersistentVolumeClaim, "files-data"),
@@ -2426,6 +2427,7 @@ mod tests {
             namespace: None,
             body: json!({}),
             sensitive: false,
+            legacy_name: None,
         };
         let out = expand_overrides(
             std::slice::from_ref(&p),
