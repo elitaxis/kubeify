@@ -2603,7 +2603,13 @@ millisecond timestamp, so two domains made within ~65 s shared a name. After
 an upgrade the first pass applies the new names (TLS Secrets before the
 routes that use them), then prunes the old ones by label; override patches
 saved against an old name (`Object::legacy_name`) still find their object.
-A CronJob's run history starts over once, with the new CronJob.
+A CronJob's run history starts over once, with the new CronJob. An old-named
+CronJob with a run in progress is suspended, not deleted (that would delete
+its running Job), and a `Forbid` cron's new CronJob is applied suspended
+until that run is over (`apply::hold_renamed_cron_jobs`); the first pass
+after it resumes the new one and deletes the old one. A hook Job started
+under its old name before the upgrade (the deployment job runs again after
+the restart) is waited for instead of being started a second time.
 
 **Reconciler** (`k8s/reconcile.rs`, leader role `k8s`). Every
 `clusters.reconcile_interval` (60 s), for each cluster and each resource
