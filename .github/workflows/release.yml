@@ -135,7 +135,7 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
           # No cache restore/save in release builds (clean runner policy at top).
           use-cache: false
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: ${{ env.CARGO_ZIGBUILD }}
       - name: Reproducible release build (embeds the minisign public key)
@@ -391,7 +391,7 @@ jobs:
           cargo xtask channel-head --version "$VERSION" --existing "$RUNNER_TEMP/existing-tags" \
             | tee -a "$GITHUB_OUTPUT"
       - name: Create the GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           name: Kubeify ${{ env.VERSION }}
           body_path: ${{ runner.temp }}/notes.md
