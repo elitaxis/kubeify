@@ -57,6 +57,10 @@ use super::{Report, Runtime, RuntimeError, docker_status, list_managed, stage, s
 #[path = "build_railpack.rs"]
 mod railpack;
 
+// Build insights and the shared build cache (decision n87).
+#[path = "build_insights.rs"]
+mod insights;
+
 /// The BuildKit socket inside the daemon and build containers.
 const SOCKET_DIR: &str = "/run/buildkit";
 /// A daemon with no build for this long is stopped (its state is kept).
@@ -2753,30 +2757,28 @@ async fn build_in(
                 );
             }
         }
-        if let Some(key) = cache {
-            let comp = if img.component.is_empty() {
-                "_"
-            } else {
-                img.component.as_str()
-            };
-            let dir = format!("/cache/{key}/{comp}");
-            // `key` is the branch: the volume at /cache is this resource's.
-            let exists = quiet(
-                docker,
-                &ws.container,
-                &["test", "-f", &format!("{dir}/index.json")],
-                cancel,
-                scrub,
-            )
-            .await?;
-            if exists.code == 0 && !cmd.refresh_base {
-                args.extend(["--import-cache".into(), format!("type=local,src={dir}")]);
-            }
-            args.extend([
-                "--export-cache".into(),
-                format!("type=local,dest={dir},mode=max"),
-            ]);
-        }
+        // Build cache (n87): the shared registry cache when the control
+        // plane sent refs, else the local directory (`key` is the branch:
+        // the volume at /cache is this resource's).
+        let registry_cache = insights::registry_args(img, registry, cmd.refresh_base, &mut args)?;
+        let local_cache = match (cache, &registry_cache) {
+            (Some(key), None) => Some((
+                key,
+                insights::local_args(
+                    docker,
+                    ws,
+                    cmd,
+                    key,
+                    &img.component,
+                    &mut args,
+                    cancel,
+                    scrub,
+                    report,
+                )
+                .await?,
+            )),
+            _ => None,
+        };
         stage(
             report,
             pct,
@@ -2787,6 +2789,7 @@ async fn build_in(
             },
         );
         let mut progress = Progress::default();
+        let mut steps = insights::StepParser::default();
         let r = run(
             docker,
             &ws.container,
@@ -2796,6 +2799,7 @@ async fn build_in(
             cancel,
             scrub,
             &mut |stream, line| {
+                steps.line(line);
                 if progress.line(line) {
                     report.progress(
                         Some(pct + 5),
@@ -2870,6 +2874,20 @@ async fn build_in(
         );
         let _ = parsed;
         report.log(pb::log_chunk::Stream::System, &format!("[push] {pinned}"));
+        insights::finish_image(
+            docker,
+            ws,
+            steps,
+            img,
+            cmd,
+            registry_cache,
+            local_cache,
+            registry,
+            scrub,
+            report,
+            &mut result,
+        )
+        .await;
         result.images.push(pb::BuiltImage {
             component: img.component.clone(),
             digest,
@@ -2877,7 +2895,7 @@ async fn build_in(
             builder: used.as_str().to_owned(),
             exposed_port,
         });
-        if let Some(key) = cache {
+        if let (Some(key), Some(_)) = (cache, local_cache) {
             let comp = if img.component.is_empty() {
                 "_"
             } else {

@@ -29,7 +29,6 @@ use kubeify_db::queue::{JobContext, JobError};
 use kubeify_db::servers::{self as servers_db, CommandState, ServerStatus};
 use kubeify_proto::agent::v1 as pb;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::job::{End, Relay, log, relay};
 use super::snapshot::{self, SecretBundle, ServiceEnv};
@@ -199,6 +198,14 @@ pub async fn choose_builder_for(
             ..*c
         })
         .collect();
+    // Cache affinity (n87): the server with this resource's local cache.
+    if let Some(s) = super::build_cache::affinity(
+        state, resource, spec, untrusted, &preferred, app, require, None,
+    )
+    .await
+    {
+        return Ok(s);
+    }
     pick_builder(&preferred, spec.build.server_id, app, require)
         .or_else(|_| pick_builder(&candidates, spec.build.server_id, app, require))
         .map(ServerId::from_uuid)
@@ -567,6 +574,19 @@ pub async fn run(
 
     // What: the repository and, for compose, the stack.
     let git = source.git().map(|(u, r)| (u.to_owned(), r.to_owned()));
+    // Build insights (n87): the build's row; the deployment's end closes it.
+    super::build_insights::start(
+        state,
+        d.id,
+        resource,
+        builder,
+        git.as_ref().map_or("", |g| g.1.as_str()),
+        &builder_row.as_ref().map_or_else(String::new, |s| {
+            kubeify_core::deploy::build_cache::arch_key(&spec.build.platforms, &s.arch)
+        }),
+        "none",
+    )
+    .await;
     if let Some((url, _)) = &git
         && GitUrl::parse(url).is_err()
     {
@@ -742,6 +762,7 @@ pub async fn run(
     let mut main_build: Option<(kubeify_core::deploy::railpack::Resolved, Option<u16>)> = None;
     let mut pinned_by_component: BTreeMap<String, String> = BTreeMap::new();
     if builds.is_empty() {
+        super::build_insights::nothing_built(state, d.id).await;
         set_stage(
             stages,
             Stage::Build,
@@ -797,6 +818,42 @@ pub async fn run(
             .map(|b| target.repository(resource.org_id, resource.id, &b.component))
             .collect();
         let timeout = Duration::from_secs(u64::from(spec.build.timeout_seconds));
+        // Shared build cache (n87): backend, refs and token scopes.
+        let cache_plan = match &builder_row {
+            Some(row) => {
+                let images: Vec<(String, String)> = builds
+                    .iter()
+                    .zip(&repos)
+                    .map(|(b, r)| (b.component.clone(), r.clone()))
+                    .collect();
+                super::build_cache::plan(
+                    state,
+                    resource,
+                    &spec,
+                    &git_ref,
+                    &spec.build.platforms,
+                    row,
+                    untrusted,
+                    &target,
+                    &images,
+                )
+                .await?
+            }
+            None => super::build_cache::CachePlan::default(),
+        };
+        for line in &cache_plan.notes {
+            log(state, d.id, "system", line).await;
+        }
+        super::build_insights::start(
+            state,
+            d.id,
+            resource,
+            builder,
+            &git_ref,
+            &cache_plan.arch,
+            cache_plan.backend_str(),
+        )
+        .await;
         let reg = if target.kind == "managed" {
             let token = registry::token(
                 state,
@@ -806,6 +863,7 @@ pub async fn run(
                         repository: r.clone(),
                         actions: vec!["pull", "push"],
                     })
+                    .chain(cache_plan.token_access())
                     .collect::<Vec<_>>(),
                 timeout + Duration::from_secs(1800),
             )
@@ -838,13 +896,6 @@ pub async fn run(
         )
         .await
         .map_err(|e| JobError::permanent(e.to_string()))?;
-        let cache_key = (spec.build.cache_mb > 0).then(|| {
-            format!(
-                "{}/{}",
-                resource.id.as_uuid().simple(),
-                &hex::encode(Sha256::digest(git_ref.as_bytes()))[..16]
-            )
-        });
         let cmd = AgentCommand::BuildImage(Box::new(pb::BuildImage {
             build_id: d.id.as_uuid().simple().to_string(),
             resource_id: resource.id.to_string(),
@@ -874,6 +925,8 @@ pub async fn run(
                     } else {
                         railpack_secrets_hash(&d.config, &b.args, &bundle.build_secret)
                     },
+                    cache_imports: cache_plan.refs_for(&b.component).0,
+                    cache_export: cache_plan.refs_for(&b.component).1,
                 })
                 .collect(),
             secrets: bundle
@@ -883,7 +936,12 @@ pub async fn run(
                 .collect(),
             platforms: spec.build.platforms.clone(),
             registry: Some(reg),
-            cache_key: cache_key.unwrap_or_default(),
+            cache_key: cache_plan.cache_key(),
+            cache_fallback_key: if cache_plan.cache_key().is_empty() {
+                String::new()
+            } else {
+                cache_plan.fallback_key.clone()
+            },
             cache_max_bytes: u64::from(spec.build.cache_mb) * 1024 * 1024,
             untrusted,
             // "Rebuild with updated base" (the resource's Security tab).
@@ -983,6 +1041,15 @@ pub async fn run(
                 main_build = kubeify_core::deploy::railpack::Resolved::parse(used)
                     .map(|r| (r, u16::try_from(img.exposed_port).ok().filter(|p| *p > 0)));
             }
+        }
+        // Shared build cache and build insights (n87).
+        for line in
+            super::build_cache::record(state, resource, &spec, &cache_plan, builder, &result).await
+        {
+            log(state, d.id, "system", &line).await;
+        }
+        if let Some(line) = super::build_insights::finish(state, d.id, resource, &result).await {
+            log(state, d.id, "system", &line).await;
         }
         set_stage(stages, Stage::Build, StageState::Succeeded, None);
         set_stage(

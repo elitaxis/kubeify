@@ -662,6 +662,10 @@ fn capabilities(mesh: &dyn MeshAgent, github_runner: bool) -> Vec<String> {
         kubeify_core::deploy::railpack::CAPABILITY.to_owned(),
         // `BuildImage.untrusted` builds on a separate per-org daemon.
         kubeify_core::deploy::build::UNTRUSTED_BUILDS_CAPABILITY.to_owned(),
+        // `BuildImageSpec.cache_imports`/`cache_export` (the shared
+        // registry build cache), the default branch's local cache, and
+        // build steps in `BuildImageResult` (n87).
+        kubeify_core::deploy::build_cache::CAPABILITY.to_owned(),
         // Mesh entrypoints, forwarding, named middlewares and backend
         // options in routing documents.
         kubeify_core::routing::model::MESH_INGRESS_CAPABILITY.to_owned(),

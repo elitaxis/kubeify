@@ -224,6 +224,19 @@ async fn finish_with(
     )
     .await?;
     if finished {
+        // A build still running ends with its deployment (n87).
+        if matches!(
+            end.state,
+            DeploymentState::Failed | DeploymentState::Cancelled
+        ) {
+            kubeify_db::build_insights::end_running(
+                &mut *tx,
+                d.id.as_uuid(),
+                end.state.as_str(),
+                end.code.as_deref(),
+            )
+            .await?;
+        }
         let slug = db::get_resource(&mut *tx, d.resource_id)
             .await?
             .map_or_else(|| d.resource_id.to_string(), |r| r.slug);

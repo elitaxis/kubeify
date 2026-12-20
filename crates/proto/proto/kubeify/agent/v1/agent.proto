@@ -1242,6 +1242,18 @@ message BuildImageSpec {
   // their values. Empty from older control planes: the agent then uses a
   // random value (no cached layers that read variables, no leak).
   string secrets_hash = 10;
+
+  // --- Shared build cache (decision n87; field numbers 40+ are kept for
+  // it so they never clash with other build additions).
+  // BuildKit registry cache refs (`registry/repository:tag`) to import, in
+  // order (this branch's, then the default branch's). When any of these or
+  // `cache_export` is set, the image uses the registry cache instead of
+  // the local cache directory (`BuildImage.cache_key`). Agents without
+  // `build_cache_registry` ignore both and use the local cache.
+  repeated string cache_imports = 40;
+  // The registry cache ref this build exports to (mode=max, OCI image
+  // manifest; an export failure only warns). "" = import only.
+  string cache_export = 41;
 }
 
 // A pinned tool archive (`.tar.gz` holding one binary).
@@ -1317,6 +1329,12 @@ message BuildImage {
   // not imported; it is refreshed). Agents of earlier releases ignore it
   // and build as usual.
   bool refresh_base = 15;
+
+  // --- Shared build cache (decision n87).
+  // Local cache only: the directory key (`<resource>/<branch>`, as
+  // `cache_key`) of the default branch, imported as well when it exists on
+  // this server (a new branch starts from the default branch's cache).
+  string cache_fallback_key = 40;
 }
 
 message BuiltImage {
@@ -1380,6 +1398,52 @@ message BuildImageResult {
   // Steps served from the cache / total steps (informational).
   uint32 cached_steps = 5;
   uint32 total_steps = 6;
+
+  // --- Build insights and the shared cache (decision n87).
+  // The steps of every image's build, parsed from BuildKit's plain
+  // progress (at most 1000, names scrubbed and capped). Agents of earlier
+  // releases send none.
+  repeated BuildStep steps = 40;
+  // More steps ran than `steps` holds.
+  bool steps_truncated = 41;
+  // What each image did with its build cache.
+  repeated BuildCacheUse cache = 42;
+}
+
+// One BuildKit step (vertex) of an image's build.
+message BuildStep {
+  // Compose service ("" for single-image builds).
+  string component = 1;
+  // `linux/amd64`, ...: from the step's name in multi-platform builds,
+  // else the build's own platform.
+  string platform = 2;
+  // As BuildKit names it (`[build 2/4] RUN npm ci`), scrubbed, at most 256
+  // characters.
+  string name = 3;
+  // Wall time BuildKit reported (`DONE 1.2s`); 0 when cached.
+  uint64 duration_ms = 4;
+  bool cached = 5;
+  // "done", "cached", "error", "canceled" or "incomplete" (no end seen).
+  string state = 6;
+  // Order of the step within its image's build.
+  uint32 index = 7;
+}
+
+// How one image's build used its cache.
+message BuildCacheUse {
+  string component = 1;
+  // "local" or "registry".
+  string backend = 2;
+  // A cache was imported (registry: an import ran without an error;
+  // local: a cache directory existed).
+  bool imported = 3;
+  // The cache was exported (written) without an error.
+  bool exported = 4;
+  // Size of what was exported, bytes (0: unknown).
+  uint64 size_bytes = 5;
+  // Why reading or writing the cache failed (scrubbed, short); the build
+  // went on without it.
+  string warning = 6;
 }
 
 // Removes build cache directories of a resource (one key, or all with an
