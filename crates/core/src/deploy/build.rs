@@ -474,23 +474,44 @@ impl BuildSettings {
                 format!("between 60 and {MAX_BUILD_TIMEOUT}"),
             );
         }
-        let mut seen = BTreeSet::new();
-        if self.platforms.len() > PLATFORMS.len() {
-            p.push("build/platforms", "too_many", "too many platforms");
-        }
-        for (i, pl) in self.platforms.iter().enumerate() {
-            if !PLATFORMS.contains(&pl.as_str()) {
-                p.push(
-                    &format!("build/platforms/{i}"),
-                    "platform_unknown",
-                    format!("one of {}", PLATFORMS.join(", ")),
-                );
-            }
-            if !seen.insert(pl) {
-                p.push(&format!("build/platforms/{i}"), "duplicate", "listed twice");
-            }
+        for (field, code, message) in check_platforms(&self.platforms) {
+            p.push(&format!("build/{field}"), code, message);
         }
     }
+}
+
+/// The problems of a list of target platforms (the resource's
+/// `build.platforms`, or a `kubeify build --platform` override): too many,
+/// unknown, listed twice. Fields are relative (`platforms`,
+/// `platforms/<i>`).
+#[must_use]
+pub fn check_platforms(platforms: &[String]) -> Vec<(String, &'static str, String)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    if platforms.len() > PLATFORMS.len() {
+        out.push((
+            "platforms".to_owned(),
+            "too_many",
+            "too many platforms".to_owned(),
+        ));
+    }
+    for (i, pl) in platforms.iter().enumerate() {
+        if !PLATFORMS.contains(&pl.as_str()) {
+            out.push((
+                format!("platforms/{i}"),
+                "platform_unknown",
+                format!("one of {}", PLATFORMS.join(", ")),
+            ));
+        }
+        if !seen.insert(pl) {
+            out.push((
+                format!("platforms/{i}"),
+                "duplicate",
+                "listed twice".to_owned(),
+            ));
+        }
+    }
+    out
 }
 
 /// A server that could run a build.

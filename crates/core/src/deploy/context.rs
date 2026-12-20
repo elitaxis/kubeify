@@ -18,14 +18,22 @@
 //! - hard links to anything but an earlier regular file of the archive;
 //! - more than [`Limits::max_files`] entries or more than
 //!   [`Limits::max_unpacked_bytes`] of file content (and a decompressed
-//!   stream far beyond that: a decompression bomb).
+//!   stream far beyond that: a decompression bomb);
+//! - metadata entries (GNU long names and links, PAX headers) larger than
+//!   [`MAX_METADATA_ENTRY_BYTES`] (checked from the raw header before any
+//!   of it is read), or two of a kind for one entry, so at most a few of
+//!   them are ever held in memory.
+//!
+//! The format is detected from the first bytes however the upload is
+//! split; after the archive's end the rest of the input (padding, a
+//! compression trailer) is read to its end, still under the caps.
 //!
 //! With an output builder, [`walk`] re-writes what it accepted as a plain
 //! tar with normalized headers (owner 0:0, modes 0644/0755/0777, no
 //! set-id bits), which is all the agent ever unpacks.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 
 /// Agent capability: `BuildImage.context` (an uploaded build context
 /// fetched with `AgentControl.FetchBuildContext`) instead of a Git source.
@@ -42,6 +50,11 @@ pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_NAME_BYTES: usize = 255;
 /// Deepest entry path (components).
 pub const MAX_DEPTH: usize = 128;
+/// Largest metadata entry (a GNU long name or long link, a PAX extended or
+/// global header): paths are at most [`MAX_PATH_BYTES`], so this is ample.
+pub const MAX_METADATA_ENTRY_BYTES: u64 = 64 * 1024;
+/// Bytes the format detection needs (a tar header's `ustar` magic).
+const DETECT_BYTES: usize = 262;
 /// Media type of a plain tar upload.
 pub const TAR: &str = "application/x-tar";
 /// Media type of a gzip-compressed upload.
@@ -322,17 +335,26 @@ fn kind_name(t: tar::EntryType) -> &'static str {
 /// A [`ContextError`] for the first refused entry, a damaged archive or a
 /// cap; [`ContextError::Write`] when `out` fails.
 pub fn walk<R: Read, W: Write>(
-    input: R,
+    mut input: R,
     limits: &Limits,
     mut out: Option<&mut tar::Builder<W>>,
 ) -> Result<Stats, ContextError> {
-    let mut buffered = BufReader::with_capacity(64 * 1024, input);
-    let head = buffered
-        .fill_buf()
-        .map_err(|e| ContextError::Malformed(e.to_string()))?;
-    let compression = Compression::detect(head).ok_or_else(|| {
+    // The prefix detection needs, however the input arrives split (an
+    // upload comes in pieces of any size); then replayed into the decoder.
+    let mut head = Vec::with_capacity(DETECT_BYTES);
+    let mut piece = [0_u8; DETECT_BYTES];
+    while head.len() < DETECT_BYTES {
+        match input.read(&mut piece[..DETECT_BYTES - head.len()]) {
+            Ok(0) => break,
+            Ok(n) => head.extend_from_slice(&piece[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(ContextError::Malformed(e.to_string())),
+        }
+    }
+    let compression = Compression::detect(&head).ok_or_else(|| {
         ContextError::Malformed("expected a tar, tar.gz or tar.zst archive".to_owned())
     })?;
+    let buffered = BufReader::with_capacity(64 * 1024, std::io::Cursor::new(head).chain(input));
     // Headers, padding and long names on top of the content.
     let stream_cap = limits
         .max_unpacked_bytes
@@ -355,12 +377,149 @@ pub fn walk<R: Read, W: Write>(
         left: stream_cap,
         hit: false,
     };
-    let result = walk_tar(&mut capped, limits, &mut out, compression);
+    let result = walk_tar(&mut capped, limits, &mut out, compression).and_then(|stats| {
+        // After the archive's end: the rest (tar padding, the compression
+        // trailer, later frames) is read to the end, under the same cap,
+        // so the sender is never cut off and a damaged trailer is caught.
+        std::io::copy(&mut capped, &mut std::io::sink())
+            .map_err(|e| ContextError::Malformed(e.to_string()))?;
+        Ok(stats)
+    });
     match result {
         Err(ContextError::Malformed(_)) if capped.hit => {
             Err(ContextError::TooLarge(limits.max_unpacked_bytes))
         }
         r => r,
+    }
+}
+
+/// Metadata entries that describe the next entry (n88 × tar 0.4: read
+/// here, in raw mode, with a size cap, instead of by the tar crate, which
+/// buffers them whole).
+#[derive(Default)]
+struct Pending {
+    long_name: Option<Vec<u8>>,
+    long_link: Option<Vec<u8>>,
+    pax_path: Option<Vec<u8>>,
+    pax_link: Option<Vec<u8>>,
+    pax_size: Option<u64>,
+    any: bool,
+}
+
+/// Reads one metadata entry of `size` bytes (its header's), refusing one
+/// beyond [`MAX_METADATA_ENTRY_BYTES`] before reading any of it.
+fn read_metadata<R: Read>(entry: &mut R, size: u64, what: &str) -> Result<Vec<u8>, ContextError> {
+    if size > MAX_METADATA_ENTRY_BYTES {
+        return Err(ContextError::Malformed(format!(
+            "a {what} of {size} bytes (at most {MAX_METADATA_ENTRY_BYTES})"
+        )));
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    entry
+        .take(size)
+        .read_to_end(&mut buf)
+        .map_err(|e| ContextError::Malformed(e.to_string()))?;
+    if buf.len() as u64 != size {
+        return Err(ContextError::Malformed(format!("a {what} is truncated")));
+    }
+    Ok(buf)
+}
+
+/// A GNU long name or link: NUL-terminated.
+fn strip_nul(mut v: Vec<u8>) -> Vec<u8> {
+    while v.last() == Some(&0) {
+        v.pop();
+    }
+    v
+}
+
+/// One PAX record: key and value.
+type PaxRecord<'a> = (&'a [u8], &'a [u8]);
+
+/// The records (`<len> <key>=<value>\n`) of a PAX extended header.
+fn pax_records(data: &[u8]) -> Result<Vec<PaxRecord<'_>>, ContextError> {
+    let bad = || ContextError::Malformed("a damaged PAX header".to_owned());
+    let mut out = Vec::new();
+    let mut rest = data;
+    while !rest.is_empty() && !rest.iter().all(|b| *b == 0) {
+        let sp = rest.iter().position(|b| *b == b' ').ok_or_else(bad)?;
+        let len: usize = std::str::from_utf8(&rest[..sp])
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(bad)?;
+        if len <= sp + 1 || len > rest.len() || rest[len - 1] != b'\n' {
+            return Err(bad());
+        }
+        let record = &rest[sp + 1..len - 1];
+        let eq = record.iter().position(|b| *b == b'=').ok_or_else(bad)?;
+        out.push((&record[..eq], &record[eq + 1..]));
+        rest = &rest[len..];
+    }
+    Ok(out)
+}
+
+impl Pending {
+    /// Takes a metadata entry. `Ok(false)`: `kind` is a real entry.
+    fn take<R: Read>(
+        &mut self,
+        kind: tar::EntryType,
+        entry: &mut R,
+        size: u64,
+    ) -> Result<bool, ContextError> {
+        let twice = |what: &str| {
+            ContextError::Malformed(format!("two {what}s for one entry of the archive"))
+        };
+        match kind {
+            tar::EntryType::GNULongName => {
+                let v = strip_nul(read_metadata(entry, size, "long name")?);
+                if self.long_name.replace(v).is_some() {
+                    return Err(twice("long name"));
+                }
+            }
+            tar::EntryType::GNULongLink => {
+                let v = strip_nul(read_metadata(entry, size, "long link")?);
+                if self.long_link.replace(v).is_some() {
+                    return Err(twice("long link"));
+                }
+            }
+            tar::EntryType::XHeader => {
+                if self.pax_path.is_some() || self.pax_link.is_some() || self.pax_size.is_some() {
+                    return Err(twice("PAX header"));
+                }
+                let data = read_metadata(entry, size, "PAX header")?;
+                for (k, v) in pax_records(&data)? {
+                    match k {
+                        b"path" => self.pax_path = Some(v.to_vec()),
+                        b"linkpath" => self.pax_link = Some(v.to_vec()),
+                        b"size" => {
+                            self.pax_size = Some(
+                                std::str::from_utf8(v)
+                                    .ok()
+                                    .and_then(|n| n.parse().ok())
+                                    .ok_or_else(|| {
+                                        ContextError::Malformed("a damaged PAX size".to_owned())
+                                    })?,
+                            );
+                        }
+                        k if k.starts_with(b"GNU.sparse.") => {
+                            return Err(ContextError::EntryType {
+                                path: "(PAX)".to_owned(),
+                                kind: "sparse file",
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Global: nothing of it applies here (read and dropped).
+            tar::EntryType::XGlobalHeader => {
+                read_metadata(entry, size, "PAX global header")?;
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        }
+        self.any = true;
+        Ok(true)
     }
 }
 
@@ -381,16 +540,33 @@ fn walk_tar<R: Read, W: Write>(
     let mut files: HashSet<String> = HashSet::new();
     let mut links: HashSet<String> = HashSet::new();
     let mut archive = tar::Archive::new(input);
-    for entry in archive.entries().map_err(malformed)? {
+    // Raw: long names, long links and PAX headers come as entries of their
+    // own, read here under a size cap (`Pending`).
+    let mut pending = Pending::default();
+    for entry in archive.entries().map_err(malformed)?.raw(true) {
         let mut entry = entry.map_err(malformed)?;
         let kind = entry.header().entry_type();
-        if matches!(
-            kind,
-            tar::EntryType::XGlobalHeader | tar::EntryType::XHeader
-        ) {
+        let size = entry.size();
+        if pending.take(kind, &mut entry, size)? {
             continue;
         }
-        let raw = entry.path_bytes().into_owned();
+        let meta = std::mem::take(&mut pending);
+        if meta.pax_size.is_some_and(|n| n != size) {
+            return Err(ContextError::Malformed(
+                "a PAX size that differs from its entry's header".to_owned(),
+            ));
+        }
+        let raw = meta
+            .pax_path
+            .or(meta.long_name)
+            .unwrap_or_else(|| entry.header().path_bytes().into_owned());
+        let link_raw = meta.pax_link.or(meta.long_link).unwrap_or_else(|| {
+            entry
+                .header()
+                .link_name_bytes()
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_default()
+        });
         let Some(path) = normalize_path(&raw)? else {
             // The root (`./`): nothing to create.
             if kind.is_dir() {
@@ -476,11 +652,7 @@ fn walk_tar<R: Read, W: Write>(
                 }
             }
             tar::EntryType::Symlink => {
-                let target = entry
-                    .link_name_bytes()
-                    .map(std::borrow::Cow::into_owned)
-                    .unwrap_or_default();
-                let target = check_symlink_target(&path, &target)?;
+                let target = check_symlink_target(&path, &link_raw)?;
                 stats.symlinks += 1;
                 links.insert(path.clone());
                 if let Some(b) = out.as_deref_mut() {
@@ -491,11 +663,7 @@ fn walk_tar<R: Read, W: Write>(
                 }
             }
             tar::EntryType::Link => {
-                let raw_target = entry
-                    .link_name_bytes()
-                    .map(std::borrow::Cow::into_owned)
-                    .unwrap_or_default();
-                let target = normalize_path(&raw_target)
+                let target = normalize_path(&link_raw)
                     .ok()
                     .flatten()
                     .filter(|t| files.contains(t))
@@ -519,6 +687,11 @@ fn walk_tar<R: Read, W: Write>(
                 });
             }
         }
+    }
+    if pending.any {
+        return Err(ContextError::Malformed(
+            "the archive ends with metadata for an entry it does not have".to_owned(),
+        ));
     }
     if let Some(b) = out.as_deref_mut() {
         b.finish().map_err(write)?;
@@ -613,6 +786,144 @@ mod tests {
     }
 
     use tar::EntryType as T;
+
+    /// Gives out at most `n` bytes per read, and counts what was read.
+    struct Trickle<'a> {
+        data: &'a [u8],
+        n: usize,
+        read: usize,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let k = self.n.min(buf.len()).min(self.data.len() - self.read);
+            buf[..k].copy_from_slice(&self.data[self.read..self.read + k]);
+            self.read += k;
+            Ok(k)
+        }
+    }
+
+    fn meta_header(kind: tar::EntryType, size: u64) -> Vec<u8> {
+        let mut h = tar::Header::new_gnu();
+        h.as_gnu_mut().unwrap().name[..13].copy_from_slice(b"././@LongLink");
+        h.set_entry_type(kind);
+        h.set_size(size);
+        h.set_mode(0o644);
+        h.set_cksum();
+        h.as_bytes().to_vec()
+    }
+
+    fn padded(mut v: Vec<u8>) -> Vec<u8> {
+        let pad = (512 - v.len() % 512) % 512;
+        v.extend(std::iter::repeat_n(0_u8, pad));
+        v
+    }
+
+    #[test]
+    fn detection_does_not_depend_on_how_the_input_is_split() {
+        let tar = ustar(&[("Dockerfile", T::Regular, "", b"FROM scratch\n")]);
+        for data in [
+            tar.clone(),
+            gz(&tar),
+            zstd::encode_all(&tar[..], 1).unwrap(),
+        ] {
+            for n in [1, 3, 100] {
+                let mut r = Trickle {
+                    data: &data,
+                    n,
+                    read: 0,
+                };
+                let stats = walk::<_, Vec<u8>>(&mut r, &Limits::default(), None).unwrap();
+                assert_eq!(stats.files, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn the_input_is_read_to_its_end_after_the_archive() {
+        // Record padding (tar writes 10 KiB records) and a gzip trailer in
+        // a later read: consumed, not cut off.
+        let mut tar = ustar(&[("Dockerfile", T::Regular, "", b"FROM scratch\n")]);
+        tar.extend([0_u8; 10240]);
+        for data in [tar.clone(), gz(&tar)] {
+            let mut r = Trickle {
+                data: &data,
+                n: 700,
+                read: 0,
+            };
+            walk::<_, Vec<u8>>(&mut r, &Limits::default(), None).unwrap();
+            assert_eq!(r.read, data.len());
+        }
+    }
+
+    #[test]
+    fn metadata_entries_are_capped_before_they_are_read() {
+        // A long name claiming 1 GiB, with no data at all: refused from
+        // its header (the tar crate would buffer it whole first).
+        let mut data = meta_header(T::GNULongName, 1 << 30);
+        data.extend([0_u8; 1024]);
+        let e = check(&data).unwrap_err();
+        assert_eq!(e.code(), "context_malformed");
+        assert!(e.to_string().contains("at most 65536"), "{e}");
+        let mut data = meta_header(T::XHeader, MAX_METADATA_ENTRY_BYTES + 1);
+        data.extend([0_u8; 1024]);
+        assert!(check(&data).unwrap_err().to_string().contains("PAX header"));
+        // Two long names for one entry: refused.
+        let mut data = meta_header(T::GNULongName, 4);
+        data.extend(padded(b"aaa\0".to_vec()));
+        data.extend(meta_header(T::GNULongName, 4));
+        data.extend(padded(b"bbb\0".to_vec()));
+        data.extend(ustar(&[("x", T::Regular, "", b"x")]));
+        assert!(
+            check(&data)
+                .unwrap_err()
+                .to_string()
+                .contains("two long names")
+        );
+    }
+
+    #[test]
+    fn long_names_and_pax_paths_still_apply() {
+        // tar::Builder writes a GNU long name for a long path.
+        let long = format!("{}/Dockerfile", "d".repeat(150));
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(1);
+        h.set_mode(0o644);
+        b.append_data(&mut h, &long, &b"x"[..]).unwrap();
+        let data = b.into_inner().unwrap();
+        let mut out = tar::Builder::new(Vec::new());
+        walk(&data[..], &Limits::default(), Some(&mut out)).unwrap();
+        let written = out.into_inner().unwrap();
+        let mut a = tar::Archive::new(&written[..]);
+        let names: Vec<String> = a
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [long]);
+        // A PAX path wins over the header's name, and is checked.
+        let pax = |path: &str| {
+            let rec = {
+                let body = format!(" path={path}\n");
+                let mut len = body.len() + 1;
+                while len.to_string().len() + body.len() != len {
+                    len = len.to_string().len() + body.len();
+                }
+                format!("{len}{body}")
+            };
+            let mut data = meta_header(T::XHeader, rec.len() as u64);
+            data.extend(padded(rec.into_bytes()));
+            data.extend(ustar(&[("short", T::Regular, "", b"x")]));
+            data
+        };
+        let stats = check(&pax("from-pax/file")).unwrap();
+        assert_eq!(stats.files, 1);
+        assert_eq!(
+            check(&pax("../escape")).unwrap_err().code(),
+            "context_path_invalid"
+        );
+    }
 
     #[test]
     fn detects_compression() {

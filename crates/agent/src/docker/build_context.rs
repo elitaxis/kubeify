@@ -114,8 +114,8 @@ async fn download(
         .await
         .map_err(|s| unavailable(format!("cannot fetch the build context: {}", s.message())))?
         .into_inner();
-    let mut hash = sha2::Sha256::new();
-    let mut size: u64 = 0;
+    let mut check = Integrity::new(r);
+    let mut tx = Some(tx);
     loop {
         let chunk = stream
             .message()
@@ -125,23 +125,54 @@ async fn download(
         if chunk.complete {
             break;
         }
-        size += chunk.data.len() as u64;
-        if size > r.size_bytes {
+        check.add(&chunk.data)?;
+        // The checker may stop before the end (a refusal is its verdict;
+        // after a clean end it reads to EOF): the rest is still counted
+        // and hashed, so the context is never complete unchecked.
+        if let Some(t) = &tx
+            && t.send(Bytes::from(chunk.data)).await.is_err()
+        {
+            tx = None;
+        }
+    }
+    drop(tx);
+    check.verify()
+}
+
+/// The size and SHA-256 every fetched byte is checked against.
+struct Integrity<'a> {
+    r: &'a pb::BuildContextRef,
+    hash: sha2::Sha256,
+    size: u64,
+}
+
+impl<'a> Integrity<'a> {
+    fn new(r: &'a pb::BuildContextRef) -> Self {
+        Self {
+            r,
+            hash: sha2::Sha256::new(),
+            size: 0,
+        }
+    }
+
+    fn add(&mut self, data: &[u8]) -> Result<(), RuntimeError> {
+        self.size += data.len() as u64;
+        if self.size > self.r.size_bytes {
             return Err(unavailable("the build context is larger than recorded"));
         }
-        hash.update(&chunk.data);
-        // The checker stopped early: its verdict is the error.
-        if tx.send(Bytes::from(chunk.data)).await.is_err() {
-            return Ok(size);
+        self.hash.update(data);
+        Ok(())
+    }
+
+    fn verify(self) -> Result<u64, RuntimeError> {
+        let got = hex(&self.hash.finalize());
+        if self.size != self.r.size_bytes || !got.eq_ignore_ascii_case(&self.r.sha256) {
+            return Err(unavailable(
+                "the build context's bytes do not match what was uploaded",
+            ));
         }
+        Ok(self.size)
     }
-    let got = hex(&hash.finalize());
-    if size != r.size_bytes || !got.eq_ignore_ascii_case(&r.sha256) {
-        return Err(unavailable(
-            "the build context's bytes do not match what was uploaded",
-        ));
-    }
-    Ok(size)
 }
 
 fn hex(b: &[u8]) -> String {
@@ -270,6 +301,33 @@ mod tests {
                 max_files: 3
             }
         );
+    }
+
+    #[test]
+    fn every_byte_is_checked_whatever_the_checker_does() {
+        let data = b"the uploaded bytes";
+        let r = pb::BuildContextRef {
+            sha256: hex(&<sha2::Sha256 as sha2::Digest>::digest(data)),
+            size_bytes: data.len() as u64,
+            ..Default::default()
+        };
+        let mut ok = Integrity::new(&r);
+        ok.add(&data[..5]).unwrap();
+        ok.add(&data[5..]).unwrap();
+        assert_eq!(ok.verify().unwrap(), data.len() as u64);
+        // Bytes the checker never read still count: a changed tail of the
+        // same length fails the hash, a longer one the size at once.
+        let mut bad = Integrity::new(&r);
+        bad.add(&data[..5]).unwrap();
+        bad.add(&[b'x'; 13]).unwrap();
+        assert_eq!(bad.verify().unwrap_err().code, "context_unavailable");
+        let mut long = Integrity::new(&r);
+        long.add(&data[..5]).unwrap();
+        assert!(long.add(b"something longer").is_err());
+        // Short of the recorded size fails too.
+        let mut short = Integrity::new(&r);
+        short.add(&data[..5]).unwrap();
+        assert!(short.verify().is_err());
     }
 
     #[test]

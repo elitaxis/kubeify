@@ -111,10 +111,65 @@ fn invalid(e: &context::ContextError) -> ApiError {
 
 /// What streaming the body ended with.
 enum Received {
-    Done { size: u64, sha256: String },
+    Done {
+        size: u64,
+        sha256: String,
+    },
     TooLarge,
+    /// The org's stored contexts reached `deploy.build_context_org_max_mb`.
+    OverQuota,
+    /// The upload's row went away meanwhile.
+    Gone,
     Interrupted(String),
     Refused,
+}
+
+/// `429 context_uploads_busy`.
+fn uploads_busy(state: &AppState) -> ApiError {
+    ApiError::http(
+        StatusCode::TOO_MANY_REQUESTS,
+        Some(format!(
+            "this organization already has {} build context uploads in progress (deploy.build_context_max_uploads); wait for one to finish",
+            state.config.deploy.build_context_max_uploads
+        )),
+    )
+    .with_extension("reason", json!("context_uploads_busy"))
+}
+
+/// `413 context_quota_exceeded`.
+fn over_quota(cap: u64) -> ApiError {
+    ApiError::http(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Some(format!(
+            "this organization's stored build contexts would exceed {} MiB (deploy.build_context_org_max_mb); wait for its builds to end or unused uploads to expire",
+            cap / (1024 * 1024)
+        )),
+    )
+    .with_extension("reason", json!("context_quota_exceeded"))
+}
+
+/// Deletes an upload's row (and chunks) when dropped armed: the request
+/// was cancelled before it finished.
+struct Discard {
+    pool: sqlx::PgPool,
+    id: Uuid,
+    armed: bool,
+}
+
+impl Drop for Discard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (pool, id) = (self.pool.clone(), self.id);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if let Err(e) = cdb::delete(&pool, id).await {
+                    tracing::warn!(error = %e, context = %id, "cannot delete a cancelled build context upload");
+                }
+            });
+        }
+    }
 }
 
 /// An uploaded build context as sent: the raw archive bytes (in the
@@ -135,12 +190,13 @@ pub struct BuildContextArchive(pub Vec<u8>);
     request_body(content = BuildContextArchive, content_type = "application/gzip", description = "The context: tar, tar.gz or tar.zst."),
     responses(
         (status = 201, description = "Stored.", body = BuildContextView),
-        (status = 400, description = "The upload stopped before the body was complete (`context_incomplete`).", body = Problem, content_type = "application/problem+json"),
+        (status = 400, description = "The upload stopped before the body was complete, sent nothing for `deploy.build_context_idle_timeout` or took longer than `deploy.build_context_upload_timeout` (`context_incomplete`).", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "No, an invalid or an expired token.", body = Problem, content_type = "application/problem+json"),
         (status = 403, description = "Missing deploy:create on the resource (a resource-scoped token for another resource included).", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "The resource cannot build from an upload (`source_not_buildable`).", body = Problem, content_type = "application/problem+json"),
-        (status = 413, description = "Larger than `deploy.build_context_max_mb`, or unpacks beyond the caps (`context_too_large`).", body = Problem, content_type = "application/problem+json"),
+        (status = 413, description = "Larger than `deploy.build_context_max_mb`, or unpacks beyond the caps (`context_too_large`); or the organization's stored contexts would exceed `deploy.build_context_org_max_mb` (`context_quota_exceeded`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Not a valid archive or refused by the extraction policy (`errors[].code`: `context_malformed`, `context_path_invalid`, `context_link_invalid`, `context_entry_type`, `context_too_many_files`).", body = Problem, content_type = "application/problem+json"),
+        (status = 429, description = "The organization has `deploy.build_context_max_uploads` uploads in progress (`context_uploads_busy`).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn upload_context(
@@ -171,7 +227,8 @@ pub async fn upload_context(
     let id = Uuid::now_v7();
     let ttl = time::Duration::try_from(state.config.deploy.build_context_ttl)
         .unwrap_or(time::Duration::HOUR);
-    cdb::create(
+    let org_cap = state.config.deploy.build_context_org_max_bytes;
+    let created = cdb::create_limited(
         &state.pool,
         &cdb::NewContext {
             id,
@@ -181,8 +238,22 @@ pub async fn upload_context(
             uploaded_label: &caller.label,
             expires_at: OffsetDateTime::now_utc() + ttl,
         },
+        i64::from(state.config.deploy.build_context_max_uploads),
+        i64::try_from(org_cap).unwrap_or(i64::MAX),
     )
     .await?;
+    match created {
+        Ok(()) => {}
+        Err(cdb::Refused::Busy) => return Err(uploads_busy(&state)),
+        Err(cdb::Refused::Quota) => return Err(over_quota(org_cap)),
+    }
+    // A cancelled request (the client went away: the handler is dropped)
+    // deletes what it stored.
+    let mut discard = Discard {
+        pool: state.pool.clone(),
+        id,
+        armed: true,
+    };
     // The archive check reads the same bytes on a blocking thread.
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(16);
     let check = tokio::task::spawn_blocking(move || {
@@ -202,6 +273,8 @@ pub async fn upload_context(
     let outcome = match (received, checked) {
         (Err(e), _) => Err(e),
         (Ok(Received::TooLarge), _) => Err(too_large(cap)),
+        (Ok(Received::OverQuota), _) => Err(over_quota(org_cap)),
+        (Ok(Received::Gone), _) => Err(cli_build::context_unavailable()),
         (Ok(Received::Interrupted(why)), _) => Err(crate::auth::with_reason(
             ApiError::invalid_field(
                 "body",
@@ -222,6 +295,7 @@ pub async fn upload_context(
     let (size, sha256, stats) = match outcome {
         Ok(v) => v,
         Err(e) => {
+            discard.armed = false;
             if let Err(d) = cdb::delete(&state.pool, id).await {
                 tracing::warn!(error = %d, context = %id, "cannot delete a refused build context");
             }
@@ -245,6 +319,8 @@ pub async fn upload_context(
     if !finished {
         return Err(cli_build::context_unavailable());
     }
+    // Complete: kept (until a build uses it, or its TTL).
+    discard.armed = false;
     m.commit(
         AuditEntry::new("build_context.upload", resource_audit(&r)).metadata(json!({
             "context_id": id,
@@ -288,7 +364,41 @@ async fn receive(
     let mut seq: i32 = 0;
     let mut pending: Vec<u8> = Vec::with_capacity(CHUNK_BYTES);
     let mut refused = false;
-    while let Some(item) = stream.next().await {
+    let idle = state.config.deploy.build_context_idle_timeout;
+    let total = state.config.deploy.build_context_upload_timeout;
+    let deadline = tokio::time::Instant::now() + total;
+    let ttl = state.config.deploy.build_context_ttl;
+    let org_cap =
+        i64::try_from(state.config.deploy.build_context_org_max_bytes).unwrap_or(i64::MAX);
+    let store = |seq: i32, data: Vec<u8>| {
+        let pool = state.pool.clone();
+        async move { cdb::append_chunk(&pool, id, seq, &data, ttl, org_cap).await }
+    };
+    loop {
+        // Each piece within the idle timeout, the whole within the
+        // upload timeout.
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(Received::Interrupted(format!(
+                "it took longer than {} s (deploy.build_context_upload_timeout)",
+                total.as_secs()
+            )));
+        }
+        let wait = idle.min(deadline - now);
+        let Ok(next) = tokio::time::timeout(wait, stream.next()).await else {
+            return Ok(Received::Interrupted(if wait < idle {
+                format!(
+                    "it took longer than {} s (deploy.build_context_upload_timeout)",
+                    total.as_secs()
+                )
+            } else {
+                format!(
+                    "nothing arrived for {} s (deploy.build_context_idle_timeout)",
+                    idle.as_secs()
+                )
+            }));
+        };
+        let Some(item) = next else { break };
         let bytes = match item {
             Ok(b) => b,
             Err(e) => return Ok(Received::Interrupted(e.to_string())),
@@ -311,14 +421,22 @@ async fn receive(
             pending.extend_from_slice(&rest[..take]);
             rest = &rest[take..];
             if pending.len() == CHUNK_BYTES {
-                cdb::append_chunk(&state.pool, id, seq, &pending).await?;
+                match store(seq, std::mem::take(&mut pending)).await? {
+                    cdb::Appended::Stored => {}
+                    cdb::Appended::OverQuota => return Ok(Received::OverQuota),
+                    cdb::Appended::Gone => return Ok(Received::Gone),
+                }
                 seq += 1;
-                pending.clear();
+                pending = Vec::with_capacity(CHUNK_BYTES);
             }
         }
     }
     if !pending.is_empty() {
-        cdb::append_chunk(&state.pool, id, seq, &pending).await?;
+        match store(seq, pending).await? {
+            cdb::Appended::Stored => {}
+            cdb::Appended::OverQuota => return Ok(Received::OverQuota),
+            cdb::Appended::Gone => return Ok(Received::Gone),
+        }
     }
     drop(tx);
     if size == 0 {
@@ -396,7 +514,9 @@ const MAX_ARG_BYTES: usize = 16 * 1024;
 const MAX_SECRET_BYTES: usize = 500 * 1024;
 
 fn validate(req: &BuildRequest) -> Result<CliBuild, ApiError> {
-    use kubeify_core::deploy::build::{PLATFORMS, check_repo_path, valid_arg_name, valid_target};
+    use kubeify_core::deploy::build::{
+        check_platforms, check_repo_path, valid_arg_name, valid_target,
+    };
     if let Some(d) = &req.dockerfile {
         check_repo_path(d).map_err(|m| ApiError::invalid_field("dockerfile", "invalid_path", m))?;
     }
@@ -439,21 +559,16 @@ fn validate(req: &BuildRequest) -> Result<CliBuild, ApiError> {
         }
     }
     if let Some(ps) = &req.platforms {
-        if ps.is_empty() || ps.len() > PLATFORMS.len() {
+        if ps.is_empty() {
             return Err(ApiError::invalid_field(
                 "platforms",
                 "invalid_platform",
                 "one or more platforms",
             ));
         }
-        for p in ps {
-            if !PLATFORMS.contains(&p.as_str()) {
-                return Err(ApiError::invalid_field(
-                    "platforms",
-                    "invalid_platform",
-                    format!("one of {}", PLATFORMS.join(", ")),
-                ));
-            }
+        // The stored spec's rules (unknown, duplicates, too many).
+        if let Some((field, code, message)) = check_platforms(ps).into_iter().next() {
+            return Err(ApiError::invalid_field(field, code, message));
         }
     }
     Ok(CliBuild {

@@ -86,6 +86,51 @@ pub struct Finished<'a> {
     pub unpacked_bytes: i64,
 }
 
+/// Why an upload may not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The org has `max_uploads` uploads in progress.
+    Busy,
+    /// The org's stored contexts reach its cap.
+    Quota,
+}
+
+/// Starts an upload (`uploading`) unless its org already has
+/// `max_uploads` in progress or `max_bytes` stored (uploads in progress,
+/// unused ones and those of builds in flight). Serialized per org.
+pub async fn create_limited(
+    pool: &sqlx::PgPool,
+    c: &NewContext<'_>,
+    max_uploads: i64,
+    max_bytes: i64,
+) -> Result<Result<(), Refused>, DbError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtextextended('kubeify.build_contexts:' || $1, 0))",
+        c.org_id.to_string(),
+    )
+    .execute(&mut *tx)
+    .await?;
+    let usage = sqlx::query!(
+        r#"SELECT count(*) FILTER (WHERE state = 'uploading') AS "uploading!",
+                  COALESCE(sum(size_bytes), 0)::BIGINT AS "bytes!"
+           FROM build_contexts
+           WHERE org_id = $1 AND (deployment_id IS NOT NULL OR expires_at > now())"#,
+        c.org_id as OrgId,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if usage.uploading >= max_uploads {
+        return Ok(Err(Refused::Busy));
+    }
+    if usage.bytes >= max_bytes {
+        return Ok(Err(Refused::Quota));
+    }
+    create(&mut *tx, c).await?;
+    tx.commit().await?;
+    Ok(Ok(()))
+}
+
 /// Starts an upload (`uploading`).
 pub async fn create<'e>(e: impl PgExecutor<'e>, c: &NewContext<'_>) -> Result<(), DbError> {
     sqlx::query!(
@@ -103,23 +148,63 @@ pub async fn create<'e>(e: impl PgExecutor<'e>, c: &NewContext<'_>) -> Result<()
     Ok(())
 }
 
-/// Stores chunk `seq` of an upload in progress.
-pub async fn append_chunk<'e>(
-    e: impl PgExecutor<'e>,
+/// What [`append_chunk`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appended {
+    /// Stored.
+    Stored,
+    /// The upload is gone (expired, deleted).
+    Gone,
+    /// It would take the org's stored contexts beyond `max_bytes`.
+    OverQuota,
+}
+
+/// Stores chunk `seq` of an upload in progress, counting it in the
+/// context's size and keeping the upload alive for `ttl` more (a slow,
+/// steady upload is never deleted mid-stream), unless the org's stored
+/// contexts would exceed `max_bytes`.
+pub async fn append_chunk(
+    pool: &sqlx::PgPool,
     id: Uuid,
     seq: i32,
     data: &[u8],
-) -> Result<(), DbError> {
-    sqlx::query!(
-        "INSERT INTO build_context_chunks (context_id, seq, data)
-         SELECT id, $2, $3 FROM build_contexts WHERE id = $1 AND state = 'uploading'",
+    ttl: std::time::Duration,
+    max_bytes: i64,
+) -> Result<Appended, DbError> {
+    let r = sqlx::query!(
+        "WITH c AS (
+             UPDATE build_contexts b
+             SET size_bytes = b.size_bytes + octet_length($3::bytea),
+                 expires_at = GREATEST(b.expires_at, now() + make_interval(secs => $4::float8))
+             WHERE b.id = $1 AND b.state = 'uploading'
+               AND (SELECT COALESCE(sum(o.size_bytes), 0)::BIGINT FROM build_contexts o
+                    WHERE o.org_id = b.org_id
+                      AND (o.deployment_id IS NOT NULL OR o.expires_at > now()))
+                   + octet_length($3::bytea) <= $5::BIGINT
+             RETURNING b.id)
+         INSERT INTO build_context_chunks (context_id, seq, data) SELECT id, $2, $3::bytea FROM c",
         id,
         seq,
         data,
+        ttl.as_secs_f64(),
+        max_bytes,
     )
-    .execute(e)
+    .execute(pool)
     .await?;
-    Ok(())
+    if r.rows_affected() == 1 {
+        return Ok(Appended::Stored);
+    }
+    let alive: Option<String> = sqlx::query_scalar!(
+        "SELECT state FROM build_contexts WHERE id = $1 AND state = 'uploading'",
+        id
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(if alive.is_some() {
+        Appended::OverQuota
+    } else {
+        Appended::Gone
+    })
 }
 
 /// Marks an upload complete. `false` when it is gone (expired meanwhile).

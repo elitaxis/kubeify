@@ -829,7 +829,31 @@ pub const KEYS: &[Key] = &[
         "deploy.build_context_ttl",
         Kind::Duration,
         "1h",
-        "How long an uploaded build context no build has used yet is kept before it is deleted.",
+        "How long an uploaded build context no build has used yet is kept before it is deleted (counted again from every piece of an upload that arrives).",
+    ),
+    key(
+        "deploy.build_context_idle_timeout",
+        Kind::Duration,
+        "60s",
+        "Longest a `kubeify build` upload may send nothing before it is cut off (`context_incomplete`).",
+    ),
+    key(
+        "deploy.build_context_upload_timeout",
+        Kind::Duration,
+        "30m",
+        "Longest one `kubeify build` upload may take in all before it is cut off (`context_incomplete`).",
+    ),
+    key(
+        "deploy.build_context_max_uploads",
+        Kind::Int,
+        "4",
+        "Most `kubeify build` uploads one organization may have in progress at once; more are refused with 429 (`context_uploads_busy`).",
+    ),
+    key(
+        "deploy.build_context_org_max_mb",
+        Kind::Int,
+        "2048",
+        "Most bytes (MiB, as uploaded) of build contexts one organization may have stored at once (uploads in progress, unused ones and those of builds in flight); beyond it uploads are refused with 413 (`context_quota_exceeded`).",
     ),
     key(
         "deploy.allowed_internal_hosts",
@@ -1444,6 +1468,14 @@ pub struct DeployConfig {
     pub build_context_max_bytes: u64,
     /// How long an unclaimed uploaded build context is kept.
     pub build_context_ttl: Duration,
+    /// Longest an upload may send nothing.
+    pub build_context_idle_timeout: Duration,
+    /// Longest one upload may take.
+    pub build_context_upload_timeout: Duration,
+    /// Most uploads in progress per org.
+    pub build_context_max_uploads: u32,
+    /// Most stored context bytes per org.
+    pub build_context_org_max_bytes: u64,
     /// Git servers/registries allowed although they resolve to the mesh or
     /// the internal network (`host` or `host:port`).
     pub allowed_internal_hosts: Vec<String>,
@@ -2746,6 +2778,24 @@ fn build_deploy(r: &mut Reader<'_>) -> DeployConfig {
             Duration::from_secs(3600),
             Duration::from_secs(60),
         ),
+        build_context_idle_timeout: r.duration(
+            "deploy.build_context_idle_timeout",
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        ),
+        build_context_upload_timeout: r.duration(
+            "deploy.build_context_upload_timeout",
+            Duration::from_secs(1800),
+            Duration::from_secs(10),
+        ),
+        build_context_max_uploads: r.int::<u32>("deploy.build_context_max_uploads", 4, 1, 1000),
+        build_context_org_max_bytes: r.int::<u64>(
+            "deploy.build_context_org_max_mb",
+            2048,
+            1,
+            1_048_576,
+        ) * 1024
+            * 1024,
         registry_gc_interval: r.duration(
             "deploy.registry_gc_interval",
             Duration::from_secs(24 * 3600),
