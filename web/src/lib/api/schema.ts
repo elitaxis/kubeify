@@ -1621,6 +1621,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/deployments/{deployment_id}/build-insights": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A deployment's build insights: its steps, cache hits and time saved
+         *     (`resource:read`).
+         */
+        get: operations["getBuildInsights"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/deployments/{deployment_id}/cancel": {
         parameters: {
             query?: never;
@@ -4520,6 +4540,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org_id}/builds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The org's builds, newest first: only resources the caller may read
+         *     (`resource:read`; any member of the org may ask).
+         */
+        get: operations["listOrgBuilds"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/builds/analytics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Build analytics of the org (count, success rate, p50/p95 duration,
+         *     cache hit rate, time saved) over 7 or 30 days: only resources the
+         *     caller may read.
+         */
+        get: operations["getBuildAnalytics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org_id}/certificates": {
         parameters: {
             query?: never;
@@ -5334,6 +5395,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/resources/{resource_id}/build-cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists a resource's build caches (`resource:read`). */
+        get: operations["listBuildCache"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/resources/{resource_id}/build-cache/clear": {
         parameters: {
             query?: never;
@@ -5344,10 +5422,36 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Clears the resource's build cache on its build servers
-         *     (`resource:update`).
+         * Clears the resource's build cache: one branch (`?branch=`) or all of it,
+         *     local and shared (`resource:update`). Local caches are removed on their
+         *     build servers; shared registry caches are never imported again and
+         *     their tags go at the next registry garbage collection.
          */
         post: operations["clearBuildCache"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/build-contexts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Uploads a build context for `kubeify build` (`deploy:create`): a tar
+         *     archive, plain, gzip- or zstd-compressed, streamed as the request body
+         *     (any media type; the format is detected). It is checked against the
+         *     extraction policy while it streams (no absolute paths, `..`,
+         *     devices or links leading outside; caps on entries and unpacked size)
+         *     and kept until a build uses it (or `deploy.build_context_ttl`).
+         */
+        post: operations["uploadBuildContext"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5372,6 +5476,31 @@ export interface paths {
         get: operations["getBuildPlan"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/builds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Builds a resource from an uploaded context (`deploy:create`): a
+         *     deployment through the usual build pipeline whose log says the context
+         *     came from `kubeify build` and who uploaded it. With `deploy`, the image
+         *     rolls out as a new release (deploy controls apply; protected
+         *     environments refuse with `approval_required`); otherwise the
+         *     deployment ends after the push (trigger `build`) with the image digest
+         *     in `image_digest`.
+         */
+        post: operations["buildFromContext"];
         delete?: never;
         options?: never;
         head?: never;
@@ -8290,6 +8419,209 @@ export interface components {
             /** @description User name (letters, digits, `._@-`). */
             username: string;
         };
+        /** @description The org's build analytics. */
+        BuildAnalytics: {
+            /** @description Oldest first. */
+            daily: components["schemas"]["BuildDay"][];
+            /** Format: int32 */
+            days: number;
+            summary: components["schemas"]["BuildStats"];
+        };
+        /** @description What a clear did. */
+        BuildCacheCleared: {
+            /** @description Local cache directories queued for removal on their build servers. */
+            local_entries: number;
+            /**
+             * @description Registry caches no build imports any more (their tags are deleted
+             *     at the next registry garbage collection).
+             */
+            registry_entries: number;
+            /** @description Build servers a removal was sent to. */
+            servers: string[];
+        };
+        /** @description One build cache of a resource. */
+        BuildCacheEntryView: {
+            /** @description `amd64`, `arm64`, ... (several platforms joined by `_`). */
+            arch: string;
+            /** @description `local` (on `server_id`) or `registry` (shared by every build server). */
+            backend: string;
+            /** @description The Git ref the builds were of, as configured. */
+            branch: string;
+            /**
+             * Format: int32
+             * @description Builds that used it, and those that imported a cache.
+             */
+            builds: number;
+            /** @description Compose service ("" for single-image builds). */
+            component: string;
+            created_at: string;
+            /**
+             * Format: double
+             * @description Build steps served from the cache, among all steps of those builds
+             *     (0–1; `null` before a build reported steps).
+             */
+            hit_rate?: number | null;
+            /** Format: int32 */
+            hits: number;
+            /** Format: uuid */
+            id: string;
+            last_used_at: string;
+            /** @description Registry caches: `repository:tag` in the push registry. */
+            reference?: string | null;
+            /** Format: uuid */
+            server_id?: string | null;
+            server_name?: string | null;
+            /**
+             * Format: int64
+             * @description Bytes (0: unknown, e.g. on an external registry).
+             */
+            size_bytes: number;
+            /** @description Written by untrusted code (a fork's pull request; local only). */
+            untrusted: boolean;
+        };
+        /** @description A resource's build caches. */
+        BuildCacheList: {
+            /** @description What builds use now: `local`, `registry`, or `none` (cache off). */
+            backend: string;
+            /**
+             * Format: int32
+             * @description The cap, MiB (0: off).
+             */
+            cache_mb: number;
+            /** @description Most recently used first. */
+            items: components["schemas"]["BuildCacheEntryView"][];
+            /** @description `auto`, `local` or `registry` (the resource's setting). */
+            setting: string;
+            /**
+             * Format: int64
+             * @description Bytes the listed entries hold (known sizes).
+             */
+            used_bytes: number;
+        };
+        /**
+         * Format: binary
+         * @description An uploaded build context as sent: the raw archive bytes (in the
+         *     OpenAPI document a binary string, not an array of numbers).
+         */
+        BuildContextArchive: string;
+        /** @description An uploaded build context. */
+        BuildContextView: {
+            /** @description `none`, `gzip` or `zstd`. */
+            compression: string;
+            /**
+             * Format: date-time
+             * @description Deleted after this unless a build uses it.
+             */
+            expires_at: string;
+            /**
+             * Format: int64
+             * @description Files, directories and links.
+             */
+            files: number;
+            /**
+             * Format: uuid
+             * @description ID (pass as `context_id` to `POST /resources/{id}/builds`).
+             */
+            id: string;
+            /**
+             * Format: uuid
+             * @description Resource it was uploaded for.
+             */
+            resource_id: string;
+            /** @description SHA-256 (hex) of the uploaded bytes. */
+            sha256: string;
+            /**
+             * Format: int64
+             * @description Bytes stored (as uploaded).
+             */
+            size_bytes: number;
+            /**
+             * Format: int64
+             * @description Bytes of file content.
+             */
+            unpacked_bytes: number;
+        };
+        /** @description A UTC calendar day, including days without builds. */
+        BuildDay: {
+            date: string;
+            stats: components["schemas"]["BuildStats"];
+        };
+        /** @description A page of the org's builds. */
+        BuildHistory: {
+            /** @description Newest first. */
+            items: components["schemas"]["BuildHistoryItem"][];
+            /** @description Pass as `before` for the next page (`null`: no more). */
+            next_before?: string | null;
+        };
+        /** @description One build of the org. */
+        BuildHistoryItem: {
+            arch: string;
+            cache_backend: string;
+            /** Format: double */
+            cache_hit_rate?: number | null;
+            /** Format: int32 */
+            cached_steps: number;
+            commit?: string | null;
+            /** Format: uuid */
+            deployment_id: string;
+            /** Format: int32 */
+            deployment_number: number;
+            /** Format: int64 */
+            duration_ms?: number | null;
+            /** Format: uuid */
+            environment_id: string;
+            error_code?: string | null;
+            finished_at?: string | null;
+            git_ref: string;
+            /** Format: uuid */
+            project_id: string;
+            /** Format: uuid */
+            resource_id: string;
+            resource_name: string;
+            /** Format: uuid */
+            server_id?: string | null;
+            server_name?: string | null;
+            started_at: string;
+            state: string;
+            /** Format: int64 */
+            time_saved_ms: number;
+            /** Format: int32 */
+            total_steps: number;
+        };
+        /** @description A deployment's build. */
+        BuildInsights: {
+            arch: string;
+            /** @description `none`, `local` or `registry`. */
+            cache_backend: string;
+            /**
+             * Format: double
+             * @description `cached_steps / total_steps` (`null` without steps).
+             */
+            cache_hit_rate?: number | null;
+            /** Format: int32 */
+            cached_steps: number;
+            commit?: string | null;
+            /** Format: uuid */
+            deployment_id: string;
+            /** Format: int64 */
+            duration_ms?: number | null;
+            error_code?: string | null;
+            finished_at?: string | null;
+            git_ref: string;
+            /** Format: uuid */
+            server_id?: string | null;
+            started_at: string;
+            /** @description `running`, `succeeded`, `failed`, `cancelled`. */
+            state: string;
+            /** @description In build order, per image. */
+            steps: components["schemas"]["BuildStepView"][];
+            /** @description More steps ran than were kept (1000 at most). */
+            steps_truncated: boolean;
+            /** Format: int64 */
+            time_saved_ms: number;
+            /** Format: int32 */
+            total_steps: number;
+        };
         /** @description A resource's build plan as the API shows it (decision n86). */
         BuildPlan: {
             /** @description One build per group. */
@@ -8323,6 +8655,53 @@ export interface components {
             /** @description That server's name. */
             server_name?: string | null;
         };
+        /** @description A build from an uploaded context. */
+        BuildRequest: {
+            /** @description Build arguments on top of the resource's (and its build variables). */
+            build_args?: {
+                [key: string]: string;
+            };
+            /**
+             * Format: uuid
+             * @description The context (`POST /resources/{id}/build-contexts`); a context is
+             *     used by one build.
+             */
+            context_id: string;
+            /**
+             * @description Deploy the built image as a new release of the resource (trigger
+             *     `deploy`, rollbackable like any release). Otherwise build only
+             *     (trigger `build`): nothing rolls out.
+             */
+            deploy?: boolean;
+            /** @description Dockerfile path in the context (default `Dockerfile`). */
+            dockerfile?: string | null;
+            /**
+             * @description Repeating a request with the same key returns the deployment it
+             *     created.
+             */
+            idempotency_key?: string | null;
+            /** @description No cached layers; base images are resolved again. */
+            no_cache?: boolean;
+            /**
+             * @description With `deploy`: deploy despite an active freeze window
+             *     (`deploy:override_freeze`).
+             */
+            override_freeze?: boolean;
+            /** @description Platforms instead of the resource's (`linux/amd64`, ...). */
+            platforms?: string[] | null;
+            /** @description Why (required with `override_freeze`). */
+            reason?: string | null;
+            /**
+             * @description BuildKit secrets for this build only, by id (`RUN
+             *     --mount=type=secret,id=…`). Write-only: kept sealed, masked in
+             *     logs, removed from the release once built.
+             */
+            secrets?: {
+                [key: string]: string;
+            };
+            /** @description Target stage (default: the resource's). */
+            target?: string | null;
+        };
         /** @description Where and how a resource builds (spec §5 "Builds"). */
         BuildSettings: {
             /**
@@ -8332,6 +8711,13 @@ export interface components {
              *     clients and stored specs keep working.
              */
             allow_app_server?: boolean;
+            /**
+             * @description Where the build cache lives (decision n87): omitted (`auto`) =
+             *     shared in the registry when the org pushes to the managed registry,
+             *     on the build server otherwise; `local` or `registry` to choose.
+             *     `cache_mb` caps either.
+             */
+            cache_backend?: components["schemas"]["CacheBackend"];
             /**
              * Format: int32
              * @description Build cache kept per resource and branch on the build server, in MiB
@@ -8359,6 +8745,67 @@ export interface components {
              */
             timeout_seconds?: number;
         };
+        /** @description Build totals. Durations count finished builds only. */
+        BuildStats: {
+            /**
+             * Format: double
+             * @description Build steps served from the cache among all build steps (0–1).
+             */
+            cache_hit_rate?: number | null;
+            /** Format: int64 */
+            cached_steps: number;
+            /** Format: int64 */
+            cancelled: number;
+            /** Format: int64 */
+            failed: number;
+            /** Format: double */
+            p50_seconds?: number | null;
+            /** Format: double */
+            p95_seconds?: number | null;
+            /** Format: int64 */
+            running: number;
+            /** Format: int64 */
+            succeeded: number;
+            /**
+             * Format: double
+             * @description Successes among successes and failures (0–1).
+             */
+            success_rate?: number | null;
+            /**
+             * Format: double
+             * @description Sum of the last uncached durations of steps that were cached.
+             */
+            time_saved_seconds: number;
+            /** Format: int64 */
+            total: number;
+            /** Format: int64 */
+            total_steps: number;
+        };
+        /** @description One step of a build. */
+        BuildStepView: {
+            cached: boolean;
+            /** @description Compose service ("" for single-image builds). */
+            component: string;
+            /** Format: int64 */
+            duration_ms: number;
+            /** Format: int32 */
+            index: number;
+            /**
+             * @description BuildKit's own step (loading the definition, exporting): not
+             *     counted as a build step.
+             */
+            internal?: boolean;
+            /** @description As BuildKit names it (scrubbed, at most 256 characters). */
+            name: string;
+            platform: string;
+            /**
+             * Format: int64
+             * @description Cached steps: the last uncached duration of the same step.
+             */
+            saved_ms?: number | null;
+            /** @description `done`, `cached`, `error`, `canceled`, `incomplete`. */
+            state: string;
+        };
         /**
          * @description How a Git source is turned into an image (spec §5 "Builds").
          * @enum {string}
@@ -8380,6 +8827,11 @@ export interface components {
             /** @description Permissions. */
             permissions: string[];
         };
+        /**
+         * @description Where a resource's build cache lives (`build.cache_backend`).
+         * @enum {string}
+         */
+        CacheBackend: "auto" | "local" | "registry";
         /** @description Canary settings. */
         Canary: {
             /**
@@ -19177,7 +19629,7 @@ export interface components {
          * @description What started a deployment.
          * @enum {string}
          */
-        Trigger: "deploy" | "redeploy" | "rollback" | "restart" | "stop" | "start" | "scale";
+        Trigger: "deploy" | "redeploy" | "rollback" | "restart" | "stop" | "start" | "scale" | "build";
         /** @description Options of a trigger. */
         TriggerRequest: {
             /**
@@ -20229,11 +20681,25 @@ export type SchemaBackupSettingsView = components['schemas']['BackupSettingsView
 export type SchemaBackupSummary = components['schemas']['BackupSummary'];
 export type SchemaBackupView = components['schemas']['BackupView'];
 export type SchemaBasicAuthUser = components['schemas']['BasicAuthUser'];
+export type SchemaBuildAnalytics = components['schemas']['BuildAnalytics'];
+export type SchemaBuildCacheCleared = components['schemas']['BuildCacheCleared'];
+export type SchemaBuildCacheEntryView = components['schemas']['BuildCacheEntryView'];
+export type SchemaBuildCacheList = components['schemas']['BuildCacheList'];
+export type SchemaBuildContextArchive = components['schemas']['BuildContextArchive'];
+export type SchemaBuildContextView = components['schemas']['BuildContextView'];
+export type SchemaBuildDay = components['schemas']['BuildDay'];
+export type SchemaBuildHistory = components['schemas']['BuildHistory'];
+export type SchemaBuildHistoryItem = components['schemas']['BuildHistoryItem'];
+export type SchemaBuildInsights = components['schemas']['BuildInsights'];
 export type SchemaBuildPlan = components['schemas']['BuildPlan'];
 export type SchemaBuildPlanGroup = components['schemas']['BuildPlanGroup'];
+export type SchemaBuildRequest = components['schemas']['BuildRequest'];
 export type SchemaBuildSettings = components['schemas']['BuildSettings'];
+export type SchemaBuildStats = components['schemas']['BuildStats'];
+export type SchemaBuildStepView = components['schemas']['BuildStepView'];
 export type SchemaBuilder = components['schemas']['Builder'];
 export type SchemaBuiltinRoleInfo = components['schemas']['BuiltinRoleInfo'];
+export type SchemaCacheBackend = components['schemas']['CacheBackend'];
 export type SchemaCanary = components['schemas']['Canary'];
 export type SchemaCanaryStep = components['schemas']['CanaryStep'];
 export type SchemaCancelRequest = components['schemas']['CancelRequest'];
@@ -24488,6 +24954,38 @@ export interface operations {
                 };
             };
             /** @description No such deployment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getBuildInsights: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Deployment ID */
+                deployment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The build. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BuildInsights"];
+                };
+            };
+            /** @description No such deployment, no access, or it built nothing. */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -32726,6 +33224,107 @@ export interface operations {
             };
         };
     };
+    listOrgBuilds: {
+        parameters: {
+            query?: {
+                resource_id?: string;
+                server_id?: string;
+                /** @description `running`, `succeeded`, `failed` or `cancelled`. */
+                state?: string;
+                /** @description The Git ref as configured. */
+                branch?: string;
+                /** @description Only builds started in the last N days (1–90). */
+                days?: number;
+                /**
+                 * @description Builds started before this time (RFC 3339; the previous page's
+                 *     `next_before`).
+                 */
+                before?: string;
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Builds. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BuildHistory"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A filter is invalid. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getBuildAnalytics: {
+        parameters: {
+            query?: {
+                /** @description UTC calendar days including today: 7 (default) or 30. */
+                days?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Build analytics. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BuildAnalytics"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unsupported reporting window. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listOrgCertificates: {
         parameters: {
             query?: never;
@@ -35481,7 +36080,7 @@ export interface operations {
             };
         };
     };
-    clearBuildCache: {
+    listBuildCache: {
         parameters: {
             query?: never;
             header?: never;
@@ -35493,15 +36092,143 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Clearing on every build server that built it. */
+            /** @description Cache entries. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BuildCacheList"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    clearBuildCache: {
+        parameters: {
+            query?: {
+                /** @description Only this branch (as listed in `branch`); omit to clear everything. */
+                branch?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Clearing. */
             202: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["BuildCacheCleared"];
+                };
             };
             /** @description Missing resource:update. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource, or no cache for that branch. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    uploadBuildContext: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        /** @description The context: tar, tar.gz or tar.zst. */
+        requestBody: {
+            content: {
+                "application/gzip": components["schemas"]["BuildContextArchive"];
+            };
+        };
+        responses: {
+            /** @description Stored. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BuildContextView"];
+                };
+            };
+            /** @description The upload stopped before the body was complete (`context_incomplete`). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No, an invalid or an expired token. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Missing deploy:create on the resource (a resource-scoped token for another resource included). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The resource cannot build from an upload (`source_not_buildable`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Larger than `deploy.build_context_max_mb`, or unpacks beyond the caps (`context_too_large`). */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not a valid archive or refused by the extraction policy (`errors[].code`: `context_malformed`, `context_path_invalid`, `context_link_invalid`, `context_entry_type`, `context_too_many_files`). */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -35543,6 +36270,78 @@ export interface operations {
             };
             /** @description Unknown resource. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    buildFromContext: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BuildRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued (or the deployment an idempotency key already created). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Deployment"];
+                };
+            };
+            /** @description No, an invalid or an expired token. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Missing deploy:create, or refused by a deploy control (`reason`: `source_not_allowed` for environments restricted to allowed repositories, `policy_violation`, `quota_exceeded`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A deployment is in progress, the context is not usable (`context_unavailable`), the source cannot build from an upload (`source_not_buildable`), or a protected environment (`approval_required`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A freeze window is active (with `deploy`). */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid fields. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
