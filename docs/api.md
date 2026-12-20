@@ -717,8 +717,8 @@ audited.
 | `GET/PUT /orgs/{id}/registry` | `provider:manage` | `{mode: managed\|external, external_url?, external_username?, external_password? (write-only)}` |
 | `GET/PUT /instance/registry`, `POST …/ensure` | `instance:servers` | managed registry: `enabled`, `server_id` (null = control-plane host), `port` (8447), `address`, `running_on`, `tls_not_after`, `last_error`, `gc_*` |
 | `GET/POST /instance/registry/gc` | `instance:servers` | GET: dry run (`delete[]` as `repository:tag`); POST: run now (`202 {job_id}`) |
-| `POST /resources/{id}/build-contexts` | `deploy:create` | `kubeify build` ([n88](decisions.md#n88)): the body is a tar, tar.gz or tar.zst build context (detected; any `Content-Type`), streamed and checked against the extraction policy while it arrives; `201 {id, resource_id, size_bytes, sha256, compression, files, unpacked_bytes, expires_at}`. Not limited by `server.body_limit` or `server.request_timeout`; `413` (reason `context_too_large`) beyond `deploy.build_context_max_mb` (declared or streamed) or the unpacked caps; `422` with `errors[].code` `context_malformed`, `context_path_invalid`, `context_link_invalid`, `context_entry_type`, `context_too_many_files`; `400 context_incomplete` when the body stops early (nothing is kept); `409 source_not_buildable` for image and compose sources. Audited `build_context.upload` |
-| `POST /resources/{id}/builds` | `deploy:create` (+ `deploy:override_freeze` with `override_freeze`) | `{context_id, deploy?, dockerfile?, target?, build_args?, secrets? (write-only, by id), platforms?, no_cache?, idempotency_key?, reason?, override_freeze?}` → `202` deployment: trigger `build` (build only, ends after the push, never a release) or, with `deploy`, `deploy` (a release, deploy controls apply). A context builds once (`409 context_unavailable` after, or when expired or of another resource); `409 source_not_buildable`, `409 approval_required` (protected environment with `deploy`), `403 source_not_allowed` (environment restricted to allowed repositories). The snapshot's `upload` names the overrides and secret ids (never values) |
+| `POST /resources/{id}/build-contexts` | `deploy:create` | `kubeify build` ([n88](decisions.md#n88)): the body is a tar, tar.gz or tar.zst build context (detected; any `Content-Type`), streamed and checked against the extraction policy while it arrives; `201 {id, resource_id, size_bytes, sha256, compression, files, unpacked_bytes, expires_at}`. Not limited by `server.body_limit` or `server.request_timeout`; `413` (reason `context_too_large`) beyond `deploy.build_context_max_mb` (declared or streamed) or the unpacked caps; `422` with `errors[].code` `context_malformed` (also: a metadata entry, GNU long name/link or PAX header, over 64 KiB), `context_path_invalid`, `context_link_invalid`, `context_entry_type`, `context_too_many_files`; `400 context_incomplete` when the body stops early, sends nothing for `deploy.build_context_idle_timeout` (60 s) or takes longer than `deploy.build_context_upload_timeout` (30 min) (nothing is kept; neither is anything of a cancelled request); `429 context_uploads_busy` with `deploy.build_context_max_uploads` (4) uploads of the org in progress; `413 context_quota_exceeded` beyond `deploy.build_context_org_max_mb` (2048) of the org's stored contexts; `409 source_not_buildable` for image and compose sources. Audited `build_context.upload` |
+| `POST /resources/{id}/builds` | `deploy:create` (+ `deploy:override_freeze` with `override_freeze`) | `{context_id, deploy?, dockerfile?, target?, build_args?, secrets? (write-only, by id), platforms?, no_cache?, idempotency_key?, reason?, override_freeze?}` → `202` deployment: trigger `build` (build only, ends after the push, never a release; stored as `restart` with `config.build_only`, so releases before n88 read the row) or, with `deploy`, `deploy` (a release, deploy controls apply). Its job is `deploy.upload` (older control planes leave it alone). `platforms` follows the resource setting's rules (`422 platform_unknown`, `duplicate`, `too_many`). Without `env:read_secret` the resource's secret build variables are left out of the build (named in `config.upload.withheld_secrets` and the build log); `secrets` always apply. The build runs on the org's untrusted BuildKit daemon (agents need `untrusted_builds`). A context builds once (`409 context_unavailable` after, or when expired or of another resource); `409 source_not_buildable`, `409 approval_required` (protected environment with `deploy`), `403 source_not_allowed` (environment restricted to allowed repositories). The snapshot's `upload` names the overrides and secret ids (never values) |
 
 Source and build settings are part of the resource spec (`PATCH
 /resources/{id}`):
@@ -799,7 +799,8 @@ like `health: waiting for the new replicas to become healthy`).
 `no_builder_for_platform` (no server runs a target platform natively or
 emulates it), `build_queue_timeout` (every server that may build it stayed
 at its build concurrency for `deploy.build_queue_timeout`, 30 min by
-default), `agent_outdated` (a build server's agent lacks
+default; only earlier builds that may use one of the same servers are
+ahead), `agent_outdated` (a build server's agent lacks
 `multiarch_builds` for a build that targets several native groups),
 `image_index_conflict` (two groups produced the same platform),
 `railpack_single_platform` (Railpack with platforms that cannot each build
@@ -808,7 +809,9 @@ natively on a server of their own), CLI uploads ([n88](decisions.md#n88)):
 `agent_outdated` (a build server's agent cannot fetch uploads),
 `context_malformed`, `context_path_invalid`, `context_link_invalid`,
 `context_entry_type`, `context_too_many_files`, `context_too_large` (the
-agent's own check), `source_not_buildable`, …; `kept_previous: true` means
+agent's own check), `source_not_buildable`, `agent_outdated` (an agent
+without `untrusted_builds`: uploads build on the org's untrusted daemon),
+…; `kept_previous: true` means
 the previous release kept serving. While a build waits for capacity its
 `build` stage reads `waiting for a build server (N ahead)` (per platform
 group when it fans out: `linux/arm64: waiting for a build server (1 ahead);

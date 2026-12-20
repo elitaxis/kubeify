@@ -514,7 +514,15 @@ involved.
 **What gets built.** With no platforms set, an app builds for the platform of
 the server it runs on (an arm64 server gets an arm64 image even when the
 build server is amd64). Kubernetes-mode apps build for every architecture
-among the cluster's schedulable nodes. Set platforms to build several:
+among the cluster's schedulable nodes. Of those inferred platforms, only
+the ones some server may build (natively, or by emulation where a server
+has QEMU; natively only for Railpack) are built: the rest are left out
+with a warning in the deployment log, and with none buildable the build
+server's own platform is built, as before. **Upgrade note:** a mixed
+cluster (amd64 and arm64 nodes) whose build servers are all amd64 without
+emulation therefore keeps building amd64 only, as it did, instead of
+failing; list `build.platforms` (and add an arm64 build server or QEMU) to
+get both. Set platforms to build several:
 Settings → Build → Platforms, e.g. `linux/amd64, linux/arm64`. Under the
 field, *Where it builds* shows which server would build each platform now.
 From the API:
@@ -556,7 +564,11 @@ natively on a linux/amd64 server; linux/arm64 natively on a linux/arm64
 server`), then prefixes each platform's lines (`[linux/arm64] #7 [3/5] RUN
 npm ci`). If one platform fails or you cancel, the other builds stop too.
 The per-platform images are tagged `<deployment>-linux-amd64` and so on next
-to the index; registry garbage collection keeps and removes them with it.
+to the index; registry garbage collection keeps and removes them with it
+(each is recorded as soon as its platform pushed, so those of a build that
+failed or was cancelled later are collected too). A build resumed on
+another control-plane instance keeps the platform groups it was first
+given.
 Rollbacks reuse the index. Building several native groups needs current agents on
 those build servers (Servers → Update agent), else the deploy fails with
 `agent_outdated`.
@@ -564,8 +576,10 @@ those build servers (Servers → Update agent), else the deploy fails with
 **Build capacity.** Each server runs a limited number of builds at once: by
 default half its CPU cores, at least 1 and at most 8 (2 cores: 1 build, 4:
 2, 8: 4, 16 or more: 8). Further builds **wait in line** (first come, first
-served per architecture): the deployment's Build stage shows *waiting for a
-build server (2 ahead)*, and Cancel works while it waits. A build waiting
+served per server: only earlier builds that may use one of the same servers
+are ahead, so another organization's busy build server never holds yours
+up): the deployment's Build stage shows *waiting for a build server (2
+ahead)*, and Cancel works while it waits. A build waiting
 longer than `deploy.build_queue_timeout` (30 minutes) fails with
 `build_queue_timeout`. Change the limit, and cap the CPU and memory each
 BuildKit daemon on the server may use, under Servers → the server →
@@ -2086,6 +2100,8 @@ kubeify build app -f app/docker/Dockerfile --target prod \
 Ctrl-C cancels the build. The build appears in the resource's deployments
 in the dashboard (trigger `build`, or `deploy` with `--deploy`), with a
 log line naming who uploaded the context, and on the **Builds** page.
+Uploaded code builds on the organization's separate (untrusted) BuildKit
+daemon, so it never shares layers or cache mounts with your Git builds.
 
 With several platforms (`--platform linux/amd64,linux/arm64`, or the
 resource's own) each builds natively on a build server of its architecture
@@ -2154,6 +2170,19 @@ deployment of a resource runs at a time.
   from the repository.
 - **`context_unavailable`**: the upload expired (`deploy.build_context_ttl`,
   1 h) or was already used; run `kubeify build` again.
+- **`429 context_uploads_busy`** / **`413 context_quota_exceeded`**: the
+  organization already has `deploy.build_context_max_uploads` (4) uploads
+  running, or `deploy.build_context_org_max_mb` (2 GiB) of contexts
+  stored (unused uploads expire after the TTL; a build's goes when it
+  ends). **`400 context_incomplete`** also means the upload sent nothing
+  for 60 s or ran over 30 min (`deploy.build_context_idle_timeout`,
+  `deploy.build_context_upload_timeout`).
+- **`warning: the resource's secret build variables … are not passed`**:
+  your token lacks `env:read_secret`, so the resource's secret build
+  variables are not given to a Dockerfile you uploaded; pass what the
+  build needs with `--secret`, or use a token that may read secrets.
+- **`--secret` file inside the directory**: it is left out of the upload
+  (the CLI says so); the build sees it only as the secret.
 - **Certificate errors**: use `--ca-file` with your install's CA, or fix
   the panel's certificate; TLS verification cannot be turned off.
 - `--load` (download the image into the local Docker) and pushing to

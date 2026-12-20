@@ -2054,28 +2054,57 @@ runners reach the control plane, Postgres and a build server.
   beneath a link of the archive, devices or FIFOs; links only to targets
   inside the context from their own directory ("some `..`, then names"),
   hard links only to earlier files; caps on entries (200 000), unpacked
-  bytes (4 GiB) and the decompressed stream (bombs). The agent unpacks a
+  bytes (4 GiB) and the decompressed stream (bombs). Metadata entries (GNU
+  long names and links, PAX headers) are read by the policy itself, each
+  capped at 64 KiB from its raw header before any of it is read and at
+  most one of a kind pending, so a small, highly compressed upload cannot
+  make either side buffer gigabytes of "names". The format is detected
+  however the upload is split, and the input is read to its end after the
+  archive's (padding, the gzip/zstd trailer). The agent unpacks a
   normalized re-write (owner 0:0, no set-id bits), never the upload, with
   `tar` inside the build container and its workspace volume, not on the
-  host. The SHA-256 recorded at upload must match what the agent receives.
+  host. The size and SHA-256 recorded at upload are checked against every
+  byte the agent receives, also when the policy stopped reading early.
 - **Size and lifetime.** `deploy.build_context_max_mb` (default 512 MiB,
   compressed) is enforced from `Content-Length` and while streaming (the
   route is exempt from `server.body_limit` and the request timeout for
-  that reason); an interrupted upload leaves nothing. Contexts are deleted
-  when their build ends, and unused ones after `deploy.build_context_ttl`.
+  that reason, and has its own: `deploy.build_context_idle_timeout`, 60 s
+  without data, and `deploy.build_context_upload_timeout`, 30 min in all);
+  an interrupted or cancelled upload leaves nothing. Per organization at
+  most `deploy.build_context_max_uploads` (4) uploads run at once (`429
+  context_uploads_busy`) and at most `deploy.build_context_org_max_mb`
+  (2 GiB) of contexts are stored (`413 context_quota_exceeded`). Contexts
+  are deleted when their build ends, and unused ones after
+  `deploy.build_context_ttl` (counted again from every piece that arrives,
+  so a slow upload is never deleted mid-stream).
 - **Transport to the build server.** Only over the agent's mTLS control
   channel, only to the build servers the build was dispatched to (one per
   platform group when it is split by architecture, n86), only while that
   deployment is queued or building (`FetchBuildContext`).
-- **Cache.** An upload is local code nobody reviewed, so it never writes
-  a build cache that others read (n87): its cache branch is its
-  uploader's own (`kubeify build (<uploader>)`); it may import the
-  resource's branch and default branch caches (read only).
+- **Builder and cache.** An upload is local code nobody reviewed. It
+  builds on the org's untrusted BuildKit daemon (the one of fork pull
+  requests: its own layer store, `RUN --mount=type=cache` mounts, socket
+  and network), never the daemon whose layers and cache mounts Git builds
+  reuse, so it cannot poison them; an agent without `untrusted_builds`
+  refuses it (`agent_outdated`). It never writes a build cache that
+  others read (n87): its cache branch is its uploader's own (`kubeify
+  build (<uploader>)`); it may import the resource's branch and default
+  branch caches (read only). Its registry access keeps the build's SSRF
+  guard (internal networks, allowed hosts), carried in the command
+  although there is no Git source.
+- **The resource's secrets.** The resource's secret build variables reach
+  an uploaded Dockerfile (code the caller wrote, which could print them)
+  only when the caller may read secrets (`env:read_secret`); otherwise
+  they are left out of that build and the build log names them, never
+  their values. Secrets the caller passes with `--secret` always apply.
 - **Build secrets** (`--secret`) are sent in the request body over TLS,
   kept only in the deployment's sealed bundle (org key), sent in the
   sealed `BuildImage`, masked in build output by the agent's scrubber, and
   removed from the release when it is saved after the build. The snapshot
-  records their ids only.
+  records their ids only (and a random revision ID per upload for
+  Railpack's cache fingerprint, never derived from the value). The CLI
+  leaves the `--secret` files out of the context it packs (by inode, so a
+  hard link of one too) and says so.
 - **The CLI's token.** Stored with `kubeify login` in
   `~/.config/kubeify/config.json`, created 0600 in a 0700 directory; a
   file others can read is refused. `KUBEIFY_TOKEN` (CI secrets) overrides

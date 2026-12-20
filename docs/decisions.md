@@ -4783,6 +4783,28 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     priorities in the queue, a switch to forbid emulation, splitting a group
     across several servers of one architecture, and SBOM/provenance
     attestations.
+  - **Council review (2026-12-20).** (1) The queue is first come, first
+    served *per server*, not per group key across the install: a waiting
+    slot records the servers that may take it (`build_slots.eligible`:
+    ready, in its pool, of its org; `multiarch::eligible_servers`), and
+    only older waiters sharing one of them are ahead. Before, an org whose
+    dedicated build server was full held up another org's idle one until
+    `build_queue_timeout`. (2) The plan is fixed when first made
+    (`build_slots.group_index`, `native`, one row per group before any
+    placement): a job resumed on another instance runs those groups under
+    the same command names, never a regrouping from the servers of the
+    moment that could pair a stale two-platform result with a new one.
+    (3) Each group's per-platform tags go into `built_images` as soon as
+    it pushed, so registry GC collects them after a later failure,
+    cancellation or index error. (4) *Inferred* platforms (no
+    `build.platforms`) keep only those some server may build (natively for
+    Railpack), with a log warning; with none, the build server's own as
+    before n86 — a mixed cluster with only amd64 builders and no QEMU
+    keeps deploying instead of failing with `no_builder_for_platform`.
+    Explicit platforms still fail clearly. (5) The plan preview applies
+    the fan-out's `multiarch_builds` capability as dispatch does.
+    (6) `PushImageIndex` takes the SSRF guard from the build, not its Git
+    source (uploads have none, n88).
   - **With n87 and n88** (merged 2026-12-20): each group gets its own cache
     plan once its server is placed (n87's keys carry the architecture, so
     groups never share a directory or tag), placement prefers the server
@@ -4885,6 +4907,16 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     output, so their rows carry no steps), cross-resource fallback (a
     preview environment's resources start from their own cache), size and
     deletion on external registries, a CLI.
+  - **Council review (2026-12-20).** The agent measures a cache only on
+    the managed registry, through the guarded registry client of image
+    indexes (no automatic redirects); external registries are never asked.
+    The collector skips cache tags of resources with a build in flight (it
+    may export the same tag again before recording it). Clearing a cache
+    updates its entries in the audited transaction and asks the agents
+    only once that committed. Step durations are read only for the steps
+    a build ran, at most 2000 are kept per resource (the most recently
+    updated: step names with a timestamp cannot grow the table), and
+    housekeeping prunes the stale ones in batches until none is left.
 - <a id="n88"></a>**2026-12-19, spec §5 (builds) / n53, n54: `kubeify build`, a
   native counterpart to `depot build .` (no Depot service).**
   The owner asked for building a local directory, from a laptop or CI, on
@@ -4906,7 +4938,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     the default branch, read only, so local code never poisons what Git
     builds or other users import.
   - **Build only, or deploy.** Without `--deploy` the deployment has the
-    new trigger `build`: it ends after the push (stages `roll_out` and
+    trigger `build` (stored as `restart` + `config.build_only`, see the
+    council review below): it ends after the push (stages `roll_out` and
     `healthy` skipped, `result.build_only`), is never current, is not a
     release (not a rollback target, not counted by retention) and changes
     no desired state or quota; its image stays in the registry until the
@@ -4994,6 +5027,62 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     BuildKit private on the build servers (n54), so the CLI sends one
     archive per build (no incremental sync: `.dockerignore` matters) and
     the result is an image in the resource's registry.
+  - **Council review (2026-12-20).**
+    - *Rolling updates and rollbacks of the control plane.* A CLI build
+      (build only or `--deploy`) runs under a new job kind, `deploy.upload`
+      (the `deploy.image_update` pattern, n68): a `deploy.run` worker of an
+      older release would ignore `config.upload` and build and deploy the
+      repository's head. A build-only deployment is **stored as the trigger
+      `restart` with `config.build_only: true`**; the trigger `CHECK` is
+      not widened. Chosen over the alternatives because every release
+      already decodes `restart` and none treats it as a release: an older
+      control plane (mid-upgrade, or after `kubeify rollback`) lists the
+      row (no 500 decoding an unknown trigger), never offers it as a
+      rollback target, never counts it for retention, collects its image
+      at registry GC and posts no GitHub status for it. Storing it as
+      `deploy` plus a flag would make older releases offer an image built
+      from unreviewed local code as a rollback target and keep it as a
+      release; a new trigger behind a guarded state (n68/n70) would still
+      500 on the deployments list of an older release, which cannot be
+      migrated away while it runs. This release reads the marker
+      (`Trigger::of_row`) and shows `build`; its replica and quota reads
+      skip build-only rows.
+    - *Isolation.* An upload builds on the org's untrusted BuildKit daemon
+      (`BuildImage.untrusted`, capability `untrusted_builds`), never the
+      daemon whose layers and `RUN --mount=type=cache` mounts trusted Git
+      builds reuse; its registry cache stays as above (read-only imports
+      of the resource's caches, its own per-uploader export). It may share
+      the untrusted daemon with fork pull requests: neither is read by a
+      trusted build.
+    - *Secrets.* The resource's secret build variables are passed to an
+      uploaded Dockerfile only when the caller holds `env:read_secret`
+      (it could print them); otherwise they are left out of that build
+      and the log names them (`upload.withheld_secrets`). `--secret`
+      values always apply and get a random revision ID per upload
+      (`upload.secret_revisions`) for Railpack's cache fingerprint;
+      uploaded build arguments count by value there. The CLI leaves the
+      `--secret` files out of the packed context (by inode).
+    - *Network.* `BuildImage.internal_networks` / `allowed_hosts` (fields
+      42, 43) carry the SSRF guard apart from the Git source, set on every
+      build; agents with `build_context_upload` (new in this release, so
+      every one of them reads the fields) use them for an upload.
+    - *Archives.* Metadata entries (GNU long names/links, PAX headers) are
+      read by the policy in raw mode, each capped at 64 KiB from its
+      header before it is read and one of a kind pending (tar 0.4 would
+      buffer them whole); the format is detected from up to 262 bytes
+      gathered across reads; after the archive's end the input is read to
+      its end (padding, compression trailers). The agent hashes and counts
+      every byte even when the policy stopped reading, and always checks
+      size and SHA-256 before the context counts as complete.
+    - *Uploads.* `deploy.build_context_idle_timeout` (60 s) and
+      `deploy.build_context_upload_timeout` (30 min); per org at most
+      `deploy.build_context_max_uploads` (4) in progress and
+      `deploy.build_context_org_max_mb` (2048) stored; each stored piece
+      pushes the expiry out by the TTL; a cancelled request deletes what it
+      stored.
+    - *Build only* changes nothing of the resource: no port or domain
+      reconciliation; a retry after the image was pinned finishes
+      idempotently. `--platform` follows `build.platforms`' rules.
   - **Out of scope (follow-ups):** exposing BuildKit as a buildx driver or
     endpoint; `--load` (the managed registry is mesh-only; it needs a
     control-plane export endpoint) and `--push` elsewhere; incremental

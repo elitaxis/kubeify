@@ -36182,7 +36182,7 @@ export interface operations {
                     "application/json": components["schemas"]["BuildContextView"];
                 };
             };
-            /** @description The upload stopped before the body was complete (`context_incomplete`). */
+            /** @description The upload stopped before the body was complete, sent nothing for `deploy.build_context_idle_timeout` or took longer than `deploy.build_context_upload_timeout` (`context_incomplete`). */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -36218,7 +36218,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Larger than `deploy.build_context_max_mb`, or unpacks beyond the caps (`context_too_large`). */
+            /** @description Larger than `deploy.build_context_max_mb`, or unpacks beyond the caps (`context_too_large`); or the organization's stored contexts would exceed `deploy.build_context_org_max_mb` (`context_quota_exceeded`). */
             413: {
                 headers: {
                     [name: string]: unknown;
@@ -36229,6 +36229,15 @@ export interface operations {
             };
             /** @description Not a valid archive or refused by the extraction policy (`errors[].code`: `context_malformed`, `context_path_invalid`, `context_link_invalid`, `context_entry_type`, `context_too_many_files`). */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The organization has `deploy.build_context_max_uploads` uploads in progress (`context_uploads_busy`). */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

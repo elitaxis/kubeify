@@ -225,7 +225,7 @@ certificate renewals, mail and notifications behind them.
 | `control` | `mail.send`, `auth.account_mail`, `notify.deliver`, `github.webhook`, `github.deploy_later`, `dev.demo` | 4 | — |
 | `retention` | `backup.prune` (waits on an agent for each copy it deletes, so never in `control`) | 2 | — |
 | `acme` | `cert.issue` | 3 | 1 per key: `acme:<owner>` (new orders, forced renewals), `acme-renew:<owner>` (scheduled renewals, priority 10) |
-| `workload` | `deploy.run` (builds run inside it), `deploy.image_update`, `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
+| `workload` | `deploy.run` (builds run inside it), `deploy.image_update`, `deploy.upload`, `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
 | `backup` | `backup.run`, `backup.restore`, `backup.restore_test`, `self_backup.run` | 2 | 2 per organization |
 | `delivery` | `cert.distribute` | 2 | 1 per server |
 | `maintenance` | `host_update.guarded`, `host_update.run`, `self_update.run`, `cluster.operation`, `registry.gc` | 2 | — (their schedulers limit them) |
@@ -1035,22 +1035,29 @@ command:
   │             Ctrl-C → POST /deployments/{id}/cancel
   └─ result     stdout: the pinned image (--json: an object); exit 0/1/2/3/4/5/130
 
- deploy.run → build::run                (deploy::cli_build helpers, delimited in run())
+ deploy.upload → build::run            (deploy::cli_build helpers, delimited in run();
+                                        a job kind older control planes do not claim)
   ├─ the upload's platforms replace the resource's before multiarch::plan (n86);
   │  build_context_upload joins the required capabilities (else agent_outdated)
   ├─ BuildImage.context set (deployment_id = the grant), source unset; each platform
   │  group's server is appended to build_contexts.server_ids as its build dispatches
+  ├─ the org's untrusted BuildKit daemon (BuildImage.untrusted, untrusted_builds), the
+  │  build's SSRF guard in BuildImage.internal_networks/allowed_hosts; the resource's
+  │  secret build variables only for callers with env:read_secret
   ├─ cache (n87): branch `kubeify build (<uploader>)`, importing the resource's branch
   │  then the default branch read only (no poisoning of Git builds or other users)
   ├─ agent: AgentControl.FetchBuildContext (mTLS; a granted server, that deployment,
   │  while it is queued or building, capacity waits included) → size + SHA-256 check
   │  → walk again → normalized tar → `tar -x` in the build container's /workspace →
   │  the usual buildctl path
-  ├─ trigger build: ends succeeded after the push (no roll-out, never current)
+  ├─ trigger build (stored `restart` + config.build_only): ends succeeded after the
+  │  push (no roll-out, no port change, never current)
   └─ trigger deploy: pinned, rolled out, a release like any other; the build's
      secrets are removed from the sealed bundle before it is saved
  housekeeping   deletes contexts whose deployment ended, and unclaimed ones after
-                deploy.build_context_ttl
+                deploy.build_context_ttl (pushed out by every stored piece)
+ limits         per org: build_context_max_uploads in progress, build_context_org_max_mb
+                stored; per upload: idle and overall timeouts
 ```
 
 Several control-plane instances work unchanged: the bytes are in
