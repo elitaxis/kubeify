@@ -18,6 +18,7 @@
 //! mounts under its state directory.
 
 pub mod build;
+pub(crate) mod build_context;
 pub mod channel;
 pub mod edge;
 pub mod engine_http;

@@ -18,7 +18,8 @@ name = "kubeify-agent"
 path = "src/main.rs"
 
 [dependencies]
-kubeify-core.workspace = true
+kubeify-core = { workspace = true, features = ["context"] }
+tar.workspace = true
 kubeify-proto.workspace = true
 kubeify-backup.workspace = true
 # Self-update (Phase 8): signed manifests, the embedded release key.

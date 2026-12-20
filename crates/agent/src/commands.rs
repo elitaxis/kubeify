@@ -1258,7 +1258,9 @@ impl Executor {
                 }
             }
             Kind::BuildImage(b) => {
-                match crate::docker::build::build(rt, &b, &report, &cancel).await {
+                match crate::docker::build::build(rt, &b, &self.runner_cache, &report, &cancel)
+                    .await
+                {
                     Ok(out) => ok(Output::BuildImage(out)),
                     Err(e) => failed(e, None),
                 }

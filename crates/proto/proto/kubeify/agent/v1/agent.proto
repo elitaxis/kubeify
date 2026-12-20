@@ -142,6 +142,9 @@ service AgentControl {
   // Separate streams keep bulk dependency data out of the command outbox.
   rpc RestoreRunnerCache(RunnerCacheRequest) returns (stream RunnerCacheChunk);
   rpc SaveRunnerCache(stream RunnerCacheChunk) returns (RunnerCacheSaved);
+  // The build context a running `BuildImage` names (`BuildImage.context`,
+  // n88): only the build server it was dispatched to, while it builds.
+  rpc FetchBuildContext(BuildContextRequest) returns (stream BuildContextChunk);
 
   // Renews the agent's client certificate using its current (still valid)
   // certificate for authentication. Same response shape as enrollment.
@@ -1317,6 +1320,24 @@ message BuildImage {
   // not imported; it is refreshed). Agents of earlier releases ignore it
   // and build as usual.
   bool refresh_base = 15;
+  // A build context uploaded with `kubeify build` (n88; agents announcing
+  // `build_context_upload`), fetched with `AgentControl.FetchBuildContext`
+  // and unpacked under the extraction policy instead of cloning `source`
+  // (then unset). The number stays clear of fields growing from 16.
+  BuildContextRef context = 40;
+}
+
+// An uploaded build context (`BuildImage.context`).
+message BuildContextRef {
+  // `build_contexts.id`.
+  string context_id = 1;
+  // SHA-256 (hex) of the stored (compressed) bytes: the agent refuses a
+  // context whose bytes do not match.
+  string sha256 = 2;
+  uint64 size_bytes = 3;
+  // Caps the agent enforces while unpacking (0: its defaults).
+  uint64 max_unpacked_bytes = 4;
+  uint64 max_files = 5;
 }
 
 message BuiltImage {
@@ -2451,3 +2472,16 @@ message RunnerCacheChunk {
   bool complete = 3;
 }
 message RunnerCacheSaved {}
+
+// `FetchBuildContext`: the context and the build (`BuildImage.build_id`)
+// that names it.
+message BuildContextRequest {
+  string context_id = 1;
+  string build_id = 2;
+}
+// The stored bytes in order; a final empty frame with complete=true marks
+// the end (a stream without it is truncated).
+message BuildContextChunk {
+  bytes data = 1;
+  bool complete = 2;
+}
