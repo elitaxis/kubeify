@@ -18,6 +18,7 @@ import { CronJobs } from "./cron-jobs"
 import { ResourceBackupsSettings } from "@/features/backups/resource-section"
 import { FileBrowser } from "./file-browser"
 import { UpdatesSection } from "./image-updates"
+import { BuildPlanSummary } from "./build-plan"
 import { AdvancedSections, AutoscalingSection, ClaimFiles, ClusterPlacement, RolloutSection, SchedulingSection, StorageSection, useKubernetes } from "./kubernetes"
 import { repositoryOf } from "./model"
 import { RepositoryAccess } from "./repository-access"
@@ -222,9 +223,15 @@ function BuildSection({ canEdit }: { canEdit: boolean }) {
             <NumberField value={timeout} onValueChange={(value: number | null) => setTimeoutSeconds(value)} min={60} max={14400} step={60} format={{ useGrouping: false }} disabled={!canEdit} />
           </FormField>
         </div>
-        <FormField label="Platforms" description="Empty: the build server’s own. Others need emulation, like linux/arm64." error={errorAt(errors, "build/platforms")} disabled={!canEdit}>
+        <FormField
+          label="Platforms"
+          description="Empty: the platform of the servers it runs on. Each platform builds natively on a server of that platform, in parallel, else by emulation."
+          error={errorAt(errors, "build/platforms")}
+          disabled={!canEdit}
+        >
           <TextInput mono value={platforms} onValueChange={(value: string) => setPlatforms(value)} placeholder="linux/amd64, linux/arm64" disabled={!canEdit} spellCheck={false} />
         </FormField>
+        <BuildPlanSummary resourceId={resource.id} updatedAt={resource.updated_at} />
         <SaveRow dirty={dirty} pending={pending} canEdit={canEdit}>
           <Button variant="ghost" onClick={() => setClearing(true)}>
             Clear build cache
