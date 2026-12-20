@@ -23,6 +23,7 @@ pub mod edge;
 pub mod engine_http;
 pub mod files;
 pub(crate) mod github_runner;
+pub mod image_index;
 pub mod jobs;
 pub mod logs;
 pub mod ops;
