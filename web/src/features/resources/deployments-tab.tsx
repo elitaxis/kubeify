@@ -12,6 +12,7 @@ import { RolloutProgress } from "@/components/ui/rollout-progress"
 import { ConfirmDialog } from "@/components/ui/dialog"
 import { Tag } from "@/components/ui/tag"
 import { BuildServerFix, isBuildPlacementFailure } from "@/features/servers/build-fix"
+import { BuildInsightsSection } from "@/features/builds/insights-panel"
 import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
@@ -631,6 +632,7 @@ export function DeploymentView({
             />
           )}
         </Section>
+        {deployment.build_server_id && !sampleDiff ? <BuildInsightsSection deploymentId={deployment.id} live={live} /> : null}
         <Section id="deploy-diff" title="Configuration changes" description={diff.data?.from ? "against the release before it" : undefined}>
           {diff.error ? (
             <LoadError error={diff.error} onRetry={() => diff.reload()} what="the changes" />

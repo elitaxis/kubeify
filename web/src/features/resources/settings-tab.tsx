@@ -16,6 +16,7 @@ import { invalidate } from "@/lib/data"
 import { isBuildServer } from "@/features/servers/model"
 import { CronJobs } from "./cron-jobs"
 import { ResourceBackupsSettings } from "@/features/backups/resource-section"
+import { BuildCacheSection } from "@/features/builds/cache-panel"
 import { FileBrowser } from "./file-browser"
 import { UpdatesSection } from "./image-updates"
 import { AdvancedSections, AutoscalingSection, ClaimFiles, ClusterPlacement, RolloutSection, SchedulingSection, StorageSection, useKubernetes } from "./kubernetes"
@@ -80,6 +81,7 @@ export function SettingsTab() {
       {app ? <SourceSection key={`source-${resource.updated_at}`} canEdit={canEdit} /> : null}
       {app && repositoryOf(resource.spec.source) ? <RepositoryAccess canEdit={canEdit} /> : null}
       {app && builds ? <BuildSection key={`build-${resource.updated_at}`} canEdit={canEdit} /> : null}
+      {app && builds ? <BuildCacheSection key={`build-cache-${resource.updated_at}`} canEdit={canEdit} /> : null}
       {resource.spec.source?.type === "image" && app ? <RegistrySection canEdit={canEdit} /> : null}
       {k8s ? <ClusterPlacement status={k8s} /> : <PlacementSection key={`placement-${resource.updated_at}`} canEdit={canEdit} />}
       {app && !compose ? <RuntimeSections key={`runtime-${resource.updated_at}`} canEdit={canEdit} /> : null}
@@ -200,7 +202,8 @@ function BuildSection({ canEdit }: { canEdit: boolean }) {
         onSubmit={(event) => {
           event.preventDefault()
           // allow_app_server no longer does anything; keep what's stored.
-          void save({ build: { ...next, allow_app_server: build.allow_app_server ?? false } })
+          // Fields this form doesn't edit (the cache location, n87) are kept.
+          void save({ build: { ...build, ...next, allow_app_server: build.allow_app_server ?? false } })
         }}
       >
         <FormField label="Build server" error={errorAt(errors, "build/server_id")} disabled={!canEdit}>
