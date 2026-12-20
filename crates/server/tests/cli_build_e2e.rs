@@ -323,13 +323,16 @@ async fn cli_build_and_deploy_end_to_end() {
 
     // The local directory.
     let src = tempfile::tempdir().unwrap();
+    // The secret is checked by its SHA-256: the Dockerfile itself (and so
+    // the image history) must not contain it.
+    let secret_sha = hex::encode(Sha256::digest(SECRET.as_bytes()));
     write(
         src.path(),
         "Dockerfile",
         &format!(
             "FROM {BUSYBOX}\nARG GREETING=unset\nCOPY . /src\n\
              RUN test ! -e /src/ignored.txt && test ! -e /src/node_modules\n\
-             RUN --mount=type=secret,id=TOKEN test \"$(cat /run/secrets/TOKEN)\" = \"{SECRET}\" && echo \"token: $(cat /run/secrets/TOKEN)\"\n\
+             RUN --mount=type=secret,id=TOKEN test \"$(sha256sum /run/secrets/TOKEN | cut -c1-64)\" = \"{secret_sha}\" && echo \"token: $(cat /run/secrets/TOKEN)\"\n\
              RUN mkdir -p /www && echo \"$GREETING from the cli\" > /www/index.html\n\
              EXPOSE 8080\nCMD [\"httpd\", \"-f\", \"-p\", \"8080\", \"-h\", \"/www\"]\n"
         ),
