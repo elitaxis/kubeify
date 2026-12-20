@@ -4705,3 +4705,111 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     reason under the command. `agent.join_address`, when set, always wins
     (an operator's explicit choice), and `kubeify-server issue-join-token`
     keeps using it or the domain.
+- <a id="n88"></a>**2026-12-19, spec §5 (builds) / n53, n54: `kubeify build`, a
+  native counterpart to `depot build .` (no Depot service).**
+  The owner asked for building a local directory, from a laptop or CI, on
+  Kubeify's own build servers. It is an addition to the Depot-like builds
+  effort (n86 multi-arch and capacity, n87 shared cache and insights), and
+  it reuses that pipeline rather than adding a second one.
+  - **One pipeline.** A CLI build is a deployment of the resource whose
+    snapshot carries `upload` (the context ID, Dockerfile path, target,
+    build arguments, platforms, `no_cache`, secret *names*, the uploader).
+    The same build job (`deploy::build::run`) picks the build server,
+    mints the registry token, and sends the same `BuildImage`, with
+    `context` (`BuildContextRef`) instead of a Git `source`. Placement,
+    caches (an upload shares the cache of the resource's own branch),
+    insights, platforms and capacity therefore apply as for a Git build,
+    and the image lands in the resource's repository like any build.
+  - **Build only, or deploy.** Without `--deploy` the deployment has the
+    new trigger `build`: it ends after the push (stages `roll_out` and
+    `healthy` skipped, `result.build_only`), is never current, is not a
+    release (not a rollback target, not counted by retention) and changes
+    no desired state or quota; its image stays in the registry until the
+    next registry garbage collection. With `--deploy` it is a normal
+    `deploy`: freeze windows, policies, quotas and allowed sources apply,
+    and the release is rolled back (by digest, no rebuild) like any other.
+    The CLI waits for the outcome either way and prints the pinned image
+    (digest) on stdout (`--json`: an object).
+  - **Where the bytes live: Postgres, not streamed to the agent.** The
+    upload is stored in `build_context_chunks` (1 MiB `bytea` rows) under a
+    `build_contexts` row. Streaming the request straight to the build agent
+    would need the instance receiving the upload to also hold that agent's
+    control stream (with several control-plane instances it usually does
+    not), the build server to be chosen and free before the upload ends,
+    and a retry of the build attempt would need the upload again. Postgres
+    is already the only shared state between instances (the runner
+    snapshots do the same, capped at 64 MiB); the cost is write amplification
+    for large contexts, bounded by `deploy.build_context_max_mb` (default
+    512) and short lives: a context is deleted when its build ends, or
+    after `deploy.build_context_ttl` (1 h) when no build used it
+    (housekeeping). An object store would avoid the database load but is
+    not something every install has.
+  - **Moving it to the build server.** `AgentControl.FetchBuildContext`
+    on the agent's mTLS channel (the runner snapshot pattern): only the
+    server the build was dispatched to (`build_contexts.server_id`, set by
+    the job), only for that build (`deployment_id`), only while it is
+    queued or building. The agent checks the size and the SHA-256 recorded
+    at upload. Gated on the capability `build_context_upload`; an older
+    agent fails the build with `agent_outdated` (the placement is not
+    changed to look for a capable server, unlike Railpack: an explicit
+    message is enough for a feature that needs a current agent anyway).
+  - **Extraction policy, checked twice.** `kubeify_core::deploy::context`
+    is one policy the control plane applies while the upload streams (so
+    a hostile or broken archive is refused with `422` and never stored)
+    and the agent applies again on the way into the workspace (the agent
+    trusts nobody's bytes, including the control plane's database):
+    tar, tar.gz or tar.zst (detected); regular files, directories,
+    symlinks and hard links only; no absolute paths, `..`, control
+    characters, over-long or too deep paths, duplicate paths or entries
+    beneath a symlink of the archive; symlink targets "some `..`, then
+    names" staying inside the root from the link's own directory (with the
+    previous two rules no chain of links can escape, see the module's
+    docs); hard links only to an earlier regular file; caps of 200 000
+    entries and 4 GiB unpacked, and a decompressed-stream cap against
+    bombs. The agent re-writes what it accepted as a normalized tar (owner
+    0:0, modes 0644/0755/0777) and only that reaches `tar -x` in the build
+    container, inside the build workspace volume; BuildKit's existing
+    `realpath` checks of the Dockerfile and context still run.
+  - **Authentication and authorization.** API tokens (`kbt_`, n79 scopes):
+    both routes need `deploy:create` on the resource, so a token scoped
+    to one resource builds only that resource. `kubeify login` checks the
+    token (`GET /me`) and stores URL and token in
+    `~/.config/kubeify/config.json` (0600 in a 0700 directory; a file
+    others can read is refused); `KUBEIFY_URL` / `KUBEIFY_TOKEN` override
+    it so CI needs no file. The token is never a flag (shell history),
+    never printed (`Debug`/`Display` redact it, error texts are scrubbed),
+    and only sent over HTTPS (plain HTTP to loopback only), with redirects
+    off. TLS is verified against the public roots, or only against
+    `--ca-file` / `KUBEIFY_CA_FILE` for a private CA.
+  - **Refusals.** Image sources (`409 source_not_buildable`: nothing to
+    build, and a Dockerfile in the upload would silently replace what the
+    resource says it runs); compose stacks (same code: their file and every
+    built service come from the repository; follow-up below);
+    environments restricted to allowed repositories (`403
+    source_not_allowed`: a local directory is no repository or branch);
+    protected environments with `--deploy` (`409 approval_required`: an
+    approval can take longer than an upload is kept, and approvers would
+    approve code they cannot see; build-only is allowed). Secrets
+    (`--secret id=…,src=…|env=…`) travel in the request body over TLS,
+    go into the deployment's sealed bundle as secret build variables
+    (masked in logs, sent in the sealed `BuildImage`), and are removed
+    from the release once it is built.
+  - **Records.** `build_context.upload` and `deployment.build` /
+    `deployment.deploy` audit events (with the context ID, SHA-256 and
+    size), and the build log's first lines name the uploader, size,
+    entry count and hash.
+  - **What Depot does differently.** Depot hosts BuildKit and the CLI
+    talks BuildKit's own session protocol to a remote builder (the buildx
+    driver): the context is synced incrementally, `--load`/`--push` stream
+    results, builds are per project with OIDC trust for CI. Kubeify keeps
+    BuildKit private on the build servers (n54), so the CLI sends one
+    archive per build (no incremental sync: `.dockerignore` matters) and
+    the result is an image in the resource's registry.
+  - **Out of scope (follow-ups):** exposing BuildKit as a buildx driver or
+    endpoint; `--load` (the managed registry is mesh-only; it needs a
+    control-plane export endpoint) and `--push` elsewhere; incremental
+    context sync; compose resources (`--component`); a Dockerfile outside
+    the context; GitHub OIDC trust and org tokens instead of personal
+    tokens; approval for CLI deploys; build-only runs in parallel with a
+    resource's deploys (a CLI build occupies the resource's deployment
+    slot like any deploy).
