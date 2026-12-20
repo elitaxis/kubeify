@@ -19358,6 +19358,208 @@
         }
       }
     },
+    "/api/v1/resources/{resource_id}/build-contexts": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Uploads a build context for `kubeify build` (`deploy:create`): a tar\narchive, plain, gzip- or zstd-compressed, streamed as the request body\n(any media type; the format is detected). It is checked against the\nextraction policy while it streams (no absolute paths, `..`,\ndevices or links leading outside; caps on entries and unpacked size)\nand kept until a build uses it (or `deploy.build_context_ttl`).",
+        "operationId": "uploadBuildContext",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The context: tar, tar.gz or tar.zst.",
+          "content": {
+            "application/gzip": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildContextView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The upload stopped before the body was complete (`context_incomplete`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No, an invalid or an expired token.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing deploy:create on the resource (a resource-scoped token for another resource included).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The resource cannot build from an upload (`source_not_buildable`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Larger than `deploy.build_context_max_mb`, or unpacks beyond the caps (`context_too_large`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Not a valid archive or refused by the extraction policy (`errors[].code`: `context_malformed`, `context_path_invalid`, `context_link_invalid`, `context_entry_type`, `context_too_many_files`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/builds": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Builds a resource from an uploaded context (`deploy:create`): a\ndeployment through the usual build pipeline whose log says the context\ncame from `kubeify build` and who uploaded it. With `deploy`, the image\nrolls out as a new release (deploy controls apply; protected\nenvironments refuse with `approval_required`); otherwise the\ndeployment ends after the push (trigger `build`) with the image digest\nin `image_digest`.",
+        "operationId": "buildFromContext",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuildRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued (or the deployment an idempotency key already created).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deployment"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No, an invalid or an expired token.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing deploy:create, or refused by a deploy control (`reason`: `source_not_allowed` for environments restricted to allowed repositories, `policy_violation`, `quota_exceeded`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A deployment is in progress, the context is not usable (`context_unavailable`), the source cannot build from an upload (`source_not_buildable`), or a protected environment (`approval_required`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "A freeze window is active (with `deploy`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid fields.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/resources/{resource_id}/containers": {
       "get": {
         "tags": [
@@ -28997,6 +29199,145 @@
             "description": "User name (letters, digits, `._@-`)."
           }
         }
+      },
+      "BuildContextView": {
+        "type": "object",
+        "description": "An uploaded build context.",
+        "required": [
+          "id",
+          "resource_id",
+          "size_bytes",
+          "sha256",
+          "compression",
+          "files",
+          "unpacked_bytes",
+          "expires_at"
+        ],
+        "properties": {
+          "compression": {
+            "type": "string",
+            "description": "`none`, `gzip` or `zstd`."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Deleted after this unless a build uses it."
+          },
+          "files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Files, directories and links."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID (pass as `context_id` to `POST /resources/{id}/builds`)."
+          },
+          "resource_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Resource it was uploaded for."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "SHA-256 (hex) of the uploaded bytes."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes stored (as uploaded)."
+          },
+          "unpacked_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes of file content."
+          }
+        }
+      },
+      "BuildRequest": {
+        "type": "object",
+        "description": "A build from an uploaded context.",
+        "required": [
+          "context_id"
+        ],
+        "properties": {
+          "build_args": {
+            "type": "object",
+            "description": "Build arguments on top of the resource's (and its build variables).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "context_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The context (`POST /resources/{id}/build-contexts`); a context is\nused by one build."
+          },
+          "deploy": {
+            "type": "boolean",
+            "description": "Deploy the built image as a new release of the resource (trigger\n`deploy`, rollbackable like any release). Otherwise build only\n(trigger `build`): nothing rolls out."
+          },
+          "dockerfile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Dockerfile path in the context (default `Dockerfile`)."
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Repeating a request with the same key returns the deployment it\ncreated."
+          },
+          "no_cache": {
+            "type": "boolean",
+            "description": "No cached layers; base images are resolved again."
+          },
+          "override_freeze": {
+            "type": "boolean",
+            "description": "With `deploy`: deploy despite an active freeze window\n(`deploy:override_freeze`)."
+          },
+          "platforms": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Platforms instead of the resource's (`linux/amd64`, ...)."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why (required with `override_freeze`)."
+          },
+          "secrets": {
+            "type": "object",
+            "description": "BuildKit secrets for this build only, by id (`RUN\n--mount=type=secret,id=…`). Write-only: kept sealed, masked in\nlogs, removed from the release once built.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target stage (default: the resource's)."
+          }
+        },
+        "additionalProperties": false
       },
       "BuildSettings": {
         "type": "object",
@@ -51282,7 +51623,8 @@
           "restart",
           "stop",
           "start",
-          "scale"
+          "scale",
+          "build"
         ]
       },
       "TriggerRequest": {
