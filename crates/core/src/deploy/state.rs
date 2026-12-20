@@ -108,6 +108,10 @@ pub enum Trigger {
     Start,
     /// Change the replica count of the current release.
     Scale,
+    /// Build only (`kubeify build` without `--deploy`, n88): build and push
+    /// the image from an uploaded context; nothing rolls out, and the
+    /// result is never a release (not current, not a rollback target).
+    Build,
 }
 
 impl Trigger {
@@ -120,6 +124,7 @@ impl Trigger {
         Self::Stop,
         Self::Start,
         Self::Scale,
+        Self::Build,
     ];
 
     /// Stored name.
@@ -133,6 +138,7 @@ impl Trigger {
             Self::Stop => "stop",
             Self::Start => "start",
             Self::Scale => "scale",
+            Self::Build => "build",
         }
     }
 
