@@ -29,6 +29,7 @@
 pub mod build;
 pub mod build_cache;
 pub mod build_insights;
+pub mod cli_build;
 pub mod controls;
 pub mod dedication;
 pub mod git;
@@ -593,6 +594,10 @@ pub async fn housekeeping_fast(state: &AppState) -> Result<(), DbError> {
     // Image updates whose check is due.
     if let Err(e) = image_updates::schedule(state).await {
         tracing::warn!(error = %e, "cannot schedule image update checks");
+    }
+    // Uploaded build contexts whose build ended or that nobody used (n88).
+    if let Err(e) = kubeify_db::build_contexts::expire(&state.pool).await {
+        tracing::warn!(error = %e, "cannot expire build contexts");
     }
     job::reconcile_interrupted(state).await
 }

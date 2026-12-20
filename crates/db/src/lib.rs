@@ -43,6 +43,7 @@ pub mod audit;
 pub mod auth;
 pub mod backups;
 pub mod build_capacity;
+pub mod build_contexts;
 pub mod build_insights;
 pub mod builds;
 pub mod certs;

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_contexts\n         SET server_ids = CASE WHEN $3 = ANY(server_ids) THEN server_ids\n                               ELSE array_append(server_ids, $3) END\n         WHERE id = $1 AND deployment_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d72fc11d79d9185658a039861276354b9a0ea0c9eee3fdf2c6691590c157c0d8"
+}

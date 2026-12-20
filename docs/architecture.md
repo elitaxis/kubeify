@@ -1016,6 +1016,47 @@ previous release.
 sealed like rollouts; `BuildImage` is the
 only long-running kind (timeout up to five hours).
 
+**Builds from the CLI (`kubeify build`, [n88](decisions.md#n88)).** A
+local directory instead of a Git checkout, through the same job and agent
+command:
+
+```text
+ kubeify build [PATH] -r <resource> [--deploy]       (crates/cli: remote::, commands::build)
+  ├─ pack       PATH minus .dockerignore → tar.gz (temp file, SHA-256); links leading
+  │             outside refused here already
+  ├─ upload     POST /resources/{id}/build-contexts   (Bearer kbt_…, deploy:create)
+  │             server: streams the body into build_context_chunks (1 MiB bytea rows) while
+  │             kubeify_core::deploy::context::walk checks it on a blocking thread;
+  │             size cap deploy.build_context_max_mb, 413/422/400; audited
+  ├─ build      POST /resources/{id}/builds → ops::start(trigger build | deploy,
+  │             upload: CliBuild): snapshot.upload (overrides, secret ids), secrets into
+  │             the sealed bundle, the context claimed by the deployment (one build each)
+  ├─ follow     GET /deployments/{id}/logs?after=…, GET /deployments/{id} (1 s polls);
+  │             Ctrl-C → POST /deployments/{id}/cancel
+  └─ result     stdout: the pinned image (--json: an object); exit 0/1/2/3/4/5/130
+
+ deploy.run → build::run                (deploy::cli_build helpers, delimited in run())
+  ├─ the upload's platforms replace the resource's before multiarch::plan (n86);
+  │  build_context_upload joins the required capabilities (else agent_outdated)
+  ├─ BuildImage.context set (deployment_id = the grant), source unset; each platform
+  │  group's server is appended to build_contexts.server_ids as its build dispatches
+  ├─ cache (n87): branch `kubeify build (<uploader>)`, importing the resource's branch
+  │  then the default branch read only (no poisoning of Git builds or other users)
+  ├─ agent: AgentControl.FetchBuildContext (mTLS; a granted server, that deployment,
+  │  while it is queued or building, capacity waits included) → size + SHA-256 check
+  │  → walk again → normalized tar → `tar -x` in the build container's /workspace →
+  │  the usual buildctl path
+  ├─ trigger build: ends succeeded after the push (no roll-out, never current)
+  └─ trigger deploy: pinned, rolled out, a release like any other; the build's
+     secrets are removed from the sealed bundle before it is saved
+ housekeeping   deletes contexts whose deployment ended, and unclaimed ones after
+                deploy.build_context_ttl
+```
+
+Several control-plane instances work unchanged: the bytes are in
+Postgres, so the instance that received the upload, the one running the
+job and the one holding the build server's control stream can all differ.
+
 ## Operations (Phase 3)
 
 ```text

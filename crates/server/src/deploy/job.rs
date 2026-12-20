@@ -176,7 +176,23 @@ async fn finish_with(
     end: End,
     skip: Option<Skip<'_>>,
 ) -> Result<(), JobError> {
+    // A build-only deployment (`kubeify build`, n88) rolls nothing out.
+    let build_only = d.trigger == Trigger::Build.as_str();
     match end.state {
+        DeploymentState::Succeeded if build_only => {
+            set_stage(
+                stages,
+                Stage::RollOut,
+                StageState::Skipped,
+                Some("build only"),
+            );
+            set_stage(
+                stages,
+                Stage::Healthy,
+                StageState::Skipped,
+                Some("build only"),
+            );
+        }
         DeploymentState::Succeeded => {
             set_stage(stages, Stage::RollOut, StageState::Succeeded, None);
             set_stage(
@@ -275,7 +291,7 @@ async fn finish_with(
         ),
     };
     log(state, d.id, "system", &summary).await;
-    if end.state == DeploymentState::Succeeded {
+    if end.state == DeploymentState::Succeeded && !build_only {
         // The release is up: the server's edge has joined its environment
         // network, so routing (and its "waits for its environment network"
         // warnings) can catch up now.
@@ -587,9 +603,22 @@ impl DeployHandler {
             .map(|s| snapshot::needs_build(&s))
             .unwrap_or(false)
             && d.image_digest.is_none()
-            && trigger == Trigger::Deploy
+            && matches!(trigger, Trigger::Deploy | Trigger::Build)
             && image_pins.is_none();
         set_stage(&mut stages, Stage::Queued, StageState::Succeeded, None);
+        if trigger == Trigger::Build && !builds {
+            return finish(
+                state,
+                &d,
+                &mut stages,
+                End::failed(
+                    "source_not_buildable",
+                    "this deployment has nothing to build",
+                    true,
+                ),
+            )
+            .await;
+        }
         if !builds {
             set_stage(
                 &mut stages,
@@ -679,6 +708,7 @@ impl DeployHandler {
         }
         if let Some(t) = &k8s_target
             && !trigger.creates_release()
+            && trigger != Trigger::Build
         {
             let end =
                 crate::k8s::deploy::run(state, &resource, &d, &mut stages, ctx, t.clone()).await?;
@@ -733,6 +763,17 @@ impl DeployHandler {
                 } else {
                     Ok(())
                 };
+            }
+            // Build only (`kubeify build` without --deploy): done.
+            if trigger == Trigger::Build {
+                let end = End {
+                    state: DeploymentState::Succeeded,
+                    code: None,
+                    message: None,
+                    kept_previous: true,
+                    result: Some(json!({"build_only": true, "image_digest": d.image_digest})),
+                };
+                return finish(state, &d, &mut stages, end).await;
             }
             set_stage(
                 &mut stages,

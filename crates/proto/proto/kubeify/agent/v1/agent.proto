@@ -142,6 +142,9 @@ service AgentControl {
   // Separate streams keep bulk dependency data out of the command outbox.
   rpc RestoreRunnerCache(RunnerCacheRequest) returns (stream RunnerCacheChunk);
   rpc SaveRunnerCache(stream RunnerCacheChunk) returns (RunnerCacheSaved);
+  // The build context a running `BuildImage` names (`BuildImage.context`,
+  // n88): only the build server it was dispatched to, while it builds.
+  rpc FetchBuildContext(BuildContextRequest) returns (stream BuildContextChunk);
 
   // Renews the agent's client certificate using its current (still valid)
   // certificate for authentication. Same response shape as enrollment.
@@ -1351,6 +1354,31 @@ message BuildImage {
   // `cache_key`) of the default branch, imported as well when it exists on
   // this server (a new branch starts from the default branch's cache).
   string cache_fallback_key = 40;
+
+  // --- `kubeify build` (decision n88).
+  // A build context uploaded with `kubeify build` (agents announcing
+  // `build_context_upload`), fetched with `AgentControl.FetchBuildContext`
+  // and unpacked under the extraction policy instead of cloning `source`
+  // (then unset).
+  BuildContextRef context = 41;
+}
+
+// An uploaded build context (`BuildImage.context`).
+message BuildContextRef {
+  // `build_contexts.id`.
+  string context_id = 1;
+  // SHA-256 (hex) of the stored (compressed) bytes: the agent refuses a
+  // context whose bytes do not match.
+  string sha256 = 2;
+  uint64 size_bytes = 3;
+  // Caps the agent enforces while unpacking (0: its defaults).
+  uint64 max_unpacked_bytes = 4;
+  uint64 max_files = 5;
+  // The deployment whose grant the agent fetches under
+  // (`BuildContextRequest.build_id`): a build split by platform (n86)
+  // runs one `BuildImage` per group with its own `build_id`, all under
+  // the deployment's grant. Empty: `BuildImage.build_id`.
+  string deployment_id = 6;
 }
 
 message BuiltImage {
@@ -2566,3 +2594,16 @@ message RunnerCacheChunk {
   bool complete = 3;
 }
 message RunnerCacheSaved {}
+
+// `FetchBuildContext`: the context and the build (`BuildImage.build_id`)
+// that names it.
+message BuildContextRequest {
+  string context_id = 1;
+  string build_id = 2;
+}
+// The stored bytes in order; a final empty frame with complete=true marks
+// the end (a stream without it is truncated).
+message BuildContextChunk {
+  bytes data = 1;
+  bool complete = 2;
+}

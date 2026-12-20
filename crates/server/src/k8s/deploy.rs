@@ -1234,6 +1234,14 @@ async fn run_locked(
     }
     let first_release = recorded.is_none() && current.is_none();
     let out = match trigger {
+        // Build-only deployments end after the push (deploy job).
+        Trigger::Build => {
+            return Ok(End::failed(
+                "deploy_failed",
+                "a build-only deployment rolls nothing out",
+                true,
+            ));
+        }
         Trigger::Deploy | Trigger::Redeploy | Trigger::Rollback => {
             let Some(new) = new_release else {
                 return Ok(End::failed(

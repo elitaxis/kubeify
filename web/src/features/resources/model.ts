@@ -75,6 +75,8 @@ export const triggerPast: Record<string, string> = {
   stop: "Stopped",
   start: "Started",
   scale: "Scaled",
+  // `kubeify build` without --deploy (n88): nothing rolled out.
+  build: "Built",
 }
 
 // The roll-out stage's rollout report (strategy, phase, replica counts), when the deploy has one.
@@ -101,6 +103,7 @@ export const triggerLabel: Record<string, string> = {
   stop: "Stop",
   start: "Start",
   scale: "Scale",
+  build: "Build only",
 }
 
 const stageNames: Record<string, string> = { queued: "Queued", build: "Build", push: "Push", roll_out: "Roll out", healthy: "Healthy" }

@@ -98,6 +98,9 @@ pub(super) enum Stdin {
         /// Its expected SHA-256, lowercase hex.
         sha256: String,
     },
+    /// Pieces produced while the exec runs (an uploaded build context,
+    /// n88); the end of the channel ends the input.
+    Stream(tokio::sync::mpsc::Receiver<bytes::Bytes>),
 }
 
 /// Copies `from` to `to` in pieces, returning the SHA-256 (hex) of what
@@ -307,6 +310,16 @@ async fn run(
                         ));
                     }
                 }
+                Stdin::Stream(mut rx) => loop {
+                    let next = tokio::select! {
+                        () = cancel.cancelled() => return Err(cancelled()),
+                        n = rx.recv() => n,
+                    };
+                    match next {
+                        Some(b) => input.write_all(&b).await.map_err(writing)?,
+                        None => break,
+                    }
+                },
             }
             let _ = input.shutdown().await;
         }
@@ -351,6 +364,30 @@ async fn run(
         .map_err(|e| RuntimeError::docker("build_failed", "exec in the build container", &e))?;
     ran.code = inspect.exit_code.unwrap_or(-1);
     Ok(ran)
+}
+
+/// Runs a command in a build workspace with `stdin`: its exit code and
+/// standard error (n88: unpacking an uploaded context).
+pub(super) async fn run_in(
+    docker: &Docker,
+    ws: &Workspace,
+    cmd: Vec<String>,
+    stdin: Option<Stdin>,
+    cancel: &CancellationToken,
+    scrub: &Scrubber,
+) -> Result<(i64, String), RuntimeError> {
+    let r = run(
+        docker,
+        &ws.container,
+        cmd,
+        Vec::new(),
+        stdin,
+        cancel,
+        scrub,
+        &mut |_, _| {},
+    )
+    .await?;
+    Ok((r.code, r.stderr))
 }
 
 /// Runs a command whose output only matters on failure.
@@ -1071,7 +1108,7 @@ static DETECTIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 
 /// A build container with its workspace; removed (with the workspace) by
 /// [`Workspace::close`].
-struct Workspace {
+pub(super) struct Workspace {
     container: String,
     volume: String,
 }
@@ -2167,14 +2204,16 @@ impl Progress {
 pub async fn build(
     rt: &Runtime,
     cmd: &pb::BuildImage,
+    clients: &super::build_context::Clients,
     report: &dyn Report,
     cancel: &CancellationToken,
 ) -> Result<pb::BuildImageResult, RuntimeError> {
-    let src = cmd
-        .source
-        .as_ref()
-        .ok_or_else(|| RuntimeError::new("invalid_command", "no source"))?;
-    let url = parse_git_url(src)?;
+    // A context uploaded with `kubeify build` (n88) instead of Git.
+    let git = match (&cmd.context, &cmd.source) {
+        (Some(_), _) => None,
+        (None, Some(src)) => Some((src, parse_git_url(src)?)),
+        (None, None) => return Err(RuntimeError::new("invalid_command", "no source")),
+    };
     let id: String = cmd
         .build_id
         .chars()
@@ -2216,25 +2255,25 @@ pub async fn build(
             ));
         }
     }
-    check_host(
-        "Git host",
-        &url.host,
-        url.port,
-        &src.internal_networks,
-        &src.allowed_hosts,
-    )
-    .await?;
-    // An external registry (the managed one, on the mesh, has a CA bundle).
-    if registry.ca_pem.is_empty() {
-        let (host, port) = registry_host(&registry.address);
+    if let Some((src, url)) = &git {
         check_host(
-            "registry",
-            &host,
-            port,
+            "Git host",
+            &url.host,
+            url.port,
             &src.internal_networks,
             &src.allowed_hosts,
         )
         .await?;
+    }
+    // An external registry (the managed one, on the mesh, has a CA bundle).
+    // An upload carries no network rules: the defaults apply.
+    if registry.ca_pem.is_empty() {
+        let (host, port) = registry_host(&registry.address);
+        let (internal, allowed): (&[String], &[String]) = match &git {
+            Some((src, _)) => (&src.internal_networks, &src.allowed_hosts),
+            None => (&[], &[]),
+        };
+        check_host("registry", &host, port, internal, allowed).await?;
     }
     let builder = Builder::of(&cmd.org_id, cmd.untrusted)?;
     // `<resource>/<branch>`: the resource names the cache volume, the
@@ -2252,7 +2291,10 @@ pub async fn build(
                 branch.to_owned(),
             ))
         });
-    let mut secrets = git_scrubber(src);
+    let mut secrets = git
+        .as_ref()
+        .map(|(s, _)| git_scrubber(s))
+        .unwrap_or_default();
     secrets.extend(cmd.secrets.values().cloned());
     secrets.extend(
         [registry.password.clone(), registry.token.clone()]
@@ -2286,12 +2328,16 @@ pub async fn build(
     )
     .await?;
     let branch = cache.as_ref().map(|(_, _, b)| b.as_str());
+    let source = match (&git, &cmd.context) {
+        (Some((src, url)), _) => Fetch::Git(src, url),
+        (None, Some(c)) => Fetch::Upload(c, clients),
+        (None, None) => return Err(RuntimeError::new("invalid_command", "no source")),
+    };
     let out = build_in(
         &docker,
         &ws,
         cmd,
-        src,
-        &url,
+        source,
         registry,
         branch,
         rt.state_dir(),
@@ -2522,13 +2568,19 @@ async fn exposed(
     }
 }
 
+/// Where a build's source comes from: a Git checkout, or a context
+/// uploaded with `kubeify build` (n88).
+enum Fetch<'a> {
+    Git(&'a pb::GitSourceSpec, &'a GitUrl),
+    Upload(&'a pb::BuildContextRef, &'a super::build_context::Clients),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_in(
     docker: &Docker,
     ws: &Workspace,
     cmd: &pb::BuildImage,
-    src: &pb::GitSourceSpec,
-    url: &GitUrl,
+    source: Fetch<'_>,
     registry: &pb::BuildRegistry,
     cache: Option<&str>,
     state_dir: &std::path::Path,
@@ -2541,13 +2593,32 @@ async fn build_in(
     for (k, v) in &cmd.secrets {
         extra.push((format!("secrets/{k}"), v.clone().into_bytes()));
     }
-    stage(report, 10, "build", &format!("fetching {}", src.url));
-    let (keys, scanned) = prepare_git(docker, ws, src, url, extra, cancel, scrub, report).await?;
-    let commit = fetch(docker, ws, src, url, cancel, scrub, report).await?;
-    report.log(
-        pb::log_chunk::Stream::System,
-        &format!("[fetch] checked out {commit}"),
-    );
+    let (keys, scanned, commit) = match source {
+        Fetch::Git(src, url) => {
+            stage(report, 10, "build", &format!("fetching {}", src.url));
+            let (keys, scanned) =
+                prepare_git(docker, ws, src, url, extra, cancel, scrub, report).await?;
+            let commit = fetch(docker, ws, src, url, cancel, scrub, report).await?;
+            report.log(
+                pb::log_chunk::Stream::System,
+                &format!("[fetch] checked out {commit}"),
+            );
+            (keys, scanned, commit)
+        }
+        Fetch::Upload(c, clients) => {
+            stage(report, 10, "build", "unpacking the uploaded build context");
+            write_secrets(docker, ws, &extra, cancel).await?;
+            // The deployment's grant (one `BuildImage` per platform
+            // group, each with its own build ID, shares it, n86).
+            let grant = if c.deployment_id.is_empty() {
+                cmd.build_id.as_str()
+            } else {
+                c.deployment_id.as_str()
+            };
+            super::build_context::fetch(docker, ws, c, grant, clients, cancel, report).await?;
+            (Vec::new(), false, String::new())
+        }
+    };
     if !cmd.platforms.is_empty() {
         let have = supported_platforms(docker, ws, cancel).await;
         let missing: Vec<&String> = cmd

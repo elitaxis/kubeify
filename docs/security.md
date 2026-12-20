@@ -2031,6 +2031,61 @@ are scrubbed again and capped; cache warnings are scrubbed too. On an
 external registry (opt-in, `cache_backend: registry`) cache tags sit next
 to the images with the org's own credentials; Kubeify does not delete them.
 
+### Build contexts uploaded from the CLI ([n88](decisions.md#n88))
+
+`kubeify build` adds a trust boundary: archives from users' laptops and CI
+runners reach the control plane, Postgres and a build server.
+
+- **Who.** Both routes need `deploy:create` on the resource (resource-scoped
+  tokens included: a token scoped to one resource can neither upload for
+  nor build another). A context belongs to the resource it was uploaded
+  for and builds once; the build log and the audit log
+  (`build_context.upload`, `deployment.build`/`deployment.deploy` with the
+  SHA-256) name who uploaded what. Environments restricted to allowed
+  repositories refuse uploads (a local directory is no allowed
+  repository), and protected environments refuse `--deploy` (no approval
+  of unseen code); build-only runs push only to the resource's own
+  repository and never run anything.
+- **Archive policy, twice.** The control plane checks every entry while the
+  upload streams and stores nothing it refuses; the agent checks again,
+  independently, before anything reaches the build workspace
+  (`kubeify_core::deploy::context`): only files, directories and links;
+  no absolute paths, `..`, control characters, duplicate paths, entries
+  beneath a link of the archive, devices or FIFOs; links only to targets
+  inside the context from their own directory ("some `..`, then names"),
+  hard links only to earlier files; caps on entries (200 000), unpacked
+  bytes (4 GiB) and the decompressed stream (bombs). The agent unpacks a
+  normalized re-write (owner 0:0, no set-id bits), never the upload, with
+  `tar` inside the build container and its workspace volume, not on the
+  host. The SHA-256 recorded at upload must match what the agent receives.
+- **Size and lifetime.** `deploy.build_context_max_mb` (default 512 MiB,
+  compressed) is enforced from `Content-Length` and while streaming (the
+  route is exempt from `server.body_limit` and the request timeout for
+  that reason); an interrupted upload leaves nothing. Contexts are deleted
+  when their build ends, and unused ones after `deploy.build_context_ttl`.
+- **Transport to the build server.** Only over the agent's mTLS control
+  channel, only to the build servers the build was dispatched to (one per
+  platform group when it is split by architecture, n86), only while that
+  deployment is queued or building (`FetchBuildContext`).
+- **Cache.** An upload is local code nobody reviewed, so it never writes
+  a build cache that others read (n87): its cache branch is its
+  uploader's own (`kubeify build (<uploader>)`); it may import the
+  resource's branch and default branch caches (read only).
+- **Build secrets** (`--secret`) are sent in the request body over TLS,
+  kept only in the deployment's sealed bundle (org key), sent in the
+  sealed `BuildImage`, masked in build output by the agent's scrubber, and
+  removed from the release when it is saved after the build. The snapshot
+  records their ids only.
+- **The CLI's token.** Stored with `kubeify login` in
+  `~/.config/kubeify/config.json`, created 0600 in a 0700 directory; a
+  file others can read is refused. `KUBEIFY_TOKEN` (CI secrets) overrides
+  it. There is no token flag (shell history, `ps`); the token is read
+  without echo or from stdin. It is redacted in `Debug`/`Display` and
+  scrubbed from error messages, never sent to another URL than the one it
+  was stored for, never over plain HTTP except to loopback, and redirects
+  are not followed. TLS is verified (public roots, or only the CA given
+  with `--ca-file` / `KUBEIFY_CA_FILE`).
+
 ## Operations (Phase 3): terminals, logs, files, databases, jobs
 
 **Terminals.**

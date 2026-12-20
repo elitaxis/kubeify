@@ -717,6 +717,8 @@ audited.
 | `GET/PUT /orgs/{id}/registry` | `provider:manage` | `{mode: managed\|external, external_url?, external_username?, external_password? (write-only)}` |
 | `GET/PUT /instance/registry`, `POST …/ensure` | `instance:servers` | managed registry: `enabled`, `server_id` (null = control-plane host), `port` (8447), `address`, `running_on`, `tls_not_after`, `last_error`, `gc_*` |
 | `GET/POST /instance/registry/gc` | `instance:servers` | GET: dry run (`delete[]` as `repository:tag`); POST: run now (`202 {job_id}`) |
+| `POST /resources/{id}/build-contexts` | `deploy:create` | `kubeify build` ([n88](decisions.md#n88)): the body is a tar, tar.gz or tar.zst build context (detected; any `Content-Type`), streamed and checked against the extraction policy while it arrives; `201 {id, resource_id, size_bytes, sha256, compression, files, unpacked_bytes, expires_at}`. Not limited by `server.body_limit` or `server.request_timeout`; `413` (reason `context_too_large`) beyond `deploy.build_context_max_mb` (declared or streamed) or the unpacked caps; `422` with `errors[].code` `context_malformed`, `context_path_invalid`, `context_link_invalid`, `context_entry_type`, `context_too_many_files`; `400 context_incomplete` when the body stops early (nothing is kept); `409 source_not_buildable` for image and compose sources. Audited `build_context.upload` |
+| `POST /resources/{id}/builds` | `deploy:create` (+ `deploy:override_freeze` with `override_freeze`) | `{context_id, deploy?, dockerfile?, target?, build_args?, secrets? (write-only, by id), platforms?, no_cache?, idempotency_key?, reason?, override_freeze?}` → `202` deployment: trigger `build` (build only, ends after the push, never a release) or, with `deploy`, `deploy` (a release, deploy controls apply). A context builds once (`409 context_unavailable` after, or when expired or of another resource); `409 source_not_buildable`, `409 approval_required` (protected environment with `deploy`), `403 source_not_allowed` (environment restricted to allowed repositories). The snapshot's `upload` names the overrides and secret ids (never values) |
 
 Source and build settings are part of the resource spec (`PATCH
 /resources/{id}`):
@@ -774,7 +776,10 @@ sources) or `queued → building → pushing → deploying → succeeded`
 `source_type`, `builder` (`dockerfile` or `railpack`, what the build
 used: `null` for image and compose sources and before the build; redeploys
 and rollbacks show their release's), `build_server_id` and `built_images`
-(pinned references; only on deploys that built); rollbacks and redeploys reuse the stored
+(pinned references; only on deploys and build-only `build`s that built);
+trigger `build` (`kubeify build` without `--deploy`) ends `succeeded`
+after the push with `roll_out`/`healthy` `skipped` and is never current
+or a rollback target; rollbacks and redeploys reuse the stored
 digest (their `build`/`push` stages are `skipped`). The deploy preview
 resolves the ref now and shows `diff.commit {before, after}` (or
 `commit_error` when no build server could check). `stages[]` lists `queued, build, push, roll_out, healthy`
@@ -798,8 +803,13 @@ default), `agent_outdated` (a build server's agent lacks
 `multiarch_builds` for a build that targets several native groups),
 `image_index_conflict` (two groups produced the same platform),
 `railpack_single_platform` (Railpack with platforms that cannot each build
-natively on a server of their own), …; `kept_previous: true` means the
-previous release kept serving. While a build waits for capacity its
+natively on a server of their own), CLI uploads ([n88](decisions.md#n88)):
+`context_unavailable` (the context expired or was deleted),
+`agent_outdated` (a build server's agent cannot fetch uploads),
+`context_malformed`, `context_path_invalid`, `context_link_invalid`,
+`context_entry_type`, `context_too_many_files`, `context_too_large` (the
+agent's own check), `source_not_buildable`, …; `kept_previous: true` means
+the previous release kept serving. While a build waits for capacity its
 `build` stage reads `waiting for a build server (N ahead)` (per platform
 group when it fans out: `linux/arm64: waiting for a build server (1 ahead);
 linux/amd64: building …`); cancel works while it waits. A build that fans

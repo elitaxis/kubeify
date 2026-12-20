@@ -134,6 +134,10 @@ pub struct Request {
     /// The Git ref built (its branch key and default-branch fallback).
     pub git_ref: String,
     pub untrusted: bool,
+    /// Refs whose caches a new `git_ref` imports before the default
+    /// branch's (read only; an upload from `kubeify build` names the
+    /// resource's own branch, n88).
+    pub fallback_refs: Vec<String>,
     /// `(component, image repository)` of each image, in build order.
     pub images: Vec<(String, String)>,
 }
@@ -201,21 +205,21 @@ async fn managed_registry(state: &AppState, resource: &Resource) -> bool {
     )
 }
 
-/// The cache of a build of `resource` on `builder` (`components`: its
-/// images, `repos` their image repositories, `platforms` the target
-/// platforms; empty = the builder's own).
-#[allow(clippy::too_many_arguments)]
+/// The cache of a build of `resource` on `builder` (`req`: the ref, trust
+/// and images of the build; `platforms` the target platforms of this
+/// build server's part, empty = the builder's own).
 pub async fn plan(
     state: &AppState,
     resource: &Resource,
     spec: &ResourceSpec,
-    git_ref: &str,
+    req: &Request,
     platforms: &[String],
     builder: &servers_db::Server,
-    untrusted: bool,
     target: &Target,
-    components: &[(String, String)],
 ) -> Result<CachePlan, kubeify_db::DbError> {
+    let git_ref = req.git_ref.as_str();
+    let untrusted = req.untrusted;
+    let components = req.images.as_slice();
     let managed = target.kind == "managed";
     let mut backend = bc::resolve_backend(
         spec.build.cache_backend,
@@ -264,10 +268,18 @@ pub async fn plan(
     let fallbacks: Vec<String> = if untrusted {
         Vec::new()
     } else {
-        bc::fallback_branches(default_branch(state, spec).await.as_deref())
-            .into_iter()
-            .filter(|b| b != bc::normalize_branch(git_ref))
-            .collect()
+        let mut list: Vec<String> = req
+            .fallback_refs
+            .iter()
+            .map(|r| bc::normalize_branch(r).to_owned())
+            .collect();
+        for b in bc::fallback_branches(default_branch(state, spec).await.as_deref()) {
+            if !list.contains(&b) {
+                list.push(b);
+            }
+        }
+        list.retain(|b| b != bc::normalize_branch(git_ref));
+        list
     };
     let fallback_entry = |e: &&idb::CacheEntry| {
         !e.untrusted

@@ -590,6 +590,12 @@ CPU and memory limits apply to each org's daemon when it is next started
 build that needs more memory than its daemon may use fails (out of memory);
 raise the limit or remove it.
 
+Each platform keeps its own build cache, and with the cache on the build
+server Kubeify prefers the server that holds that platform's cache when it
+has a free slot: see [Build cache and build insights](#build-cache-and-build-insights).
+Builds from your machine (`kubeify build --platform …`) fan out the same
+way: see [Building from your machine or CI](#building-from-your-machine-or-ci-kubeify-build).
+
 ## Private mesh and firewall
 
 **WireGuard (default).** During step 9 the control-plane host's agent
@@ -1999,6 +2005,156 @@ curl -fsS -H "Authorization: Bearer $KUBEIFY_TOKEN" \
 
 Builds that fail report no steps (their log has the details). Analytics
 and history only include resources you may read.
+
+A build split by platform ([Multi-arch builds and build
+capacity](#multi-arch-builds-and-build-capacity)) caches each platform
+separately (each cache row names its architecture) and shows one Build section
+with every platform's steps. Builds from `kubeify build` use a cache of
+their own per uploader (branch `kubeify build (<you>)`), starting from the
+resource's branch cache, so local changes never end up in the cache your
+Git builds use.
+
+## Building from your machine or CI (`kubeify build`)
+
+`kubeify build` builds a local directory on your Kubeify build servers,
+the way `docker build` does locally (and `depot build .` does on Depot's
+builders): it packs the directory, uploads it, builds it on the resource's
+build server with BuildKit (the same placement, cache and settings as the
+resource's own builds), streams the build log and prints the image digest.
+With `--deploy` the image rolls out as a new release of the resource,
+rolled back like any other. Nothing is installed on your machine but the
+`kubeify` binary; no Docker is needed locally. Design:
+[n88](decisions.md#n88).
+
+The resource must build from a Dockerfile or Git source (an image resource
+has nothing to build; compose stacks build from their repository). Build
+arguments and secret build variables of the resource apply, as do its
+target stage, platforms and timeout, unless the flags below change them.
+
+### Sign in
+
+Create an API token in the dashboard (**Account → API tokens**) with
+`deploy:create` (add `resource:read` and `log:read` to follow the build;
+`org:read` and `project:read` to find resources by name). Then:
+
+```sh
+kubeify login https://kubeify.example.com     # asks for the token (hidden)
+kubeify whoami
+kubeify logout                                # forgets it locally
+```
+
+`kubeify login` checks the token and stores the URL and token in
+`~/.config/kubeify/config.json` (`$XDG_CONFIG_HOME/kubeify/config.json`,
+or `$KUBEIFY_CONFIG`), readable only by you; a config file others can read
+is refused. Pipe the token with `--token-stdin` in scripts. If your install
+uses a private CA (no public certificate on the panel), pass
+`--ca-file ca.pem` (stored with the login) or set `KUBEIFY_CA_FILE`; TLS is
+always verified. `KUBEIFY_URL` and `KUBEIFY_TOKEN` override the stored
+login, so CI needs no config file. Logging out does not revoke the token:
+revoke it in the dashboard.
+
+### Build, and deploy
+
+```sh
+kubeify build . --resource shop/production/web             # build only
+kubeify build . -r shop/production/web --deploy            # build and deploy
+kubeify build app -f app/docker/Dockerfile --target prod \
+  --build-arg NODE_ENV=production \
+  --secret id=NPM_TOKEN,env=NPM_TOKEN \
+  --platform linux/amd64,linux/arm64 -r 0190c0de-…
+```
+
+| Flag | Meaning |
+|---|---|
+| `PATH` | The build context directory (default `.`). `.dockerignore` in it is honoured (Docker's rules); the Dockerfile and `.dockerignore` are always sent. |
+| `-r`, `--resource` | The resource: its ID, or `name`, `environment/name`, `project/environment/name` (or `KUBEIFY_RESOURCE`). Resource-scoped tokens need the ID. |
+| `--deploy` | Deploy the built image as a new release (freeze windows, policies and quotas apply). Without it the build is a build-only deployment: nothing rolls out. |
+| `-f`, `--file` | The Dockerfile, relative to the current directory and inside `PATH` (default `PATH/Dockerfile`). |
+| `--target` | Target stage. |
+| `--build-arg NAME=VALUE` | Build argument (repeatable); `NAME` alone takes the variable's value. |
+| `--secret id=ID,src=FILE` / `id=ID,env=VAR` | A BuildKit secret for this build (`RUN --mount=type=secret,id=ID`); `id=ID` alone reads the variable `ID`. Sent encrypted, masked in logs, not kept with the release. |
+| `--platform` | Platforms instead of the resource's (repeatable or comma-separated). |
+| `--no-cache` | No cached layers; base images are resolved again. |
+| `--json` | Print the result as JSON on stdout (`deployment_id`, `state`, `image`, `digest`, `deployed`, `error_code`, …). The build log goes to stderr. |
+| `-q`, `--quiet` | Do not stream the build log. |
+| `--override-freeze --reason TEXT` | With `--deploy`, deploy during a freeze window (needs `deploy:override_freeze`). |
+| `--url`, `--ca-file` | Another control plane or CA than the stored login's. |
+
+Ctrl-C cancels the build. The build appears in the resource's deployments
+in the dashboard (trigger `build`, or `deploy` with `--deploy`), with a
+log line naming who uploaded the context, and on the **Builds** page.
+
+With several platforms (`--platform linux/amd64,linux/arm64`, or the
+resource's own) each builds natively on a build server of its architecture
+and waits in line when they are busy, as described in [Multi-arch builds and
+build capacity](#multi-arch-builds-and-build-capacity); the upload stays
+available while it waits. Uploads get their own build cache per user,
+warmed from the resource's branch cache ([Build cache and build
+insights](#build-cache-and-build-insights)); `--no-cache` skips it.
+
+Exit codes, for scripts: `0` success, `1` the build or deploy failed (or
+was cancelled), `2` invalid flags or files, `3` not signed in, the token
+was refused or lacks a permission, `4` the control plane could not be
+reached, `5` the control plane refused the request (e.g. `413` context too
+large, `409` resource cannot build from an upload), `130` interrupted.
+
+### CI (GitHub Actions)
+
+Create a token that can only build and deploy the one resource: the
+resource's **Settings → Build → Build from CLI** (permissions
+`deploy:create`, `resource:read`, `log:read`, scoped to that resource; it
+also shows the commands and this workflow step). Store it as the
+repository secret `KUBEIFY_TOKEN`:
+
+```yaml
+name: deploy
+on:
+  push:
+    branches: [main]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Kubeify CLI
+        run: |
+          curl -fsSL https://github.com/elitaxis/kubeify/releases/latest/download/kubeify-x86_64-unknown-linux-musl -o kubeify
+          chmod +x kubeify
+      - name: Build and deploy
+        env:
+          KUBEIFY_URL: https://kubeify.example.com
+          KUBEIFY_TOKEN: ${{ secrets.KUBEIFY_TOKEN }}
+          KUBEIFY_RESOURCE: 0190c0de-0000-7000-8000-000000000000
+        run: ./kubeify build . --deploy --json > result.json
+```
+
+Use the same step without `--deploy` on pull requests to check that the
+image builds. A deploy waits for the resource's other deployments: one
+deployment of a resource runs at a time.
+
+### Troubleshooting
+
+- **`413 context_too_large`**: the packed context is over
+  `deploy.build_context_max_mb` (default 512 MiB compressed; an instance
+  admin can raise it). Add build outputs, `node_modules`, `.git` and data
+  to `.dockerignore`; the CLI prints the context size before uploading.
+- **`422 context_link_invalid` / the CLI refuses a link**: a symbolic link
+  points outside the directory; make it relative and inside, or ignore it.
+- **`409 source_not_buildable`**: the resource runs a prebuilt image (or a
+  compose stack); change its source to a Dockerfile or Git repository.
+- **`agent_outdated`**: update the build server's agent (Servers → the
+  server → Update agent).
+- **`403 source_not_allowed`**: the environment only deploys from allowed
+  repositories; build from the repository instead.
+- **`409 approval_required`**: protected environments need approval,
+  which CLI deploys cannot wait for; build without `--deploy` or deploy
+  from the repository.
+- **`context_unavailable`**: the upload expired (`deploy.build_context_ttl`,
+  1 h) or was already used; run `kubeify build` again.
+- **Certificate errors**: use `--ca-file` with your install's CA, or fix
+  the panel's certificate; TLS verification cannot be turned off.
+- `--load` (download the image into the local Docker) and pushing to
+  other registries are not available yet.
 
 ## Kubernetes mode
 

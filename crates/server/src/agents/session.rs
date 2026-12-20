@@ -475,6 +475,7 @@ impl pb::agent_control_server::AgentControl for ControlService {
     type SessionStream = SessionStream;
     type RestoreRunnerCacheStream =
         Pin<Box<dyn Stream<Item = Result<pb::RunnerCacheChunk, Status>> + Send>>;
+    type FetchBuildContextStream = crate::deploy::cli_build::ContextStream;
 
     async fn restore_runner_cache(
         &self,
@@ -583,6 +584,16 @@ impl pb::agent_control_server::AgentControl for ControlService {
             return Err(Status::permission_denied("cache grant withdrawn"));
         }
         Ok(Response::new(pb::RunnerCacheSaved {}))
+    }
+
+    async fn fetch_build_context(
+        &self,
+        request: Request<pb::BuildContextRequest>,
+    ) -> Result<Response<Self::FetchBuildContextStream>, Status> {
+        let server = self.cache_peer(&request).await?;
+        let stream =
+            crate::deploy::cli_build::serve(self.hub.pool(), server, request.get_ref()).await?;
+        Ok(Response::new(stream))
     }
 
     async fn session(

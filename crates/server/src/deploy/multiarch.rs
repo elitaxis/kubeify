@@ -234,6 +234,7 @@ pub async fn plan(
     spec: &ResourceSpec,
     deploy_server: ServerId,
     untrusted: bool,
+    upload: bool,
 ) -> Result<BuildPlan, Failure> {
     let arches = deploy_arches(state, resource, deploy_server).await?;
     let arch_refs: Vec<&str> = arches.iter().map(String::as_str).collect();
@@ -247,6 +248,11 @@ pub async fn plan(
         require_build_server: require,
     };
     let mut caps = super::build::required_capabilities(spec, untrusted);
+    // A context uploaded with `kubeify build` (n88): every group's build
+    // server fetches it.
+    if upload {
+        caps.push(kubeify_core::deploy::context::CAPABILITY);
+    }
     let mut conn = state.pool.acquire().await.map_err(db_fail)?;
     let p = pools(&mut conn, resource.org_id, &caps)
         .await
@@ -548,6 +554,13 @@ async fn outdated(
         .caps
         .contains(&kubeify_core::deploy::build::UNTRUSTED_BUILDS_CAPABILITY);
     if let Some(f) = super::build::agent_outdated_for(state, spec, untrusted, row).await? {
+        return Ok(f);
+    }
+    if plan
+        .caps
+        .contains(&kubeify_core::deploy::context::CAPABILITY)
+        && let Some(f) = super::cli_build::agent_outdated(state, row).await?
+    {
         return Ok(f);
     }
     let version = if row.agent_version.is_empty() {
@@ -867,21 +880,22 @@ pub async fn build(
             servers_of[i] = Some((server, emulated));
             // The group's cache (n87): per build server and architecture.
             if let Some(row) = servers_db::get_server(&state.pool, server).await? {
-                cache_of[i] = build_cache::plan(
-                    state,
-                    resource,
-                    spec,
-                    &cache.git_ref,
-                    &g.platforms,
-                    &row,
-                    cache.untrusted,
-                    target,
-                    &cache.images,
-                )
-                .await?;
+                cache_of[i] =
+                    build_cache::plan(state, resource, spec, cache, &g.platforms, &row, target)
+                        .await?;
                 for line in &cache_of[i].notes {
                     log(state, d.id, "system", &format!("{}{line}", prefix(i))).await;
                 }
+            }
+            // An uploaded context (n88): this group's build server may
+            // fetch it (every group's server holds a grant).
+            if let Some(c) = &base.context
+                && !super::cli_build::grant(state, c, d.id, server).await?
+            {
+                cap::release_slot(&state.pool, d.id, &g.key).await?;
+                runs[i] = GroupRun::Failed;
+                first_failure.get_or_insert((i, super::cli_build::gone()));
+                continue;
             }
             let cmd = AgentCommand::BuildImage(Box::new(group_command(
                 &base,
