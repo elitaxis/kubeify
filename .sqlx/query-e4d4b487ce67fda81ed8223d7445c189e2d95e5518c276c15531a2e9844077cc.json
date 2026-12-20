@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM build_contexts c\n         WHERE (c.deployment_id IS NULL AND c.expires_at < now())\n            OR EXISTS (SELECT 1 FROM deployments d WHERE d.id = c.deployment_id\n                       AND d.state IN ('succeeded', 'failed', 'cancelled'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "e4d4b487ce67fda81ed8223d7445c189e2d95e5518c276c15531a2e9844077cc"
+}
