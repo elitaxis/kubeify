@@ -94,6 +94,10 @@ pub struct Request {
     /// once): kept in the snapshot, released when the update is skipped
     /// before it ran, so the same digests can start it again.
     pub image_update_key: Option<String>,
+    /// `kubeify build` (n88): build from this uploaded context (triggers
+    /// `deploy` and `build` only). The context is claimed by the
+    /// deployment in its transaction.
+    pub upload: Option<super::cli_build::CliBuild>,
 }
 
 /// A database exposure change (see [`Request::exposure`]).
@@ -128,6 +132,7 @@ impl Request {
             refresh_base: false,
             image_pins: Vec::new(),
             image_update_key: None,
+            upload: None,
         }
     }
 }
@@ -307,6 +312,13 @@ fn check_request(caller: &Caller, resource: &Resource, req: &Request) -> Result<
         ));
     }
     let target = crate::api::resources::resource_target(resource);
+    if (req.upload.is_some() && !matches!(req.trigger, Trigger::Deploy | Trigger::Build))
+        || (req.trigger == Trigger::Build && req.upload.is_none())
+    {
+        return Err(ApiError::from(CoreError::internal(std::io::Error::other(
+            "a build-only deployment needs an uploaded context",
+        ))));
+    }
     if req.override_freeze {
         caller.authorize(Permission::DeployOverrideFreeze, &target)?;
         if reason.is_empty() {
@@ -533,7 +545,7 @@ async fn start_fresh(
                 .await?;
             s
         }
-        Trigger::Deploy => {
+        Trigger::Deploy | Trigger::Build => {
             crate::api::resources::check_registry_images(
                 state,
                 resource.org_id,
@@ -555,11 +567,18 @@ async fn start_fresh(
             if req.refresh_base {
                 config["refresh_base"] = Value::Bool(true);
             }
+            let mut secrets = snap.secrets;
+            if let Some(cli) = &req.upload {
+                super::cli_build::check_source(&spec)?;
+                super::cli_build::check_environment(state, env).await?;
+                super::cli_build::add_to_snapshot(state, resource, cli, &mut config, &mut secrets)
+                    .await?;
+            }
             let config_hash = snapshot::hash_config(&config);
             Source {
                 config,
                 config_hash,
-                secrets: snap.secrets,
+                secrets,
                 image: spec.image().map(str::to_owned),
                 image_digest: None,
                 source_deployment_id: None,
@@ -631,7 +650,7 @@ async fn start_fresh(
         crate::ops::databases::rebase_release(state, &mut conn, resource, &mut source).await?;
     }
     // The workload this deployment would run.
-    let run_spec = if req.trigger == Trigger::Deploy && !image_update {
+    let run_spec = if matches!(req.trigger, Trigger::Deploy | Trigger::Build) && !image_update {
         spec.clone()
     } else {
         snapshot::spec_of(&source.config).unwrap_or_else(|_| spec.clone())
@@ -660,6 +679,15 @@ async fn start_fresh(
     let needs_approval = protection.is_some()
         && matches!(req.trigger, Trigger::Deploy | Trigger::Rollback)
         && !req.emergency;
+    if needs_approval && req.upload.is_some() {
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict(format!(
+                "{} is a protected environment: its deploys wait for approval, which a build context uploaded with `kubeify build` cannot; build without --deploy, or deploy from the repository",
+                env.name
+            )),
+            "approval_required",
+        ));
+    }
     if let (true, Some(settings)) = (needs_approval, protection) {
         // Approvers see exactly what will run: pin the commit of Git builds.
         if req.trigger == Trigger::Deploy
@@ -709,7 +737,7 @@ async fn start_fresh(
     // Every trigger that runs containers counts against the quotas
     // (restart too: it never runs a stopped resource, but a quota may have
     // been lowered since it started).
-    if req.trigger != Trigger::Stop {
+    if !matches!(req.trigger, Trigger::Stop | Trigger::Build) {
         controls::quota::enforce(m.conn(), &locked, &quota_spec, true).await?;
     }
     if rebase {
@@ -790,6 +818,11 @@ async fn start_fresh(
     .await?;
     super::image_updates::started_in(m.conn(), locked.id, req.trigger, &source.config, Some(d.id))
         .await?;
+    if let Some(cli) = &req.upload
+        && !kubeify_db::build_contexts::claim(m.conn(), cli.context_id, locked.id, d.id).await?
+    {
+        return Err(super::cli_build::context_unavailable());
+    }
     let mut meta = json!({
         "deployment_id": d.id,
         "number": d.number,
@@ -800,6 +833,12 @@ async fn start_fresh(
     });
     if let Some(o) = &req.origin {
         meta["origin"] = serde_json::to_value(o).unwrap_or(Value::Null);
+    }
+    if let Some(u) = super::cli_build::of(&source.config) {
+        meta["upload"] = json!({
+            "context_id": u.context_id, "sha256": u.sha256, "size_bytes": u.size_bytes,
+            "dockerfile": u.dockerfile, "secrets": u.secrets,
+        });
     }
     if req.override_freeze {
         meta["override_freeze"] = Value::Bool(true);
@@ -859,7 +898,7 @@ pub(crate) async fn insert_and_enqueue(
     }
     let id = DeploymentId::generate();
     // An image update reuses its release's built images.
-    let builds = e.trigger == Trigger::Deploy
+    let builds = matches!(e.trigger, Trigger::Deploy | Trigger::Build)
         && super::image_updates::pins_of(&e.source.config).is_none()
         && snapshot::spec_of(&e.source.config).is_ok_and(|s| snapshot::needs_build(&s));
     let stages = initial_stages(builds);
@@ -898,7 +937,7 @@ pub(crate) async fn insert_and_enqueue(
         Trigger::Start | Trigger::Deploy | Trigger::Redeploy | Trigger::Rollback => {
             db::set_desired_state(&mut *conn, e.resource.id, "running").await?;
         }
-        Trigger::Restart | Trigger::Scale => {}
+        Trigger::Restart | Trigger::Scale | Trigger::Build => {}
     }
     let options = EnqueueOptions::new()
         .idempotency_key(format!("deploy:{id}"))

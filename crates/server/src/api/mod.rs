@@ -13,6 +13,7 @@ pub mod audit;
 pub mod auth;
 pub mod auth_admin;
 pub mod backups;
+pub mod build_contexts;
 pub mod builds;
 pub mod certs;
 pub mod chat;
@@ -504,6 +505,8 @@ fn resource_routes() -> OpenApiRouter<AppState> {
 fn deployment_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(deployments::deploy_resource))
+        .routes(routes!(build_contexts::upload_context))
+        .routes(routes!(build_contexts::build_from_context))
         .routes(routes!(deployments::redeploy_resource))
         .routes(routes!(deployments::rollback_resource))
         .routes(routes!(deployments::restart_resource))

@@ -814,6 +814,18 @@ pub const KEYS: &[Key] = &[
         "Longest a Git lookup (resolving a ref, reading the compose file, scanning host keys) may take.",
     ),
     key(
+        "deploy.build_context_max_mb",
+        Kind::Int,
+        "512",
+        "Largest build context (MiB, as uploaded: compressed) `kubeify build` may upload; larger uploads are refused with 413. Contexts are stored in Postgres until their build ends.",
+    ),
+    key(
+        "deploy.build_context_ttl",
+        Kind::Duration,
+        "1h",
+        "How long an uploaded build context no build has used yet is kept before it is deleted.",
+    ),
+    key(
         "deploy.allowed_internal_hosts",
         Kind::List,
         "",
@@ -1420,6 +1432,10 @@ pub struct DeployConfig {
     pub registry_bind: Option<String>,
     /// Token realm override of the managed registry (tests/dev).
     pub registry_token_realm: Option<String>,
+    /// Largest uploaded build context (`kubeify build`, n88), bytes.
+    pub build_context_max_bytes: u64,
+    /// How long an unclaimed uploaded build context is kept.
+    pub build_context_ttl: Duration,
     /// Git servers/registries allowed although they resolve to the mesh or
     /// the internal network (`host` or `host:port`).
     pub allowed_internal_hosts: Vec<String>,
@@ -2708,6 +2724,14 @@ fn build_deploy(r: &mut Reader<'_>) -> DeployConfig {
             "deploy.git_timeout",
             Duration::from_secs(120),
             Duration::from_secs(10),
+        ),
+        build_context_max_bytes: r.int::<u64>("deploy.build_context_max_mb", 512, 1, 16_384)
+            * 1024
+            * 1024,
+        build_context_ttl: r.duration(
+            "deploy.build_context_ttl",
+            Duration::from_secs(3600),
+            Duration::from_secs(60),
         ),
         registry_gc_interval: r.duration(
             "deploy.registry_gc_interval",

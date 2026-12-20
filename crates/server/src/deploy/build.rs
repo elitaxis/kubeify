@@ -555,7 +555,17 @@ pub async fn run(
     {
         return fail(c, m);
     }
+    // `kubeify build` (n88): a context uploaded by the CLI instead of Git.
+    let upload = super::cli_build::of(&d.config);
+    if let (Some(_), Some(row)) = (&upload, &builder_row)
+        && let Some((c, m)) = super::cli_build::agent_outdated(state, row).await?
+    {
+        return fail(c, m);
+    }
     if ctx.attempt() == 1 {
+        if let Some(u) = &upload {
+            log(state, d.id, "system", &super::cli_build::origin_line(u)).await;
+        }
         log(
             state,
             d.id,
@@ -566,7 +576,10 @@ pub async fn run(
     }
 
     // What: the repository and, for compose, the stack.
-    let git = source.git().map(|(u, r)| (u.to_owned(), r.to_owned()));
+    let git = source
+        .git()
+        .filter(|_| upload.is_none())
+        .map(|(u, r)| (u.to_owned(), r.to_owned()));
     if let Some((url, _)) = &git
         && GitUrl::parse(url).is_err()
     {
@@ -736,6 +749,17 @@ pub async fn run(
         }
     }
 
+    if let (Some(u), Some(b)) = (&upload, builds.first_mut()) {
+        b.context = ".".to_owned();
+        b.dockerfile = u.dockerfile.clone();
+        b.args.extend(u.build_args.clone());
+        if let Some(t) = &u.target {
+            b.target = t.clone();
+        }
+        if let Some(p) = &u.platforms {
+            spec.build.platforms = p.clone();
+        }
+    }
     let mut built: Vec<Value> = Vec::new();
     let mut built_with_railpack = false;
     // The builder the main image resolved to, and its Dockerfile's port.
@@ -750,11 +774,15 @@ pub async fn run(
         );
         set_stage(stages, Stage::Push, StageState::Skipped, None);
     } else {
-        let Some((url, git_ref)) = git.clone() else {
-            return fail(
-                "compose_build_needs_repository".into(),
-                "building needs a repository".into(),
-            );
+        let (url, git_ref) = match (&upload, git.clone()) {
+            (Some(_), _) => (String::new(), String::new()),
+            (None, Some(g)) => g,
+            (None, None) => {
+                return fail(
+                    "compose_build_needs_repository".into(),
+                    "building needs a repository".into(),
+                );
+            }
         };
         // Garbage collection must not run while we push.
         for _ in 0..120 {
@@ -828,28 +856,44 @@ pub async fn run(
             }
         };
         let commit = prepared.commit.clone();
-        let src = git::source_spec(
-            state,
-            resource.org_id,
-            resource.id,
-            &url,
-            &git_ref,
-            commit.as_deref(),
-        )
-        .await
-        .map_err(|e| JobError::permanent(e.to_string()))?;
+        let (src, upload_ref) = match &upload {
+            None => (
+                Some(
+                    git::source_spec(
+                        state,
+                        resource.org_id,
+                        resource.id,
+                        &url,
+                        &git_ref,
+                        commit.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| JobError::permanent(e.to_string()))?,
+                ),
+                None,
+            ),
+            Some(u) => match super::cli_build::context_ref(state, u, d, builder).await? {
+                Ok(r) => (None, Some(r)),
+                Err((c, m)) => return fail(c, m),
+            },
+        };
+        // An upload shares the cache of the resource's own branch.
+        let cache_ref = match &upload {
+            Some(_) => source.git().map_or("kubeify-build", |(_, r)| r),
+            None => git_ref.as_str(),
+        };
         let cache_key = (spec.build.cache_mb > 0).then(|| {
             format!(
                 "{}/{}",
                 resource.id.as_uuid().simple(),
-                &hex::encode(Sha256::digest(git_ref.as_bytes()))[..16]
+                &hex::encode(Sha256::digest(cache_ref.as_bytes()))[..16]
             )
         });
         let cmd = AgentCommand::BuildImage(Box::new(pb::BuildImage {
             build_id: d.id.as_uuid().simple().to_string(),
             resource_id: resource.id.to_string(),
             org_id: resource.org_id.to_string(),
-            source: Some(src),
+            source: src,
             images: builds
                 .iter()
                 .zip(&repos)
@@ -887,13 +931,15 @@ pub async fn run(
             cache_max_bytes: u64::from(spec.build.cache_mb) * 1024 * 1024,
             untrusted,
             // "Rebuild with updated base" (the resource's Security tab).
-            refresh_base: d.config["refresh_base"].as_bool().unwrap_or(false),
+            refresh_base: d.config["refresh_base"].as_bool().unwrap_or(false)
+                || upload.as_ref().is_some_and(|u| u.no_cache),
             buildkit_image: state.config.deploy.buildkit_image.clone(),
             builder_keep_bytes: state.config.deploy.builder_cache_bytes,
             railpack: builds
                 .iter()
                 .any(|b| b.builder.may_use_railpack())
                 .then(railpack_tools),
+            context: upload_ref,
         }));
         set_stage(
             stages,
@@ -923,21 +969,23 @@ pub async fn run(
                 return fail(c, m);
             }
         };
-        match git::after_fetch(
-            state,
-            resource.org_id,
-            Some(resource.id),
-            &url,
-            &result.host_keys,
-            result.host_keys_scanned,
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(p)) => return fail(p.code.to_owned(), p.message),
-            Err(e) => return Err(JobError::retryable(e.to_string())),
+        if upload.is_none() {
+            match git::after_fetch(
+                state,
+                resource.org_id,
+                Some(resource.id),
+                &url,
+                &result.host_keys,
+                result.host_keys_scanned,
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(p)) => return fail(p.code.to_owned(), p.message),
+                Err(e) => return Err(JobError::retryable(e.to_string())),
+            }
+            prepared.commit = Some(result.commit.clone());
         }
-        prepared.commit = Some(result.commit.clone());
         for img in &result.images {
             let requested = builds
                 .iter()
@@ -1159,6 +1207,9 @@ pub async fn run(
         Err((c, m)) => return fail(c, m),
     };
     config["image_digest"] = Value::String(image_digest.clone());
+    if let Some(u) = &upload {
+        super::cli_build::strip_secrets(&mut bundle, u);
+    }
     let hash = snapshot::hash_config(&config);
     let sealed = snapshot::seal_bundle(&state.keyring, resource.org_id, resource.id, &bundle)
         .await

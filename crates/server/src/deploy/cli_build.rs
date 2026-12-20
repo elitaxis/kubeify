@@ -1,0 +1,443 @@
+//! `kubeify build` (decision n88): builds from a context uploaded by the
+//! CLI instead of a Git checkout, through the same build job
+//! ([`super::build::run`]) and agent command (`BuildImage`) as every other
+//! build, so placement, caches, insights and platforms apply unchanged.
+//!
+//! ```text
+//!  POST /resources/{id}/build-contexts   streamed tar(.gz/.zst), size cap, checked against the
+//!                                        extraction policy (kubeify_core::deploy::context),
+//!                                        stored in Postgres chunks (any instance can serve it)
+//!  POST /resources/{id}/builds           a deployment: trigger `build` (build only) or `deploy`
+//!                                        (--deploy), snapshot `upload` = the overrides (no
+//!                                        secret values: those go into the sealed bundle),
+//!                                        the context claimed by that deployment
+//!  build job                             BuildImage.context instead of a Git source; the build
+//!                                        server (and only it, while the deployment builds) may
+//!                                        fetch the bytes over its mTLS control channel
+//!                                        (AgentControl.FetchBuildContext)
+//!  agent                                 verifies the SHA-256, re-checks every entry and unpacks
+//!                                        a normalized archive into the build workspace
+//! ```
+
+use std::collections::BTreeMap;
+use std::pin::Pin;
+
+use futures::Stream;
+use kubeify_core::deploy::context;
+use kubeify_core::deploy::spec::{ResourceSpec, Source};
+use kubeify_core::{DeploymentId, Error as CoreError, ErrorCode};
+use kubeify_db::build_contexts::{self as cdb, BuildContext};
+use kubeify_db::deploy::Deployment;
+use kubeify_db::tenancy::Environment;
+use kubeify_proto::agent::v1 as pb;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio_stream::wrappers::ReceiverStream;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::snapshot::{self, SecretBundle};
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// What a `kubeify build` asks for (the API request, validated).
+#[derive(Clone, Default)]
+pub struct CliBuild {
+    /// The uploaded context.
+    pub context_id: Uuid,
+    /// Dockerfile path in the context (default `Dockerfile`).
+    pub dockerfile: Option<String>,
+    /// Target stage (default: the resource's).
+    pub target: Option<String>,
+    /// Build arguments on top of the resource's.
+    pub build_args: BTreeMap<String, String>,
+    /// BuildKit secrets for this build only (sealed, never stored in the
+    /// snapshot's clear part, removed from the release after the build).
+    pub secrets: BTreeMap<String, Zeroizing<String>>,
+    /// Platforms instead of the resource's.
+    pub platforms: Option<Vec<String>>,
+    /// No cached layers, base images resolved again.
+    pub no_cache: bool,
+}
+
+impl std::fmt::Debug for CliBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliBuild")
+            .field("context_id", &self.context_id)
+            .field("dockerfile", &self.dockerfile)
+            .field("target", &self.target)
+            .field("build_args", &self.build_args.keys().collect::<Vec<_>>())
+            .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
+            .field("platforms", &self.platforms)
+            .field("no_cache", &self.no_cache)
+            .finish()
+    }
+}
+
+/// The snapshot's `upload` member: how a CLI build differs from the
+/// resource's own build. Secret names only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UploadSpec {
+    /// The uploaded context.
+    pub context_id: Uuid,
+    /// Dockerfile path in the context.
+    pub dockerfile: String,
+    /// Target stage (overrides the resource's).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Build arguments on top of the resource's.
+    #[serde(default)]
+    pub build_args: BTreeMap<String, String>,
+    /// Names of the build's own secrets (values in the sealed bundle).
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    /// Platforms (overrides the resource's).
+    #[serde(default)]
+    pub platforms: Option<Vec<String>>,
+    /// No cached layers.
+    #[serde(default)]
+    pub no_cache: bool,
+    /// SHA-256 (hex) of the uploaded bytes.
+    pub sha256: String,
+    /// Bytes uploaded.
+    pub size_bytes: i64,
+    /// Entries of the context.
+    pub files: i64,
+    /// Who uploaded it.
+    pub uploaded_by: String,
+}
+
+/// The CLI build a deployment's snapshot names, if any.
+#[must_use]
+pub fn of(config: &Value) -> Option<UploadSpec> {
+    if config["upload"].is_null() {
+        return None;
+    }
+    serde_json::from_value(config["upload"].clone()).ok()
+}
+
+/// The error for a resource that cannot build from an uploaded context.
+fn not_buildable(msg: impl Into<String>) -> ApiError {
+    crate::auth::with_reason(CoreError::Conflict(msg.into()), "source_not_buildable")
+}
+
+/// Refuses resources whose source does not build from a Dockerfile
+/// (`409`, reason `source_not_buildable`): image sources (nothing is
+/// built; a Dockerfile in the upload would replace what the resource
+/// says it runs) and, for now, compose stacks (their file and every
+/// built service come from the repository).
+///
+/// # Errors
+/// The refusal.
+pub fn check_source(spec: &ResourceSpec) -> Result<(), ApiError> {
+    match &spec.source {
+        Some(Source::Dockerfile(_) | Source::Git(_)) => Ok(()),
+        Some(Source::Image { .. }) => Err(not_buildable(
+            "this resource runs a prebuilt image, so there is nothing to build; change its source to a Dockerfile or Git repository to build it with `kubeify build`, or deploy a new image tag",
+        )),
+        Some(Source::Compose(_)) => Err(not_buildable(
+            "compose resources build every service from their repository; `kubeify build` builds resources with a Dockerfile or Git source",
+        )),
+        None => Err(not_buildable("this resource has no source to build")),
+    }
+}
+
+/// Refuses an environment restricted to allowed repositories (`403`,
+/// reason `source_not_allowed`): a local context is no repository and no
+/// branch, so it could deploy any code there.
+///
+/// # Errors
+/// The refusal, or a database error.
+pub async fn check_environment(state: &AppState, env: &Environment) -> Result<(), ApiError> {
+    let restricted = kubeify_db::deploy_controls::environment_controls(&state.pool, env.id)
+        .await?
+        .is_some_and(|c| c.restrict_repositories);
+    if restricted {
+        return Err(ApiError::new(
+            ErrorCode::PolicyViolation,
+            format!(
+                "{} only deploys from allowed repositories and branches; a build context uploaded with `kubeify build` is neither (allowed sources of {})",
+                env.name, env.name
+            ),
+        )
+        .with_extension("reason", json!("source_not_allowed"))
+        .with_extension("source", json!({"kind": "upload", "value": "kubeify build"})));
+    }
+    Ok(())
+}
+
+/// Adds a CLI build to a new deployment's snapshot: `config.upload` and
+/// the build's secrets in the sealed bundle (as secret build variables).
+///
+/// # Errors
+/// The context is not usable (`409 context_unavailable`), or sealing
+/// failed.
+pub async fn add_to_snapshot(
+    state: &AppState,
+    resource: &kubeify_db::deploy::Resource,
+    cli: &CliBuild,
+    config: &mut Value,
+    secrets: &mut Vec<u8>,
+) -> Result<(), ApiError> {
+    let ctx = cdb::get(&state.pool, cli.context_id)
+        .await?
+        .filter(|c| {
+            c.resource_id == resource.id
+                && c.state == "ready"
+                && c.deployment_id.is_none()
+                && c.expires_at > time::OffsetDateTime::now_utc()
+        })
+        .ok_or_else(context_unavailable)?;
+    let upload = UploadSpec {
+        context_id: ctx.id,
+        dockerfile: cli
+            .dockerfile
+            .clone()
+            .unwrap_or_else(|| "Dockerfile".to_owned()),
+        target: cli.target.clone(),
+        build_args: cli.build_args.clone(),
+        secrets: cli.secrets.keys().cloned().collect(),
+        platforms: cli.platforms.clone(),
+        no_cache: cli.no_cache,
+        sha256: ctx.sha256.clone().unwrap_or_default(),
+        size_bytes: ctx.size_bytes,
+        files: ctx.files,
+        uploaded_by: ctx.uploaded_label.clone(),
+    };
+    config["upload"] = serde_json::to_value(&upload).map_err(CoreError::internal)?;
+    if !cli.secrets.is_empty() {
+        let mut bundle =
+            snapshot::open_bundle(&state.keyring, resource.org_id, resource.id, secrets).await?;
+        for (k, v) in &cli.secrets {
+            bundle.build_env.insert(k.clone(), v.as_str().to_owned());
+            if !bundle.build_secret.contains(k) {
+                bundle.build_secret.push(k.clone());
+            }
+        }
+        *secrets =
+            snapshot::seal_bundle(&state.keyring, resource.org_id, resource.id, &bundle).await?;
+    }
+    Ok(())
+}
+
+/// `409 context_unavailable`.
+#[must_use]
+pub fn context_unavailable() -> ApiError {
+    crate::auth::with_reason(
+        CoreError::Conflict(
+            "the build context is not available: it expired, another build used it, it belongs to another resource, or its upload did not finish; upload it again".to_owned(),
+        ),
+        "context_unavailable",
+    )
+}
+
+/// The build's secrets leave the release once it is built: a redeploy or
+/// rollback reuses the image, never them.
+pub fn strip_secrets(bundle: &mut SecretBundle, upload: &UploadSpec) {
+    for k in &upload.secrets {
+        bundle.build_env.remove(k);
+    }
+    bundle.build_secret.retain(|k| !upload.secrets.contains(k));
+}
+
+/// The build log's line naming where the context came from.
+#[must_use]
+pub fn origin_line(upload: &UploadSpec) -> String {
+    format!(
+        "build context uploaded with `kubeify build` by {}: {} entries, {} bytes (sha256 {})",
+        upload.uploaded_by,
+        upload.files,
+        upload.size_bytes,
+        upload.sha256.chars().take(16).collect::<String>()
+    )
+}
+
+/// "This build server's agent cannot fetch uploaded contexts; update it."
+pub async fn agent_outdated(
+    state: &AppState,
+    server: &kubeify_db::servers::Server,
+) -> Result<Option<(String, String)>, kubeify_db::DbError> {
+    let capable = kubeify_db::servers::with_capability(&state.pool, context::CAPABILITY)
+        .await?
+        .contains(&server.id);
+    Ok((!capable).then(|| {
+        (
+            "agent_outdated".to_owned(),
+            format!(
+                "the agent on build server {}{} is too old to build a context uploaded with `kubeify build`; update that agent (Servers, {}, Update agent), or choose another build server",
+                server.name,
+                if server.agent_version.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (version {})", server.agent_version)
+                },
+                server.name
+            ),
+        )
+    }))
+}
+
+/// Lets the chosen build server fetch the context and returns what the
+/// agent command names.
+pub async fn context_ref(
+    state: &AppState,
+    upload: &UploadSpec,
+    d: &Deployment,
+    builder: kubeify_core::ServerId,
+) -> Result<Result<pb::BuildContextRef, (String, String)>, kubeify_db::DbError> {
+    let gone = || {
+        Err((
+            "context_unavailable".to_owned(),
+            "the uploaded build context is gone (it expired or was deleted); run `kubeify build` again"
+                .to_owned(),
+        ))
+    };
+    if !cdb::grant(&state.pool, upload.context_id, d.id, builder).await? {
+        return Ok(gone());
+    }
+    let Some(ctx) = cdb::get(&state.pool, upload.context_id).await? else {
+        return Ok(gone());
+    };
+    Ok(Ok(reference(&ctx)))
+}
+
+fn reference(ctx: &BuildContext) -> pb::BuildContextRef {
+    pb::BuildContextRef {
+        context_id: ctx.id.to_string(),
+        sha256: ctx.sha256.clone().unwrap_or_default(),
+        size_bytes: u64::try_from(ctx.size_bytes).unwrap_or(0),
+        max_unpacked_bytes: context::DEFAULT_MAX_UNPACKED_BYTES,
+        max_files: context::DEFAULT_MAX_FILES,
+    }
+}
+
+/// The stream of [`serve`].
+pub type ContextStream =
+    Pin<Box<dyn Stream<Item = Result<pb::BuildContextChunk, tonic::Status>> + Send>>;
+
+/// `AgentControl.FetchBuildContext` for `server` (its verified client
+/// certificate): the stored bytes in order, then `complete`. Only for the
+/// build server the context was granted to, while its deployment builds.
+///
+/// # Errors
+/// `invalid_argument`, `permission_denied` or `internal`.
+pub async fn serve(
+    pool: &sqlx::PgPool,
+    server: kubeify_core::ServerId,
+    req: &pb::BuildContextRequest,
+) -> Result<ContextStream, tonic::Status> {
+    let id = Uuid::parse_str(&req.context_id)
+        .map_err(|_| tonic::Status::invalid_argument("invalid context"))?;
+    let build = Uuid::parse_str(&req.build_id)
+        .map_err(|_| tonic::Status::invalid_argument("invalid build"))?;
+    let internal = |e: kubeify_db::DbError| {
+        tracing::error!(error = %e, "cannot read a build context");
+        tonic::Status::internal("internal error")
+    };
+    let Some((_, _, chunks)) = cdb::readable(pool, id, DeploymentId::from_uuid(build), server)
+        .await
+        .map_err(internal)?
+    else {
+        return Err(tonic::Status::permission_denied(
+            "no build of this server uses that context",
+        ));
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        for seq in 0..chunks {
+            let Ok(seq) = i32::try_from(seq) else { return };
+            let data = match cdb::chunk(&pool, id, seq).await {
+                Ok(Some(d)) => d,
+                Ok(None) => {
+                    let _ = tx
+                        .send(Err(tonic::Status::data_loss("the context changed")))
+                        .await;
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(internal(e))).await;
+                    return;
+                }
+            };
+            if tx
+                .send(Ok(pb::BuildContextChunk {
+                    data,
+                    complete: false,
+                }))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        let _ = tx
+            .send(Ok(pb::BuildContextChunk {
+                data: Vec::new(),
+                complete: true,
+            }))
+            .await;
+    });
+    Ok(Box::pin(ReceiverStream::new(rx)))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn the_snapshot_member_round_trips_and_absent_is_none() {
+        assert!(of(&json!({})).is_none());
+        assert!(of(&json!({"upload": null})).is_none());
+        let u = UploadSpec {
+            context_id: Uuid::nil(),
+            dockerfile: "Dockerfile".into(),
+            target: None,
+            build_args: BTreeMap::new(),
+            secrets: vec!["NPM".into()],
+            platforms: None,
+            no_cache: false,
+            sha256: "ab".into(),
+            size_bytes: 3,
+            files: 1,
+            uploaded_by: "ada@example.com".into(),
+        };
+        let v = json!({"upload": serde_json::to_value(&u).unwrap()});
+        assert_eq!(of(&v), Some(u.clone()));
+        let mut b = SecretBundle::default();
+        b.build_env.insert("NPM".into(), "s3cr3t".into());
+        b.build_env.insert("KEEP".into(), "x".into());
+        b.build_secret = vec!["NPM".into()];
+        strip_secrets(&mut b, &u);
+        assert_eq!(b.build_env.keys().collect::<Vec<_>>(), ["KEEP"]);
+        assert!(b.build_secret.is_empty());
+        assert!(!origin_line(&u).contains("s3cr3t"));
+    }
+
+    #[test]
+    fn debug_never_shows_secret_values() {
+        let mut c = CliBuild::default();
+        c.secrets
+            .insert("TOKEN".into(), Zeroizing::new("hunter2".to_owned()));
+        let d = format!("{c:?}");
+        assert!(d.contains("TOKEN") && !d.contains("hunter2"), "{d}");
+    }
+
+    #[test]
+    fn only_dockerfile_and_git_sources_build() {
+        let spec = |source: Value| -> ResourceSpec {
+            serde_json::from_value(json!({"source": source})).unwrap()
+        };
+        assert!(check_source(&spec(json!({"type": "image", "image": "nginx"}))).is_err());
+        assert!(
+            check_source(&spec(
+                json!({"type": "git", "url": "https://example.com/a.git"})
+            ))
+            .is_ok()
+        );
+        assert!(check_source(&spec(json!({"type": "compose", "inline": "services: {}"}))).is_err());
+        let e = check_source(&ResourceSpec::default()).unwrap_err();
+        assert_eq!(e.reason(), Some("source_not_buildable"));
+    }
+}
