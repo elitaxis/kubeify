@@ -70,6 +70,104 @@ pub enum Command {
     /// Internal: a stage of `kubeify update`, run by the new release's CLI.
     #[command(name = "update-stage", hide = true)]
     UpdateStage(UpdateStageArgs),
+    /// Build a local directory on Kubeify's build servers (like `docker
+    /// build`), optionally deploying the image (`--deploy`). Needs
+    /// `kubeify login` or KUBEIFY_URL + KUBEIFY_TOKEN.
+    Build(Box<BuildArgs>),
+    /// Sign in to a Kubeify control plane with an API token (stored in
+    /// ~/.config/kubeify/config.json, readable only by you).
+    Login(LoginArgs),
+    /// Forget the stored control plane and token.
+    Logout(LogoutArgs),
+    /// Show which control plane and account the CLI uses.
+    Whoami(RemoteArgs),
+}
+
+/// Where the remote commands connect (n88).
+#[derive(Debug, Args, Default, Clone)]
+pub struct RemoteArgs {
+    /// Control plane URL [env: KUBEIFY_URL; default: the stored login].
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
+    /// Trust this CA certificate (PEM) instead of the public roots, for an
+    /// install with a private CA [env: KUBEIFY_CA_FILE].
+    #[arg(long, value_name = "FILE")]
+    pub ca_file: Option<PathBuf>,
+}
+
+/// `kubeify login`.
+#[derive(Debug, Args, Default)]
+pub struct LoginArgs {
+    /// Control plane URL (https://...).
+    #[arg(value_name = "URL")]
+    pub url: Option<String>,
+    /// Read the API token from standard input instead of asking.
+    #[arg(long)]
+    pub token_stdin: bool,
+    /// Trust this CA certificate (PEM) instead of the public roots
+    /// (stored with the login).
+    #[arg(long, value_name = "FILE")]
+    pub ca_file: Option<PathBuf>,
+}
+
+/// `kubeify logout`.
+#[derive(Debug, Args, Default)]
+pub struct LogoutArgs {}
+
+/// `kubeify build`.
+#[derive(Debug, Args, Default)]
+pub struct BuildArgs {
+    /// The build context directory.
+    #[arg(value_name = "PATH", default_value = ".")]
+    pub path: PathBuf,
+    /// The resource to build for: its ID, or its name (`name`,
+    /// `environment/name` or `project/environment/name`) [env:
+    /// KUBEIFY_RESOURCE].
+    #[arg(long, short = 'r', value_name = "ID|NAME", env = "KUBEIFY_RESOURCE")]
+    pub resource: Option<String>,
+    /// Deploy the built image as a new release of the resource.
+    #[arg(long)]
+    pub deploy: bool,
+    /// The Dockerfile (relative to the current directory, inside PATH)
+    /// [default: PATH/Dockerfile].
+    #[arg(short = 'f', long = "file", value_name = "FILE")]
+    pub file: Option<PathBuf>,
+    /// Target stage.
+    #[arg(long, value_name = "STAGE")]
+    pub target: Option<String>,
+    /// A build argument (repeatable); `--build-arg NAME` takes the value of
+    /// the variable NAME.
+    #[arg(long = "build-arg", value_name = "NAME=VALUE")]
+    pub build_args: Vec<String>,
+    /// A BuildKit secret for this build (repeatable):
+    /// `id=NAME,src=FILE` or `id=NAME,env=VARIABLE` (`id=NAME` alone reads
+    /// the variable NAME). Sent encrypted, masked in logs, never stored
+    /// with the release.
+    #[arg(long, value_name = "id=NAME,src=FILE|env=VAR")]
+    pub secret: Vec<String>,
+    /// Target platforms instead of the resource's (repeatable or
+    /// comma-separated), e.g. linux/amd64,linux/arm64.
+    #[arg(long, value_name = "PLATFORM", value_delimiter = ',')]
+    pub platform: Vec<String>,
+    /// Do not use cached layers (base images are resolved again too).
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Print the result as JSON on stdout (build logs go to stderr).
+    #[arg(long)]
+    pub json: bool,
+    /// Do not stream the build log.
+    #[arg(long, short = 'q')]
+    pub quiet: bool,
+    /// With --deploy: deploy despite an active freeze window (needs
+    /// deploy:override_freeze and --reason).
+    #[arg(long, requires = "reason")]
+    pub override_freeze: bool,
+    /// Why (recorded in the audit log; required with --override-freeze).
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
+    /// Where to connect.
+    #[command(flatten)]
+    pub remote: RemoteArgs,
 }
 
 fn parse_channel(s: &str) -> Result<kubeify_release::Channel, String> {
@@ -752,6 +850,69 @@ mod tests {
     #[test]
     fn cli_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn build_parses_docker_like_flags() {
+        let c = Cli::try_parse_from([
+            "kubeify",
+            "build",
+            "app",
+            "-f",
+            "app/docker/Dockerfile",
+            "--resource",
+            "shop/production/web",
+            "--target",
+            "prod",
+            "--build-arg",
+            "A=1",
+            "--build-arg",
+            "B",
+            "--secret",
+            "id=NPM,src=.npmrc",
+            "--platform",
+            "linux/amd64,linux/arm64",
+            "--platform",
+            "linux/arm/v7",
+            "--no-cache",
+            "--deploy",
+            "--json",
+            "--url",
+            "https://k.example.com",
+            "--ca-file",
+            "ca.pem",
+        ])
+        .unwrap();
+        let Command::Build(a) = c.command else {
+            panic!("not build");
+        };
+        assert_eq!(a.path, PathBuf::from("app"));
+        assert_eq!(a.file, Some(PathBuf::from("app/docker/Dockerfile")));
+        assert_eq!(a.resource.as_deref(), Some("shop/production/web"));
+        assert_eq!(a.build_args, ["A=1", "B"]);
+        assert_eq!(a.secret, ["id=NPM,src=.npmrc"]);
+        assert_eq!(a.platform, ["linux/amd64", "linux/arm64", "linux/arm/v7"]);
+        assert!(a.no_cache && a.deploy && a.json);
+        assert_eq!(a.remote.url.as_deref(), Some("https://k.example.com"));
+        // Defaults: the current directory, build only.
+        let c = Cli::try_parse_from(["kubeify", "build", "-r", "x"]).unwrap();
+        let Command::Build(a) = c.command else {
+            panic!("not build");
+        };
+        assert_eq!(a.path, PathBuf::from("."));
+        assert!(!a.deploy);
+        // --override-freeze needs --reason.
+        assert!(Cli::try_parse_from(["kubeify", "build", "-r", "x", "--override-freeze"]).is_err());
+        // No token flag exists: tokens never go on the command line.
+        assert!(Cli::try_parse_from(["kubeify", "login", "--token", "kbt_x"]).is_err());
+        let c = Cli::try_parse_from(["kubeify", "login", "https://k", "--token-stdin"]).unwrap();
+        assert!(matches!(
+            c.command,
+            Command::Login(LoginArgs {
+                token_stdin: true,
+                ..
+            })
+        ));
     }
 
     #[test]

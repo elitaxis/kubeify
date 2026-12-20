@@ -19,7 +19,7 @@ name = "kubeify"
 path = "src/main.rs"
 
 [dependencies]
-kubeify-core.workspace = true
+kubeify-core = { workspace = true, features = ["context"] }
 kubeify-backup.workspace = true
 kubeify-release.workspace = true
 uuid.workspace = true
@@ -48,6 +48,11 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ureq.workspace = true
+# `kubeify build` (n88): the context archive and `.dockerignore`.
+tar.workspace = true
+flate2.workspace = true
+regex.workspace = true
+tempfile.workspace = true
 
 [build-dependencies]
 minisign-verify.workspace = true

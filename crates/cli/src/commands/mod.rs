@@ -2,8 +2,10 @@
 
 pub mod admin;
 pub mod backup;
+pub mod build;
 pub mod install;
 pub mod join;
+pub mod login;
 pub mod preflight;
 pub mod restore;
 pub mod status;

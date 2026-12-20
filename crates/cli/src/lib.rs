@@ -30,6 +30,8 @@
 //! `admin reset` / `admin list-admins` wrap `kubeify-server admin` inside
 //! the server container; `backup` wraps `kubeify-server backup`.
 //! - [`dr`]: disaster recovery (`kubeify restore --from <destination>`).
+//! - [`remote`]: `kubeify login` / `logout` / `whoami` / `build` against a
+//!   control plane's API with an API token (n88).
 //! - [`selfupdate`]: `kubeify update` / `kubeify rollback` host state
 //!   (Phase 8; the commands are in [`commands::update`]).
 
@@ -51,6 +53,7 @@ pub mod prereq;
 pub mod prompt;
 pub mod reconcile;
 pub mod release;
+pub mod remote;
 pub mod secrets;
 pub mod selfupdate;
 pub mod stack;
