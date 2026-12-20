@@ -1,0 +1,601 @@
+//! `kubeify build` (n88) against a real kubeify-server on Postgres,
+//! without Docker: servers are inserted directly (no agent connects).
+//!
+//! Covered: the upload with API tokens (valid, invalid, expired, without
+//! deploy:create, resource-scoped to another resource), the size cap
+//! (declared and streamed), malformed and hostile archives, a body cut
+//! off mid-upload, sources that cannot build, the build request (a
+//! context used once, build only vs. deploy, the log line naming the
+//! uploader, an agent without the capability failing with
+//! `agent_outdated`, restricted environments), housekeeping deleting the
+//! context, and the CLI's whole flow (`kubeify_cli::commands::build`)
+//! including its exit codes.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::io::Write as _;
+use std::time::Duration;
+
+use kubeify_core::{ResourceId, UserId};
+use kubeify_db::testing::TestDatabase;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use uuid::Uuid;
+
+use common::{Api, expect};
+
+async fn insert_server(db: &TestDatabase, name: &str, caps: &[&str]) -> Uuid {
+    let id = Uuid::now_v7();
+    let caps: Vec<String> = caps.iter().map(|c| (*c).to_owned()).collect();
+    sqlx::query(
+        "INSERT INTO servers (id, name, status, hostname, purpose, agent_version, agent_capabilities,
+                              facts, last_seen_at, session_instance, session_id)
+         VALUES ($1, $2, 'online', $2, 'apps', '1.0.0', $3,
+                 '{\"docker\": {\"state\": \"running\"}, \"memory_total_bytes\": 8589934592}'::jsonb,
+                 now() + interval '1 hour',
+                 (SELECT id FROM control_plane_instances ORDER BY heartbeat_at DESC LIMIT 1),
+                 gen_random_uuid())",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(&caps)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// An API token of `user` (inserted directly; creating one needs a fresh
+/// browser session).
+async fn token(
+    db: &TestDatabase,
+    user: UserId,
+    perms: &[&str],
+    resource: Option<Uuid>,
+    expires_in: time::Duration,
+) -> String {
+    let secret = format!("kbt_{}", Uuid::now_v7().simple());
+    let perms: Vec<String> = perms.iter().map(|p| (*p).to_owned()).collect();
+    kubeify_db::auth::insert_api_token(
+        &db.pool,
+        &kubeify_db::auth::NewApiToken {
+            user_id: user,
+            name: "ci",
+            prefix: &secret[..12],
+            token_hash: &Sha256::digest(secret.as_bytes()),
+            permissions: &perms,
+            instance_permissions: &[],
+            expires_at: time::OffsetDateTime::now_utc() + expires_in,
+            resource_id: resource.map(ResourceId::from_uuid),
+        },
+    )
+    .await
+    .unwrap();
+    secret
+}
+
+fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    for (path, data) in entries {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        b.append_data(&mut h, path, *data).unwrap();
+    }
+    b.into_inner().unwrap().finish().unwrap()
+}
+
+/// A gzip tar with one raw (unchecked) entry name.
+fn hostile(name: &str) -> Vec<u8> {
+    let mut h = tar::Header::new_gnu();
+    h.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
+    h.set_size(1);
+    h.set_entry_type(tar::EntryType::Regular);
+    h.set_cksum();
+    let mut raw = h.as_bytes().to_vec();
+    raw.push(b'x');
+    raw.extend([0_u8; 511]);
+    raw.extend([0_u8; 1024]);
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    e.write_all(&raw).unwrap();
+    e.finish().unwrap()
+}
+
+async fn upload(base: &str, resource: &str, bearer: &str, body: Vec<u8>) -> (u16, Value) {
+    let r = reqwest::Client::new()
+        .post(format!("{base}/api/v1/resources/{resource}/build-contexts"))
+        .bearer_auth(bearer)
+        .header("content-type", "application/gzip")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    let text = r.text().await.unwrap();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+async fn post_bearer(base: &str, path: &str, bearer: &str, body: Value) -> (u16, Value) {
+    let r = reqwest::Client::new()
+        .post(format!("{base}{path}"))
+        .bearer_auth(bearer)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+async fn contexts(db: &TestDatabase) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM build_contexts")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+async fn wait_until<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !f().await {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+struct Ctx {
+    db: TestDatabase,
+    s: kubeify_server::RunningServer,
+    api: Api,
+    owner: UserId,
+    env: String,
+    app: String,
+    other: String,
+    image_app: String,
+    base: String,
+}
+
+async fn setup(caps: &[&str]) -> Ctx {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_DEPLOY_BUILD_CONTEXT_MAX_MB", "1"),
+            ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1s"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let p = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Cli", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let env = p["environments"][0]["id"].as_str().unwrap().to_owned();
+    let server = insert_server(&db, "app-1", caps).await;
+    let mk = |name: &str, source: Value| {
+        let api = api.clone();
+        let env = env.clone();
+        let name = name.to_owned();
+        async move {
+            expect(
+                &api.post(
+                    &format!("/api/v1/environments/{env}/resources"),
+                    json!({"name": name, "kind": "app", "placement": {"server_id": server},
+                           "spec": {"source": source, "build": {"allow_app_server": true}}}),
+                )
+                .await,
+                201,
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let git = json!({"type": "git", "url": "https://git.example.com/acme/app.git", "ref": "main"});
+    let app = mk("web", git.clone()).await;
+    let other = mk("worker", git).await;
+    let image_app = mk("nginx", json!({"type": "image", "image": "nginx:1.27"})).await;
+    let base = api.url("");
+    Ctx {
+        db,
+        s,
+        api,
+        owner: owner.id,
+        env,
+        app,
+        other,
+        image_app,
+        base,
+    }
+}
+
+const CTX: &[(&str, &[u8])] = &[
+    ("Dockerfile", b"FROM scratch\nCOPY hello /hello\n"),
+    ("hello", b"hi\n"),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploads_need_a_valid_token_with_deploy_create_on_the_resource() {
+    let c = setup(&["host_facts"]).await;
+    let good = token(
+        &c.db,
+        c.owner,
+        &["deploy:create", "resource:read", "log:read"],
+        None,
+        time::Duration::days(1),
+    )
+    .await;
+    let body = tar_gz(CTX);
+
+    // Success: stored, hashed, audited.
+    let (st, v) = upload(&c.base, &c.app, &good, body.clone()).await;
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(v["sha256"], hex::encode(Sha256::digest(&body)));
+    assert_eq!(v["compression"], "gzip");
+    assert_eq!(v["files"], 2);
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'build_context.upload'")
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(audited, 1);
+
+    // Invalid and expired tokens: 401.
+    let (st, _) = upload(&c.base, &c.app, "kbt_notarealtoken0000", body.clone()).await;
+    assert_eq!(st, 401);
+    let expired = token(
+        &c.db,
+        c.owner,
+        &["deploy:create"],
+        None,
+        time::Duration::seconds(-60),
+    )
+    .await;
+    let (st, _) = upload(&c.base, &c.app, &expired, body.clone()).await;
+    assert_eq!(st, 401);
+
+    // Without deploy:create: 403.
+    let reader = token(
+        &c.db,
+        c.owner,
+        &["resource:read"],
+        None,
+        time::Duration::days(1),
+    )
+    .await;
+    let (st, v) = upload(&c.base, &c.app, &reader, body.clone()).await;
+    assert_eq!(st, 403, "{v}");
+
+    // A token scoped to `web` cannot upload for `worker`.
+    let scoped = token(
+        &c.db,
+        c.owner,
+        &["deploy:create", "resource:read"],
+        Some(Uuid::parse_str(&c.app).unwrap()),
+        time::Duration::days(1),
+    )
+    .await;
+    let (st, v) = upload(&c.base, &c.other, &scoped, body.clone()).await;
+    assert!(st == 403 || st == 404, "{st} {v}");
+    let (st, v) = upload(&c.base, &c.app, &scoped, body.clone()).await;
+    assert_eq!(st, 201, "{v}");
+    // ... nor build `worker` with `web`'s context.
+    let (st, _) = post_bearer(
+        &c.base,
+        &format!("/api/v1/resources/{}/builds", c.other),
+        &scoped,
+        json!({"context_id": v["id"]}),
+    )
+    .await;
+    assert!(st == 403 || st == 404, "{st}");
+
+    // An image resource has nothing to build.
+    let (st, v) = upload(&c.base, &c.image_app, &good, body).await;
+    assert_eq!(st, 409, "{v}");
+    assert_eq!(v["reason"], "source_not_buildable");
+    drop(c.s);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn size_cap_malformed_hostile_and_truncated_uploads() {
+    let c = setup(&["host_facts"]).await;
+    let t = token(
+        &c.db,
+        c.owner,
+        &["deploy:create", "resource:read"],
+        None,
+        time::Duration::days(1),
+    )
+    .await;
+
+    // Over 1 MiB (the test cap), declared: 413 before reading.
+    let mut noise = vec![0_u8; 1536 * 1024];
+    for (i, b) in noise.iter_mut().enumerate() {
+        *b = u8::try_from((i * 7919 + i / 13) % 251).unwrap();
+    }
+    let big = tar_gz(&[("Dockerfile", b"FROM scratch\n"), ("blob", &noise)]);
+    assert!(big.len() > 1024 * 1024);
+    let (st, v) = upload(&c.base, &c.app, &t, big.clone()).await;
+    assert_eq!(st, 413, "{v}");
+    assert_eq!(v["reason"], "context_too_large");
+    // Streamed without a length (chunked): 413 once the cap is passed.
+    let addr = c.base.trim_start_matches("http://").to_owned();
+    let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let head = format!(
+        "POST /api/v1/resources/{}/build-contexts HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {t}\r\nContent-Type: application/gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        c.app
+    );
+    sock.write_all(head.as_bytes()).await.unwrap();
+    for chunk in big.chunks(64 * 1024) {
+        let frame = format!("{:x}\r\n", chunk.len());
+        if sock.write_all(frame.as_bytes()).await.is_err()
+            || sock.write_all(chunk).await.is_err()
+            || sock.write_all(b"\r\n").await.is_err()
+        {
+            break;
+        }
+    }
+    let _ = sock.write_all(b"0\r\n\r\n").await;
+    let mut answer = Vec::new();
+    let _ = sock.read_to_end(&mut answer).await;
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+
+    // Not an archive, and a traversal: 422 with the policy's code.
+    let (st, v) = upload(
+        &c.base,
+        &c.app,
+        &t,
+        b"just some text, not a tarball".to_vec(),
+    )
+    .await;
+    assert_eq!(st, 422, "{v}");
+    assert_eq!(v["errors"][0]["code"], "context_malformed");
+    for (name, code) in [
+        ("../../etc/cron.d/x", "context_path_invalid"),
+        ("/etc/passwd", "context_path_invalid"),
+    ] {
+        let (st, v) = upload(&c.base, &c.app, &t, hostile(name)).await;
+        assert_eq!(st, 422, "{name}: {v}");
+        assert_eq!(v["errors"][0]["code"], code, "{v}");
+    }
+    // A gzip stream cut in half.
+    let good = tar_gz(&[
+        ("Dockerfile", b"FROM scratch\n"),
+        ("blob", &noise[..200_000]),
+    ]);
+    let (st, v) = upload(&c.base, &c.app, &t, good[..good.len() / 2].to_vec()).await;
+    assert_eq!(st, 422, "{v}");
+
+    // The connection drops mid-body: nothing is kept.
+    let addr = c.base.trim_start_matches("http://").to_owned();
+    let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let head = format!(
+        "POST /api/v1/resources/{}/build-contexts HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {t}\r\nContent-Type: application/gzip\r\nContent-Length: 500000\r\n\r\n",
+        c.app
+    );
+    sock.write_all(head.as_bytes()).await.unwrap();
+    sock.write_all(&good[..good.len().min(100_000)])
+        .await
+        .unwrap();
+    sock.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(sock);
+    wait_until("the cut-off upload is cleaned up", || async {
+        contexts(&c.db).await == 0
+    })
+    .await;
+    // The server keeps serving.
+    let (st, v) = upload(&c.base, &c.app, &t, tar_gz(CTX)).await;
+    assert_eq!(st, 201, "{v}");
+    drop(c.s);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builds_use_a_context_once_and_say_where_it_came_from() {
+    // The agent does not announce `build_context_upload`.
+    let c = setup(&["host_facts"]).await;
+    let t = token(
+        &c.db,
+        c.owner,
+        &["deploy:create", "resource:read", "log:read"],
+        None,
+        time::Duration::days(1),
+    )
+    .await;
+    let (st, ctx) = upload(&c.base, &c.app, &t, tar_gz(CTX)).await;
+    assert_eq!(st, 201, "{ctx}");
+    let build = format!("/api/v1/resources/{}/builds", c.app);
+
+    // Invalid fields: 422 before anything is created.
+    for bad in [
+        json!({"context_id": ctx["id"], "dockerfile": "../Dockerfile"}),
+        json!({"context_id": ctx["id"], "build_args": {"bad-name": "x"}}),
+        json!({"context_id": ctx["id"], "secrets": {"T": "x".repeat(600 * 1024)}}),
+        json!({"context_id": ctx["id"], "platforms": ["windows/amd64"]}),
+        json!({"context_id": ctx["id"], "target": "-x"}),
+    ] {
+        let (st, v) = post_bearer(&c.base, &build, &t, bad).await;
+        assert_eq!(st, 422, "{v}");
+    }
+    let secret = "s3cr3t-value-never-logged";
+    let (st, d) = post_bearer(
+        &c.base,
+        &build,
+        &t,
+        json!({"context_id": ctx["id"], "secrets": {"NPM_TOKEN": secret}, "build_args": {"A": "1"}}),
+    )
+    .await;
+    assert_eq!(st, 202, "{d}");
+    assert_eq!(d["trigger"], "build");
+    let id = d["id"].as_str().unwrap().to_owned();
+    // The same context again: refused.
+    let (st, v) = post_bearer(
+        &c.base,
+        &build,
+        &t,
+        json!({"context_id": ctx["id"], "idempotency_key": "other"}),
+    )
+    .await;
+    assert_eq!(st, 409, "{v}");
+
+    // It fails on the outdated agent, saying what to do, and the log
+    // says who uploaded what. No secret value anywhere.
+    let mut detail = Value::Null;
+    wait_until("the build fails", || async {
+        let (_, v) = c.api.get(&format!("/api/v1/deployments/{id}")).await;
+        detail = v.clone();
+        v["deployment"]["state"] == "failed"
+    })
+    .await;
+    assert_eq!(
+        detail["deployment"]["error_code"], "agent_outdated",
+        "{detail}"
+    );
+    assert_eq!(detail["config"]["upload"]["secrets"], json!(["NPM_TOKEN"]));
+    assert!(!detail.to_string().contains(secret));
+    let logs = expect(
+        &c.api.get(&format!("/api/v1/deployments/{id}/logs")).await,
+        200,
+    );
+    let text = logs.to_string();
+    assert!(text.contains("uploaded with `kubeify build` by"), "{text}");
+    assert!(!text.contains(secret));
+    // Build only: never the current release.
+    let r = expect(
+        &c.api.get(&format!("/api/v1/resources/{}", c.app)).await,
+        200,
+    );
+    assert!(r["current_deployment_id"].is_null(), "{r}");
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'deployment.build'")
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(audited, 1);
+    // The ended build's context is deleted by housekeeping.
+    wait_until("the context is deleted", || async {
+        contexts(&c.db).await == 0
+    })
+    .await;
+
+    // An environment restricted to allowed repositories refuses uploads.
+    let (st, ctx2) = upload(&c.base, &c.app, &t, tar_gz(CTX)).await;
+    assert_eq!(st, 201);
+    sqlx::query(
+        "INSERT INTO environment_controls (environment_id, org_id, restrict_repositories)
+         SELECT id, org_id, true FROM environments WHERE id = $1
+         ON CONFLICT (environment_id) DO UPDATE SET restrict_repositories = true",
+    )
+    .bind(Uuid::parse_str(&c.env).unwrap())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let (st, v) = post_bearer(
+        &c.base,
+        &build,
+        &t,
+        json!({"context_id": ctx2["id"], "deploy": true}),
+    )
+    .await;
+    assert_eq!(st, 403, "{v}");
+    assert_eq!(v["reason"], "source_not_allowed");
+    drop(c.s);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cli_runs_the_whole_flow_with_distinct_exit_codes() {
+    use kubeify_cli::cli::{BuildArgs, RemoteArgs};
+    use kubeify_cli::commands::build::execute;
+    use kubeify_cli::remote::ExitCode;
+    use kubeify_cli::remote::config::Env;
+
+    let c = setup(&["host_facts"]).await;
+    let t = token(
+        &c.db,
+        c.owner,
+        &[
+            "deploy:create",
+            "resource:read",
+            "log:read",
+            "org:read",
+            "project:read",
+        ],
+        None,
+        time::Duration::days(1),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Dockerfile"), "FROM scratch\nCOPY a /a\n").unwrap();
+    std::fs::write(dir.path().join("a"), "a").unwrap();
+    std::fs::write(dir.path().join(".dockerignore"), "*.log\n").unwrap();
+    std::fs::write(dir.path().join("noise.log"), "x").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let env = |token: Option<&str>| Env {
+        url: Some(c.base.clone()),
+        token: token.map(str::to_owned),
+        config: Some(home.path().join("config.json").display().to_string()),
+        ..Env::default()
+    };
+    let args = |resource: &str| BuildArgs {
+        path: dir.path().to_path_buf(),
+        resource: Some(resource.to_owned()),
+        json: true,
+        remote: RemoteArgs::default(),
+        ..BuildArgs::default()
+    };
+    let run = |a: BuildArgs, e: Env| tokio::task::spawn_blocking(move || execute(&a, &e));
+
+    // The build runs and fails on the outdated agent: exit 1 (build
+    // failed), found by name.
+    let code = run(args("production/web"), env(Some(&t)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(code, ExitCode::BuildFailed);
+    // An invalid token: exit 3.
+    let e = run(args(&c.app), env(Some("kbt_doesnotexist0000")))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(e.exit, ExitCode::Auth, "{e}");
+    assert!(!e.message.contains("kbt_doesnotexist"));
+    // No token at all: exit 3.
+    let e = run(args(&c.app), env(None)).await.unwrap().unwrap_err();
+    assert_eq!(e.exit, ExitCode::Auth);
+    // Nothing listening: exit 4.
+    let mut e4 = env(Some(&t));
+    e4.url = Some("http://127.0.0.1:9".into());
+    let e = run(args(&c.app), e4).await.unwrap().unwrap_err();
+    assert_eq!(e.exit, ExitCode::Network, "{e}");
+    // The image resource: refused, exit 5.
+    let e = run(args(&c.image_app), env(Some(&t)))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(e.exit, ExitCode::Refused, "{e}");
+    assert!(e.message.contains("source_not_buildable"), "{e}");
+    // A bad flag never reaches the server: exit 2.
+    let mut bad = args(&c.app);
+    bad.secret = vec!["id=X,env=SURELY_UNSET_VARIABLE_N88".into()];
+    let e = run(bad, env(Some(&t))).await.unwrap().unwrap_err();
+    assert_eq!(e.exit, ExitCode::Usage);
+    drop(c.s);
+}
