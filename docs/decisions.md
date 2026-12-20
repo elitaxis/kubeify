@@ -4705,3 +4705,81 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     reason under the command. `agent.join_address`, when set, always wins
     (an operator's explicit choice), and `kubeify-server issue-join-token`
     keeps using it or the domain.
+- <a id="n86"></a>**2026-12-19, spec §5 (builds) / n54: native multi-arch
+  builds and build server capacity.**
+  Builds ignored architectures: an amd64 build server silently built an
+  amd64 image for an app on an arm64 server (empty `build.platforms` meant
+  the build server's own), and several platforms ran in one BuildKit under
+  QEMU. Nothing limited how many builds a server ran, and build daemons had
+  no CPU or memory limit. Depot (a hosted builder) is the reference for the
+  behaviour; Kubeify implements it in its own build system, with no Depot
+  integration.
+  - **Target platforms.** `build.platforms`, else the platform of the
+    servers the resource deploys to (Docker: the deployment's server;
+    Kubernetes: the schedulable nodes, `kubernetes.io/arch` else their
+    server's arch; `x86_64` → `linux/amd64`, `aarch64` → `linux/arm64`, …).
+    An unknown architecture keeps the old meaning (the build server's own).
+  - **Native groups** (`kubeify_core::deploy::multiarch::plan_groups`): each
+    platform joins the first server platform that runs it natively
+    (itself; amd64 also runs `386`; arm64 runs `arm/v7`, `arm/v6`) that the
+    chosen build server or a ready server of the pool has. The pool is n54's
+    per platform: dedicated build servers and the resource's own server
+    (any server in Kubernetes mode); other app servers never build. A chosen
+    build server builds the platforms it runs natively; the others are
+    placed automatically. A platform without a native server builds by
+    emulation (its own group) on a pool server whose kernel emulates it
+    (`facts.build_emulation`, read from binfmt_misc; Kubeify never installs
+    QEMU), else the deploy fails early with `no_builder_for_platform`.
+  - **Fan-out.** One `BuildImage` per group, in parallel, each on its own
+    server, pushing `<tag>-<platform>`; the commit is pinned first so every
+    group builds the same one. Then `PushImageIndex` (new agent command,
+    sealed, run by the first group's agent) reads the per-platform
+    manifests by digest and puts one OCI image index (a Docker manifest list
+    when every entry is Docker v2) under `<tag>`; its digest is pinned and
+    deployed, so rollbacks, redeploys and pulls work unchanged. The agent
+    does it, not the control plane, because the agent reaches both the
+    managed registry (mesh only) and external ones, with the credentials
+    the build already had. Logs carry `[platform]` prefixes; a failure,
+    timeout or cancellation of one group cancels the others. A single group
+    (the common case) builds exactly as before: same push tag, build ID and
+    idempotency key, so a job resumed across the upgrade re-attaches.
+  - **Per-platform images are tagged, not untagged.** Depot and `buildx
+    --push-by-digest` push the children untagged; here each is tagged
+    `<tag>-<platform>` and recorded in `built_images` with `child_of` (the
+    index digest). GC counts a child as its index's digest, so it is kept
+    and deleted with the index, and `--delete-untagged` never meets an
+    untagged child of a live index (a long-standing distribution pitfall).
+    The snapshot (`config.build.images`) lists only the index; the groups'
+    servers are in `config.build.servers`.
+  - **Railpack** may build `linux/amd64` + `linux/arm64` together when each
+    platform builds natively on a server of exactly that platform (its tools
+    and plan are per host); otherwise `railpack_single_platform` as before.
+  - **Capacity.** Each server runs at most its build concurrency
+    (`server_build_settings`, else automatic: half its CPU cores, 1–8; 1
+    when unknown), counting held slots and source detections. Placement
+    claims a `build_slots` row per group inside one transaction holding an
+    advisory lock (race-free across instances). When every eligible server
+    is full the group waits — never falling back to emulation — first come,
+    first served per group key (it claims only when more slots are free than
+    older builds wait), shown as `waiting for a build server (N ahead)` in
+    the build stage; after `deploy.build_queue_timeout` (30 min) it fails
+    with `build_queue_timeout`. Cancel works while waiting. Slots of
+    deployments that are no longer in flight never count; deployments of an
+    older control plane (no slot rows) count on their build server as
+    before. Each server's CPU and memory limits apply to its BuildKit
+    daemons (`NanoCpus`/`Memory`, recreated once idle; unset limits leave
+    the daemon hash, so the upgrade recreates nothing).
+  - **Compatibility.** New agent capability `multiarch_builds` (fan-out,
+    index, daemon limits); a build that fans out onto an agent without it
+    fails with `agent_outdated`. Single-group builds work with older agents
+    (they ignore the limits). No spec field was added; Railpack's platform
+    check was relaxed. New tables only (expand).
+  - **Depot does differently:** hosted, per-project builders with 16 CPUs /
+    32 GB each and a persistent NVMe cache per architecture, no queue of
+    the user's (their fleet scales), a `depot` CLI and GitHub OIDC trust,
+    and per-build pricing. Kubeify builds on the user's own servers, so
+    capacity is the user's servers and a queue is the honest answer.
+  - **Out of scope:** autoscaling build servers, per-org quotas or
+    priorities in the queue, a switch to forbid emulation, splitting a group
+    across several servers of one architecture, SBOM/provenance
+    attestations, and the shared registry cache and build insights (n87).

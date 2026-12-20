@@ -627,9 +627,17 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   agent was told to stop); label each in plain language, security ones
   with a warning tone; a node flapping between a few mesh errors records
   each `mesh_error` once a day), "Test connection" `POST /servers/{id}/ping`
-  (`round_trip_ms`, `relayed_by`), rename/labels/purpose `PATCH /servers/{id}
-  {name?, labels?, purpose?}` (`409` when the name is taken, also when two renames
-  race; `purpose: builds` is refused with `409` and `reason`
+  (`round_trip_ms`, `relayed_by`), rename/labels/purpose/build settings
+  `PATCH /servers/{id} {name?, labels?, purpose?, build?}` (`409` when the
+  name is taken, also when two renames race; `build {concurrency?, cpus?,
+  memory_mb?}` replaces all three build settings, an omitted or `null` one
+  going back to its default: concurrency 1–64 (default automatic, half the
+  CPU cores, 1–8), `cpus` 0.1–1024 and `memory_mb` 512–4194304 per BuildKit
+  daemon (default no limit), `422` with `build/<field>` `out_of_range`
+  otherwise ([n86](decisions.md#n86)); every server carries `build
+  {concurrency, effective_concurrency, running, cpus, memory_mb, platform,
+  emulated_platforms}` and `facts.build_emulation` (platforms its kernel
+  emulates); `purpose: builds` is refused with `409` and `reason`
   `workloads_present` while live resources are placed there or deploying
   there, `server_in_cluster` for a cluster node), remove `DELETE /servers/{id} {"confirm": name}` (explain: the
   agent stops, workloads are not touched, run `kubeify uninstall` on the
@@ -697,6 +705,7 @@ audited.
 | `DELETE /resources/{id}/git/credentials` | `resource:update` | |
 | `POST /resources/{id}/git/check` | `resource:update` | resolves the ref on a build server now: `{ok, code?, message?, commit?, host_key_fingerprints[], host_keys_recorded, server_id?}`; records host keys on first use; audited |
 | `POST /resources/{id}/build-cache/clear` | `resource:update` | `202`; clears the resource's caches on every server that built it |
+| `GET /resources/{id}/build-plan` | `resource:read` | where a deploy would build now ([n86](decisions.md#n86)), nothing reserved: `{platforms[], source: build_platforms\|deploy_servers\|build_server, groups[{platforms[], native, server_id?, server_name?, busy, error_code?, message?}]}` — `busy`: that server runs its build concurrency, the build would wait; `error_code`: `no_builder_for_platform`, `railpack_single_platform`, `no_build_server`, `build_server_unavailable`, `build_server_required` |
 | `GET/PUT /environments/{id}/build-settings` | `project:read` on the environment / `settings:manage` | `{builds_on_app_servers}` (default `true`): builds may run on the resources' own servers when no dedicated build server is online; `false` = "Require a build server" ([n54](decisions.md#n54)) |
 | `POST /environments/{id}/compose/validate` | `resource:create` | dry run: `{compose, path?, repository?}` → `{valid, services[], volumes[], errors[], unknown_variables[]}` (always `200`) |
 | `POST /environments/{id}/source/detect` | `resource:create` (+ `resource:update` on `resource_id`) | runs where a build would (a dedicated build server, else any ready server unless the environment requires a build server), nothing saved: `{source (git or dockerfile, as for create), resource_id?, build_server_id?, app_server_id?}` → `{builder: dockerfile\|railpack\|null, requested_builder, commit?, dockerfile_path?, railpack?: {providers[], framework?, language_version?, package_manager?, build_command?, start_command?, version}, port?, problems[{code, message, hint}], warnings[{code, message, hint}], server_id?}` (always `200`; `problems` covers nothing to build, no access, unknown ref, missing root directory, a `railpack.json` leading outside the repository, no eligible/capable/free build server, a checkout too large for the 512 MiB workspace (`workspace_full`), a plan over 512 KiB; `warnings`: `commands_ignored`, `build_variables_not_applied`). Build variables are not applied. An explicit `build_server_id` must qualify like an automatic choice; `app_server_id` (where the resource will run, the create flow's Server fold) is only a hint, as for the build: build servers first, then that server, and ignored when the environment requires a build server. Credential reuse (`resource_id`) and first-use host keys are audited. Own 6-minute request timeout; an identical request while one runs waits for it |
@@ -772,8 +781,22 @@ like `health: waiting for the new replicas to become healthy`).
 `git_repository_not_found`, `git_fetch_failed`, `build_context_missing`,
 `build_failed`, `push_failed`, `platform_unsupported`,
 `registry_unavailable`, `compose_invalid`, `compose_file_missing`,
-`port_conflict`, …; `kept_previous: true`
-means the previous release kept serving.
+`port_conflict`, multi-arch and capacity ([n86](decisions.md#n86)):
+`no_builder_for_platform` (no server runs a target platform natively or
+emulates it), `build_queue_timeout` (every server that may build it stayed
+at its build concurrency for `deploy.build_queue_timeout`, 30 min by
+default), `agent_outdated` (a build server's agent lacks
+`multiarch_builds` for a build that targets several native groups),
+`image_index_conflict` (two groups produced the same platform),
+`railpack_single_platform` (Railpack with platforms that cannot each build
+natively on a server of their own), …; `kept_previous: true` means the
+previous release kept serving. While a build waits for capacity its
+`build` stage reads `waiting for a build server (N ahead)` (per platform
+group when it fans out: `linux/arm64: waiting for a build server (1 ahead);
+linux/amd64: building …`); cancel works while it waits. A build that fans
+out logs each group's lines prefixed with its platforms (`[linux/arm64] #5
+[2/4] RUN …`), and its snapshot records `config.build.servers[{platforms,
+server_id, emulated}]`.
 
 ### Resource screens (Phase 3)
 

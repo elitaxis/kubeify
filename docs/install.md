@@ -498,9 +498,97 @@ pinned images from `mirror.gcr.io` (override with `deploy.buildkit_image`
 dedicated build server when one is online (Add server or the server's
 Settings → Purpose → Dedicated build server; it then runs builds only),
 else on the app's own server, so a single server builds its own apps. An
-environment can require a build server (its Settings → Builds). To build for
-other CPU architectures, install QEMU emulation on the build server
-yourself (`docker run --privileged --rm tonistiigi/binfmt --install all`).
+environment can require a build server (its Settings → Builds). Each app
+builds for the CPU architecture of the server it runs on, natively; see
+[Multi-arch builds and build capacity](#multi-arch-builds-and-build-capacity)
+for several platforms, emulation and limits.
+
+### Multi-arch builds and build capacity
+
+Kubeify builds every target platform **natively** on a server of that
+architecture when one may build it, all platforms in parallel, and pushes one
+multi-platform image (an OCI image index) that every server pulls its own
+platform from ([n86](decisions.md#n86)). No external build service is
+involved.
+
+**What gets built.** With no platforms set, an app builds for the platform of
+the server it runs on (an arm64 server gets an arm64 image even when the
+build server is amd64). Kubernetes-mode apps build for every architecture
+among the cluster's schedulable nodes. Set platforms to build several:
+Settings → Build → Platforms, e.g. `linux/amd64, linux/arm64`. Under the
+field, *Where it builds* shows which server would build each platform now.
+From the API:
+
+```sh
+# Build linux/amd64 and linux/arm64 from now on (PATCH replaces the spec: send it whole).
+curl -s https://kubeify.example.com/api/v1/resources/<app id> \
+  -H "Authorization: Bearer $KUBEIFY_TOKEN" > app.json
+jq '{spec: (.spec | .build.platforms = ["linux/amd64", "linux/arm64"])}' app.json |
+  curl -X PATCH https://kubeify.example.com/api/v1/resources/<app id> \
+    -H "Authorization: Bearer $KUBEIFY_TOKEN" -H 'Content-Type: application/json' -d @-
+
+# Where each platform would build now (nothing is reserved).
+curl https://kubeify.example.com/api/v1/resources/<app id>/build-plan \
+  -H "Authorization: Bearer $KUBEIFY_TOKEN"
+# {"platforms":["linux/amd64","linux/arm64"],"source":"build_platforms",
+#  "groups":[{"platforms":["linux/amd64"],"native":true,"server_name":"build-x86","busy":false,...},
+#            {"platforms":["linux/arm64"],"native":true,"server_name":"build-arm","busy":false,...}]}
+```
+
+**Where each platform builds.** The same rule as single builds, per
+platform: the resource's chosen build server for the platforms it runs
+natively, else the least busy dedicated build server of that architecture,
+else the app's own server. amd64 servers also build `linux/386`, arm64
+servers `linux/arm/v7` and `linux/arm/v6` (on CPUs that run 32-bit code).
+So for amd64 + arm64 add one dedicated build server of each architecture
+(Add server on the arm64 machine, then Settings → Purpose → Dedicated build
+server). A platform no server runs natively builds by QEMU emulation on a
+server that has it installed (`docker run --privileged --rm
+tonistiigi/binfmt --install all`; the server's facts list it), which the
+deployment log says, and is much slower; with neither, the deploy fails with
+`no_builder_for_platform` before anything builds. Railpack apps (no
+Dockerfile) can build `linux/amd64` and `linux/arm64` together only when
+each has a server of its own.
+
+**The deployment.** The log first says what it builds where (`building for
+linux/amd64, linux/arm64 (the resource's build platforms): linux/amd64
+natively on a linux/amd64 server; linux/arm64 natively on a linux/arm64
+server`), then prefixes each platform's lines (`[linux/arm64] #7 [3/5] RUN
+npm ci`). If one platform fails or you cancel, the other builds stop too.
+The per-platform images are tagged `<deployment>-linux-amd64` and so on next
+to the index; registry garbage collection keeps and removes them with it.
+Rollbacks reuse the index. Building several native groups needs current agents on
+those build servers (Servers → Update agent), else the deploy fails with
+`agent_outdated`.
+
+**Build capacity.** Each server runs a limited number of builds at once: by
+default half its CPU cores, at least 1 and at most 8 (2 cores: 1 build, 4:
+2, 8: 4, 16 or more: 8). Further builds **wait in line** (first come, first
+served per architecture): the deployment's Build stage shows *waiting for a
+build server (2 ahead)*, and Cancel works while it waits. A build waiting
+longer than `deploy.build_queue_timeout` (30 minutes) fails with
+`build_queue_timeout`. Change the limit, and cap the CPU and memory each
+BuildKit daemon on the server may use, under Servers → the server →
+Settings → Builds (empty fields: automatic / no limit), or:
+
+```sh
+curl -X PATCH https://kubeify.example.com/api/v1/servers/<server id> \
+  -H "Authorization: Bearer $KUBEIFY_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"build": {"concurrency": 3, "cpus": 6, "memory_mb": 12288}}'
+# The server's "build" now reads
+# {"concurrency":3,"effective_concurrency":3,"running":0,"cpus":6.0,"memory_mb":12288,
+#  "platform":"linux/amd64","emulated_platforms":[]}
+
+# Back to automatic, no limits:
+curl -X PATCH https://kubeify.example.com/api/v1/servers/<server id> \
+  -H "Authorization: Bearer $KUBEIFY_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"build": {}}'
+```
+
+CPU and memory limits apply to each org's daemon when it is next started
+(after 15 idle minutes, or right away when no build of that org runs). A
+build that needs more memory than its daemon may use fails (out of memory);
+raise the limit or remove it.
 
 ## Private mesh and firewall
 

@@ -843,6 +843,45 @@ A dedicated build server runs builds only: placement refuses it
 ended up there are refused, and a server becomes one only while no live
 resource is placed there and it is not a cluster node.
 
+**Native multi-arch builds and build capacity** (`deploy::multiarch`,
+`kubeify_core::deploy::multiarch`, [n86](decisions.md#n86)):
+
+```text
+ target platforms  build.platforms, else the platform of the servers the resource deploys to
+                   (Docker: its server's arch; Kubernetes: the schedulable nodes' kubernetes.io/arch)
+ native groups     a platform joins the first server platform that runs it natively and that the
+                   chosen server, or a ready server of the pool, has (amd64 also runs 386; arm64
+                   runs arm/v7, arm/v6); none → its own emulated group (QEMU in binfmt_misc, from
+                   the host facts' build_emulation), none of those → no_builder_for_platform
+ per group         a slot on a server of the group (build_slots under an advisory lock): the chosen
+                   server, else the least busy build server, else the app's own server; all full →
+                   wait ("waiting for a build server (N ahead)", first come, first served per group),
+                   longer than deploy.build_queue_timeout → build_queue_timeout
+ build             one BuildImage per group, in parallel, logs prefixed [linux/amd64]; a failure or
+                   a cancellation cancels the other groups
+ index             several groups: each pushes <tag>-<platform> (pinned by digest), then
+                   PushImageIndex (sealed, on the first group's server) puts one OCI image index
+                   under <tag>; its digest is pinned and deployed
+```
+
+The pool is the n54 one per platform: dedicated build servers and the
+resource's own server (any ready server in Kubernetes mode); other app
+servers never build. A native group never falls back to emulation because
+its servers are busy: it waits. A chosen build server builds every platform
+it runs natively; the other platforms are placed automatically. Each server
+runs at most its build concurrency (`server_build_settings.concurrency`, else
+half its CPU cores, 1 to 8; source detections count too); its BuildKit
+daemons get the server's CPU and memory limits (`BuildImage.
+builder_cpu_millis` / `builder_memory_bytes`, applied when the daemon is
+recreated once idle). Slots of deployments that are no longer queued or
+building never count; a resumed job finds its slots and re-attaches to its
+commands (idempotency keys `deploy:<id>:build[:<group>]`). A build that fans
+out pins its commit first (`git_resolve` on the first group's server), so
+every group builds the same one. Fan-out, the index and daemon limits need
+the agent capability `multiarch_builds` (`agent_outdated` otherwise).
+`GET /resources/{id}/build-plan` shows the platforms and where each group
+would build now.
+
 **Builder choice: an agent-managed `buildkitd` container**, not `docker
 buildx`. The agent only speaks the Docker Engine API (no Docker CLI or
 buildx plugin is assumed on hosts), so it runs the pinned BuildKit image
@@ -883,9 +922,10 @@ caches of the resource beyond `build.cache_mb` (0 disables the cache).
 secrets (`RUN --mount=type=secret,id=NAME`), written to the build
 container's tmpfs and never passed as arguments, environment or layers.
 `build.platforms` (e.g. `linux/amd64`, `linux/arm64`) builds a
-multi-platform image when the build server supports them (QEMU emulation is
-optional and installed by the admin: the build fails with
-`platform_unsupported` naming what the server can build).
+multi-platform image, each platform natively where a server of it exists
+(see above); emulation is optional and installed by the admin (an emulated
+group whose server cannot build it after all fails with
+`platform_unsupported`, naming what the server can build).
 
 **Registry** (`deploy::registry`). The managed registry (`kubeify-registry`,
 CNCF distribution v3, pinned) runs on the control-plane host or a chosen
@@ -913,7 +953,10 @@ leader every `deploy.registry_gc_interval`, or `POST
 every digest run by the current release, a deployment in flight or one of
 the last `keep_images` releases of the resource (rollbacks reference by
 digest), deletes the other built tags and runs the registry's garbage
-collector (`--delete-untagged`). It never starts while a build is in flight
+collector (`--delete-untagged`). The per-platform images of an index are
+recorded in `built_images` with `child_of` (the index digest) and tagged
+`<tag>-<platform>`: they are kept and deleted with their index, so the
+collector never sees them untagged while the index lives. It never starts while a build is in flight
 and builds wait for it before pushing.
 
 **Compose** (`kubeify_core::deploy::compose`). The file is parsed with a
@@ -936,8 +979,9 @@ already updated running (reported in the error); roll back to restore the
 previous release.
 
 **Agent commands** (`proto: GitResolve`, `BuildImage`, `BuildCacheClear`,
-`RegistryEnsure`, `RegistryGc`): `BuildImage`, `RegistryEnsure` and
-`GitResolve` with credentials are sealed like rollouts; `BuildImage` is the
+`RegistryEnsure`, `RegistryGc`, `PushImageIndex`): `BuildImage`,
+`RegistryEnsure`, `PushImageIndex` and `GitResolve` with credentials are
+sealed like rollouts; `BuildImage` is the
 only long-running kind (timeout up to five hours).
 
 ## Operations (Phase 3)
