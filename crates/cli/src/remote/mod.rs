@@ -39,7 +39,6 @@ pub enum ExitCode {
 
 impl ExitCode {
     /// As a process exit code.
-    #[must_use]
     pub fn code(self) -> std::process::ExitCode {
         std::process::ExitCode::from(self as u8)
     }

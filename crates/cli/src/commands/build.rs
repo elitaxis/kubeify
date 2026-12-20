@@ -533,26 +533,28 @@ fn build(
         }
         std::thread::sleep(Duration::from_secs(1));
     };
-    // The rest of the log.
-    while logs_ok {
-        match client.get(&format!(
-            "/api/v1/deployments/{id}/logs?after={after}&limit=1000"
-        )) {
-            Ok(a) if a.status == 200 => {
-                let lines = a.body["items"].as_array().cloned().unwrap_or_default();
-                if lines.is_empty() {
-                    break;
+    // The rest of the log (when following it worked).
+    if logs_ok {
+        loop {
+            match client.get(&format!(
+                "/api/v1/deployments/{id}/logs?after={after}&limit=1000"
+            )) {
+                Ok(a) if a.status == 200 => {
+                    let lines = a.body["items"].as_array().cloned().unwrap_or_default();
+                    if lines.is_empty() {
+                        break;
+                    }
+                    for l in &lines {
+                        log_line(
+                            args.json,
+                            l["stream"].as_str().unwrap_or(""),
+                            l["line"].as_str().unwrap_or(""),
+                        );
+                    }
+                    after = a.body["next_after"].as_i64().unwrap_or(after);
                 }
-                for l in &lines {
-                    log_line(
-                        args.json,
-                        l["stream"].as_str().unwrap_or(""),
-                        l["line"].as_str().unwrap_or(""),
-                    );
-                }
-                after = a.body["next_after"].as_i64().unwrap_or(after);
+                _ => break,
             }
-            _ => break,
         }
     }
     if let Ok(mut g) = started.lock() {
