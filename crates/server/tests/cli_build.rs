@@ -529,6 +529,41 @@ async fn builds_use_a_context_once_and_say_where_it_came_from() {
     drop(c.s);
 }
 
+/// The `BuildImage` dispatched for deployment `id` (sealed: opened with the
+/// instance key, as the agent session does).
+async fn build_command(c: &Ctx, id: &str) -> kubeify_proto::agent::v1::BuildImage {
+    use kubeify_proto::agent::v1 as pb;
+    use prost::Message as _;
+    let (cmd, payload, sealed): (Uuid, Vec<u8>, bool) = sqlx::query_as(
+        "SELECT id, payload, payload_sealed FROM agent_commands
+         WHERE kind = 'build_image' AND idempotency_key LIKE $1 ORDER BY created_at LIMIT 1",
+    )
+    .bind(format!("deploy:{id}:%"))
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    let plain = if sealed {
+        c.s.state()
+            .keyring
+            .decrypt(
+                &kubeify_server::agents::commands::sealed_context(
+                    kubeify_core::AgentCommandId::from_uuid(cmd),
+                ),
+                &payload,
+            )
+            .await
+            .unwrap()
+            .expose()
+            .to_vec()
+    } else {
+        payload
+    };
+    match pb::Command::decode(&plain[..]).unwrap().kind {
+        Some(pb::command::Kind::BuildImage(b)) => b,
+        other => panic!("not a build: {other:?}"),
+    }
+}
+
 async fn granted(db: &TestDatabase, context: Uuid) -> Vec<Uuid> {
     sqlx::query_scalar("SELECT server_ids FROM build_contexts WHERE id = $1")
         .bind(context)
@@ -543,6 +578,7 @@ async fn every_build_server_of_a_build_may_fetch_its_context() {
     let c = setup(&[
         kubeify_core::deploy::context::CAPABILITY,
         kubeify_core::deploy::railpack::CAPABILITY,
+        kubeify_core::deploy::build::UNTRUSTED_BUILDS_CAPABILITY,
     ])
     .await;
     // An external registry, so the build gets as far as its dispatch
@@ -604,6 +640,23 @@ async fn every_build_server_of_a_build_may_fetch_its_context() {
     .await;
     let detail = expect(&c.api.get(&format!("/api/v1/deployments/{id}")).await, 200);
     assert_eq!(detail["deployment"]["state"], "building", "{detail}");
+    // The dispatched command (A3, A5): the upload builds on the org's
+    // untrusted BuildKit daemon, and carries the build's SSRF guard
+    // although it has no Git source.
+    let cmd = build_command(&c, &id).await;
+    assert!(cmd.untrusted, "an upload must not share the trusted daemon");
+    assert!(cmd.source.is_none() && cmd.context.is_some());
+    let state = c.s.state();
+    assert_eq!(
+        cmd.internal_networks,
+        kubeify_server::deploy::git::internal_networks(state)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        cmd.allowed_hosts,
+        state.config.deploy.allowed_internal_hosts
+    );
     // Another platform group's build server joins the grant (idempotent);
     // both may read the context, a server without a grant may not.
     let arm = insert_server(&c.db, "build-arm", &[]).await;
@@ -747,5 +800,114 @@ async fn the_cli_runs_the_whole_flow_with_distinct_exit_codes() {
     bad.secret = vec!["id=X,env=SURELY_UNSET_VARIABLE_N88".into()];
     let e = run(bad, env(Some(&t))).await.unwrap().unwrap_err();
     assert_eq!(e.exit, ExitCode::Usage);
+    drop(c.s);
+}
+
+/// A2/O9/O2: a build-only deployment is stored as a trigger every release
+/// decodes (`restart` + `config.build_only`; the CHECK is not widened) and
+/// runs under `deploy.upload`, a kind older workers never claim. A1: the
+/// resource's secret build variables reach an uploaded Dockerfile only when
+/// the caller may read secrets; otherwise the log names them (no values).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn build_only_rows_stay_readable_and_secrets_need_read_secret() {
+    let c = setup(&["host_facts"]).await;
+    let secret_value = "resource-db-password-never-shown";
+    expect(
+        &c.api
+            .post(
+                &format!("/api/v1/resources/{}/variables", c.app),
+                json!({"name": "DB_PASSWORD", "value": secret_value, "secret": true,
+                       "build": true, "runtime": false}),
+            )
+            .await,
+        201,
+    );
+    let perms = ["deploy:create", "resource:read", "log:read", "project:read"];
+    let no_secrets = token(&c.db, c.owner, &perms, None, time::Duration::hours(1)).await;
+    let (st, ctx) = upload(&c.base, &c.app, &no_secrets, tar_gz(CTX)).await;
+    assert_eq!(st, 201, "{ctx}");
+    let (st, d) = post_bearer(
+        &c.base,
+        &format!("/api/v1/resources/{}/builds", c.app),
+        &no_secrets,
+        json!({"context_id": ctx["id"], "secrets": {"NPM_TOKEN": "own-secret"}}),
+    )
+    .await;
+    assert_eq!(st, 202, "{d}");
+    assert_eq!(d["trigger"], "build", "{d}");
+    let id = Uuid::parse_str(d["id"].as_str().unwrap()).unwrap();
+    // Stored as a trigger the previous release decodes, marked build-only.
+    let (stored, marked, kind): (String, Option<bool>, String) = sqlx::query_as(
+        "SELECT d.trigger, (d.config ->> 'build_only')::boolean, j.kind
+         FROM deployments d JOIN jobs j ON j.id = d.job_id WHERE d.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    let before_n88 = [
+        "deploy", "redeploy", "rollback", "restart", "stop", "start", "scale",
+    ];
+    assert!(before_n88.contains(&stored.as_str()), "{stored}");
+    assert_eq!(marked, Some(true));
+    assert_eq!(kind, "deploy.upload");
+    // The trigger CHECK of the previous release still holds.
+    assert!(
+        sqlx::query("UPDATE deployments SET trigger = 'build' WHERE id = $1")
+            .bind(id)
+            .execute(&c.db.pool)
+            .await
+            .is_err()
+    );
+    wait_until("the build fails", || async {
+        let (_, v) = c.api.get(&format!("/api/v1/deployments/{id}")).await;
+        v["deployment"]["state"] == "failed"
+    })
+    .await;
+    let detail = expect(&c.api.get(&format!("/api/v1/deployments/{id}")).await, 200);
+    assert_eq!(
+        detail["config"]["upload"]["withheld_secrets"],
+        json!(["DB_PASSWORD"]),
+        "{detail}"
+    );
+    // The deployments list (what an older release lists too) still reads.
+    let list = expect(
+        &c.api
+            .get(&format!("/api/v1/resources/{}/deployments", c.app))
+            .await,
+        200,
+    );
+    assert!(list.to_string().contains("\"build\""), "{list}");
+    let logs = expect(
+        &c.api.get(&format!("/api/v1/deployments/{id}/logs")).await,
+        200,
+    )
+    .to_string();
+    assert!(
+        logs.contains("DB_PASSWORD") && logs.contains("env:read_secret"),
+        "{logs}"
+    );
+    assert!(!logs.contains(secret_value) && !logs.contains("own-secret"));
+
+    // A caller who may read secrets gets them: nothing is withheld.
+    let mut with = perms.to_vec();
+    with.push("env:read_secret");
+    let reader = token(&c.db, c.owner, &with, None, time::Duration::hours(1)).await;
+    let (st, ctx) = upload(&c.base, &c.app, &reader, tar_gz(CTX)).await;
+    assert_eq!(st, 201, "{ctx}");
+    let (st, d) = post_bearer(
+        &c.base,
+        &format!("/api/v1/resources/{}/builds", c.app),
+        &reader,
+        json!({"context_id": ctx["id"]}),
+    )
+    .await;
+    assert_eq!(st, 202, "{d}");
+    let id = d["id"].as_str().unwrap().to_owned();
+    let detail = expect(&c.api.get(&format!("/api/v1/deployments/{id}")).await, 200);
+    assert!(
+        detail["config"]["upload"].get("withheld_secrets").is_none(),
+        "{detail}"
+    );
     drop(c.s);
 }

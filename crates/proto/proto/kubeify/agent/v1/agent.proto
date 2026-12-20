@@ -1361,6 +1361,13 @@ message BuildImage {
   // and unpacked under the extraction policy instead of cloning `source`
   // (then unset).
   BuildContextRef context = 41;
+  // The SSRF guard of builds (see `GitSourceSpec`), carried apart from
+  // the Git source so a build without one (`context`) keeps it: external
+  // registries and token realms resolving into these networks are refused
+  // unless listed in `allowed_hosts`. Set on every build; agents with
+  // `build_context_upload` read it when `source` is unset.
+  repeated string internal_networks = 42;
+  repeated string allowed_hosts = 43;
 }
 
 // An uploaded build context (`BuildImage.context`).

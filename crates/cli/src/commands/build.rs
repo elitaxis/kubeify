@@ -127,6 +127,15 @@ pub fn parse_build_arg(
     })
 }
 
+/// The file a `--secret` spec reads (`src=` / `source=`), if any.
+#[must_use]
+pub fn secret_source(s: &str) -> Option<String> {
+    s.split(',').find_map(|part| {
+        let (k, v) = part.split_once('=')?;
+        matches!(k.trim(), "src" | "source").then(|| v.to_owned())
+    })
+}
+
 /// A secret's id and value from `id=NAME[,src=FILE|,env=VAR][,type=file|env]`.
 ///
 /// # Errors
@@ -358,13 +367,17 @@ fn build(
         .map(|p| p.trim().to_owned())
         .filter(|p| !p.is_empty())
         .collect();
-    for p in &platforms {
-        if !kubeify_core::deploy::build::PLATFORMS.contains(&p.as_str()) {
-            return Err(RemoteError::usage(format!(
-                "--platform {p}: one of {}",
-                kubeify_core::deploy::build::PLATFORMS.join(", ")
-            )));
-        }
+    // The stored spec's rules (unknown, listed twice, too many).
+    if let Some((field, _, message)) = kubeify_core::deploy::build::check_platforms(&platforms)
+        .into_iter()
+        .next()
+    {
+        let which = field
+            .strip_prefix("platforms/")
+            .and_then(|i| i.parse::<usize>().ok())
+            .and_then(|i| platforms.get(i))
+            .map_or_else(String::new, |p| format!(" {p}"));
+        return Err(RemoteError::usage(format!("--platform{which}: {message}")));
     }
     let resource = args.resource.as_deref().ok_or_else(|| {
         RemoteError::usage("which resource? --resource <id|name> (or KUBEIFY_RESOURCE)")
@@ -382,10 +395,21 @@ fn build(
         ResourceRef::Name(parts) => find(&client, &parts)?,
     };
 
-    // Pack.
-    let packed = context::pack(&args.path, &dockerfile)?;
+    // Pack (never the `--secret` files: they travel sealed, apart).
+    let secret_files: Vec<std::path::PathBuf> = args
+        .secret
+        .iter()
+        .filter_map(|s| secret_source(s))
+        .map(std::path::PathBuf::from)
+        .collect();
+    let packed = context::pack(&args.path, &dockerfile, &secret_files)?;
     for s in &packed.skipped {
         ui::warn(&format!("{s} is not a file, directory or link: left out"));
+    }
+    for s in &packed.secrets_left_out {
+        ui::warn(&format!(
+            "{s} is a --secret file: left out of the uploaded context (the build gets it only as that secret)"
+        ));
     }
     eprintln!(
         "=> context {}: {} files, {} ({} compressed)",
@@ -655,6 +679,19 @@ mod tests {
         assert_eq!(parse_build_arg("UNSET", &env).unwrap(), None);
         assert!(parse_build_arg("1BAD=x", &env).is_err());
         assert!(parse_build_arg("a-b=x", &env).is_err());
+    }
+
+    #[test]
+    fn secret_sources() {
+        assert_eq!(
+            secret_source("id=NPM,src=/run/npmrc").as_deref(),
+            Some("/run/npmrc")
+        );
+        assert_eq!(
+            secret_source("type=file,source=./x,id=A").as_deref(),
+            Some("./x")
+        );
+        assert_eq!(secret_source("id=T,env=TOKEN"), None);
     }
 
     #[test]

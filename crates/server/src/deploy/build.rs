@@ -254,7 +254,7 @@ pub fn untrusted_outdated_failure(name: &str, version: &str) -> (String, String)
     (
         "agent_outdated".to_owned(),
         format!(
-            "the agent on build server {name}{} is too old to build untrusted code (a pull request from a fork) on a separate BuildKit daemon, so Kubeify will not build it there; update that agent (Servers, {name}, Update agent), or choose another build server",
+            "the agent on build server {name}{} is too old to build untrusted code (a pull request from a fork, or a context uploaded with `kubeify build`) on a separate BuildKit daemon, so Kubeify will not build it there; update that agent (Servers, {name}, Update agent), or choose another build server",
             if version.is_empty() {
                 String::new()
             } else {
@@ -466,19 +466,38 @@ fn railpack_secrets_hash(
                 .collect()
         })
         .unwrap_or_default();
+    // A `kubeify build` (n88): its build arguments are literals (they
+    // replace a variable of the same name), its secrets carry a fresh
+    // revision per upload.
+    let upload = super::cli_build::of(config);
+    let upload_args: Vec<&str> = upload
+        .as_ref()
+        .map(|u| u.build_args.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let upload_revisions: BTreeMap<&str, &str> = upload
+        .as_ref()
+        .map(|u| {
+            u.secret_revisions
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut tokens = BTreeMap::new();
     for (k, v) in args {
         let token = match fingerprints.get(k.as_str()) {
-            Some(f) => variable_token(f),
-            None => literal_token(v),
+            Some(f) if !upload_args.contains(&k.as_str()) => variable_token(f),
+            _ => literal_token(v),
         };
         tokens.insert(k.clone(), token);
     }
     for k in secrets {
-        tokens.insert(
-            k.clone(),
-            variable_token(fingerprints.get(k.as_str()).copied().unwrap_or("unknown")),
-        );
+        let revision = upload_revisions
+            .get(k.as_str())
+            .or_else(|| fingerprints.get(k.as_str()))
+            .copied()
+            .unwrap_or("unknown");
+        tokens.insert(k.clone(), variable_token(revision));
     }
     secrets_hash(&tokens)
 }
@@ -556,22 +575,24 @@ pub async fn run(
         && let Some(u) = &upload
     {
         log(state, d.id, "system", &super::cli_build::origin_line(u)).await;
+        if let Some(line) = super::cli_build::withheld_line(u) {
+            log(state, d.id, "system", &line).await;
+        }
     }
+    // An uploaded context is local, unreviewed code (n88): it builds on
+    // the org's untrusted BuildKit daemon (its own layer store and
+    // `RUN --mount=type=cache` mounts), never the daemon whose cache Git
+    // builds use. Its registry cache stays upload-specific (`cli_build::
+    // cache_ref`): read only imports of the resource's caches, its own
+    // export.
+    let isolated = untrusted || upload.is_some();
     // n86: target platforms, native groups, and the server Git lookups
     // run on (each group's build server is placed, by capacity, below).
-    let plan = match super::multiarch::plan(
-        state,
-        resource,
-        &spec,
-        d.server_id,
-        untrusted,
-        upload.is_some(),
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err((c, m)) => return fail(c, m),
-    };
+    let plan =
+        match super::multiarch::plan(state, resource, &spec, d, isolated, upload.is_some()).await {
+            Ok(p) => p,
+            Err((c, m)) => return fail(c, m),
+        };
     let builder = plan.primary;
     bdb::set_deployment_build(&state.pool, d.id, None, Some(builder), None).await?;
     let builder_row = servers_db::get_server(&state.pool, builder).await?;
@@ -581,7 +602,7 @@ pub async fn run(
     // An agent of an earlier release would ignore the builder and build a
     // Dockerfile (or fail on a missing one): say what to do instead.
     if let Some(row) = &builder_row
-        && let Some((c, m)) = agent_outdated_for(state, &spec, untrusted, row).await?
+        && let Some((c, m)) = agent_outdated_for(state, &spec, isolated, row).await?
     {
         return fail(c, m);
     }
@@ -959,6 +980,11 @@ pub async fn run(
                 Err((c, m)) => return fail(c, m),
             },
         };
+        // The SSRF guard of builds, for every build (n88: an upload has no
+        // Git source to carry it).
+        let internal_networks = git::internal_networks(state)
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
         // The cache fields are set per group (`CachePlan::apply`).
         let base = pb::BuildImage {
             build_id: d.id.as_uuid().simple().to_string(),
@@ -1001,7 +1027,7 @@ pub async fn run(
             platforms: plan.platforms.clone(),
             registry: Some(reg),
             cache_max_bytes: u64::from(spec.build.cache_mb) * 1024 * 1024,
-            untrusted,
+            untrusted: isolated,
             // "Rebuild with updated base" (the resource's Security tab).
             refresh_base: d.config["refresh_base"].as_bool().unwrap_or(false)
                 || upload.as_ref().is_some_and(|u| u.no_cache),
@@ -1012,6 +1038,8 @@ pub async fn run(
                 .any(|b| b.builder.may_use_railpack())
                 .then(railpack_tools),
             context: upload_ref,
+            internal_networks,
+            allowed_hosts: state.config.deploy.allowed_internal_hosts.clone(),
             ..Default::default()
         };
         // n86: one build per platform group (waiting for build capacity),
@@ -1166,7 +1194,12 @@ pub async fn run(
     // live on that port yet, so nothing moves under live traffic. After
     // that the port is fixed; a build listening elsewhere only warns.
     let mut moved_port = None;
-    if let Some((resolved, exposed)) = main_build {
+    // A build-only `kubeify build` (n88) changes nothing of the resource:
+    // its port (and the domains that follow it) stay as they are.
+    let build_only = d
+        .trigger()
+        .is_ok_and(|t| t == kubeify_core::deploy::Trigger::Build);
+    if let Some((resolved, exposed)) = main_build.filter(|_| !build_only) {
         let mut candidate = spec.clone();
         let mut applied = false;
         if let Some((old, new)) = candidate.reconcile_default_port(resolved, exposed) {
@@ -2127,6 +2160,37 @@ mod tests {
         let mut changed = args("production");
         changed.insert("LITERAL".into(), "2".into());
         assert_ne!(a, railpack_secrets_hash(&config("f1"), &changed, &secrets));
+    }
+
+    #[test]
+    fn railpack_secrets_hash_follows_uploaded_secrets_and_arguments() {
+        let config = |rev: &str, arg: &str| {
+            serde_json::json!({
+                "variables": [
+                    {"name": "NPM_TOKEN", "secret": true, "value": null, "fingerprint": "f1"},
+                    {"name": "NODE_ENV", "secret": false, "value": "production", "fingerprint": "f-env"}
+                ],
+                "upload": {"context_id": uuid::Uuid::nil(), "dockerfile": "Dockerfile",
+                           "sha256": "", "size_bytes": 0, "files": 0, "uploaded_by": "ada",
+                           "secrets": ["NPM_TOKEN"], "build_args": {"NODE_ENV": arg},
+                           "secret_revisions": {"NPM_TOKEN": rev}}
+            })
+        };
+        let secrets = vec!["NPM_TOKEN".to_owned()];
+        let args = |v: &str| BTreeMap::from([("NODE_ENV".to_owned(), v.to_owned())]);
+        let a = railpack_secrets_hash(&config("r1", "dev"), &args("dev"), &secrets);
+        // A new upload of the secret: a new revision, a new hash, although
+        // the resource's variable did not change.
+        assert_ne!(
+            a,
+            railpack_secrets_hash(&config("r2", "dev"), &args("dev"), &secrets)
+        );
+        // An uploaded build argument counts by its value, not by the
+        // resource variable of the same name.
+        assert_ne!(
+            a,
+            railpack_secrets_hash(&config("r1", "test"), &args("test"), &secrets)
+        );
     }
 
     #[test]

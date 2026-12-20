@@ -3,7 +3,9 @@
 //! Dockerfile and `.dockerignore` itself always), regular files,
 //! directories and symbolic links (never followed; a link leading outside
 //! the context is an error here already, as the control plane would
-//! refuse it), owner 0:0. Sockets, FIFOs and devices are skipped.
+//! refuse it), owner 0:0. Sockets, FIFOs and devices are skipped, and so
+//! are the files passed with `--secret` (by inode: hard links too), so a
+//! secret never travels as part of the context.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -32,6 +34,9 @@ pub struct Packed {
     pub content_bytes: u64,
     /// Special files left out.
     pub skipped: Vec<String>,
+    /// `--secret` files (or hard links to them) inside the context, left
+    /// out.
+    pub secrets_left_out: Vec<String>,
 }
 
 /// Counts and hashes what goes to the file.
@@ -90,12 +95,13 @@ fn io(path: &Path, e: &std::io::Error) -> RemoteError {
 }
 
 /// Packs `dir` (keeping `dockerfile`, relative to it, whatever
-/// `.dockerignore` says).
+/// `.dockerignore` says; leaving out `secret_files`, the `--secret`
+/// sources, wherever they are inside it).
 ///
 /// # Errors
 /// Unreadable files, non-UTF-8 names, links leading outside, an invalid
 /// `.dockerignore`.
-pub fn pack(dir: &Path, dockerfile: &str) -> Result<Packed> {
+pub fn pack(dir: &Path, dockerfile: &str, secret_files: &[PathBuf]) -> Result<Packed> {
     let meta = std::fs::metadata(dir).map_err(|e| io(dir, &e))?;
     if !meta.is_dir() {
         return Err(RemoteError::usage(format!(
@@ -125,6 +131,13 @@ pub fn pack(dir: &Path, dockerfile: &str) -> Result<Packed> {
     let gz = flate2::write::GzEncoder::new(hashing, flate2::Compression::default());
     let mut builder = tar::Builder::new(gz);
     builder.follow_symlinks(false);
+    // A secret file is recognized by its inode (a hard link of it, or the
+    // same file by another path, is the same secret).
+    let secret_inodes: Vec<(u64, u64)> = secret_files
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).ok())
+        .map(|m| (m.dev(), m.ino()))
+        .collect();
     let mut packer = Packer {
         root: dir.to_path_buf(),
         ignore,
@@ -134,6 +147,8 @@ pub fn pack(dir: &Path, dockerfile: &str) -> Result<Packed> {
         other: 0,
         content_bytes: 0,
         skipped: Vec::new(),
+        secret_inodes,
+        secrets_left_out: Vec::new(),
     };
     packer.walk(dir, "")?;
     let Packer {
@@ -142,6 +157,7 @@ pub fn pack(dir: &Path, dockerfile: &str) -> Result<Packed> {
         other,
         content_bytes,
         skipped,
+        secrets_left_out,
         ..
     } = packer;
     let gz = builder
@@ -161,6 +177,7 @@ pub fn pack(dir: &Path, dockerfile: &str) -> Result<Packed> {
         other,
         content_bytes,
         skipped,
+        secrets_left_out,
     })
 }
 
@@ -173,6 +190,8 @@ struct Packer<W: Write> {
     other: u64,
     content_bytes: u64,
     skipped: Vec<String>,
+    secret_inodes: Vec<(u64, u64)>,
+    secrets_left_out: Vec<String>,
 }
 
 impl<W: Write> Packer<W> {
@@ -232,6 +251,8 @@ impl<W: Write> Packer<W> {
                 }
             } else if !kept {
                 continue;
+            } else if ft.is_file() && self.secret_inodes.contains(&(meta.dev(), meta.ino())) {
+                self.secrets_left_out.push(rel);
             } else if ft.is_file() {
                 let mut h = Self::header(&meta, tar::EntryType::Regular);
                 h.set_size(meta.len());
@@ -306,7 +327,7 @@ mod tests {
         w("keep.log", "kept");
         w("secret.env", "TOKEN=1");
         std::os::unix::fs::symlink("src/main.rs", d.path().join("link")).unwrap();
-        let p = pack(d.path(), "Dockerfile").unwrap();
+        let p = pack(d.path(), "Dockerfile", &[]).unwrap();
         assert_eq!(
             names(&p),
             [
@@ -330,15 +351,31 @@ mod tests {
     }
 
     #[test]
+    fn secret_files_never_travel_in_the_context() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(d.path().join(".npmrc"), "//registry/:_authToken=s3cr3t\n").unwrap();
+        std::fs::create_dir(d.path().join("conf")).unwrap();
+        // A hard link of it elsewhere in the context is the same secret.
+        std::fs::hard_link(d.path().join(".npmrc"), d.path().join("conf/npmrc")).unwrap();
+        std::fs::write(d.path().join("app.js"), "1\n").unwrap();
+        let p = pack(d.path(), "Dockerfile", &[d.path().join(".npmrc")]).unwrap();
+        let n = names(&p);
+        assert!(!n.iter().any(|x| x.contains("npmrc")), "{n:?}");
+        assert!(n.contains(&"app.js".to_owned()), "{n:?}");
+        assert_eq!(p.secrets_left_out, [".npmrc", "conf/npmrc"]);
+    }
+
+    #[test]
     fn refuses_links_leading_outside() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("Dockerfile"), "FROM scratch\n").unwrap();
         std::os::unix::fs::symlink("/etc/passwd", d.path().join("pw")).unwrap();
-        let e = pack(d.path(), "Dockerfile").unwrap_err();
+        let e = pack(d.path(), "Dockerfile", &[]).unwrap_err();
         assert!(e.message.contains("pw"), "{e}");
         // Ignored: fine.
         std::fs::write(d.path().join(".dockerignore"), "pw\n").unwrap();
-        pack(d.path(), "Dockerfile").unwrap();
+        pack(d.path(), "Dockerfile", &[]).unwrap();
     }
 
     #[test]

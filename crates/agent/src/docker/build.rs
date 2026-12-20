@@ -2266,13 +2266,11 @@ pub async fn build(
         .await?;
     }
     // An external registry (the managed one, on the mesh, has a CA bundle).
-    // An upload carries no network rules: the defaults apply.
+    // An upload has no Git source: the build's own copy of the rules
+    // applies (n88).
     if registry.ca_pem.is_empty() {
         let (host, port) = registry_host(&registry.address);
-        let (internal, allowed): (&[String], &[String]) = match &git {
-            Some((src, _)) => (&src.internal_networks, &src.allowed_hosts),
-            None => (&[], &[]),
-        };
+        let (internal, allowed) = network_rules(cmd);
         check_host("registry", &host, port, internal, allowed).await?;
     }
     let builder = Builder::of(&cmd.org_id, cmd.untrusted)?;
@@ -2565,6 +2563,15 @@ async fn exposed(
         )
         .map_or(0, u32::from),
         _ => 0,
+    }
+}
+
+/// The SSRF guard of a build: its Git source's rules, else the command's
+/// own copy (`BuildImage.internal_networks`, an upload, n88).
+pub(crate) fn network_rules(cmd: &pb::BuildImage) -> (&[String], &[String]) {
+    match &cmd.source {
+        Some(src) if cmd.context.is_none() => (&src.internal_networks, &src.allowed_hosts),
+        _ => (&cmd.internal_networks, &cmd.allowed_hosts),
     }
 }
 
@@ -3176,6 +3183,31 @@ fn railpack_secrets_hash(img: &pb::BuildImageSpec) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploads_keep_the_network_rules_of_builds() {
+        let rules = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let git = pb::BuildImage {
+            source: Some(pb::GitSourceSpec {
+                internal_networks: rules(&["10.0.0.0/8"]),
+                allowed_hosts: rules(&["git.internal"]),
+                ..Default::default()
+            }),
+            internal_networks: rules(&["10.0.0.0/8"]),
+            ..Default::default()
+        };
+        assert_eq!(network_rules(&git).1, ["git.internal"]);
+        // An upload: no Git source, the command's own rules (never none).
+        let upload = pb::BuildImage {
+            context: Some(pb::BuildContextRef::default()),
+            internal_networks: rules(&["10.0.0.0/8", "100.64.0.0/10"]),
+            allowed_hosts: rules(&["registry.internal:5000"]),
+            ..Default::default()
+        };
+        let (internal, allowed) = network_rules(&upload);
+        assert_eq!(internal, ["10.0.0.0/8", "100.64.0.0/10"]);
+        assert_eq!(allowed, ["registry.internal:5000"]);
+    }
 
     #[test]
     fn daemon_limits_come_from_the_build_server_settings() {

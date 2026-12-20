@@ -105,6 +105,16 @@ pub struct UploadSpec {
     pub files: i64,
     /// Who uploaded it.
     pub uploaded_by: String,
+    /// The resource's secret build variables left out of this build: the
+    /// caller may not read secrets (`env:read_secret`), and a Dockerfile
+    /// they wrote could print them. Names only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld_secrets: Vec<String>,
+    /// A fresh, random revision ID per uploaded secret (never derived
+    /// from its value): Railpack's cache fingerprint changes with every
+    /// upload of a secret, as it does with every write of a variable.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_revisions: BTreeMap<String, String>,
 }
 
 /// The CLI build a deployment's snapshot names, if any.
@@ -168,6 +178,10 @@ pub async fn check_environment(state: &AppState, env: &Environment) -> Result<()
 
 /// Adds a CLI build to a new deployment's snapshot: `config.upload` and
 /// the build's secrets in the sealed bundle (as secret build variables).
+/// Unless the caller may read secrets (`may_read_secrets`), the
+/// resource's own secret build variables are left out of the bundle (an
+/// uploaded Dockerfile is the caller's code and could print them); their
+/// names go into `upload.withheld_secrets` for the build log.
 ///
 /// # Errors
 /// The context is not usable (`409 context_unavailable`), or sealing
@@ -176,6 +190,7 @@ pub async fn add_to_snapshot(
     state: &AppState,
     resource: &kubeify_db::deploy::Resource,
     cli: &CliBuild,
+    may_read_secrets: bool,
     config: &mut Value,
     secrets: &mut Vec<u8>,
 ) -> Result<(), ApiError> {
@@ -188,6 +203,13 @@ pub async fn add_to_snapshot(
                 && c.expires_at > time::OffsetDateTime::now_utc()
         })
         .ok_or_else(context_unavailable)?;
+    let mut bundle =
+        snapshot::open_bundle(&state.keyring, resource.org_id, resource.id, secrets).await?;
+    let withheld = if may_read_secrets {
+        Vec::new()
+    } else {
+        withhold_secrets(&mut bundle, cli)
+    };
     let upload = UploadSpec {
         context_id: ctx.id,
         dockerfile: cli
@@ -203,11 +225,15 @@ pub async fn add_to_snapshot(
         size_bytes: ctx.size_bytes,
         files: ctx.files,
         uploaded_by: ctx.uploaded_label.clone(),
+        withheld_secrets: withheld.clone(),
+        secret_revisions: cli
+            .secrets
+            .keys()
+            .map(|k| (k.clone(), Uuid::now_v7().simple().to_string()))
+            .collect(),
     };
     config["upload"] = serde_json::to_value(&upload).map_err(CoreError::internal)?;
-    if !cli.secrets.is_empty() {
-        let mut bundle =
-            snapshot::open_bundle(&state.keyring, resource.org_id, resource.id, secrets).await?;
+    if !cli.secrets.is_empty() || !withheld.is_empty() {
         for (k, v) in &cli.secrets {
             bundle.build_env.insert(k.clone(), v.as_str().to_owned());
             if !bundle.build_secret.contains(k) {
@@ -218,6 +244,32 @@ pub async fn add_to_snapshot(
             snapshot::seal_bundle(&state.keyring, resource.org_id, resource.id, &bundle).await?;
     }
     Ok(())
+}
+
+/// Removes the resource's secret build variables from a CLI build's
+/// bundle (the caller may not read them). Returns the names left out that
+/// the build does not get from its own `--secret`s.
+fn withhold_secrets(bundle: &mut SecretBundle, cli: &CliBuild) -> Vec<String> {
+    let secret = std::mem::take(&mut bundle.build_secret);
+    for k in &secret {
+        bundle.build_env.remove(k);
+    }
+    secret
+        .into_iter()
+        .filter(|k| !cli.secrets.contains_key(k))
+        .collect()
+}
+
+/// The build log's warning about secret build variables left out of an
+/// upload's build (names only).
+#[must_use]
+pub fn withheld_line(upload: &UploadSpec) -> Option<String> {
+    (!upload.withheld_secrets.is_empty()).then(|| {
+        format!(
+            "warning: the resource's secret build variables {} are not passed to this build: you may not read secrets (env:read_secret), and the uploaded Dockerfile could print them; pass what it needs with `kubeify build --secret`",
+            upload.withheld_secrets.join(", ")
+        )
+    })
 }
 
 /// `409 context_unavailable`.
@@ -431,8 +483,14 @@ mod tests {
             size_bytes: 3,
             files: 1,
             uploaded_by: "ada@example.com".into(),
+            withheld_secrets: Vec::new(),
+            secret_revisions: BTreeMap::new(),
         };
         let v = json!({"upload": serde_json::to_value(&u).unwrap()});
+        // Defaults stay out of the stored snapshot.
+        assert!(v["upload"].get("withheld_secrets").is_none());
+        assert!(v["upload"].get("secret_revisions").is_none());
+        assert!(withheld_line(&u).is_none());
         assert_eq!(of(&v), Some(u.clone()));
         let mut b = SecretBundle::default();
         b.build_env.insert("NPM".into(), "s3cr3t".into());
@@ -442,6 +500,44 @@ mod tests {
         assert_eq!(b.build_env.keys().collect::<Vec<_>>(), ["KEEP"]);
         assert!(b.build_secret.is_empty());
         assert!(!origin_line(&u).contains("s3cr3t"));
+    }
+
+    #[test]
+    fn secret_build_variables_are_withheld_by_name() {
+        let mut b = SecretBundle::default();
+        b.build_env.insert("DB_PASSWORD".into(), "hunter2".into());
+        b.build_env.insert("NPM".into(), "resource-npm".into());
+        b.build_env.insert("PUBLIC".into(), "1".into());
+        b.build_secret = vec!["DB_PASSWORD".into(), "NPM".into()];
+        let mut cli = CliBuild::default();
+        cli.secrets
+            .insert("NPM".into(), Zeroizing::new("own".to_owned()));
+        let withheld = withhold_secrets(&mut b, &cli);
+        // The caller's own --secret NPM replaces the resource's: only
+        // DB_PASSWORD is reported as left out.
+        assert_eq!(withheld, ["DB_PASSWORD"]);
+        assert!(b.build_secret.is_empty());
+        assert_eq!(b.build_env.keys().collect::<Vec<_>>(), ["PUBLIC"]);
+        let u = UploadSpec {
+            context_id: Uuid::nil(),
+            dockerfile: "Dockerfile".into(),
+            target: None,
+            build_args: BTreeMap::new(),
+            secrets: vec!["NPM".into()],
+            platforms: None,
+            no_cache: false,
+            sha256: String::new(),
+            size_bytes: 0,
+            files: 0,
+            uploaded_by: "ada".into(),
+            withheld_secrets: withheld,
+            secret_revisions: BTreeMap::new(),
+        };
+        let line = withheld_line(&u).unwrap();
+        assert!(
+            line.contains("DB_PASSWORD") && !line.contains("hunter2"),
+            "{line}"
+        );
     }
 
     #[test]
