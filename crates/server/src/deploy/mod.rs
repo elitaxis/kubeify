@@ -27,6 +27,8 @@
 //! applied by [`ops::start`], the one entry point of every trigger.
 
 pub mod build;
+pub mod build_cache;
+pub mod build_insights;
 pub mod controls;
 pub mod dedication;
 pub mod git;
@@ -603,6 +605,13 @@ pub async fn housekeeping_slow(state: &AppState) -> Result<(), DbError> {
     purge_due(state).await?;
     if let Err(e) = self::registry::maybe_schedule_gc(state).await {
         tracing::warn!(error = %e, "cannot schedule registry garbage collection");
+    }
+    // Build insights and cache bookkeeping (n87).
+    if let Err(e) = kubeify_db::build_insights::prune_step_durations(&state.pool).await {
+        tracing::warn!(error = %e, "cannot prune build step durations");
+    }
+    if let Err(e) = kubeify_db::build_insights::prune_orphans(&state.pool).await {
+        tracing::warn!(error = %e, "cannot prune build cache entries");
     }
     // Pull request previews (TTL, orphans) and GitHub retention.
     if let Err(e) = crate::github::report::housekeeping(state).await {

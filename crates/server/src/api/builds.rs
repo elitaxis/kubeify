@@ -6,8 +6,6 @@
 //! (`spec.source`) are edited with the resource itself
 //! (`PATCH /resources/{id}`).
 
-use std::time::Duration;
-
 use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -20,7 +18,6 @@ use kubeify_core::validate::ImageRef;
 use kubeify_core::{EnvironmentId, Error as CoreError, FieldError, OrgId, ResourceId, ServerId};
 use kubeify_db::builds as db;
 use kubeify_db::queue::EnqueueOptions;
-use kubeify_proto::agent::v1 as pb;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use utoipa::ToSchema;
@@ -29,7 +26,6 @@ use uuid::Uuid;
 use super::common::{check_confirm, environment_target, load_environment, load_org};
 use super::resources::load_authorized;
 use crate::actor::Caller;
-use crate::agents::commands::{AgentCommand, DispatchOptions};
 use crate::audit::{AuditEntry, AuditExempt, AuditTarget, Mutation};
 use crate::deploy::ops::resource_audit;
 use crate::deploy::{build as dbuild, git, registry};
@@ -526,63 +522,6 @@ pub async fn check_resource_git(
     )
     .await?;
     Ok(Json(view))
-}
-
-/// Clears the resource's build cache on its build servers
-/// (`resource:update`).
-#[utoipa::path(
-    post, path = "/api/v1/resources/{resource_id}/build-cache/clear", tag = "builds", operation_id = "clearBuildCache",
-    params(("resource_id" = Uuid, Path, description = "Resource ID")),
-    responses(
-        (status = 202, description = "Clearing on every build server that built it."),
-        (status = 403, description = "Missing resource:update.", body = Problem, content_type = "application/problem+json"),
-    ),
-)]
-pub async fn clear_build_cache(
-    State(state): State<AppState>,
-    caller: Caller,
-    ApiPath(resource_id): ApiPath<Uuid>,
-) -> Result<StatusCode, ApiError> {
-    let r = load_authorized(
-        &state,
-        &caller,
-        ResourceId::from_uuid(resource_id),
-        Permission::ResourceUpdate,
-    )
-    .await?;
-    let servers: Vec<Uuid> = sqlx::query_scalar!(
-        r#"SELECT DISTINCT build_server_id AS "s!" FROM deployments
-           WHERE resource_id = $1 AND build_server_id IS NOT NULL"#,
-        r.id.as_uuid(),
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(kubeify_db::DbError::from)?;
-    if let Some(hub) = state.agents.as_ref() {
-        for s in &servers {
-            let cmd = AgentCommand::BuildCacheClear(Box::new(pb::BuildCacheClear {
-                resource_id: r.id.as_uuid().simple().to_string(),
-                cache_key: String::new(),
-                helper_image: state.config.deploy.buildkit_image.clone(),
-            }));
-            let opts = DispatchOptions {
-                deliver_within: Duration::from_secs(3600),
-                timeout: Some(Duration::from_secs(600)),
-                idempotency_key: None,
-                requested_by: format!("resource:{}", r.id),
-            };
-            if let Err(e) = hub.dispatch(ServerId::from_uuid(*s), &cmd, &opts).await {
-                tracing::warn!(server = %s, error = %e, "cannot queue a build cache clear");
-            }
-        }
-    }
-    let m = Mutation::begin(&state.pool, &caller).await?;
-    m.commit(
-        AuditEntry::new("resource.build_cache.clear", resource_audit(&r))
-            .metadata(serde_json::json!({"servers": servers})),
-    )
-    .await?;
-    Ok(StatusCode::ACCEPTED)
 }
 
 // ------------------------------------------------------------ host keys

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM build_cache_entries c\n         WHERE c.backend = 'local'\n           AND NOT EXISTS (SELECT 1 FROM resources r WHERE r.id = c.resource_id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "b96c0949356156d4903def4656db4a4b442caf7072c0006629bf8bab4b185cc3"
+}

@@ -1,0 +1,95 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH b AS (\n             SELECT (started_at AT TIME ZONE 'UTC')::date AS day, state, cached_steps,\n                    total_steps, time_saved_ms,\n                    CASE WHEN finished_at >= started_at AND state <> 'running'\n                         THEN EXTRACT(EPOCH FROM finished_at - started_at) * 1000 END AS ms\n             FROM build_runs\n             WHERE org_id = $1 AND resource_id = ANY($2) AND started_at >= $3\n           )\n           SELECT CASE WHEN GROUPING(day) = 0 THEN day END AS day,\n                  count(*) AS \"total!\",\n                  count(*) FILTER (WHERE state = 'running') AS \"running!\",\n                  count(*) FILTER (WHERE state = 'succeeded') AS \"succeeded!\",\n                  count(*) FILTER (WHERE state = 'failed') AS \"failed!\",\n                  count(*) FILTER (WHERE state = 'cancelled') AS \"cancelled!\",\n                  (percentile_cont(0.5) WITHIN GROUP (ORDER BY ms))::float8 AS p50_ms,\n                  (percentile_cont(0.95) WITHIN GROUP (ORDER BY ms))::float8 AS p95_ms,\n                  COALESCE(sum(cached_steps), 0)::BIGINT AS \"cached_steps!\",\n                  COALESCE(sum(total_steps), 0)::BIGINT AS \"total_steps!\",\n                  COALESCE(sum(time_saved_ms), 0)::BIGINT AS \"time_saved_ms!\"\n           FROM b GROUP BY GROUPING SETS ((day), ())\n           ORDER BY day NULLS FIRST",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "day",
+        "type_info": "Date",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "total!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "running!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "succeeded!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "failed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "cancelled!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "p50_ms",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "p95_ms",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "cached_steps!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "total_steps!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "time_saved_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "bbf460fa6187d7d98839173c68247264889259b27fdcac633d93e27e6999ee59"
+}

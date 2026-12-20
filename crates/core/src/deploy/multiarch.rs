@@ -451,6 +451,43 @@ pub fn free_slots(
         .sum()
 }
 
+/// Cache affinity within a group (n87 over n86): the server holding the
+/// resource's most recently used local cache of this group's architecture
+/// (`last`), when it may take the group now (ready, in the pool, builds the
+/// group natively or as the group requires, has a free slot) and
+/// [`crate::deploy::build_cache::prefer_affinity`] accepts it among the
+/// group's free servers. `None`: keep [`place`]'s choice. A chosen build
+/// server always wins.
+#[must_use]
+pub fn prefer_cached(
+    candidates: &[BuildCandidate],
+    group: &PlatformGroup,
+    chosen: Option<uuid::Uuid>,
+    pool: Pool,
+    last: Option<uuid::Uuid>,
+) -> Option<uuid::Uuid> {
+    if chosen.is_some() || last.is_none() {
+        return None;
+    }
+    let list: Vec<crate::deploy::build_cache::AffinityCandidate> = candidates
+        .iter()
+        .filter(|c| pool.admits(c) && group.buildable_on(c) && c.free())
+        .map(|c| crate::deploy::build_cache::AffinityCandidate {
+            id: c.id,
+            ready: c.ready,
+            build_server: c.build_server,
+            running_builds: c.running,
+        })
+        .collect();
+    crate::deploy::build_cache::prefer_affinity(
+        &list,
+        last,
+        None,
+        pool.app_server,
+        pool.require_build_server,
+    )
+}
+
 /// Whether a waiting group may take a free slot now: first come, first
 /// served per group key: only when more slots are free among its servers
 /// than older builds wait for the same key.
@@ -859,5 +896,51 @@ mod tests {
         assert!(!may_claim(1, 1));
         assert!(may_claim(3, 2));
         assert!(!may_claim(0, 0));
+    }
+
+    #[test]
+    fn cache_affinity_stays_within_the_group() {
+        let k8s = Pool {
+            app_server: None,
+            require_build_server: false,
+        };
+        let amd = PlatformGroup {
+            key: "linux/amd64".into(),
+            platforms: pl(&["linux/amd64"]),
+            native: true,
+        };
+        let mut a = cand(10, "x86_64", true);
+        let b = cand(11, "x86_64", true);
+        let arm = cand(12, "aarch64", true);
+        let list = vec![a.clone(), b.clone(), arm.clone()];
+        // The server with the cache, when it builds the group.
+        assert_eq!(
+            prefer_cached(&list, &amd, None, k8s, Some(b.id)),
+            Some(b.id)
+        );
+        // Never a server of another architecture.
+        assert_eq!(prefer_cached(&list, &amd, None, k8s, Some(arm.id)), None);
+        // A chosen build server wins; no cache, no preference.
+        assert_eq!(
+            prefer_cached(&list, &amd, Some(a.id), k8s, Some(b.id)),
+            None
+        );
+        assert_eq!(prefer_cached(&list, &amd, None, k8s, None), None);
+        // Full: not preferred (capacity first).
+        let mut full = b.clone();
+        full.running = full.limit;
+        assert_eq!(
+            prefer_cached(&[a.clone(), full.clone()], &amd, None, k8s, Some(full.id)),
+            None
+        );
+        // Two builds busier than the least busy alternative: not preferred.
+        a.running = 0;
+        let mut busy = b;
+        busy.limit = 8;
+        busy.running = 2;
+        assert_eq!(
+            prefer_cached(&[a, busy.clone()], &amd, None, k8s, Some(busy.id)),
+            None
+        );
     }
 }

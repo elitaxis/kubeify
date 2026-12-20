@@ -14,6 +14,7 @@ pub mod auth;
 pub mod auth_admin;
 pub mod backups;
 pub mod build_capacity;
+pub mod build_insights;
 pub mod builds;
 pub mod certs;
 pub mod chat;
@@ -524,8 +525,13 @@ fn deployment_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(builds::set_git_token))
         .routes(routes!(builds::delete_git_credentials))
         .routes(routes!(builds::check_resource_git))
-        .routes(routes!(builds::clear_build_cache))
         .routes(routes!(build_capacity::get_build_plan))
+        // Shared build cache and build insights (n87).
+        .routes(routes!(build_insights::list_build_cache))
+        .routes(routes!(build_insights::clear_build_cache))
+        .routes(routes!(build_insights::get_build_insights))
+        .routes(routes!(build_insights::list_org_builds))
+        .routes(routes!(build_insights::get_build_analytics))
         .routes(routes!(builds::list_git_host_keys))
         .routes(routes!(builds::forget_git_host_keys))
         .routes(routes!(builds::validate_compose))

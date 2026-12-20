@@ -24,6 +24,7 @@
 //!   and the agent.
 
 pub mod build;
+pub mod build_cache;
 pub mod compose;
 pub mod dotenv;
 pub mod exposure;

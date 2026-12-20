@@ -2008,6 +2008,29 @@ commands and are scrubbed from output. External registry passwords are
 encrypted with the org key. Images are deployed by digest; garbage
 collection deletes only images no current, in-flight or kept release runs.
 
+**Shared build cache** ([n87](decisions.md#n87)). On the managed registry
+a resource's BuildKit cache lives in repositories of its own,
+`<org>/<resource>[-<service>]/cache`: a build's push token gains pull and
+push on exactly those (same lifetime as the build's token), and no
+resource can pull them as images (`owns_registry_repository` accepts only
+`<org>/<resource>[-<service>]`), so another resource, project or org can
+neither read nor write them. The agent refuses cache refs on any registry
+other than the one the build pushes to, so credentials go nowhere else.
+**Poisoning across trust levels:** a cache is keyed by branch, and a
+cached layer is reused by any build whose steps match — so untrusted code
+must never write a cache that trusted builds read (n5). Untrusted builds (a
+fork's pull request, or anything in a fork's preview environment) never
+use the registry cache: no cache scope is minted for them, they build on
+the org's untrusted daemon with a local cache under a key of their own
+(`branch_key(ref, untrusted)`), and they import no default-branch cache, so
+they read no trusted build's intermediate layers either. Trusted branches
+of one resource do share: a branch imports the default branch's cache
+(that is the point), and anyone who can push a branch can already deploy
+it. Step names in build insights come from the scrubbed build output and
+are scrubbed again and capped; cache warnings are scrubbed too. On an
+external registry (opt-in, `cache_backend: registry`) cache tags sit next
+to the images with the org's own credentials; Kubeify does not delete them.
+
 ## Operations (Phase 3): terminals, logs, files, databases, jobs
 
 **Terminals.**

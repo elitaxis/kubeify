@@ -1,0 +1,292 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id, resource_id, component, branch, branch_key, arch, backend,\n                  server_id, location, registry, registry_kind, repository, tag, untrusted,\n                  size_bytes, builds, hits, cached_steps, total_steps, created_at,\n                  last_used_at, evicted_at\n           FROM build_cache_entries WHERE resource_id = $1 AND evicted_at IS NULL\n           ORDER BY last_used_at DESC, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "resource_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "component",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "component"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "branch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "branch"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "branch_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "branch_key"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "backend",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "backend"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "server_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "location",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "location"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "registry",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "registry"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "registry_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "registry_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "repository",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "repository"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "tag",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "tag"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "untrusted",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "untrusted"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "size_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "size_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "builds",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "builds"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "hits",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "hits"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "cached_steps",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "cached_steps"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "total_steps",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "total_steps"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "last_used_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "last_used_at"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "evicted_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "evicted_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "41c24a0b5e550fb5f186ba1a8ef4406c2cc961e4819944fb20f446db44c2e0c2"
+}

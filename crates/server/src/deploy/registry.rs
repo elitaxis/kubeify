@@ -752,7 +752,40 @@ pub async fn gc_plan(state: &AppState) -> Result<Vec<(String, String)>, CoreErro
             reg.address.as_deref(),
         ));
     }
-    Ok(gc_select(&releases, &images))
+    let mut plan = gc_select(&releases, &images);
+    // Shared build cache (n87): tags of evicted or cleared caches and of
+    // deleted resources. A cache tag a build still uses is never selected.
+    if let Some(address) = reg.address.as_deref() {
+        for (_, repo, tag) in
+            kubeify_db::build_insights::collectable_cache_tags(&state.pool, address).await?
+        {
+            plan.push((repo, tag));
+        }
+        plan.sort();
+        plan.dedup();
+    }
+    Ok(plan)
+}
+
+/// After a collection deleted `deleted`: the cache entries whose tags are
+/// gone are forgotten (n87).
+async fn forget_collected_caches(
+    state: &AppState,
+    deleted: &[(String, String)],
+) -> Result<(), CoreError> {
+    let reg = db::managed_registry(&state.pool).await?;
+    let Some(address) = reg.address.as_deref() else {
+        return Ok(());
+    };
+    let gone: Vec<uuid::Uuid> =
+        kubeify_db::build_insights::collectable_cache_tags(&state.pool, address)
+            .await?
+            .into_iter()
+            .filter(|(_, r, t)| deleted.iter().any(|(dr, dt)| dr == r && dt == t))
+            .map(|(id, _, _)| id)
+            .collect();
+    kubeify_db::build_insights::delete_entries(&state.pool, &gone).await?;
+    Ok(())
 }
 
 /// The releases whose images a collection deleting `plan` removes (their
@@ -889,6 +922,9 @@ impl JobHandler for RegistryGcHandler {
                             .map(|t| (t.repository.clone(), t.tag.clone()))
                             .collect()
                     };
+                    if let Err(e) = forget_collected_caches(state, &deleted).await {
+                        tracing::warn!(error = %e, "cannot forget collected build caches");
+                    }
                     match gc_retired(state, &deleted).await {
                         Ok(ids) => {
                             if let Err(e) =

@@ -40,6 +40,7 @@ use time::OffsetDateTime;
 use tokio::sync::broadcast::error::RecvError;
 use utoipa::ToSchema;
 
+use super::build_cache::{self, CachePlan};
 use super::job::{End, Relay, log, relay, scrubber};
 use super::{registry, set_stage};
 use crate::agents::AgentHub;
@@ -331,6 +332,33 @@ pub struct Built {
     pub children: Vec<Value>,
     /// Where each group built (`config.build.servers`).
     pub placements: Vec<Value>,
+    /// Per group, in plan order: its build server, cache plan and result
+    /// (each group's cache is recorded on its own, n87).
+    pub groups: Vec<GroupBuilt>,
+}
+
+/// The cache backend a build used, for its `build_runs` row: the groups'
+/// common backend, `local` when an outdated agent kept one group local
+/// while others shared it, `none` without a cache.
+#[must_use]
+pub fn used_backend(groups: &[GroupBuilt]) -> &'static str {
+    let mut used: Vec<&'static str> = groups.iter().map(|g| g.cache.backend_str()).collect();
+    used.sort_unstable();
+    used.dedup();
+    match used.as_slice() {
+        [] => "none",
+        [one] => one,
+        _ if used.contains(&"local") => "local",
+        _ => used[0],
+    }
+}
+
+/// One group's finished build.
+#[derive(Debug)]
+pub struct GroupBuilt {
+    pub server: ServerId,
+    pub cache: CachePlan,
+    pub result: pb::BuildImageResult,
 }
 
 /// One group's progress through the build.
@@ -374,9 +402,10 @@ fn group_build_id(d: &Deployment, i: usize, g: &PlatformGroup) -> String {
 }
 
 /// The per-group copy of the build command: its platforms, its push
-/// references (`<tag>-<platform>` when the build fans out), its cache
-/// directory (one per group when it fans out: two groups on one server
-/// never share one) and the build server's daemon limits.
+/// references (`<tag>-<platform>` when the build fans out), its cache (the
+/// group's own plan, n87: keys carry the architecture, so two groups on one
+/// server never share a directory or a registry tag) and the build
+/// server's daemon limits.
 fn group_command(
     base: &pb::BuildImage,
     d: &Deployment,
@@ -384,6 +413,7 @@ fn group_command(
     g: &PlatformGroup,
     fans_out: bool,
     settings: &cap::ServerBuildSettings,
+    cache: &CachePlan,
 ) -> pb::BuildImage {
     let mut c = base.clone();
     c.build_id = group_build_id(d, i, g);
@@ -393,13 +423,8 @@ fn group_command(
         for img in &mut c.images {
             img.push_ref = format!("{}-{suffix}", img.push_ref);
         }
-        if let Some((res, branch)) = c.cache_key.split_once('/') {
-            c.cache_key = format!(
-                "{res}/{}",
-                &hex::encode(Sha256::digest(format!("{branch}:{}", g.key).as_bytes()))[..16]
-            );
-        }
     }
+    cache.apply(&mut c);
     c.builder_cpu_millis = settings
         .cpu_millis
         .and_then(|v| u32::try_from(v).ok())
@@ -435,6 +460,7 @@ async fn place_waiting(
     d: &Deployment,
     plan: &BuildPlan,
     waiting: &[usize],
+    affinity: &[Option<uuid::Uuid>],
 ) -> Result<Vec<(usize, Tick)>, JobError> {
     let mut tx = state
         .pool
@@ -456,6 +482,16 @@ async fn place_waiting(
             .map_or_else(OffsetDateTime::now_utc, |s| s.queued_at);
         let tick = match ma::place(&p.preferred, g, plan.chosen, plan.pool, true) {
             Ok(Placement::Build { server, emulated }) => {
+                // Cache affinity (n87): the server with this group's
+                // architecture's local cache, when it may take it now.
+                let server = ma::prefer_cached(
+                    &p.preferred,
+                    g,
+                    plan.chosen,
+                    plan.pool,
+                    affinity.get(i).copied().flatten(),
+                )
+                .unwrap_or(server);
                 let free = ma::free_slots(&p.preferred, g, plan.chosen, plan.pool);
                 if ma::may_claim(free, u32::try_from(ahead).unwrap_or(u32::MAX)) {
                     let id = ServerId::from_uuid(server);
@@ -709,6 +745,7 @@ pub async fn build(
     target: &registry::Target,
     timeout: Duration,
     git: (&str, &str),
+    cache: &build_cache::Request,
 ) -> Result<Result<Built, End>, JobError> {
     let fans_out = plan.fans_out();
     // Every group builds the same commit.
@@ -747,6 +784,24 @@ pub async fn build(
         .map(|_| GroupRun::Waiting { ahead: 0 })
         .collect();
     let mut servers_of: Vec<Option<(ServerId, bool)>> = vec![None; plan.groups.len()];
+    // n87: each group's cache plan (its build server and architecture),
+    // and the server holding each architecture's local cache (affinity).
+    let mut cache_of: Vec<CachePlan> = vec![CachePlan::default(); plan.groups.len()];
+    let mut affinity: Vec<Option<uuid::Uuid>> = Vec::with_capacity(plan.groups.len());
+    for g in &plan.groups {
+        let arch = (!g.platforms.is_empty())
+            .then(|| kubeify_core::deploy::build_cache::arch_key(&g.platforms, ""));
+        affinity.push(
+            build_cache::last_local_builder(
+                state,
+                resource,
+                spec,
+                cache.untrusted,
+                arch.as_deref(),
+            )
+            .await,
+        );
+    }
     // Resumed: groups that hold a slot re-attach to their command.
     let slots = cap::slots_of(&state.pool, d.id).await?;
     let mut to_start: Vec<(usize, ServerId, bool, cap::ServerBuildSettings)> = Vec::new();
@@ -810,8 +865,32 @@ pub async fn build(
                 log(state, d.id, "system", &what).await;
             }
             servers_of[i] = Some((server, emulated));
+            // The group's cache (n87): per build server and architecture.
+            if let Some(row) = servers_db::get_server(&state.pool, server).await? {
+                cache_of[i] = build_cache::plan(
+                    state,
+                    resource,
+                    spec,
+                    &cache.git_ref,
+                    &g.platforms,
+                    &row,
+                    cache.untrusted,
+                    target,
+                    &cache.images,
+                )
+                .await?;
+                for line in &cache_of[i].notes {
+                    log(state, d.id, "system", &format!("{}{line}", prefix(i))).await;
+                }
+            }
             let cmd = AgentCommand::BuildImage(Box::new(group_command(
-                &base, d, i, g, fans_out, &settings,
+                &base,
+                d,
+                i,
+                g,
+                fans_out,
+                &settings,
+                &cache_of[i],
             )));
             let rec = hub
                 .dispatch(
@@ -845,7 +924,9 @@ pub async fn build(
             .map(|(i, _)| i)
             .collect();
         if !waiting.is_empty() && first_failure.is_none() && !cancelled {
-            for (i, tick) in place_waiting(state, resource, spec, d, plan, &waiting).await? {
+            for (i, tick) in
+                place_waiting(state, resource, spec, d, plan, &waiting, &affinity).await?
+            {
                 match tick {
                     Tick::Placed {
                         server,
@@ -1022,6 +1103,18 @@ pub async fn build(
             _ => None,
         })
         .collect();
+    let groups: Vec<GroupBuilt> = servers_of
+        .iter()
+        .zip(&mut cache_of)
+        .zip(&results)
+        .filter_map(|((s, c), r)| {
+            s.map(|(server, _)| GroupBuilt {
+                server,
+                cache: std::mem::take(c),
+                result: r.clone(),
+            })
+        })
+        .collect();
     let placements: Vec<Value> = plan
         .groups
         .iter()
@@ -1040,6 +1133,7 @@ pub async fn build(
             result,
             children: Vec::new(),
             placements,
+            groups,
         }));
     }
     // Same commit everywhere (pinned above; a mismatch means a build
@@ -1132,6 +1226,11 @@ pub async fn build(
         host_keys_scanned: results[0].host_keys_scanned,
         cached_steps: results.iter().map(|r| r.cached_steps).sum(),
         total_steps: results.iter().map(|r| r.total_steps).sum(),
+        // Build insights (n87): every group's steps (each carries its
+        // platform) and cache reports, for one `build_runs` row.
+        steps: results.iter().flat_map(|r| r.steps.clone()).collect(),
+        steps_truncated: results.iter().any(|r| r.steps_truncated),
+        cache: results.iter().flat_map(|r| r.cache.clone()).collect(),
         ..Default::default()
     };
     let mut children = Vec::new();
@@ -1165,6 +1264,7 @@ pub async fn build(
         result,
         children,
         placements,
+        groups,
     }))
 }
 

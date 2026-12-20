@@ -1926,6 +1926,80 @@ real thing once:
 6. In the app's settings on GitHub, "Recent deliveries": every delivery is
    `200`/`202`. Redeliver one: Kubeify answers `200 duplicate`.
 
+## Build cache and build insights
+
+Kubeify keeps a BuildKit cache per resource, branch and architecture, and
+records every build's steps ([n87](decisions.md#n87)).
+
+**Where the cache lives.** By default (`auto`) it is **shared through the
+registry** when your org pushes to Kubeify's managed registry: every build
+server reads it, so a build that lands on another build server, or on a
+fresh one, starts warm. With an external registry it stays **on the build
+server** that built (Kubeify then prefers that server for the next build)
+unless you opt in. A new branch starts from the default branch's cache
+(the GitHub repository's default branch, else `main`, then `master`).
+Pull requests from forks never read or write the shared cache.
+
+Dashboard: open the resource, **Settings → Build cache**. Pick a
+**Location** (Automatic, Shared in the registry, On the build server) and
+**Save**; the table lists each branch's cache (where it is, its size, hit
+rate, last use), with **Clear** per branch and **Clear all build caches**.
+The size cap is **Settings → Build → Cache (MB)** (0 turns the cache off);
+the least recently used branches go first.
+
+API (a token with `resource:update` on the resource):
+
+```sh
+# Share the cache in the registry (also on an external registry).
+spec=$(curl -fsS -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  https://kubeify.example.com/api/v1/resources/$RESOURCE | jq '.spec | .build.cache_backend = "registry"')
+curl -fsS -X PATCH -H "Authorization: Bearer $KUBEIFY_TOKEN" -H 'Content-Type: application/json' \
+  https://kubeify.example.com/api/v1/resources/$RESOURCE -d "{\"spec\": $spec}"
+
+# What is cached (resource:read is enough).
+curl -fsS -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  https://kubeify.example.com/api/v1/resources/$RESOURCE/build-cache | jq '.items[] | {branch, backend, size_bytes, hit_rate}'
+
+# Clear one branch, or everything.
+curl -fsS -X POST -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  "https://kubeify.example.com/api/v1/resources/$RESOURCE/build-cache/clear?branch=feature/login"
+curl -fsS -X POST -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  https://kubeify.example.com/api/v1/resources/$RESOURCE/build-cache/clear
+```
+
+A cleared shared cache is never used again at once; its registry tags go
+at the next registry garbage collection (**Settings → Instance → Registry**,
+or `POST /api/v1/instance/registry/gc`). If the registry refuses or loses
+the cache, the build still succeeds: its log says `[cache] warning: …`. On
+an external registry Kubeify neither measures nor deletes cache tags
+(`buildcache-…` next to your images): use the registry's own retention.
+Builds need agents of this release for the shared cache; older agents keep
+building with their local cache (the deploy log says so).
+
+**Build insights.** Each deployment that built has a **Build** section
+(Resource → Deployments → a deploy): build time, steps cached, cache hit
+rate, time saved, and every BuildKit step with its duration — cached steps
+are marked and show the time they took when they last ran. The **Builds**
+page in the sidebar (shortcut `G` then `U`) shows the org's builds over 7 or
+30 days — count, success rate, p50/p95 duration, cache hit rate, time
+saved — and the history, filtered by outcome, resource or branch.
+
+```sh
+# One deployment's steps.
+curl -fsS -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  https://kubeify.example.com/api/v1/deployments/$DEPLOYMENT/build-insights \
+  | jq '{cached_steps, total_steps, time_saved_ms, steps: [.steps[] | select(.cached) | .name]}'
+
+# The org's analytics and its failed builds of the last 7 days.
+curl -fsS -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  "https://kubeify.example.com/api/v1/orgs/$ORG/builds/analytics?days=30" | jq .summary
+curl -fsS -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  "https://kubeify.example.com/api/v1/orgs/$ORG/builds?state=failed&days=7" | jq '.items[] | {resource_name, git_ref, error_code}'
+```
+
+Builds that fail report no steps (their log has the details). Analytics
+and history only include resources you may read.
+
 ## Kubernetes mode
 
 `--mode=k8s` keeps the control plane in Docker (D9); Kubernetes runs your

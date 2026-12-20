@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT build_server_id AS \"s!\" FROM deployments\n               WHERE resource_id = $1 AND build_server_id IS NOT NULL\n               UNION\n               SELECT bs.server_id AS \"s!\" FROM build_slots bs\n               JOIN deployments d ON d.id = bs.deployment_id\n               WHERE d.resource_id = $1 AND bs.server_id IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "s!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9d0c6892d2c1562d7eca3946edc591ea615f2af8f0c37294d919aed6cd3b5a99"
+}
