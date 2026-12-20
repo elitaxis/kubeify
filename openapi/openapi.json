@@ -19358,6 +19358,59 @@
         }
       }
     },
+    "/api/v1/resources/{resource_id}/build-plan": {
+      "get": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "The platforms a deploy of the resource would build and where each group\nof them would build now (`resource:read`): natively on a server of that\nplatform, or by QEMU emulation; `busy` when that server runs as many\nbuilds as it may (the build would wait), `error_code` when none could\n(`no_builder_for_platform`, `no_build_server`, ...). Nothing is\nreserved; a deploy places its builds again.",
+        "operationId": "getBuildPlan",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Build plan.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildPlan"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown resource.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/resources/{resource_id}/containers": {
       "get": {
         "tags": [
@@ -24320,7 +24373,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Renames a server, replaces its labels or changes its purpose\n(`instance:servers`). A dedicated build server (`purpose: builds`)\ntakes builds first and runs nothing else: making a server one is\nrefused (409 with a `reason`) while resources of any org are placed\nthere or deploying there (`workloads_present`; deleted resources do not\ncount, and a restored one cannot deploy there), while it is a cluster\nnode (`server_in_cluster`) and when it is the last server or cluster\nthat runs apps for some org (`last_app_server`: servers and clusters\ndedicated to one org count only for that org).",
+        "summary": "Renames a server, replaces its labels, changes its purpose or its\nbuild settings (`instance:servers`; `build`: concurrency and the CPU and\nmemory limits of its build daemons, decision n86). A dedicated build server (`purpose: builds`)\ntakes builds first and runs nothing else: making a server one is\nrefused (409 with a `reason`) while resources of any org are placed\nthere or deploying there (`workloads_present`; deleted resources do not\ncount, and a restored one cannot deploy there), while it is a cluster\nnode (`server_in_cluster`) and when it is the last server or cluster\nthat runs apps for some org (`last_app_server`: servers and clusters\ndedicated to one org count only for that org).",
         "operationId": "updateServer",
         "parameters": [
           {
@@ -28998,6 +29051,90 @@
           }
         }
       },
+      "BuildPlan": {
+        "type": "object",
+        "description": "A resource's build plan as the API shows it (decision n86).",
+        "required": [
+          "platforms",
+          "source",
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BuildPlanGroup"
+            },
+            "description": "One build per group."
+          },
+          "platforms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Target platforms (empty: the build server's own)."
+          },
+          "source": {
+            "type": "string",
+            "description": "Where they come from: `build_platforms` (the resource's setting),\n`deploy_servers` (the platform of the servers it deploys to) or\n`build_server` (unknown: the build server's own)."
+          }
+        }
+      },
+      "BuildPlanGroup": {
+        "type": "object",
+        "description": "Where one group of platforms would build now.",
+        "required": [
+          "platforms",
+          "native",
+          "busy"
+        ],
+        "properties": {
+          "busy": {
+            "type": "boolean",
+            "description": "That server runs as many builds as it may: the build would wait."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why no server would build it (`no_builder_for_platform`, ...)."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Message for `error_code`."
+          },
+          "native": {
+            "type": "boolean",
+            "description": "Built natively (`false`: by QEMU emulation)."
+          },
+          "platforms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Platforms built together."
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The server it would build on now (`null`: none, see `error_code`)."
+          },
+          "server_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "That server's name."
+          }
+        }
+      },
       "BuildSettings": {
         "type": "object",
         "description": "Where and how a resource builds (spec §5 \"Builds\").",
@@ -29017,7 +29154,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Target platforms (`linux/amd64`, `linux/arm64`, ...). Empty: the\nbuild server's own platform. Others need QEMU emulation on the build\nserver."
+            "description": "Target platforms (`linux/amd64`, `linux/arm64`, ...). Each builds\nnatively on a server of its architecture where one exists, in\nparallel, and several are pushed as one image index (decision n86);\nwithout one, by QEMU emulation on a build server that has it. Empty:\nthe platform of the servers the resource deploys to."
           },
           "server_id": {
             "type": [
@@ -38540,6 +38677,13 @@
           "agent_version": {
             "type": "string",
             "description": "Agent version."
+          },
+          "build_emulation": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Platforms the host runs by emulation (QEMU in binfmt_misc, e.g.\n`linux/arm64` on an amd64 host): builds may target them there when\nno server runs them natively (decision n86). Empty from older\nagents."
           },
           "cpu_cores": {
             "type": "integer",
@@ -48918,7 +49062,8 @@
           "os_version",
           "arch",
           "enrolled_from",
-          "enrolled_at"
+          "enrolled_at",
+          "build"
         ],
         "properties": {
           "agent_version": {
@@ -48928,6 +49073,10 @@
           "arch": {
             "type": "string",
             "description": "CPU architecture."
+          },
+          "build": {
+            "$ref": "#/components/schemas/ServerBuild",
+            "description": "Build capacity and platforms (decision n86)."
           },
           "cert_not_after": {
             "type": [
@@ -49071,6 +49220,102 @@
             "description": "State."
           }
         }
+      },
+      "ServerBuild": {
+        "type": "object",
+        "description": "A server's build capacity and the platforms it builds (decision n86).",
+        "required": [
+          "effective_concurrency",
+          "running",
+          "emulated_platforms"
+        ],
+        "properties": {
+          "concurrency": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Most builds it runs at once, as set (`null`: automatic).",
+            "minimum": 0
+          },
+          "cpus": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "CPU limit of each of its BuildKit daemons, in CPUs (`null`: none)."
+          },
+          "effective_concurrency": {
+            "type": "integer",
+            "format": "int32",
+            "description": "What applies now: the setting, else automatic: half its CPU cores,\nat least 1 and at most 8 (1 when the cores are unknown).",
+            "minimum": 0
+          },
+          "emulated_platforms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Platforms it builds by QEMU emulation (from its host facts)."
+          },
+          "memory_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Memory limit of each of its BuildKit daemons, MiB (`null`: none).",
+            "minimum": 0
+          },
+          "platform": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The platform it builds natively (`linux/amd64`; `null`: unknown\narchitecture)."
+          },
+          "running": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Builds (and source detections) running there now; more wait for a\nfree slot.",
+            "minimum": 0
+          }
+        }
+      },
+      "ServerBuildSettingsRequest": {
+        "type": "object",
+        "description": "A server's build settings.",
+        "properties": {
+          "concurrency": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Most builds at once, 1–64 (`null`: automatic, half the CPU cores,\n1–8). Builds beyond it wait for a free slot.",
+            "minimum": 0
+          },
+          "cpus": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "CPU limit of each BuildKit daemon, 0.1–1024 CPUs (`null`: none)."
+          },
+          "memory_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Memory limit of each BuildKit daemon, 512–4194304 MiB (`null`:\nnone). A build that needs more fails out of memory.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "ServerClusterView": {
         "type": "object",
@@ -52446,6 +52691,17 @@
         "type": "object",
         "description": "Change a server's name, labels or purpose (omitted fields unchanged).",
         "properties": {
+          "build": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ServerBuildSettingsRequest",
+                "description": "Build capacity (decision n86); replaces all three settings (an\nomitted or `null` one goes back to its default)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "labels": {
             "type": [
               "object",
