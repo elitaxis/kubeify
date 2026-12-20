@@ -2034,8 +2034,11 @@ target stage, platforms and timeout, unless the flags below change them.
 ### Sign in
 
 Create an API token in the dashboard (**Account → API tokens**) with
-`deploy:create` (add `resource:read` and `log:read` to follow the build;
-`org:read` and `project:read` to find resources by name). Then:
+`deploy:create` and `project:read` (a token not limited to one resource
+sees resources only with `project:read`), plus `resource:read` and
+`log:read` to follow the build and `org:read` to find resources by name.
+A token limited to one resource (the resource's **Build from CLI**, below)
+needs no `project:read`. Then:
 
 ```sh
 kubeify login https://kubeify.example.com     # asks for the token (hidden)
