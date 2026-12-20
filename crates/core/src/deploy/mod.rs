@@ -28,6 +28,7 @@ pub mod compose;
 pub mod dotenv;
 pub mod exposure;
 pub mod kubernetes;
+pub mod multiarch;
 pub mod naming;
 pub mod origin;
 pub mod placement;

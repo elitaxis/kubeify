@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_slots SET server_id = $3, emulated = $4, claimed_at = now()\n           WHERE deployment_id = $1 AND group_key = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "57afa3acaf32eeb4706bb3eacdd64f9d38344b759663c90ce4454eba441261c4"
+}

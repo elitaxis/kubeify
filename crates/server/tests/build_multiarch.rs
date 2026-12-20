@@ -1,0 +1,616 @@
+//! Native multi-arch builds and build capacity (decision n86), without
+//! Docker: a real kubeify-server on Postgres with servers of different
+//! architectures inserted directly (no agent connects, so a dispatched
+//! build stays pending until the test cancels it).
+//!
+//! Covered: the build plan API, the fan-out into one build per native
+//! group (slots, commands and stage), the deploy server's arch as the
+//! default target, emulation as the fallback, `no_builder_for_platform`,
+//! an agent without `multiarch_builds` (`agent_outdated`), the server
+//! build settings API, queueing with a race for the last slot, the
+//! visible queue position, `build_queue_timeout` and cancel while queued.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::time::Duration;
+
+use kubeify_db::testing::TestDatabase;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use common::{Api, expect};
+
+const URL: &str = "https://git.example.com/acme/app.git";
+/// A commit SHA as the ref: the fan-out needs no Git lookup first.
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const ALL_CAPS: &[&str] = &[
+    "host_facts",
+    "railpack",
+    "untrusted_builds",
+    "multiarch_builds",
+];
+
+/// An online server with Docker running and `arch`; `builder` makes it a
+/// dedicated build server. Its (pretend) stream is held by the running
+/// instance and seen in the future, so it stays online.
+async fn insert_server(
+    db: &TestDatabase,
+    name: &str,
+    arch: &str,
+    builder: bool,
+    caps: &[&str],
+    facts: Value,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    let mut f = json!({"docker": {"state": "running"}, "memory_total_bytes": 8_589_934_592_u64, "cpu_cores": 4});
+    for (k, v) in facts.as_object().unwrap() {
+        f[k] = v.clone();
+    }
+    let caps: Vec<String> = caps.iter().map(|c| (*c).to_owned()).collect();
+    sqlx::query(
+        "INSERT INTO servers (id, name, status, hostname, purpose, arch, agent_version, agent_capabilities,
+                              facts, last_seen_at, session_instance, session_id)
+         VALUES ($1, $2, 'online', $2, $3, $4, '1.5.0', $5, $6,
+                 now() + interval '1 hour',
+                 (SELECT id FROM control_plane_instances ORDER BY heartbeat_at DESC LIMIT 1),
+                 gen_random_uuid())",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(if builder { "builds" } else { "apps" })
+    .bind(arch)
+    .bind(&caps)
+    .bind(&f)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    id
+}
+
+struct Ctx {
+    db: TestDatabase,
+    _s: kubeify_server::RunningServer,
+    api: Api,
+    env: String,
+}
+
+async fn setup(overrides: &[(&str, &str)]) -> Ctx {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, overrides).await;
+    let api = Api::new(&s, Some(&owner));
+    let p = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Multiarch", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let env = p["environments"][0]["id"].as_str().unwrap().to_owned();
+    // An external registry: builds push there (nothing connects to it here).
+    expect(
+        &api.put(
+            &format!("/api/v1/orgs/{org}/registry"),
+            json!({"mode": "external", "external_url": "registry.example.com/acme",
+                   "external_username": "ci", "external_password": "registry-pw"}),
+        )
+        .await,
+        200,
+    );
+    Ctx {
+        db,
+        _s: s,
+        api,
+        env,
+    }
+}
+
+async fn create_app(c: &Ctx, server: Uuid, platforms: &[&str]) -> String {
+    let app = expect(
+        &c.api
+            .post(
+                &format!("/api/v1/environments/{}/resources", c.env),
+                json!({"name": format!("app-{}", &Uuid::now_v7().simple().to_string()[20..]),
+                       "kind": "app", "placement": {"server_id": server},
+                       "spec": {"source": {"type": "dockerfile",
+                                           "repository": {"type": "git", "url": URL, "ref": SHA}},
+                                "build": {"platforms": platforms}}}),
+            )
+            .await,
+        201,
+    );
+    app["id"].as_str().unwrap().to_owned()
+}
+
+async fn deploy(c: &Ctx, rid: &str) -> String {
+    let d = expect(
+        &c.api
+            .post(&format!("/api/v1/resources/{rid}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    d["id"].as_str().unwrap().to_owned()
+}
+
+async fn deployment(c: &Ctx, id: &str) -> Value {
+    expect(&c.api.get(&format!("/api/v1/deployments/{id}")).await, 200)["deployment"].clone()
+}
+
+fn build_stage(d: &Value) -> String {
+    d["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage"] == "build")
+        .and_then(|s| s["message"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+async fn logs(c: &Ctx, id: &str) -> String {
+    let l = expect(
+        &c.api
+            .get(&format!("/api/v1/deployments/{id}/logs?limit=10000"))
+            .await,
+        200,
+    );
+    l["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["line"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Waits until `f` holds for the deployment (or panics with it).
+async fn wait_for(c: &Ctx, id: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..240 {
+        last = deployment(c, id).await;
+        if f(&last) {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("timed out waiting for {what}: {last}");
+}
+
+async fn finished(c: &Ctx, id: &str) -> Value {
+    wait_for(c, id, "the deployment to finish", |d| {
+        ["failed", "cancelled", "succeeded"].contains(&d["state"].as_str().unwrap_or_default())
+    })
+    .await
+}
+
+/// `(group_key, server_id, emulated, released)` of a deployment's slots.
+async fn slots(c: &Ctx, id: &str) -> Vec<(String, Option<Uuid>, bool, bool)> {
+    sqlx::query_as::<_, (String, Option<Uuid>, bool, bool)>(
+        "SELECT group_key, server_id, emulated, released_at IS NOT NULL
+         FROM build_slots WHERE deployment_id = $1 ORDER BY group_key",
+    )
+    .bind(Uuid::parse_str(id).unwrap())
+    .fetch_all(&c.db.pool)
+    .await
+    .unwrap()
+}
+
+async fn wait_slots(c: &Ctx, id: &str, claimed: usize) -> Vec<(String, Option<Uuid>, bool, bool)> {
+    for _ in 0..240 {
+        let s = slots(c, id).await;
+        if s.iter().filter(|x| x.1.is_some()).count() >= claimed {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!(
+        "{id}: fewer than {claimed} claimed slots: {:?}\n{}\n{}",
+        slots(c, id).await,
+        deployment(c, id).await,
+        logs(c, id).await
+    );
+}
+
+/// `(server_id, idempotency_key)` of the build commands queued for a
+/// deployment.
+async fn build_commands(c: &Ctx, id: &str) -> Vec<(Uuid, String)> {
+    sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT server_id, idempotency_key FROM agent_commands
+         WHERE kind = 'build_image' AND idempotency_key LIKE $1 ORDER BY idempotency_key",
+    )
+    .bind(format!("deploy:{id}:%"))
+    .fetch_all(&c.db.pool)
+    .await
+    .unwrap()
+}
+
+async fn cancel(c: &Ctx, id: &str) {
+    let r = c
+        .api
+        .post(&format!("/api/v1/deployments/{id}/cancel"), json!({}))
+        .await;
+    assert!(r.0.is_success(), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn platforms_fan_out_one_build_per_native_server() {
+    let c = setup(&[]).await;
+    let app = insert_server(&c.db, "app-amd", "x86_64", false, ALL_CAPS, json!({})).await;
+    let arm = insert_server(&c.db, "build-arm", "aarch64", true, ALL_CAPS, json!({})).await;
+    let rid = create_app(&c, app, &["linux/amd64", "linux/arm64", "linux/386"]).await;
+
+    // The plan: amd64 (with 386) on the app server, arm64 on the arm64
+    // build server, both native.
+    let plan = expect(
+        &c.api
+            .get(&format!("/api/v1/resources/{rid}/build-plan"))
+            .await,
+        200,
+    );
+    assert_eq!(plan["source"], "build_platforms", "{plan}");
+    let groups = plan["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{plan}");
+    assert_eq!(
+        groups[0]["platforms"],
+        json!(["linux/amd64", "linux/386"]),
+        "{plan}"
+    );
+    assert_eq!(groups[0]["server_name"], "app-amd", "{plan}");
+    assert_eq!(groups[1]["platforms"], json!(["linux/arm64"]), "{plan}");
+    assert_eq!(groups[1]["server_name"], "build-arm", "{plan}");
+    assert!(
+        groups
+            .iter()
+            .all(|g| g["native"] == true && g["busy"] == false),
+        "{plan}"
+    );
+
+    let id = deploy(&c, &rid).await;
+    let s = wait_slots(&c, &id, 2).await;
+    assert_eq!(
+        s,
+        vec![
+            ("linux/amd64".to_owned(), Some(app), false, false),
+            ("linux/arm64".to_owned(), Some(arm), false, false),
+        ]
+    );
+    // One build command per group, on its server; the first keeps the
+    // single build's idempotency key.
+    let mut cmds = Vec::new();
+    for _ in 0..40 {
+        cmds = build_commands(&c, &id).await;
+        if cmds.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        cmds,
+        vec![
+            (app, format!("deploy:{id}:build")),
+            (arm, format!("deploy:{id}:build:linux-arm64")),
+        ]
+    );
+    let d = wait_for(&c, &id, "the per-platform stage", |d| {
+        build_stage(d).contains("linux/arm64") && build_stage(d).contains("linux/amd64+linux/386")
+    })
+    .await;
+    assert_eq!(d["state"], "building", "{d}");
+    let log = logs(&c, &id).await;
+    assert!(
+        log.contains(
+            "building for linux/amd64, linux/arm64, linux/386 (the resource's build platforms)"
+        ),
+        "{log}"
+    );
+    assert!(
+        log.contains("building linux/arm64 on server build-arm"),
+        "{log}"
+    );
+    assert!(
+        log.contains("building linux/amd64+linux/386 on server app-amd"),
+        "{log}"
+    );
+
+    // Cancel: both builds stop, the slots are freed.
+    cancel(&c, &id).await;
+    let d = finished(&c, &id).await;
+    assert_eq!(d["state"], "cancelled", "{d}");
+    assert!(
+        slots(&c, &id).await.iter().all(|s| s.3),
+        "slots not released"
+    );
+    let states: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM agent_commands WHERE kind = 'build_image' AND idempotency_key LIKE $1",
+    )
+    .bind(format!("deploy:{id}:%"))
+    .fetch_all(&c.db.pool)
+    .await
+    .unwrap();
+    assert!(states.iter().all(|s| s == "cancelled"), "{states:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_target_is_the_deploy_servers_arch() {
+    let c = setup(&[]).await;
+    // An arm64 app server and an amd64 dedicated build server: the build
+    // used to land on the amd64 build server and build amd64.
+    let app = insert_server(&c.db, "app-arm", "aarch64", false, ALL_CAPS, json!({})).await;
+    insert_server(&c.db, "build-amd", "x86_64", true, ALL_CAPS, json!({})).await;
+    let rid = create_app(&c, app, &[]).await;
+    let plan = expect(
+        &c.api
+            .get(&format!("/api/v1/resources/{rid}/build-plan"))
+            .await,
+        200,
+    );
+    assert_eq!(plan["platforms"], json!(["linux/arm64"]), "{plan}");
+    assert_eq!(plan["source"], "deploy_servers", "{plan}");
+    assert_eq!(plan["groups"][0]["server_name"], "app-arm", "{plan}");
+
+    let id = deploy(&c, &rid).await;
+    let s = wait_slots(&c, &id, 1).await;
+    assert_eq!(s, vec![("linux/arm64".to_owned(), Some(app), false, false)]);
+    let log = logs(&c, &id).await;
+    assert!(
+        log.contains("(the platform of the servers it deploys to)"),
+        "{log}"
+    );
+    cancel(&c, &id).await;
+    assert_eq!(finished(&c, &id).await["state"], "cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_native_server_means_emulation_or_a_clear_failure() {
+    let c = setup(&[]).await;
+    let app = insert_server(&c.db, "app-amd", "x86_64", false, ALL_CAPS, json!({})).await;
+    let rid = create_app(&c, app, &["linux/s390x"]).await;
+    let plan = expect(
+        &c.api
+            .get(&format!("/api/v1/resources/{rid}/build-plan"))
+            .await,
+        200,
+    );
+    assert_eq!(
+        plan["groups"][0]["error_code"], "no_builder_for_platform",
+        "{plan}"
+    );
+    let id = deploy(&c, &rid).await;
+    let d = finished(&c, &id).await;
+    assert_eq!(d["state"], "failed", "{d}");
+    assert_eq!(d["error_code"], "no_builder_for_platform", "{d}");
+    assert!(
+        d["error_message"].as_str().unwrap().contains("linux/s390x"),
+        "{d}"
+    );
+    assert!(d["kept_previous"].as_bool().unwrap(), "{d}");
+
+    // A build server with QEMU for s390x takes it, by emulation.
+    let emu = insert_server(
+        &c.db,
+        "build-emu",
+        "x86_64",
+        true,
+        ALL_CAPS,
+        json!({"build_emulation": ["linux/s390x", "linux/arm64"]}),
+    )
+    .await;
+    let server = expect(&c.api.get(&format!("/api/v1/servers/{emu}")).await, 200);
+    assert_eq!(
+        server["build"]["emulated_platforms"],
+        json!(["linux/s390x", "linux/arm64"]),
+        "{server}"
+    );
+    assert_eq!(server["build"]["platform"], "linux/amd64", "{server}");
+    let plan = expect(
+        &c.api
+            .get(&format!("/api/v1/resources/{rid}/build-plan"))
+            .await,
+        200,
+    );
+    assert_eq!(plan["groups"][0]["native"], false, "{plan}");
+    assert_eq!(plan["groups"][0]["server_name"], "build-emu", "{plan}");
+    let id = deploy(&c, &rid).await;
+    let s = wait_slots(&c, &id, 1).await;
+    assert_eq!(s, vec![("linux/s390x".to_owned(), Some(emu), true, false)]);
+    let log = logs(&c, &id).await;
+    assert!(log.contains("by emulation (QEMU)"), "{log}");
+    cancel(&c, &id).await;
+    assert_eq!(finished(&c, &id).await["state"], "cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fan_out_onto_an_old_agent_says_update_it() {
+    let c = setup(&[]).await;
+    let app = insert_server(&c.db, "app-amd", "x86_64", false, ALL_CAPS, json!({})).await;
+    insert_server(
+        &c.db,
+        "old-arm",
+        "aarch64",
+        true,
+        &["host_facts", "railpack", "untrusted_builds"],
+        json!({}),
+    )
+    .await;
+    let rid = create_app(&c, app, &["linux/amd64", "linux/arm64"]).await;
+    let id = deploy(&c, &rid).await;
+    let d = finished(&c, &id).await;
+    assert_eq!(d["state"], "failed", "{d}");
+    assert_eq!(d["error_code"], "agent_outdated", "{d}");
+    let msg = d["error_message"].as_str().unwrap();
+    assert!(
+        msg.contains("old-arm") && msg.contains("several platforms"),
+        "{msg}"
+    );
+    assert!(msg.contains("Update agent"), "{msg}");
+    // The amd64 group that had started was stopped with it.
+    assert!(
+        slots(&c, &id).await.iter().all(|s| s.3),
+        "slots not released"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_build_settings_are_validated_and_shown() {
+    let c = setup(&[]).await;
+    let s = insert_server(
+        &c.db,
+        "build-1",
+        "x86_64",
+        true,
+        ALL_CAPS,
+        json!({"cpu_cores": 16}),
+    )
+    .await;
+    let v = expect(&c.api.get(&format!("/api/v1/servers/{s}")).await, 200);
+    assert_eq!(v["build"]["concurrency"], Value::Null, "{v}");
+    assert_eq!(v["build"]["effective_concurrency"], 8, "{v}");
+    assert_eq!(v["build"]["running"], 0, "{v}");
+    let bad = expect(
+        &c.api
+            .patch(
+                &format!("/api/v1/servers/{s}"),
+                json!({"build": {"concurrency": 0, "cpus": 0.01, "memory_mb": 64}}),
+            )
+            .await,
+        422,
+    );
+    let fields = bad["errors"].to_string();
+    for f in ["build/concurrency", "build/cpus", "build/memory_mb"] {
+        assert!(fields.contains(f), "{f} missing: {bad}");
+    }
+    let v = expect(
+        &c.api
+            .patch(
+                &format!("/api/v1/servers/{s}"),
+                json!({"build": {"concurrency": 3, "cpus": 1.5, "memory_mb": 4096}}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(v["build"]["concurrency"], 3, "{v}");
+    assert_eq!(v["build"]["effective_concurrency"], 3, "{v}");
+    assert_eq!(v["build"]["cpus"], 1.5, "{v}");
+    assert_eq!(v["build"]["memory_mb"], 4096, "{v}");
+    // The list shows it too; renaming keeps it; `build: {}` resets it.
+    let list = expect(&c.api.get("/api/v1/servers").await, 200);
+    let row = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == s.to_string())
+        .unwrap()
+        .clone();
+    assert_eq!(row["build"]["concurrency"], 3, "{row}");
+    let v = expect(
+        &c.api
+            .patch(&format!("/api/v1/servers/{s}"), json!({"name": "build-2"}))
+            .await,
+        200,
+    );
+    assert_eq!(v["build"]["memory_mb"], 4096, "{v}");
+    let v = expect(
+        &c.api
+            .patch(&format!("/api/v1/servers/{s}"), json!({"build": {}}))
+            .await,
+        200,
+    );
+    assert_eq!(v["build"]["concurrency"], Value::Null, "{v}");
+    assert_eq!(v["build"]["cpus"], Value::Null, "{v}");
+    assert_eq!(v["build"]["effective_concurrency"], 8, "{v}");
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM server_build_settings")
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_build_servers_queue_race_free_then_time_out_or_cancel() {
+    let c = setup(&[("KUBEIFY_DEPLOY_BUILD_QUEUE_TIMEOUT", "6s")]).await;
+    let app = insert_server(&c.db, "app-amd", "x86_64", false, ALL_CAPS, json!({})).await;
+    let b = insert_server(&c.db, "build-1", "x86_64", true, ALL_CAPS, json!({})).await;
+    expect(
+        &c.api
+            .patch(
+                &format!("/api/v1/servers/{b}"),
+                json!({"build": {"concurrency": 1}}),
+            )
+            .await,
+        200,
+    );
+    // Only the build server may build.
+    expect(
+        &c.api
+            .put(
+                &format!("/api/v1/environments/{}/build-settings", c.env),
+                json!({"builds_on_app_servers": false}),
+            )
+            .await,
+        200,
+    );
+    let r1 = create_app(&c, app, &[]).await;
+    let r2 = create_app(&c, app, &[]).await;
+    // Two deploys at once race for the one slot: exactly one gets it.
+    let (a, b2) = tokio::join!(deploy(&c, &r1), deploy(&c, &r2));
+    let mut holder = None;
+    let mut waiter = None;
+    for _ in 0..240 {
+        let (sa, sb) = (slots(&c, &a).await, slots(&c, &b2).await);
+        let claimed = |s: &Vec<(String, Option<Uuid>, bool, bool)>| s.iter().any(|x| x.1.is_some());
+        let waiting = |s: &Vec<(String, Option<Uuid>, bool, bool)>| s.iter().any(|x| x.1.is_none());
+        assert!(
+            !(claimed(&sa) && claimed(&sb)),
+            "both claimed the last slot: {sa:?} {sb:?}"
+        );
+        if claimed(&sa) && waiting(&sb) {
+            (holder, waiter) = (Some(a.clone()), Some(b2.clone()));
+            break;
+        }
+        if claimed(&sb) && waiting(&sa) {
+            (holder, waiter) = (Some(b2.clone()), Some(a.clone()));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let (holder, waiter) = (holder.expect("no slot claimed"), waiter.unwrap());
+    let d = wait_for(&c, &waiter, "the queue position", |d| {
+        build_stage(d).contains("waiting for a build server (0 ahead)")
+    })
+    .await;
+    assert_eq!(d["state"], "building", "{d}");
+    let v = expect(&c.api.get(&format!("/api/v1/servers/{b}")).await, 200);
+    assert_eq!(v["build"]["running"], 1, "{v}");
+    // The waiter gives up after the queue timeout.
+    let d = finished(&c, &waiter).await;
+    assert_eq!(d["state"], "failed", "{d}");
+    assert_eq!(d["error_code"], "build_queue_timeout", "{d}");
+    assert!(
+        d["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("build concurrency"),
+        "{d}"
+    );
+
+    // Another one waits; cancelling it while queued works at once.
+    let r3 = create_app(&c, app, &[]).await;
+    let w = deploy(&c, &r3).await;
+    wait_for(&c, &w, "the queue", |d| {
+        build_stage(d).contains("waiting for a build server")
+    })
+    .await;
+    cancel(&c, &w).await;
+    let d = finished(&c, &w).await;
+    assert_eq!(d["state"], "cancelled", "{d}");
+    assert!(
+        slots(&c, &w).await.iter().all(|s| s.1.is_none() && s.3),
+        "{:?}",
+        slots(&c, &w).await
+    );
+    cancel(&c, &holder).await;
+    assert_eq!(finished(&c, &holder).await["state"], "cancelled");
+}

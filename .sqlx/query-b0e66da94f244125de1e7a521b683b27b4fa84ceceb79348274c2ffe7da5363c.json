@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT concurrency, cpu_millis, memory_mb FROM server_build_settings WHERE server_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "concurrency",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "server_build_settings",
+            "name": "concurrency"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "cpu_millis",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "server_build_settings",
+            "name": "cpu_millis"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "memory_mb",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "server_build_settings",
+            "name": "memory_mb"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "b0e66da94f244125de1e7a521b683b27b4fa84ceceb79348274c2ffe7da5363c"
+}

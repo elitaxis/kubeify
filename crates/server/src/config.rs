@@ -808,6 +808,12 @@ pub const KEYS: &[Key] = &[
         "Size (GiB) each org's BuildKit daemon on a build server garbage-collects its own layer cache down to (one daemon per org; the least recently used orgs' state is dropped beyond 8 per server).",
     ),
     key(
+        "deploy.build_queue_timeout",
+        Kind::Duration,
+        "30m",
+        "Longest a build waits for a free build server (every server that may build it runs as many builds as its build concurrency allows) before it fails with `build_queue_timeout`.",
+    ),
+    key(
         "deploy.git_timeout",
         Kind::Duration,
         "2m",
@@ -1414,6 +1420,8 @@ pub struct DeployConfig {
     pub builder_cache_bytes: u64,
     /// Longest Git lookup.
     pub git_timeout: Duration,
+    /// Longest a build waits for a free build server (n86).
+    pub build_queue_timeout: Duration,
     /// Managed registry garbage collection period.
     pub registry_gc_interval: Duration,
     /// Bind address override of the managed registry (tests/dev).
@@ -2708,6 +2716,11 @@ fn build_deploy(r: &mut Reader<'_>) -> DeployConfig {
             "deploy.git_timeout",
             Duration::from_secs(120),
             Duration::from_secs(10),
+        ),
+        build_queue_timeout: r.duration(
+            "deploy.build_queue_timeout",
+            Duration::from_secs(1800),
+            Duration::from_secs(5),
         ),
         registry_gc_interval: r.duration(
             "deploy.registry_gc_interval",

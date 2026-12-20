@@ -540,6 +540,48 @@ impl Builder {
     }
 }
 
+/// CPU and memory limits of a BuildKit daemon (the build server's
+/// settings, decision n86): millicores and bytes, 0 = none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DaemonLimits {
+    pub(crate) cpu_millis: u32,
+    pub(crate) memory_bytes: u64,
+}
+
+impl DaemonLimits {
+    /// The limits a build asks for (out-of-range values are ignored).
+    pub(crate) fn of(cmd: &pb::BuildImage) -> Self {
+        use kubeify_core::deploy::multiarch as m;
+        let mib = cmd.builder_memory_bytes / (1024 * 1024);
+        Self {
+            cpu_millis: if (m::MIN_BUILDER_CPU_MILLIS..=m::MAX_BUILDER_CPU_MILLIS)
+                .contains(&cmd.builder_cpu_millis)
+            {
+                cmd.builder_cpu_millis
+            } else {
+                0
+            },
+            memory_bytes: if (u64::from(m::MIN_BUILDER_MEMORY_MB)
+                ..=u64::from(m::MAX_BUILDER_MEMORY_MB))
+                .contains(&mib)
+            {
+                cmd.builder_memory_bytes
+            } else {
+                0
+            },
+        }
+    }
+
+    /// Docker's `NanoCpus` and `Memory` (`None`: unlimited). Swap is not
+    /// granted beyond the memory limit.
+    fn host_config(self) -> (Option<i64>, Option<i64>, Option<i64>) {
+        let cpus = (self.cpu_millis > 0).then(|| i64::from(self.cpu_millis) * 1_000_000);
+        let mem =
+            (self.memory_bytes > 0).then(|| i64::try_from(self.memory_bytes).unwrap_or(i64::MAX));
+        (cpus, mem, mem)
+    }
+}
+
 /// Starts (or reuses) an org's BuildKit daemon. A configuration change
 /// recreates it only when none of the org's builds is running.
 async fn ensure_buildkitd(
@@ -548,6 +590,7 @@ async fn ensure_buildkitd(
     image: &str,
     keep_bytes: u64,
     registry: Option<&pb::BuildRegistry>,
+    limits: DaemonLimits,
     report: &dyn Report,
 ) -> Result<(), RuntimeError> {
     super::ensure_network(docker, &b.network, b.network_labels()).await?;
@@ -565,6 +608,12 @@ async fn ensure_buildkitd(
     h.update(b.network.as_bytes());
     if let Some(r) = registry {
         h.update(&r.ca_pem);
+    }
+    // Limits change the hash only when set: daemons of earlier releases
+    // (none) are not recreated by the upgrade.
+    if limits != DaemonLimits::default() {
+        h.update(limits.cpu_millis.to_le_bytes());
+        h.update(limits.memory_bytes.to_le_bytes());
     }
     let hash = hex(&h.finalize()[..12]);
     let current = docker
@@ -608,6 +657,7 @@ async fn ensure_buildkitd(
         force_remove(docker, &b.container).await;
     }
     super::pull(docker, image, None, &super::ops::Quiet).await?;
+    let (nano_cpus, memory, memory_swap) = limits.host_config();
     let body = ContainerCreateBody {
         image: Some(image.to_owned()),
         cmd: Some(vec![
@@ -624,6 +674,10 @@ async fn ensure_buildkitd(
             // (namespaces, overlay mounts). It is Kubeify's own
             // infrastructure, never a user workload.
             privileged: Some(true),
+            // The build server's limits for its build daemons (n86).
+            nano_cpus,
+            memory,
+            memory_swap,
             network_mode: Some(b.network.clone()),
             // Started on demand and stopped when idle: not restarted by
             // the Engine on its own.
@@ -1300,7 +1354,7 @@ fn git_error(stderr: &str) -> RuntimeError {
 /// guard cannot resolve (DNS error, timeout, no address) is refused too,
 /// with a retryable "unreachable" code: letting the tool resolve it first
 /// would skip the check (a transient or split-horizon DNS failure).
-async fn check_host(
+pub(crate) async fn check_host(
     what: &str,
     host: &str,
     port: u16,
@@ -1942,7 +1996,7 @@ fn valid_cache_key(k: &str) -> bool {
 
 /// Host and port of a registry address (`host[:port]`, IPv6 in brackets;
 /// 443 by default).
-fn registry_host(address: &str) -> (String, u16) {
+pub(crate) fn registry_host(address: &str) -> (String, u16) {
     if let Some(rest) = address.strip_prefix('[')
         && let Some((h, tail)) = rest.split_once(']')
     {
@@ -2212,6 +2266,7 @@ pub async fn build(
         &cmd.buildkit_image,
         cmd.builder_keep_bytes,
         Some(registry),
+        DaemonLimits::of(cmd),
         report,
     )
     .await?;
@@ -3032,6 +3087,29 @@ fn railpack_secrets_hash(img: &pb::BuildImageSpec) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_limits_come_from_the_build_server_settings() {
+        let cmd = |cpu: u32, mem_mb: u64| pb::BuildImage {
+            builder_cpu_millis: cpu,
+            builder_memory_bytes: mem_mb * 1024 * 1024,
+            ..Default::default()
+        };
+        let l = DaemonLimits::of(&cmd(1500, 4096));
+        assert_eq!(l.cpu_millis, 1500);
+        assert_eq!(
+            l.host_config(),
+            (
+                Some(1_500_000_000),
+                Some(4096 * 1024 * 1024),
+                Some(4096 * 1024 * 1024)
+            )
+        );
+        // Unset or out of range: unlimited.
+        assert_eq!(DaemonLimits::of(&cmd(0, 0)), DaemonLimits::default());
+        assert_eq!(DaemonLimits::of(&cmd(10, 100)), DaemonLimits::default());
+        assert_eq!(DaemonLimits::default().host_config(), (None, None, None));
+    }
 
     fn split(scrub: &Scrubber, chunks: &[&[u8]]) -> Vec<(String, bool)> {
         let mut out = Vec::new();

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO server_build_settings (server_id, concurrency, cpu_millis, memory_mb)\n           VALUES ($1, $2, $3, $4)\n           ON CONFLICT (server_id) DO UPDATE SET\n               concurrency = EXCLUDED.concurrency, cpu_millis = EXCLUDED.cpu_millis,\n               memory_mb = EXCLUDED.memory_mb, updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9fcbf1be04a69d7a2876abb44a874a0dd75dd08f994704276cbe1594f1cfd39c"
+}

@@ -698,6 +698,36 @@ fn digests_of(d: &db::GcDeployment) -> Vec<String> {
     out
 }
 
+/// The managed-registry images a deployment's `built_images` records (at
+/// the registry's current `address`). A per-platform image an index lists
+/// (`child_of`, n86) lives and goes with its index: it counts as the
+/// index's digest.
+fn stored_images(
+    resource: uuid::Uuid,
+    built: Option<&Value>,
+    address: Option<&str>,
+) -> Vec<StoredImage> {
+    built
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|i| {
+            i["registry"] == "managed" && address.is_some() && i["address"].as_str() == address
+        })
+        .filter_map(|i| {
+            Some(StoredImage {
+                resource,
+                repository: i["repository"].as_str()?.to_owned(),
+                tag: i["tag"].as_str()?.to_owned(),
+                digest: i["child_of"]
+                    .as_str()
+                    .or_else(|| i["digest"].as_str())?
+                    .to_owned(),
+            })
+        })
+        .collect()
+}
+
 /// What the collector would delete now.
 pub async fn gc_plan(state: &AppState) -> Result<Vec<(String, String)>, CoreError> {
     let rows = db::gc_deployments(&state.pool).await?;
@@ -716,31 +746,11 @@ pub async fn gc_plan(state: &AppState) -> Result<Vec<(String, String)>, CoreErro
             digests: digests_of(d),
             keep: u32::try_from(d.keep_images.unwrap_or(5)).unwrap_or(5),
         });
-        for i in d
-            .built_images
-            .as_ref()
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if i["registry"] != "managed"
-                || Some(i["address"].as_str().unwrap_or_default()) != reg.address.as_deref()
-            {
-                continue;
-            }
-            if let (Some(repo), Some(tag), Some(digest)) = (
-                i["repository"].as_str(),
-                i["tag"].as_str(),
-                i["digest"].as_str(),
-            ) {
-                images.push(StoredImage {
-                    resource: d.resource_id.as_uuid(),
-                    repository: repo.to_owned(),
-                    tag: tag.to_owned(),
-                    digest: digest.to_owned(),
-                });
-            }
-        }
+        images.extend(stored_images(
+            d.resource_id.as_uuid(),
+            d.built_images.as_ref(),
+            reg.address.as_deref(),
+        ));
     }
     Ok(gc_select(&releases, &images))
 }
@@ -946,6 +956,70 @@ pub async fn maybe_schedule_gc(state: &AppState) -> Result<(), kubeify_db::DbErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_children_live_and_go_with_their_index() {
+        use kubeify_core::deploy::build::{ReleaseRef, gc_select};
+        let res = uuid::Uuid::from_u128(7);
+        let idx = format!("sha256:{}", "a".repeat(64));
+        let old_idx = format!("sha256:{}", "b".repeat(64));
+        let entry = |tag: &str, digest: &str, child_of: Option<&str>| {
+            let mut v = json!({"registry": "managed", "address": "10.0.0.1:8447",
+                "repository": "o/r", "tag": tag, "digest": digest});
+            if let Some(c) = child_of {
+                v["child_of"] = json!(c);
+            }
+            v
+        };
+        let new_built = json!([
+            entry("new", &idx, None),
+            entry(
+                "new-linux-amd64",
+                &format!("sha256:{}", "c".repeat(64)),
+                Some(&idx)
+            ),
+            entry(
+                "new-linux-arm64",
+                &format!("sha256:{}", "d".repeat(64)),
+                Some(&idx)
+            ),
+        ]);
+        let old_built = json!([
+            entry("old", &old_idx, None),
+            entry(
+                "old-linux-amd64",
+                &format!("sha256:{}", "e".repeat(64)),
+                Some(&old_idx)
+            ),
+        ]);
+        let mut images = stored_images(res, Some(&new_built), Some("10.0.0.1:8447"));
+        images.extend(stored_images(res, Some(&old_built), Some("10.0.0.1:8447")));
+        assert_eq!(images.len(), 5);
+        // Another registry address (or none configured): nothing to collect.
+        assert!(stored_images(res, Some(&new_built), Some("10.0.0.2:8447")).is_empty());
+        assert!(stored_images(res, Some(&new_built), None).is_empty());
+        let release = |number: i32, digest: &str, current: bool| ReleaseRef {
+            resource: res,
+            number,
+            release: true,
+            active: false,
+            current,
+            digests: vec![digest.to_owned()],
+            keep: 1,
+        };
+        let plan = gc_select(
+            &[release(2, &idx, true), release(1, &old_idx, false)],
+            &images,
+        );
+        // The current index keeps its children; the old index goes with its.
+        assert_eq!(
+            plan,
+            vec![
+                ("o/r".to_owned(), "old".to_owned()),
+                ("o/r".to_owned(), "old-linux-amd64".to_owned()),
+            ]
+        );
+    }
 
     #[test]
     fn der_signatures_convert_to_jose() {

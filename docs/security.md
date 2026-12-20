@@ -1914,7 +1914,29 @@ container, and the private mesh only on the managed registry's port (see
 memory and disk, and the privileged daemons' host access — give untrusted
 tenants their own build servers (`build.server_id`, labels). Builds never
 run on the app's (production) server unless the resource or the
-environment allows it.
+environment allows it. A server's build settings ([n86](decisions.md#n86))
+cap how many builds it runs at once and give each of its BuildKit daemons a
+CPU and memory limit (Docker `NanoCpus`/`Memory`, no extra swap): they
+bound how much one org's builds take from the others and from the apps of an
+app server, they are not an isolation boundary (the daemons stay
+privileged).
+
+**Multi-arch index push** (n86). A build for several native groups pushes
+each group's image (`<tag>-<platform>`) and then sends `PushImageIndex`,
+sealed like `BuildImage` (it carries the same registry credentials: the
+managed registry's push token, scoped to the build's repositories, or the
+org's external username/password) and recorded for the org's purge. The
+agent reads each per-platform manifest by digest (refusing a body whose
+SHA-256 does not match), takes the platform from it or its config blob, and
+puts one index under the tag; sources must be pinned by digest in the same
+repository as the index (nothing is copied between repositories). Toward
+external registries it applies the builds' SSRF guard to the registry, to
+the token realm a `WWW-Authenticate: Bearer` challenge names (HTTPS only)
+and to a blob redirect (followed by hand, without credentials); requests
+never follow redirects on their own. Credentials go only to the registry
+(Basic after a `Basic` challenge) or the guarded realm. Emulation
+(`facts.build_emulation`, read from `/proc/sys/fs/binfmt_misc`) is only a
+placement hint: Kubeify never installs QEMU.
 
 **Build context.** The build context and the Dockerfile are resolved inside
 the build container (`realpath`, following every symbolic link the

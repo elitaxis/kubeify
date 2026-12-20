@@ -295,6 +295,11 @@ message Command {
     // Fetches a repository and reports how it would build (Dockerfile or
     // Railpack detection). Answered with `source_detected`.
     SourceDetect source_detect = 65;
+    // Native multi-arch builds (n86): pushes one OCI image index over the
+    // per-platform images a fan-out built. Sealed: carries registry
+    // credentials. Answered with `image_index_pushed`. Needs the
+    // `multiarch_builds` capability.
+    PushImageIndex push_image_index = 69;
 
     // Operations (Phase 3). Tags 40+ are reserved for operations commands.
     // An interactive PTY (container exec or host shell); input arrives as
@@ -563,6 +568,7 @@ message CommandResult {
     RegistryStatus registry_status = 62;
     RegistryGcResult registry_gc = 63;
     SourceDetected source_detected = 64;
+    ImageIndexPushed image_index_pushed = 69;
 
     // Operations (Phase 3).
     ChannelClosed channel_closed = 40;
@@ -633,6 +639,10 @@ message HostFacts {
   // plane never lets user-supplied hosts point at the control-plane
   // host's addresses (SSRF guard).
   repeated string host_addresses = 14;
+  // Platforms this host runs by emulation (QEMU registered in
+  // binfmt_misc, e.g. `linux/arm64` on an amd64 host): its builds may
+  // target them when no server runs them natively (decision n86).
+  repeated string build_emulation = 20;
 }
 
 message ListeningPort {
@@ -1317,6 +1327,12 @@ message BuildImage {
   // not imported; it is refreshed). Agents of earlier releases ignore it
   // and build as usual.
   bool refresh_base = 15;
+  // Limits of the org's BuildKit daemon on this server (decision n86, the
+  // server's build settings): CPU in millicores and memory in bytes, 0 =
+  // none. A change recreates the daemon once no build of the org runs.
+  // Agents without the `multiarch_builds` capability ignore them.
+  uint32 builder_cpu_millis = 30;
+  uint64 builder_memory_bytes = 31;
 }
 
 message BuiltImage {
@@ -1331,6 +1347,41 @@ message BuiltImage {
   // Dockerfile builds: the first TCP port the built stage `EXPOSE`s (0:
   // none), for a resource whose port Kubeify chose.
   uint32 exposed_port = 5;
+}
+
+// One image index to push (`PushImageIndex`).
+message ImageIndexSpec {
+  // Compose service ("" for single-image builds).
+  string component = 1;
+  // Where the index goes: `registry/repository:tag`.
+  string push_ref = 2;
+  // The per-platform images it lists, pinned by digest, all in the same
+  // repository as `push_ref` (`registry/repository@sha256:...`). An image
+  // index among them contributes its own platform manifests.
+  repeated string sources = 3;
+}
+
+// Pushes one OCI image index per entry of `images` to `registry` (decision
+// n86): the manifests of the sources are read, flattened into one index
+// (one entry per platform; a platform listed twice is refused) and put
+// under the tag of `push_ref`. Nothing is built or copied: the sources are
+// in the same repository.
+message PushImageIndex {
+  BuildRegistry registry = 1;
+  repeated ImageIndexSpec images = 2;
+  // The SSRF guard of builds (see `GitSourceSpec`): external registries
+  // and token realms resolving into these networks are refused unless
+  // listed in `allowed_hosts`.
+  repeated string internal_networks = 3;
+  repeated string allowed_hosts = 4;
+  // The org the images belong to (its deletion purges the sealed command).
+  string org_id = 5;
+}
+
+message ImageIndexPushed {
+  // One per `PushImageIndex.images`, in order: `digest` and `pinned` name
+  // the index.
+  repeated BuiltImage images = 1;
 }
 
 // Fetches `source` (shallow) into a scratch container and reports what a

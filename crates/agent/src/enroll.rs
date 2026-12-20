@@ -123,7 +123,7 @@ pub async fn enroll_with(
         None => token.join_address().to_owned(),
     };
     let fp = *token.ca_fingerprint();
-    let info = crate::agent_info();
+    let info = crate::agent_info_for(&paths.state_dir);
     let (key_der, csr) = identity::new_key_and_csr(&info.hostname)?;
     let advertisement = mesh
         .advertisement()

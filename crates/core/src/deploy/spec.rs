@@ -1410,11 +1410,20 @@ impl ResourceSpec {
         if self.source.as_ref().is_some_and(Source::needs_build) {
             self.build.check(p);
         }
-        if self.builder() == Some(Builder::Railpack) && self.build.platforms.len() > 1 {
+        // Several platforms build one per server, natively (n86): only the
+        // platforms Railpack ships tools for.
+        if self.builder() == Some(Builder::Railpack)
+            && self.build.platforms.len() > 1
+            && self
+                .build
+                .platforms
+                .iter()
+                .any(|p| !matches!(p.as_str(), "linux/amd64" | "linux/arm64"))
+        {
             p.push(
                 "build/platforms",
                 "railpack_single_platform",
-                "Railpack builds for one platform at a time: list at most one platform, or build with a Dockerfile",
+                "Railpack builds several platforms only as linux/amd64 and linux/arm64, each natively on a server of that platform: list one platform, or only those two, or build with a Dockerfile",
             );
         }
     }
@@ -2345,8 +2354,10 @@ mod tests {
             .collect()
         };
         let two = serde_json::json!(["linux/amd64", "linux/arm64"]);
+        // Each natively on its own server (n86).
+        assert!(check("railpack", two.clone()).is_empty());
         assert_eq!(
-            check("railpack", two.clone()),
+            check("railpack", serde_json::json!(["linux/amd64", "linux/386"])),
             ["spec/build/platforms railpack_single_platform"]
         );
         assert!(check("railpack", serde_json::json!(["linux/arm64"])).is_empty());

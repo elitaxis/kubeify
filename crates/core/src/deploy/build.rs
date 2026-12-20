@@ -419,9 +419,11 @@ pub struct BuildSettings {
     /// Longest a build may run, in seconds (60–14400, default 1800).
     #[serde(default = "default_build_timeout")]
     pub timeout_seconds: u32,
-    /// Target platforms (`linux/amd64`, `linux/arm64`, ...). Empty: the
-    /// build server's own platform. Others need QEMU emulation on the build
-    /// server.
+    /// Target platforms (`linux/amd64`, `linux/arm64`, ...). Each builds
+    /// natively on a server of its architecture where one exists, in
+    /// parallel, and several are pushed as one image index (decision n86);
+    /// without one, by QEMU emulation on a build server that has it. Empty:
+    /// the platform of the servers the resource deploys to.
     #[serde(default)]
     pub platforms: Vec<String>,
 }

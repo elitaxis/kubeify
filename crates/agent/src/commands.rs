@@ -757,6 +757,7 @@ impl Executor {
                 | Kind::BuildCacheClear(_)
                 | Kind::RegistryEnsure(_)
                 | Kind::RegistryGc(_)
+                | Kind::PushImageIndex(_)
                 | Kind::EdgeApplyRouting(_)),
             ) => {
                 self.execute_docker(request_id, k, duration(command.timeout.as_ref()), cancel)
@@ -1278,6 +1279,13 @@ impl Executor {
                 Ok(out) => ok(Output::RegistryGc(out)),
                 Err(e) => failed(e, None),
             },
+            Kind::PushImageIndex(i) => {
+                let overrides = crate::docker::image_index::test_connect_overrides(rt.state_dir());
+                match crate::docker::image_index::push_with(&i, overrides, &report, &cancel).await {
+                    Ok(out) => ok(Output::ImageIndexPushed(out)),
+                    Err(e) => failed(e, None),
+                }
+            }
             // Routing (Phase 5).
             Kind::EdgeApplyRouting(r) => {
                 let docker = match rt.client() {

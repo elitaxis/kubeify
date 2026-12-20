@@ -150,6 +150,89 @@ pub struct ServerView {
     /// The cluster the server is a node of: its dedication is the
     /// cluster's and changes only there (`409 server_in_cluster`).
     pub cluster: Option<ServerClusterView>,
+    /// Build capacity and platforms (decision n86).
+    pub build: ServerBuildView,
+}
+
+/// A server's build capacity and the platforms it builds (decision n86).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = ServerBuild)]
+pub struct ServerBuildView {
+    /// Most builds it runs at once, as set (`null`: automatic).
+    pub concurrency: Option<u32>,
+    /// What applies now: the setting, else automatic: half its CPU cores,
+    /// at least 1 and at most 8 (1 when the cores are unknown).
+    pub effective_concurrency: u32,
+    /// Builds (and source detections) running there now; more wait for a
+    /// free slot.
+    pub running: u32,
+    /// CPU limit of each of its BuildKit daemons, in CPUs (`null`: none).
+    pub cpus: Option<f64>,
+    /// Memory limit of each of its BuildKit daemons, MiB (`null`: none).
+    pub memory_mb: Option<u32>,
+    /// The platform it builds natively (`linux/amd64`; `null`: unknown
+    /// architecture).
+    pub platform: Option<String>,
+    /// Platforms it builds by QEMU emulation (from its host facts).
+    pub emulated_platforms: Vec<String>,
+}
+
+impl ServerBuildView {
+    /// From the stored facts as placement reads them (raw JSON: the
+    /// CPU cores and emulated platforms), without settings.
+    fn of_server(s: &Server) -> Self {
+        let facts = s.facts.as_ref();
+        let cores = facts
+            .and_then(|f| f["cpu_cores"].as_u64())
+            .and_then(|c| u32::try_from(c).ok());
+        Self {
+            concurrency: None,
+            effective_concurrency: kubeify_core::deploy::multiarch::auto_build_concurrency(cores),
+            running: 0,
+            cpus: None,
+            memory_mb: None,
+            platform: kubeify_core::deploy::multiarch::server_platform(&s.arch).map(str::to_owned),
+            emulated_platforms: facts
+                .and_then(|f| f["build_emulation"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str())
+                .filter(|p| kubeify_core::deploy::build::PLATFORMS.contains(p))
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    /// Applies the server's settings and running builds.
+    fn apply(&mut self, settings: kubeify_db::build_capacity::ServerBuildSettings, running: i64) {
+        self.concurrency = settings.concurrency.and_then(|c| u32::try_from(c).ok());
+        if let Some(c) = self.concurrency.filter(|c| *c > 0) {
+            self.effective_concurrency = c;
+        }
+        self.running = u32::try_from(running).unwrap_or(u32::MAX);
+        self.cpus = settings.cpu_millis.map(|m| f64::from(m) / 1000.0);
+        self.memory_mb = settings.memory_mb.and_then(|m| u32::try_from(m).ok());
+    }
+}
+
+/// Fills in the build capacity of `views` (settings and running builds).
+async fn fill_build(pool: &sqlx::PgPool, views: &mut [ServerView]) -> Result<(), ApiError> {
+    use kubeify_db::build_capacity as cap;
+    let settings: BTreeMap<ServerId, cap::ServerBuildSettings> =
+        cap::all_settings(pool).await?.into_iter().collect();
+    let mut running: BTreeMap<ServerId, i64> =
+        cap::running_builds(pool).await?.into_iter().collect();
+    for (s, n) in kubeify_db::builds::running_detections(pool).await? {
+        *running.entry(s).or_default() += n;
+    }
+    for v in views {
+        let id = ServerId::from_uuid(v.id);
+        v.build.apply(
+            settings.get(&id).copied().unwrap_or_default(),
+            running.get(&id).copied().unwrap_or(0),
+        );
+    }
+    Ok(())
 }
 
 /// The cluster a server is a node of.
@@ -188,10 +271,13 @@ async fn view_of(
 ) -> Result<ServerView, ApiError> {
     let mut clusters = node_clusters(pool).await?;
     let cluster = clusters.remove(&s.id);
-    Ok(ServerView {
+    let mut v = [ServerView {
         cluster,
         ..ServerView::new(s, metrics)
-    })
+    }];
+    fill_build(pool, &mut v).await?;
+    let [v] = v;
+    Ok(v)
 }
 
 fn labels_of(v: &serde_json::Value) -> BTreeMap<String, String> {
@@ -204,6 +290,7 @@ impl ServerView {
             .facts
             .as_ref()
             .and_then(|f| serde_json::from_value::<HostFactsView>(f.clone()).ok());
+        let build = ServerBuildView::of_server(&s);
         Self {
             id: s.id.as_uuid(),
             labels: labels_of(&s.labels),
@@ -228,6 +315,7 @@ impl ServerView {
             enrolled_at: s.enrolled_at,
             removed_at: s.removed_at,
             cluster: None,
+            build,
         }
     }
 }
@@ -263,19 +351,19 @@ pub async fn list_servers(
         .map(|m| (m.server_id, m.into()))
         .collect();
     let mut clusters = node_clusters(&state.pool).await?;
-    Ok(Json(
-        servers
-            .into_iter()
-            .map(|s| {
-                let m = latest.remove(&s.id);
-                let cluster = clusters.remove(&s.id);
-                ServerView {
-                    cluster,
-                    ..ServerView::new(s, m)
-                }
-            })
-            .collect(),
-    ))
+    let mut views: Vec<ServerView> = servers
+        .into_iter()
+        .map(|s| {
+            let m = latest.remove(&s.id);
+            let cluster = clusters.remove(&s.id);
+            ServerView {
+                cluster,
+                ..ServerView::new(s, m)
+            }
+        })
+        .collect();
+    fill_build(&state.pool, &mut views).await?;
+    Ok(Json(views))
 }
 
 async fn load(state: &AppState, id: Uuid) -> Result<Server, ApiError> {
@@ -330,6 +418,73 @@ pub struct UpdateServerRequest {
     /// dedicated to an org count only for that org).
     #[serde(default)]
     pub purpose: Option<ServerPurpose>,
+    /// Build capacity (decision n86); replaces all three settings (an
+    /// omitted or `null` one goes back to its default).
+    #[serde(default)]
+    pub build: Option<ServerBuildSettingsRequest>,
+}
+
+/// A server's build settings.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ServerBuildSettingsRequest {
+    /// Most builds at once, 1–64 (`null`: automatic, half the CPU cores,
+    /// 1–8). Builds beyond it wait for a free slot.
+    #[serde(default)]
+    pub concurrency: Option<u32>,
+    /// CPU limit of each BuildKit daemon, 0.1–1024 CPUs (`null`: none).
+    #[serde(default)]
+    pub cpus: Option<f64>,
+    /// Memory limit of each BuildKit daemon, 512–4194304 MiB (`null`:
+    /// none). A build that needs more fails out of memory.
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
+}
+
+/// Checks build settings (errors under `build/...`).
+fn check_build_settings(
+    fields: &mut Fields,
+    b: &ServerBuildSettingsRequest,
+) -> kubeify_db::build_capacity::ServerBuildSettings {
+    use kubeify_core::deploy::multiarch as m;
+    if let Some(c) = b.concurrency
+        && !(1..=m::MAX_BUILD_CONCURRENCY).contains(&c)
+    {
+        fields.push(
+            "build/concurrency",
+            "out_of_range",
+            format!("between 1 and {}", m::MAX_BUILD_CONCURRENCY),
+        );
+    }
+    let cpu_millis = b.cpus.map(|c| (c * 1000.0).round());
+    if let Some(c) = cpu_millis
+        && !(c.is_finite()
+            && (f64::from(m::MIN_BUILDER_CPU_MILLIS)..=f64::from(m::MAX_BUILDER_CPU_MILLIS))
+                .contains(&c))
+    {
+        fields.push("build/cpus", "out_of_range", "between 0.1 and 1024");
+    }
+    if let Some(mb) = b.memory_mb
+        && !(m::MIN_BUILDER_MEMORY_MB..=m::MAX_BUILDER_MEMORY_MB).contains(&mb)
+    {
+        fields.push(
+            "build/memory_mb",
+            "out_of_range",
+            format!(
+                "between {} and {}",
+                m::MIN_BUILDER_MEMORY_MB,
+                m::MAX_BUILDER_MEMORY_MB
+            ),
+        );
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    kubeify_db::build_capacity::ServerBuildSettings {
+        concurrency: b.concurrency.and_then(|c| i32::try_from(c).ok()),
+        cpu_millis: cpu_millis
+            .filter(|c| c.is_finite() && c.abs() < 1e9)
+            .map(|c| c as i32),
+        memory_mb: b.memory_mb.and_then(|c| i32::try_from(c).ok()),
+    }
 }
 
 fn check_server_name(fields: &mut Fields, name: &str) -> String {
@@ -359,6 +514,9 @@ struct ServerSnapshot<'a> {
     name: &'a str,
     labels: BTreeMap<String, String>,
     purpose: ServerPurpose,
+    build_concurrency: Option<i32>,
+    build_cpu_millis: Option<i32>,
+    build_memory_mb: Option<i32>,
 }
 
 fn purpose_refusal(message: String, reason: &str) -> ApiError {
@@ -439,8 +597,9 @@ async fn check_builds_only(conn: &mut sqlx::PgConnection, server: &Server) -> Re
     Ok(())
 }
 
-/// Renames a server, replaces its labels or changes its purpose
-/// (`instance:servers`). A dedicated build server (`purpose: builds`)
+/// Renames a server, replaces its labels, changes its purpose or its
+/// build settings (`instance:servers`; `build`: concurrency and the CPU and
+/// memory limits of its build daemons, decision n86). A dedicated build server (`purpose: builds`)
 /// takes builds first and runs nothing else: making a server one is
 /// refused (409 with a `reason`) while resources of any org are placed
 /// there or deploying there (`workloads_present`; deleted resources do not
@@ -474,6 +633,10 @@ pub async fn update_server(
     if let Some(l) = &req.labels {
         check_labels(&mut fields, l);
     }
+    let build = req
+        .build
+        .as_ref()
+        .map(|b| check_build_settings(&mut fields, b));
     fields.finish()?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let current = db::lock_server(m.conn(), ServerId::from_uuid(server_id))
@@ -512,15 +675,26 @@ pub async fn update_server(
     if purpose != current.purpose {
         db::set_purpose(m.conn(), current.id, purpose).await?;
     }
+    let build_before = kubeify_db::build_capacity::settings(&mut *m.conn(), current.id).await?;
+    let build_after = build.unwrap_or(build_before);
+    if build_after != build_before {
+        kubeify_db::build_capacity::set_settings(m.conn(), current.id, build_after).await?;
+    }
     let before = ServerSnapshot {
         name: &current.name,
         labels: labels_of(&current.labels),
         purpose: current.purpose,
+        build_concurrency: build_before.concurrency,
+        build_cpu_millis: build_before.cpu_millis,
+        build_memory_mb: build_before.memory_mb,
     };
     let after = ServerSnapshot {
         name: &new_name,
         labels: labels.clone(),
         purpose,
+        build_concurrency: build_after.concurrency,
+        build_cpu_millis: build_after.cpu_millis,
+        build_memory_mb: build_after.memory_mb,
     };
     m.commit(
         AuditEntry::new(

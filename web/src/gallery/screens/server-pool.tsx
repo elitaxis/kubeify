@@ -95,6 +95,7 @@ function server(now: number, base: Partial<Server> & Pick<Server, "id" | "name">
     facts_at: iso(now, 6 * MIN),
     metrics: m,
     removed_at: null,
+    build: { concurrency: null, effective_concurrency: 2, running: 0, cpus: null, memory_mb: null, platform: "linux/amd64", emulated_platforms: [] },
     ...base,
   }
 }

@@ -42,6 +42,7 @@ pub mod attention;
 pub mod audit;
 pub mod auth;
 pub mod backups;
+pub mod build_capacity;
 pub mod builds;
 pub mod certs;
 pub mod chat;

@@ -5354,6 +5354,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/resources/{resource_id}/build-plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The platforms a deploy of the resource would build and where each group
+         *     of them would build now (`resource:read`): natively on a server of that
+         *     platform, or by QEMU emulation; `busy` when that server runs as many
+         *     builds as it may (the build would wait), `error_code` when none could
+         *     (`no_builder_for_platform`, `no_build_server`, ...). Nothing is
+         *     reserved; a deploy places its builds again.
+         */
+        get: operations["getBuildPlan"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/resources/{resource_id}/containers": {
         parameters: {
             query?: never;
@@ -6610,8 +6634,9 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * Renames a server, replaces its labels or changes its purpose
-         *     (`instance:servers`). A dedicated build server (`purpose: builds`)
+         * Renames a server, replaces its labels, changes its purpose or its
+         *     build settings (`instance:servers`; `build`: concurrency and the CPU and
+         *     memory limits of its build daemons, decision n86). A dedicated build server (`purpose: builds`)
          *     takes builds first and runs nothing else: making a server one is
          *     refused (409 with a `reason`) while resources of any org are placed
          *     there or deploying there (`workloads_present`; deleted resources do not
@@ -8265,6 +8290,39 @@ export interface components {
             /** @description User name (letters, digits, `._@-`). */
             username: string;
         };
+        /** @description A resource's build plan as the API shows it (decision n86). */
+        BuildPlan: {
+            /** @description One build per group. */
+            groups: components["schemas"]["BuildPlanGroup"][];
+            /** @description Target platforms (empty: the build server's own). */
+            platforms: string[];
+            /**
+             * @description Where they come from: `build_platforms` (the resource's setting),
+             *     `deploy_servers` (the platform of the servers it deploys to) or
+             *     `build_server` (unknown: the build server's own).
+             */
+            source: string;
+        };
+        /** @description Where one group of platforms would build now. */
+        BuildPlanGroup: {
+            /** @description That server runs as many builds as it may: the build would wait. */
+            busy: boolean;
+            /** @description Why no server would build it (`no_builder_for_platform`, ...). */
+            error_code?: string | null;
+            /** @description Message for `error_code`. */
+            message?: string | null;
+            /** @description Built natively (`false`: by QEMU emulation). */
+            native: boolean;
+            /** @description Platforms built together. */
+            platforms: string[];
+            /**
+             * Format: uuid
+             * @description The server it would build on now (`null`: none, see `error_code`).
+             */
+            server_id?: string | null;
+            /** @description That server's name. */
+            server_name?: string | null;
+        };
         /** @description Where and how a resource builds (spec §5 "Builds"). */
         BuildSettings: {
             /**
@@ -8281,9 +8339,11 @@ export interface components {
              */
             cache_mb?: number;
             /**
-             * @description Target platforms (`linux/amd64`, `linux/arm64`, ...). Empty: the
-             *     build server's own platform. Others need QEMU emulation on the build
-             *     server.
+             * @description Target platforms (`linux/amd64`, `linux/arm64`, ...). Each builds
+             *     natively on a server of its architecture where one exists, in
+             *     parallel, and several are pushed as one image index (decision n86);
+             *     without one, by QEMU emulation on a build server that has it. Empty:
+             *     the platform of the servers the resource deploys to.
              */
             platforms?: string[];
             /**
@@ -12822,6 +12882,13 @@ export interface components {
         HostFactsView: {
             /** @description Agent version. */
             agent_version: string;
+            /**
+             * @description Platforms the host runs by emulation (QEMU in binfmt_misc, e.g.
+             *     `linux/arm64` on an amd64 host): builds may target them there when
+             *     no server runs them natively (decision n86). Empty from older
+             *     agents.
+             */
+            build_emulation?: string[];
             /**
              * Format: int32
              * @description Logical CPUs.
@@ -17900,6 +17967,8 @@ export interface components {
             agent_version: string;
             /** @description CPU architecture. */
             arch: string;
+            /** @description Build capacity and platforms (decision n86). */
+            build: components["schemas"]["ServerBuild"];
             /**
              * Format: date-time
              * @description Expiry of the agent's current certificate.
@@ -17974,6 +18043,63 @@ export interface components {
             removed_at?: string | null;
             /** @description State. */
             status: components["schemas"]["ServerState"];
+        };
+        /** @description A server's build capacity and the platforms it builds (decision n86). */
+        ServerBuild: {
+            /**
+             * Format: int32
+             * @description Most builds it runs at once, as set (`null`: automatic).
+             */
+            concurrency?: number | null;
+            /**
+             * Format: double
+             * @description CPU limit of each of its BuildKit daemons, in CPUs (`null`: none).
+             */
+            cpus?: number | null;
+            /**
+             * Format: int32
+             * @description What applies now: the setting, else automatic: half its CPU cores,
+             *     at least 1 and at most 8 (1 when the cores are unknown).
+             */
+            effective_concurrency: number;
+            /** @description Platforms it builds by QEMU emulation (from its host facts). */
+            emulated_platforms: string[];
+            /**
+             * Format: int32
+             * @description Memory limit of each of its BuildKit daemons, MiB (`null`: none).
+             */
+            memory_mb?: number | null;
+            /**
+             * @description The platform it builds natively (`linux/amd64`; `null`: unknown
+             *     architecture).
+             */
+            platform?: string | null;
+            /**
+             * Format: int32
+             * @description Builds (and source detections) running there now; more wait for a
+             *     free slot.
+             */
+            running: number;
+        };
+        /** @description A server's build settings. */
+        ServerBuildSettingsRequest: {
+            /**
+             * Format: int32
+             * @description Most builds at once, 1–64 (`null`: automatic, half the CPU cores,
+             *     1–8). Builds beyond it wait for a free slot.
+             */
+            concurrency?: number | null;
+            /**
+             * Format: double
+             * @description CPU limit of each BuildKit daemon, 0.1–1024 CPUs (`null`: none).
+             */
+            cpus?: number | null;
+            /**
+             * Format: int32
+             * @description Memory limit of each BuildKit daemon, 512–4194304 MiB (`null`:
+             *     none). A build that needs more fails out of memory.
+             */
+            memory_mb?: number | null;
         };
         /** @description The cluster a server is a node of. */
         ServerClusterView: {
@@ -19490,6 +19616,7 @@ export interface components {
         };
         /** @description Change a server's name, labels or purpose (omitted fields unchanged). */
         UpdateServerRequest: {
+            build?: components["schemas"]["ServerBuildSettingsRequest"] | null;
             /** @description Replaces all labels. */
             labels?: {
                 [key: string]: string;
@@ -20102,6 +20229,8 @@ export type SchemaBackupSettingsView = components['schemas']['BackupSettingsView
 export type SchemaBackupSummary = components['schemas']['BackupSummary'];
 export type SchemaBackupView = components['schemas']['BackupView'];
 export type SchemaBasicAuthUser = components['schemas']['BasicAuthUser'];
+export type SchemaBuildPlan = components['schemas']['BuildPlan'];
+export type SchemaBuildPlanGroup = components['schemas']['BuildPlanGroup'];
 export type SchemaBuildSettings = components['schemas']['BuildSettings'];
 export type SchemaBuilder = components['schemas']['Builder'];
 export type SchemaBuiltinRoleInfo = components['schemas']['BuiltinRoleInfo'];
@@ -20627,6 +20756,8 @@ export type SchemaSelfBackupSettingsView = components['schemas']['SelfBackupSett
 export type SchemaSelfBackupView = components['schemas']['SelfBackupView'];
 export type SchemaSendChatMessage = components['schemas']['SendChatMessage'];
 export type SchemaServer = components['schemas']['Server'];
+export type SchemaServerBuild = components['schemas']['ServerBuild'];
+export type SchemaServerBuildSettingsRequest = components['schemas']['ServerBuildSettingsRequest'];
 export type SchemaServerClusterView = components['schemas']['ServerClusterView'];
 export type SchemaServerContainerView = components['schemas']['ServerContainerView'];
 export type SchemaServerContainers = components['schemas']['ServerContainers'];
@@ -35371,6 +35502,47 @@ export interface operations {
             };
             /** @description Missing resource:update. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getBuildPlan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Build plan. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BuildPlan"];
+                };
+            };
+            /** @description Missing resource:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown resource. */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
