@@ -458,13 +458,12 @@ async fn builds_use_a_context_once_and_say_where_it_came_from() {
 
     // It fails on the outdated agent, saying what to do, and the log
     // says who uploaded what. No secret value anywhere.
-    let mut detail = Value::Null;
     wait_until("the build fails", || async {
         let (_, v) = c.api.get(&format!("/api/v1/deployments/{id}")).await;
-        detail = v.clone();
         v["deployment"]["state"] == "failed"
     })
     .await;
+    let (_, detail) = c.api.get(&format!("/api/v1/deployments/{id}")).await;
     assert_eq!(
         detail["deployment"]["error_code"], "agent_outdated",
         "{detail}"
