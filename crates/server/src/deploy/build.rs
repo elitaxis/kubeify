@@ -551,6 +551,12 @@ pub async fn run(
     if let Some(p) = upload.as_ref().and_then(|u| u.platforms.clone()) {
         spec.build.platforms = p;
     }
+    // Who uploaded what comes first, also when the build cannot start.
+    if ctx.attempt() == 1
+        && let Some(u) = &upload
+    {
+        log(state, d.id, "system", &super::cli_build::origin_line(u)).await;
+    }
     // n86: target platforms, native groups, and the server Git lookups
     // run on (each group's build server is placed, by capacity, below).
     let plan = match super::multiarch::plan(
@@ -585,9 +591,6 @@ pub async fn run(
         return fail(c, m);
     }
     if ctx.attempt() == 1 {
-        if let Some(u) = &upload {
-            log(state, d.id, "system", &super::cli_build::origin_line(u)).await;
-        }
         super::multiarch::log_plan(state, d, &plan).await;
     }
 
