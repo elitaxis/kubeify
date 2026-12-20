@@ -48,4 +48,4 @@ pub mod vars;
 pub use origin::{DeployOrigin, OriginKind};
 pub use policy::{RuntimePolicy, Violation};
 pub use spec::{ResourceKind, ResourceSpec, Source};
-pub use state::{DeploymentState, Stage, StageState, Trigger};
+pub use state::{BUILD_ONLY_KEY, DeploymentState, Stage, StageState, Trigger};

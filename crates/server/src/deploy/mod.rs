@@ -60,7 +60,9 @@ use crate::jobs::Instrumented;
 use crate::metrics::Metrics;
 use crate::state::AppState;
 
-pub use job::{DeployHandler, DeployJob, ImageUpdateDeployJob, TeardownHandler, TeardownJob};
+pub use job::{
+    DeployHandler, DeployJob, ImageUpdateDeployJob, TeardownHandler, TeardownJob, UploadDeployJob,
+};
 
 /// The user-facing message of a refused managed-registry image.
 pub(crate) fn registry_refusal(e: &kubeify_core::Error) -> String {
@@ -80,7 +82,11 @@ pub fn register(
     };
     registry.register(Instrumented::new(deploy.clone(), metrics.clone()))?;
     registry.register(Instrumented::new(
-        job::ImageUpdateDeployHandler(deploy),
+        job::ImageUpdateDeployHandler(deploy.clone()),
+        metrics.clone(),
+    ))?;
+    registry.register(Instrumented::new(
+        job::UploadDeployHandler(deploy),
         metrics.clone(),
     ))?;
     registry.register(Instrumented::new(

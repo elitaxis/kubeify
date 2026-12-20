@@ -37,8 +37,14 @@ fn what(d: &Deployment) -> &str {
     if d.config["origin"]["kind"] == "image_update" {
         "image update"
     } else {
-        &d.trigger
+        trigger_name(d)
     }
+}
+
+/// The trigger's name (a build-only `kubeify build` is stored as
+/// `restart`, n88).
+fn trigger_name(d: &Deployment) -> &str {
+    d.trigger().map_or(d.trigger.as_str(), |t| t.as_str())
 }
 
 /// `deploy.started` for a queued deploy, redeploy or rollback (other
@@ -62,7 +68,7 @@ pub fn deploy_started(d: &Deployment, slug: &str) -> Option<Event> {
         .meta(json!({
             "deployment_id": d.id,
             "number": d.number,
-            "trigger": d.trigger,
+            "trigger": trigger_name(d),
             "origin": d.config["origin"]["kind"],
             "image": d.image,
         })),
@@ -116,7 +122,7 @@ pub fn deploy_finished(
             .meta(json!({
                 "deployment_id": d.id,
                 "number": d.number,
-                "trigger": d.trigger,
+                "trigger": trigger_name(d),
                 "origin": d.config["origin"]["kind"],
                 "error_code": code,
                 "kept_previous": kept_previous,

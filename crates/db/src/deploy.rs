@@ -1399,7 +1399,7 @@ impl Deployment {
 
     /// Typed trigger.
     pub fn trigger(&self) -> Result<Trigger, DbError> {
-        Trigger::parse(&self.trigger)
+        Trigger::of_row(&self.trigger, &self.config)
             .ok_or_else(|| DbError::Decode(format!("unknown trigger '{}'", self.trigger)))
     }
 }
@@ -1472,7 +1472,7 @@ pub async fn insert_deployment(
         r.environment_id as EnvironmentId,
         r.id as ResourceId,
         d.server_id as ServerId,
-        d.trigger.as_str(),
+        d.trigger.stored(),
         d.stages,
         d.release_id as Option<DeploymentId>,
         d.source_deployment_id as Option<DeploymentId>,
@@ -1647,7 +1647,8 @@ pub async fn active_deployment<'e>(
 
 /// How many replicas the resource runs now: those of its latest
 /// successful deployment that ran containers (a release, or a scale,
-/// restart or start of it; a stop runs none). `None` before the first.
+/// restart or start of it; a stop runs none, and neither does a
+/// build-only `kubeify build`, n88). `None` before the first.
 /// Saved but undeployed settings never count.
 pub async fn applied_replicas<'e>(
     e: impl PgExecutor<'e>,
@@ -1656,6 +1657,7 @@ pub async fn applied_replicas<'e>(
     Ok(sqlx::query_scalar!(
         r#"SELECT replicas FROM deployments
            WHERE resource_id = $1 AND state = 'succeeded' AND trigger <> 'stop'
+             AND config -> 'build_only' IS DISTINCT FROM 'true'::jsonb
            ORDER BY number DESC
            LIMIT 1"#,
         resource as ResourceId,

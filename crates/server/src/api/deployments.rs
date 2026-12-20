@@ -209,11 +209,11 @@ pub(crate) fn view(
         builder: built_with(&d.config),
         // Only deploys (and build-only `kubeify build`s) build; redeploys
         // and rollbacks reuse a release.
-        build_server_id: matches!(d.trigger.as_str(), "deploy" | "build")
+        build_server_id: matches!(d.trigger()?, Trigger::Deploy | Trigger::Build)
             .then(|| d.config["build"]["server_id"].as_str())
             .flatten()
             .and_then(|s| Uuid::parse_str(s).ok()),
-        built_images: matches!(d.trigger.as_str(), "deploy" | "build")
+        built_images: matches!(d.trigger()?, Trigger::Deploy | Trigger::Build)
             .then(|| d.config["build"]["images"].as_array())
             .flatten()
             .map(|a| {

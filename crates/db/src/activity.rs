@@ -196,7 +196,11 @@ pub async fn release_summaries<'e>(
            FROM resources r
            LEFT JOIN deployments cur ON cur.id = r.current_deployment_id
            LEFT JOIN LATERAL (
-               SELECT d.id, d.number, d.trigger, d.state, d.created_at, d.finished_at
+               -- A build-only `kubeify build` (n88) is stored as `restart`.
+               SELECT d.id, d.number,
+                      CASE WHEN d.config -> 'build_only' = 'true'::jsonb THEN 'build'
+                           ELSE d.trigger END AS trigger,
+                      d.state, d.created_at, d.finished_at
                FROM deployments d WHERE d.resource_id = r.id
                ORDER BY d.number DESC LIMIT 1
            ) lat ON TRUE

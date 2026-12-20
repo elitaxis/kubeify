@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 
 use super::controls;
-use super::job::{DeployJob, ImageUpdateDeployJob};
+use super::job::{DeployJob, ImageUpdateDeployJob, UploadDeployJob};
 use super::{initial_stages, snapshot};
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, AuditTarget, Mutation};
@@ -571,8 +571,28 @@ async fn start_fresh(
             if let Some(cli) = &req.upload {
                 super::cli_build::check_source(&spec)?;
                 super::cli_build::check_environment(state, env).await?;
-                super::cli_build::add_to_snapshot(state, resource, cli, &mut config, &mut secrets)
-                    .await?;
+                // The resource's secret build variables reach a Dockerfile
+                // the caller wrote only when the caller may read them.
+                let may_read_secrets = caller
+                    .authorize(
+                        Permission::EnvReadSecret,
+                        &crate::api::resources::resource_target(resource),
+                    )
+                    .is_ok();
+                super::cli_build::add_to_snapshot(
+                    state,
+                    resource,
+                    cli,
+                    may_read_secrets,
+                    &mut config,
+                    &mut secrets,
+                )
+                .await?;
+                // Build only (n88): stored as `restart` with this marker, a
+                // row every release decodes (`Trigger::stored`).
+                if req.trigger == Trigger::Build {
+                    config[kubeify_core::deploy::BUILD_ONLY_KEY] = Value::Bool(true);
+                }
             }
             let config_hash = snapshot::hash_config(&config);
             Source {
@@ -947,7 +967,16 @@ pub(crate) async fn insert_and_enqueue(
     // pull the tag, not the checked digest (Sol R3 B1).
     let image_update =
         e.trigger == Trigger::Deploy && super::image_updates::pins_of(&e.source.config).is_some();
-    let job = if image_update {
+    // A `kubeify build` (n88) likewise: an older worker would build the
+    // repository's head instead of the uploaded context.
+    let upload = matches!(e.trigger, Trigger::Deploy | Trigger::Build)
+        && super::cli_build::of(&e.source.config).is_some();
+    let job = if upload {
+        state
+            .queue
+            .enqueue_in(&mut *conn, &UploadDeployJob { deployment_id: id }, options)
+            .await?
+    } else if image_update {
         state
             .queue
             .enqueue_in(

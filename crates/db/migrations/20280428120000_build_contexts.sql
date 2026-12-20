@@ -38,13 +38,8 @@ CREATE TABLE build_context_chunks (
     PRIMARY KEY (context_id, seq)
 );
 
--- Build-only deployments (`kubeify build` without `--deploy`): trigger
--- `build`. The swap is NOT VALID under a short lock timeout (no scan);
--- `…120001` validates it.
-SET LOCAL lock_timeout = '5s';
--- kubeify:expand-safe: only widens the allowed triggers; every trigger the previous release writes stays allowed
-ALTER TABLE deployments DROP CONSTRAINT deployments_trigger_check;
--- kubeify:expand-safe: the widened list accepts every trigger the previous release writes; NOT VALID skips the scan
-ALTER TABLE deployments ADD CONSTRAINT deployments_trigger_check
-    CHECK (trigger IN ('deploy', 'redeploy', 'rollback', 'restart', 'stop', 'start', 'scale', 'build'))
-    NOT VALID;
+-- Build-only deployments (`kubeify build` without `--deploy`) keep a
+-- trigger every release knows (`restart`, never a release) and say what
+-- they are in their snapshot (`config.build_only`): the trigger CHECK is
+-- not widened, so a release before n88 (a rolling update, or a rollback
+-- of the control plane) still decodes every row it lists.

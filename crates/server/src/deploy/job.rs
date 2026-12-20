@@ -1,5 +1,6 @@
-//! The `deploy.run` and `resource.teardown` jobs (and `deploy.image_update`,
-//! an image update's `deploy.run` under a kind older workers do not claim).
+//! The `deploy.run` and `resource.teardown` jobs (and `deploy.image_update`
+//! and `deploy.upload`: an image update's and a `kubeify build`'s
+//! `deploy.run` under kinds older workers do not claim).
 //!
 //! `deploy.run` is idempotent: every agent command it dispatches carries an
 //! idempotency key derived from the deployment (`deploy:<id>:pull`,
@@ -49,6 +50,22 @@ pub struct ImageUpdateDeployJob {
 
 impl Job for ImageUpdateDeployJob {
     const KIND: &'static str = "deploy.image_update";
+    const MAX_ATTEMPTS: u32 = 3;
+}
+
+/// Runs one deployment built from a context uploaded with `kubeify build`
+/// (n88; build only or `--deploy`): a kind control planes before n88 do
+/// not claim. Their `deploy.run` worker knows nothing of `config.upload`:
+/// it would build and deploy the repository's head instead during a
+/// rolling upgrade.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadDeployJob {
+    /// The deployment.
+    pub deployment_id: DeploymentId,
+}
+
+impl Job for UploadDeployJob {
+    const KIND: &'static str = "deploy.upload";
     const MAX_ATTEMPTS: u32 = 3;
 }
 
@@ -177,7 +194,7 @@ async fn finish_with(
     skip: Option<Skip<'_>>,
 ) -> Result<(), JobError> {
     // A build-only deployment (`kubeify build`, n88) rolls nothing out.
-    let build_only = d.trigger == Trigger::Build.as_str();
+    let build_only = d.trigger().is_ok_and(|t| t == Trigger::Build);
     match end.state {
         DeploymentState::Succeeded if build_only => {
             set_stage(
@@ -323,7 +340,7 @@ fn outcome_audit(d: &Deployment, slug: &str, end: &End) -> Option<crate::audit::
         crate::audit::AuditEntry::new(action, target).metadata(json!({
             "deployment_id": d.id,
             "number": d.number,
-            "trigger": d.trigger,
+            "trigger": d.trigger().map_or(d.trigger.as_str(), |t| t.as_str()),
             "error_code": end.code,
             "error_message": end.message,
             "kept_previous": end.kept_previous,
@@ -564,6 +581,17 @@ fn command_failure(o: &CommandOutcome) -> (String, String) {
     )
 }
 
+/// The end of a build-only deployment (n88) whose image is pinned.
+fn build_only_end(d: &Deployment) -> End {
+    End {
+        state: DeploymentState::Succeeded,
+        code: None,
+        message: None,
+        kept_previous: true,
+        result: Some(json!({"build_only": true, "image_digest": d.image_digest})),
+    }
+}
+
 impl DeployHandler {
     async fn run(&self, d: Deployment, ctx: &JobContext) -> Result<(), JobError> {
         let state = &self.state;
@@ -606,6 +634,13 @@ impl DeployHandler {
             && matches!(trigger, Trigger::Deploy | Trigger::Build)
             && image_pins.is_none();
         set_stage(&mut stages, Stage::Queued, StageState::Succeeded, None);
+        // A build-only deployment whose image was pinned by an attempt that
+        // lost its lease before it finished: it is built, finish it.
+        if trigger == Trigger::Build && d.image_digest.is_some() {
+            set_stage(&mut stages, Stage::Build, StageState::Succeeded, None);
+            set_stage(&mut stages, Stage::Push, StageState::Succeeded, None);
+            return finish(state, &d, &mut stages, build_only_end(&d)).await;
+        }
         if trigger == Trigger::Build && !builds {
             return finish(
                 state,
@@ -766,14 +801,7 @@ impl DeployHandler {
             }
             // Build only (`kubeify build` without --deploy): done.
             if trigger == Trigger::Build {
-                let end = End {
-                    state: DeploymentState::Succeeded,
-                    code: None,
-                    message: None,
-                    kept_previous: true,
-                    result: Some(json!({"build_only": true, "image_digest": d.image_digest})),
-                };
-                return finish(state, &d, &mut stages, end).await;
+                return finish(state, &d, &mut stages, build_only_end(&d)).await;
             }
             set_stage(
                 &mut stages,
@@ -1084,6 +1112,18 @@ impl JobHandler for ImageUpdateDeployHandler {
     type Job = ImageUpdateDeployJob;
 
     async fn handle(&self, job: ImageUpdateDeployJob, ctx: JobContext) -> Result<(), JobError> {
+        self.0.handle_deployment(job.deployment_id, ctx).await
+    }
+}
+
+/// Handler for [`UploadDeployJob`]: the same deployment run.
+#[derive(Debug, Clone)]
+pub struct UploadDeployHandler(pub DeployHandler);
+
+impl JobHandler for UploadDeployHandler {
+    type Job = UploadDeployJob;
+
+    async fn handle(&self, job: UploadDeployJob, ctx: JobContext) -> Result<(), JobError> {
         self.0.handle_deployment(job.deployment_id, ctx).await
     }
 }

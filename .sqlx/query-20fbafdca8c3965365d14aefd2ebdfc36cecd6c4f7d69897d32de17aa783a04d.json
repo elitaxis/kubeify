@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT replicas FROM deployments\n           WHERE resource_id = $1 AND state = 'succeeded' AND trigger <> 'stop'\n           ORDER BY number DESC\n           LIMIT 1",
+  "query": "SELECT replicas FROM deployments\n           WHERE resource_id = $1 AND state = 'succeeded' AND trigger <> 'stop'\n             AND config -> 'build_only' IS DISTINCT FROM 'true'::jsonb\n           ORDER BY number DESC\n           LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "a60f8c4c426e015ea63f42734199569987478d1e0c2d1660fce971163feacec7"
+  "hash": "20fbafdca8c3965365d14aefd2ebdfc36cecd6c4f7d69897d32de17aa783a04d"
 }
