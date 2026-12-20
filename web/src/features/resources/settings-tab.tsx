@@ -14,6 +14,7 @@ import { errorMessage } from "@/lib/api/messages"
 import type { BuildSettings, Resource, ResourceSpec } from "@/lib/api/types"
 import { invalidate } from "@/lib/data"
 import { isBuildServer } from "@/features/servers/model"
+import { CliBuildTokenDialog } from "./cli-build"
 import { CronJobs } from "./cron-jobs"
 import { ResourceBackupsSettings } from "@/features/backups/resource-section"
 import { FileBrowser } from "./file-browser"
@@ -177,6 +178,9 @@ function BuildSection({ canEdit }: { canEdit: boolean }) {
   const [timeout, setTimeoutSeconds] = useState<number | null>(build.timeout_seconds ?? 1800)
   const [platforms, setPlatforms] = useState((build.platforms ?? []).join(", "))
   const [clearing, setClearing] = useState(false)
+  const [cliToken, setCliToken] = useState(false)
+  // `kubeify build` builds Dockerfile and Git sources (n88).
+  const cliBuilds = resource.spec.source?.type === "dockerfile" || resource.spec.source?.type === "git"
   const { save, errors, pending } = useSpecSave()
   const next: BuildSettings = {
     server_id: serverId === "auto" ? null : serverId,
@@ -229,6 +233,11 @@ function BuildSection({ canEdit }: { canEdit: boolean }) {
           <Button variant="ghost" onClick={() => setClearing(true)}>
             Clear build cache
           </Button>
+          {cliBuilds ? (
+            <Button variant="ghost" onClick={() => setCliToken(true)}>
+              Build from CLI
+            </Button>
+          ) : null}
         </SaveRow>
       </form>
       <ConfirmDialog
@@ -242,6 +251,7 @@ function BuildSection({ canEdit }: { canEdit: boolean }) {
           notify.success("Clearing the build cache")
         }}
       />
+      {cliToken ? <CliBuildTokenDialog resourceId={resource.id} resourceName={resource.name} onClose={() => setCliToken(false)} /> : null}
     </Section>
   )
 }
