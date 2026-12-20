@@ -32,6 +32,7 @@ pub mod dedication;
 pub mod git;
 pub mod image_updates;
 pub mod job;
+pub mod multiarch;
 pub mod ops;
 pub mod placement;
 pub mod policy;

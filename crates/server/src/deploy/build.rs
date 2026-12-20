@@ -535,14 +535,16 @@ pub async fn run(
     // Docker mode builds next to the app (the deployment's server); a
     // Kubernetes-mode resource has no server of its own (the deployment's
     // is the anchor this same rule chose).
-    let app_server = resource.server_id.map(|_| d.server_id);
     // A fork's pull request builds on a separate per-org BuildKit daemon,
     // which only agents announcing it run.
     let untrusted = untrusted_build(state, resource, &d.config).await?;
-    let builder = match choose_builder_for(state, resource, &spec, app_server, untrusted).await {
-        Ok(b) => b,
+    // n86: target platforms, native groups, and the server Git lookups
+    // run on (each group's build server is placed, by capacity, below).
+    let plan = match super::multiarch::plan(state, resource, &spec, d.server_id, untrusted).await {
+        Ok(p) => p,
         Err((c, m)) => return fail(c, m),
     };
+    let builder = plan.primary;
     bdb::set_deployment_build(&state.pool, d.id, None, Some(builder), None).await?;
     let builder_row = servers_db::get_server(&state.pool, builder).await?;
     let builder_name = builder_row
@@ -556,13 +558,7 @@ pub async fn run(
         return fail(c, m);
     }
     if ctx.attempt() == 1 {
-        log(
-            state,
-            d.id,
-            "system",
-            &format!("building on server {builder_name}"),
-        )
-        .await;
+        super::multiarch::log_plan(state, d, &plan).await;
     }
 
     // What: the repository and, for compose, the stack.
@@ -737,6 +733,9 @@ pub async fn run(
     }
 
     let mut built: Vec<Value> = Vec::new();
+    // n86: per-platform images an index lists, and where each group built.
+    let mut build_children: Vec<Value> = Vec::new();
+    let mut build_servers: Vec<Value> = Vec::new();
     let mut built_with_railpack = false;
     // The builder the main image resolved to, and its Dockerfile's port.
     let mut main_build: Option<(kubeify_core::deploy::railpack::Resolved, Option<u16>)> = None;
@@ -807,7 +806,7 @@ pub async fn run(
                         actions: vec!["pull", "push"],
                     })
                     .collect::<Vec<_>>(),
-                timeout + Duration::from_secs(1800),
+                timeout + state.config.deploy.build_queue_timeout + Duration::from_secs(1800),
             )
             .await
             .map_err(|e| JobError::retryable(e.to_string()))?;
@@ -845,7 +844,7 @@ pub async fn run(
                 &hex::encode(Sha256::digest(git_ref.as_bytes()))[..16]
             )
         });
-        let cmd = AgentCommand::BuildImage(Box::new(pb::BuildImage {
+        let base = pb::BuildImage {
             build_id: d.id.as_uuid().simple().to_string(),
             resource_id: resource.id.to_string(),
             org_id: resource.org_id.to_string(),
@@ -881,7 +880,7 @@ pub async fn run(
                 .iter()
                 .filter_map(|k| bundle.build_env.get(k).map(|v| (k.clone(), v.clone())))
                 .collect(),
-            platforms: spec.build.platforms.clone(),
+            platforms: plan.platforms.clone(),
             registry: Some(reg),
             cache_key: cache_key.unwrap_or_default(),
             cache_max_bytes: u64::from(spec.build.cache_mb) * 1024 * 1024,
@@ -894,34 +893,32 @@ pub async fn run(
                 .iter()
                 .any(|b| b.builder.may_use_railpack())
                 .then(railpack_tools),
-        }));
-        set_stage(
+            ..Default::default()
+        };
+        // n86: one build per platform group (waiting for build capacity),
+        // in parallel; several groups end in one image index.
+        let result = match super::multiarch::build(
+            state,
+            hub,
+            resource,
+            &spec,
+            d,
             stages,
-            Stage::Build,
-            StageState::Running,
-            Some(&format!("building on {builder_name}")),
-        );
-        db::set_deployment_state(&state.pool, d.id, DeploymentState::Building, stages).await?;
-        let rec = hub
-            .dispatch(
-                builder,
-                &cmd,
-                &dispatch_opts(d, "build", timeout + Duration::from_secs(300)),
-            )
-            .await
-            .map_err(|e| JobError::retryable(e.to_string()))?;
-        db::set_deployment_command(&state.pool, d.id, rec.id).await?;
-        let out = relay(state, hub, d, stages, rec.id, ctx, Relay::Build).await?;
-        let result = match (&out.state, &out.output) {
-            (CommandState::Succeeded, Some(CommandOutput::BuildImage(r))) => (**r).clone(),
-            (CommandState::Cancelled, _) => {
-                let (c, m) = failure(&out);
-                return Ok(Err(End::cancelled(&c, m)));
+            ctx,
+            &plan,
+            base,
+            &target,
+            timeout,
+            (&url, &git_ref),
+        )
+        .await?
+        {
+            Ok(b) => {
+                build_children = b.children;
+                build_servers = b.placements;
+                b.result
             }
-            _ => {
-                let (c, m) = failure(&out);
-                return fail(c, m);
-            }
+            Err(end) => return Ok(Err(end)),
         };
         match git::after_fetch(
             state,
@@ -998,12 +995,16 @@ pub async fn run(
             )),
         );
     }
+    // The per-platform images are recorded for registry GC (kept with
+    // their index), not deployed: they stay out of the snapshot.
+    let mut recorded = built.clone();
+    recorded.extend(build_children);
     bdb::set_deployment_build(
         &state.pool,
         d.id,
         prepared.commit.as_deref(),
         None,
-        (!built.is_empty()).then_some(&Value::Array(built.clone())),
+        (!recorded.is_empty()).then_some(&Value::Array(recorded)),
     )
     .await?;
 
@@ -1092,6 +1093,9 @@ pub async fn run(
     }
     config["commit"] = prepared.commit.clone().map_or(Value::Null, Value::String);
     config["build"] = json!({"server_id": builder.as_uuid(), "images": built});
+    if !build_servers.is_empty() && !plan.platforms.is_empty() {
+        config["build"]["servers"] = Value::Array(build_servers);
+    }
     let image_digest = if let Some(stack) = &prepared.stack {
         let mut services = Vec::new();
         bundle.services.clear();
