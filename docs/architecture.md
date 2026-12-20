@@ -878,6 +878,36 @@ build). After each build the agent evicts the least recently used branch
 caches of the resource beyond `build.cache_mb` (0 disables the cache).
 `POST /resources/{id}/build-cache/clear` removes them.
 
+**Shared cache** (`deploy::build_cache`, [n87](decisions.md#n87)). The
+second layer can live in the registry instead, shared by every build
+server: `build.cache_backend` (`auto` = registry on the managed registry,
+local on an external one; `local`; `registry`). The control plane plans
+each build's cache — backend (untrusted builds and agents without
+`build_cache_registry` fall back to local), the key
+(`kubeify_core::deploy::build_cache`: resource, component, branch key,
+arch from the platforms or the server's `uname -m`), the refs to import
+(this branch's and the default branch's, when recorded live) and to export
+(`<image repo>/cache:<branch>-<arch>`, `mode=max`, `image-manifest=true`,
+`ignore-error=true`), and the push token's extra scope (pull/push on the
+cache repository). After the build it records `build_cache_entries` from
+the agent's `BuildImageResult.cache`, evicts the least recently used
+entries over `cache_mb` (registry ones are marked evicted; the registry
+collector deletes their tags) and, for the local backend, the build-server
+choice prefers the server with the warmest cache (`prefer_affinity`).
+
+```text
+ build server A ──export──▶ registry <org>/<res>/cache:<main>-amd64 ◀──import── build server B
+                                       <org>/<res>/cache:<dev>-amd64  (new branch: imports main's too)
+```
+
+**Build insights.** The agent parses BuildKit's plain progress
+(`#5 [2/4] RUN …`, `#5 DONE 1.2s`, `#5 CACHED`) into steps (bounded,
+scrubbed; `docker/build_insights.rs`) and returns them; the control plane
+stores a `build_runs` row per build (started with the build, closed by
+the deployment's end), the last uncached duration per step
+(`build_step_durations`) for "time saved", and serves a deployment's
+insights, the org's history and analytics (Builds page).
+
 **Build inputs.** Non-secret build variables become build arguments
 (explicit `build_args` win); secret build variables become BuildKit
 secrets (`RUN --mount=type=secret,id=NAME`), written to the build
@@ -912,7 +942,9 @@ leader every `deploy.registry_gc_interval`, or `POST
 /instance/registry/gc`): `kubeify_core::deploy::build::gc_select` keeps
 every digest run by the current release, a deployment in flight or one of
 the last `keep_images` releases of the resource (rollbacks reference by
-digest), deletes the other built tags and runs the registry's garbage
+digest), deletes the other built tags — plus the build cache tags no build
+uses any more (evicted, cleared, or of deleted resources; live cache tags
+are never selected) — and runs the registry's garbage
 collector (`--delete-untagged`). It never starts while a build is in flight
 and builds wait for it before pushing.
 

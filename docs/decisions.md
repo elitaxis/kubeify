@@ -4705,3 +4705,81 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     reason under the command. `agent.join_address`, when set, always wins
     (an operator's explicit choice), and `kubeify-server issue-join-token`
     keeps using it or the domain.
+- <a id="n87"></a>**2026-12-19, spec §5 (builds) / n5, n53, n54: a shared
+  persistent build cache and build insights, natively (Depot-like, no
+  Depot service).** Builds kept a per-org BuildKit store and a per
+  resource/branch `type=local` cache on whichever server built last, so a
+  build on another build server, or the first build of a new branch,
+  started cold, and nobody could see which steps ran or what the cache
+  saved.
+  - **Backends.** `build.cache_backend` (omitted = `auto`, so stored specs
+    stay byte-identical): `auto` shares the cache in the registry when the
+    org pushes to the managed registry and keeps it local on an external
+    one (no surprise tags on Docker Hub); `registry` opts an external
+    registry in; `local` keeps it on the build server. `cache_mb` caps
+    either; 0 still turns the cache off.
+  - **Registry cache.** BuildKit's `type=registry` cache (`mode=max`,
+    `image-manifest=true`, OCI media types) per resource, component, branch
+    and architecture: `<image repository>/cache:<branch key>-<arch>` on the
+    managed registry (a repository of its own: the push token gains
+    pull/push on exactly that repository, and no resource can pull it as
+    an image, `owns_registry_repository`), `<image repository>:buildcache-…`
+    on an external one (most allow no nested paths). Every build server
+    reads it, so a second build on another server is warm. The export
+    carries `ignore-error=true`: a registry that refuses or loses the cache
+    never fails a build, the agent logs `[cache] warning…` and the entry is
+    not recorded as written; a missing tag is the same import warning.
+  - **Default-branch fallback.** A branch without a cache also imports
+    the default branch's (GitHub's `default_branch` when known, else `main`
+    then `master`): registry refs Kubeify recorded, or the local directory
+    when it exists on that server (`BuildImage.cache_fallback_key`).
+  - **Per architecture.** The key's arch part comes from the target
+    platforms (else the build server's `uname -m`); the native arch keeps
+    the local directory layout of earlier releases, so existing local
+    caches stay warm. A build split by architecture caches each part
+    separately, and steps carry their `platform`.
+  - **Cache affinity (local).** With the local backend the build-server
+    choice prefers the server holding the resource's most recently used
+    cache, when it is ready, in the tier `pick_builder` would choose from
+    (n54: build servers first) and at most one build busier than the least
+    busy one; a chosen build server always wins.
+  - **Cap and collection.** Entries are recorded per build
+    (`build_cache_entries`: size, builds, hit steps). Over `cache_mb` the
+    least recently used are evicted (never the one just used): local
+    directories by the agent as before, registry entries marked evicted and
+    never imported again; the registry collector deletes evicted, cleared
+    and deleted resources' cache tags and keeps every live one (cache
+    manifests are tagged, so `--delete-untagged` leaves them). Rows of
+    purged resources are pruned. On an external registry Kubeify neither
+    measures (size 0) nor deletes cache tags; use its own retention.
+  - **Trust (n5).** Untrusted builds (a fork's pull request) never touch
+    the registry cache: they use the local backend under a key of their own
+    (`branch_key(ref, untrusted)`) on the org's untrusted daemon and import
+    no default-branch cache, so a fork can neither poison what trusted
+    builds read nor read what they wrote.
+  - **Insights.** The agent parses BuildKit's plain progress into steps
+    (name, duration, cached, state, platform; at most 1000 per build, names
+    scrubbed and capped at 256 characters, control characters dropped,
+    hostile vertex numbers ignored) and reports them with what each image
+    did with its cache (`BuildImageResult.steps`, `.cache`). The control
+    plane stores one `build_runs` row per build (closed as failed or
+    cancelled with its deployment) and the last uncached duration of each
+    step (`build_step_durations`, keyed without BuildKit's `[n/m]`
+    counter); a cached step's "time saved" is that duration. APIs: a
+    deployment's build insights, a resource's cache (list, clear a branch
+    or all), the org's build history and 7/30-day analytics (count,
+    success rate, p50/p95 duration, cache hit rate, time saved), filtered
+    to resources the caller may read.
+  - **Compatibility.** New proto fields use numbers 40+; agents announce
+    `build_cache_registry`. An agent without it gets the local cache (the
+    control plane logs why), reports no steps, and the insights show none.
+  - **What Depot does differently.** Depot runs its own builder fleet with
+    a persistent NVMe cache per project, attached to one native builder per
+    architecture, and shares it between users and CI without a registry
+    round trip; Kubeify keeps builds on the user's servers and shares
+    through the registry (import/export costs a little time per build), plus
+    the build server's own BuildKit store when affinity lands it there.
+  - Not done: insights for failed builds (a failed `BuildImage` returns no
+    output, so their rows carry no steps), cross-resource fallback (a
+    preview environment's resources start from their own cache), size and
+    deletion on external registries, a CLI.
