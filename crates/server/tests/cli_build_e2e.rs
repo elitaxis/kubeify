@@ -292,7 +292,13 @@ async fn cli_build_and_deploy_end_to_end() {
     let rid = app["id"].as_str().unwrap().to_owned();
 
     // The token: deploy:create on this resource only.
-    let secret = format!("kbt_{}", uuid::Uuid::now_v7().simple());
+    // The shape of a real token (`kbt_` + 43 URL-safe characters).
+    let mut secret = format!(
+        "kbt_{}{}",
+        uuid::Uuid::now_v7().simple(),
+        uuid::Uuid::now_v7().simple()
+    );
+    secret.truncate(4 + 43);
     kubeify_db::auth::insert_api_token(
         &db.pool,
         &kubeify_db::auth::NewApiToken {

@@ -8,8 +8,9 @@
 //! context used once, build only vs. deploy, the log line naming the
 //! uploader, an agent without the capability failing with
 //! `agent_outdated`, restricted environments), housekeeping deleting the
-//! context, and the CLI's whole flow (`kubeify_cli::commands::build`)
-//! including its exit codes.
+//! context, every build server of a build (one per platform group, n86)
+//! being granted the context, and the CLI's whole flow
+//! (`kubeify_cli::commands::build`) including its exit codes.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -18,7 +19,8 @@ mod common;
 use std::io::Write as _;
 use std::time::Duration;
 
-use kubeify_core::{ResourceId, UserId};
+use kubeify_core::{DeploymentId, ResourceId, ServerId, UserId};
+use kubeify_db::build_contexts as cdb;
 use kubeify_db::testing::TestDatabase;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -57,7 +59,10 @@ async fn token(
     resource: Option<Uuid>,
     expires_in: time::Duration,
 ) -> String {
-    let secret = format!("kbt_{}", Uuid::now_v7().simple());
+    // The shape of a real token (`kbt_` + 43 URL-safe characters): the
+    // server refuses anything else before looking it up.
+    let mut secret = format!("kbt_{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    secret.truncate(4 + 43);
     let perms: Vec<String> = perms.iter().map(|p| (*p).to_owned()).collect();
     kubeify_db::auth::insert_api_token(
         &db.pool,
@@ -237,7 +242,7 @@ async fn uploads_need_a_valid_token_with_deploy_create_on_the_resource() {
     let good = token(
         &c.db,
         c.owner,
-        &["deploy:create", "resource:read", "log:read"],
+        &["deploy:create", "resource:read", "log:read", "project:read"],
         None,
         time::Duration::days(1),
     )
@@ -275,7 +280,7 @@ async fn uploads_need_a_valid_token_with_deploy_create_on_the_resource() {
     let reader = token(
         &c.db,
         c.owner,
-        &["resource:read"],
+        &["resource:read", "project:read"],
         None,
         time::Duration::days(1),
     )
@@ -319,16 +324,21 @@ async fn size_cap_malformed_hostile_and_truncated_uploads() {
     let t = token(
         &c.db,
         c.owner,
-        &["deploy:create", "resource:read"],
+        &["deploy:create", "resource:read", "project:read"],
         None,
         time::Duration::days(1),
     )
     .await;
 
     // Over 1 MiB (the test cap), declared: 413 before reading.
+    // Pseudo-random (xorshift), so gzip cannot shrink it under the cap.
     let mut noise = vec![0_u8; 1536 * 1024];
-    for (i, b) in noise.iter_mut().enumerate() {
-        *b = u8::try_from((i * 7919 + i / 13) % 251).unwrap();
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    for b in &mut noise {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = x.to_le_bytes()[3];
     }
     let big = tar_gz(&[("Dockerfile", b"FROM scratch\n"), ("blob", &noise)]);
     assert!(big.len() > 1024 * 1024);
@@ -415,7 +425,7 @@ async fn builds_use_a_context_once_and_say_where_it_came_from() {
     let t = token(
         &c.db,
         c.owner,
-        &["deploy:create", "resource:read", "log:read"],
+        &["deploy:create", "resource:read", "log:read", "project:read"],
         None,
         time::Duration::days(1),
     )
@@ -516,6 +526,147 @@ async fn builds_use_a_context_once_and_say_where_it_came_from() {
     .await;
     assert_eq!(st, 403, "{v}");
     assert_eq!(v["reason"], "source_not_allowed");
+    drop(c.s);
+}
+
+async fn granted(db: &TestDatabase, context: Uuid) -> Vec<Uuid> {
+    sqlx::query_scalar("SELECT server_ids FROM build_contexts WHERE id = $1")
+        .bind(context)
+        .fetch_optional(&db.pool)
+        .await
+        .unwrap()
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_build_server_of_a_build_may_fetch_its_context() {
+    let c = setup(&[
+        kubeify_core::deploy::context::CAPABILITY,
+        kubeify_core::deploy::railpack::CAPABILITY,
+    ])
+    .await;
+    // An external registry, so the build gets as far as its dispatch
+    // (nothing connects to it here).
+    let org: Uuid = sqlx::query_scalar("SELECT org_id FROM resources WHERE id = $1")
+        .bind(Uuid::parse_str(&c.app).unwrap())
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap();
+    expect(
+        &c.api
+            .put(
+                &format!("/api/v1/orgs/{org}/registry"),
+                json!({"mode": "external", "external_url": "registry.example.com/acme",
+                       "external_username": "ci", "external_password": "registry-pw"}),
+            )
+            .await,
+        200,
+    );
+    let t = token(
+        &c.db,
+        c.owner,
+        &["deploy:create", "resource:read", "log:read", "project:read"],
+        None,
+        time::Duration::hours(1),
+    )
+    .await;
+    let (st, ctx) = upload(&c.base, &c.app, &t, tar_gz(CTX)).await;
+    assert_eq!(st, 201, "{ctx}");
+    let context = Uuid::parse_str(ctx["id"].as_str().unwrap()).unwrap();
+    let (st, d) = post_bearer(
+        &c.base,
+        &format!("/api/v1/resources/{}/builds", c.app),
+        &t,
+        json!({"context_id": ctx["id"]}),
+    )
+    .await;
+    assert_eq!(st, 202, "{d}");
+    let id = d["id"].as_str().unwrap().to_owned();
+    let dep = DeploymentId::from_uuid(Uuid::parse_str(&id).unwrap());
+    let app_server: Uuid = sqlx::query_scalar("SELECT id FROM servers WHERE name = 'app-1'")
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap();
+    // The job dispatches the build (no agent answers, so it keeps
+    // building) and grants the context to that build server.
+    wait_until("the build server is granted the context", || async {
+        if granted(&c.db, context).await == vec![app_server] {
+            return true;
+        }
+        let (_, v) = c.api.get(&format!("/api/v1/deployments/{id}")).await;
+        let state = v["deployment"]["state"].as_str().unwrap_or_default();
+        if matches!(state, "failed" | "cancelled" | "succeeded") {
+            let (_, logs) = c.api.get(&format!("/api/v1/deployments/{id}/logs")).await;
+            panic!("the build ended before its grant: {v} {logs}");
+        }
+        false
+    })
+    .await;
+    let detail = expect(&c.api.get(&format!("/api/v1/deployments/{id}")).await, 200);
+    assert_eq!(detail["deployment"]["state"], "building", "{detail}");
+    // Another platform group's build server joins the grant (idempotent);
+    // both may read the context, a server without a grant may not.
+    let arm = insert_server(&c.db, "build-arm", &[]).await;
+    let stranger = insert_server(&c.db, "stranger", &[]).await;
+    for _ in 0..2 {
+        assert!(
+            cdb::grant(&c.db.pool, context, dep, ServerId::from_uuid(arm))
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(granted(&c.db, context).await, vec![app_server, arm]);
+    for s in [app_server, arm] {
+        assert!(
+            cdb::readable(&c.db.pool, context, dep, ServerId::from_uuid(s))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert!(
+        cdb::readable(&c.db.pool, context, dep, ServerId::from_uuid(stranger))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Not for another deployment's build.
+    assert!(
+        cdb::readable(
+            &c.db.pool,
+            context,
+            DeploymentId::from_uuid(Uuid::now_v7()),
+            ServerId::from_uuid(arm)
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    // A build waiting (for capacity, or for its agent) outlives the
+    // upload TTL: a claimed context goes only when its deployment ended.
+    sqlx::query("UPDATE build_contexts SET expires_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(context)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    cdb::expire(&c.db.pool).await.unwrap();
+    assert_eq!(contexts(&c.db).await, 1);
+    assert!(
+        cdb::readable(&c.db.pool, context, dep, ServerId::from_uuid(arm))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Once the build ends nobody reads it, and housekeeping deletes it.
+    let (st, v) = c
+        .api
+        .post(&format!("/api/v1/deployments/{id}/cancel"), json!({}))
+        .await;
+    assert_eq!(st, 202, "{v}");
+    wait_until("the context is deleted", || async {
+        contexts(&c.db).await == 0
+    })
+    .await;
     drop(c.s);
 }
 
