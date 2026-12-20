@@ -500,68 +500,39 @@ pub(super) async fn finish_image(
 }
 
 /// The total size (config and layers) of the OCI manifest `r` points at, in
-/// the registry the build pushed to. Best effort: 0 when the registry
-/// cannot be asked (an external registry's token dance, plain HTTP).
+/// the managed registry the build pushed to. External registries are never
+/// asked (n87: Kubeify neither measures nor deletes their cache tags), so
+/// this never leaves the mesh. The request goes through the guarded
+/// registry client of image indexes (no automatic redirects). Best effort:
+/// 0 when it cannot be asked.
 pub(super) async fn registry_cache_size(registry: &pb::BuildRegistry, r: &str) -> u64 {
+    if !measured(registry) {
+        return 0;
+    }
     let Ok(parsed) = kubeify_core::validate::ImageRef::parse(r) else {
         return 0;
     };
     let Some(tag) = parsed.tag().map(str::to_owned) else {
         return 0;
     };
-    let url = format!(
-        "https://{}/v2/{}/manifests/{tag}",
-        registry.address,
-        parsed.repository()
-    );
-    let reg = registry.clone();
-    let work = tokio::task::spawn_blocking(move || -> Option<u64> {
-        let mut cfg = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(20)))
-            .http_status_as_error(false)
-            .user_agent(format!("kubeify-agent/{}", crate::VERSION));
-        if !reg.ca_pem.is_empty() {
-            let certs: Vec<ureq::tls::Certificate<'static>> = ureq::tls::parse_pem(&reg.ca_pem)
-                .filter_map(|i| match i {
-                    Ok(ureq::tls::PemItem::Certificate(c)) => Some(c),
-                    _ => None,
-                })
-                .collect();
-            cfg = cfg.tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
-                    .build(),
-            );
-        }
-        let agent: ureq::Agent = cfg.build().into();
-        let mut req = agent.get(&url).header(
-            "Accept",
-            "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
-        );
-        if !reg.token.is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", reg.token));
-        } else if !reg.username.is_empty() {
-            use base64::Engine as _;
-            let basic = base64::engine::general_purpose::STANDARD
-                .encode(format!("{}:{}", reg.username, reg.password));
-            req = req.header("Authorization", format!("Basic {basic}"));
-        }
-        let mut resp = req.call().ok()?;
-        if resp.status().as_u16() != 200 {
-            return None;
-        }
-        let body = resp
-            .body_mut()
-            .with_config()
-            .limit(4 * 1024 * 1024)
-            .read_to_string()
-            .ok()?;
-        Some(manifest_size(&body))
-    });
-    match tokio::time::timeout(Duration::from_secs(30), work).await {
-        Ok(Ok(Some(n))) => n,
+    let Ok(client) = super::super::image_index::Client::new(registry, &[], &[]) else {
+        return 0;
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(30),
+        client.manifest(parsed.repository(), &tag),
+    )
+    .await
+    {
+        Ok(Ok((_, body))) => manifest_size(&String::from_utf8_lossy(&body)),
         _ => 0,
     }
+}
+
+/// Whether a registry's cache sizes are measured: the managed registry
+/// only (it comes with its CA bundle; an external one has none).
+fn measured(registry: &pb::BuildRegistry) -> bool {
+    !registry.ca_pem.is_empty()
 }
 
 /// Config plus layer sizes of an OCI image manifest (0: not one).
@@ -584,6 +555,34 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn only_the_managed_registry_is_measured() {
+        let external = pb::BuildRegistry {
+            address: "registry.example.com".into(),
+            username: "u".into(),
+            password: "p".into(),
+            ..Default::default()
+        };
+        assert!(!measured(&external));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Never asked (an unroutable name would otherwise be resolved).
+        assert_eq!(
+            rt.block_on(registry_cache_size(
+                &external,
+                "registry.example.com/o/r:buildcache-main-amd64"
+            )),
+            0
+        );
+        let managed = pb::BuildRegistry {
+            ca_pem: b"-----BEGIN CERTIFICATE-----".to_vec(),
+            ..external
+        };
+        assert!(measured(&managed));
+    }
 
     struct Parsed {
         steps: Vec<pb::BuildStep>,

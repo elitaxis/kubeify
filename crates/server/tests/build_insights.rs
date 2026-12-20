@@ -715,14 +715,55 @@ async fn deployment_end_closes_its_build() {
     idb::record_step_durations(&c.db.pool, app, &[])
         .await
         .unwrap();
+    let npm = (
+        String::new(),
+        "linux/amd64".to_owned(),
+        "RUN npm ci".to_owned(),
+    );
     assert_eq!(
-        idb::step_durations(&c.db.pool, app).await.unwrap(),
-        vec![(
-            String::new(),
-            "linux/amd64".to_owned(),
-            "RUN npm ci".to_owned(),
-            35_000
-        )]
+        idb::step_durations(&c.db.pool, app, std::slice::from_ref(&npm))
+            .await
+            .unwrap(),
+        vec![(npm.0.clone(), npm.1.clone(), npm.2.clone(), 35_000)]
+    );
+    // Only the steps asked for are read.
+    let other = (
+        String::new(),
+        "linux/amd64".to_owned(),
+        "RUN make".to_owned(),
+    );
+    assert!(
+        idb::step_durations(&c.db.pool, app, &[other])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // At most MAX_STEP_DURATIONS_PER_RESOURCE per resource, the most
+    // recently updated (steps named after a timestamp cannot grow it).
+    let many: Vec<(String, String, String, i64)> = (0..idb::MAX_STEP_DURATIONS_PER_RESOURCE + 5)
+        .map(|i| (String::new(), String::new(), format!("RUN echo {i}"), 1))
+        .collect();
+    idb::record_step_durations(&c.db.pool, app, &many)
+        .await
+        .unwrap();
+    // The first row is now the oldest.
+    sqlx::query("UPDATE build_step_durations SET updated_at = now() - interval '1 day' WHERE step = 'RUN npm ci'")
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(idb::trim_step_durations(&c.db.pool, app).await.unwrap(), 6);
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM build_step_durations WHERE resource_id = $1")
+            .bind(app)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, idb::MAX_STEP_DURATIONS_PER_RESOURCE);
+    assert!(
+        idb::step_durations(&c.db.pool, app, &[npm])
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -760,6 +801,31 @@ async fn registry_collection_keeps_live_cache_tags() {
             format!("{repo}:{tag}")
         }
     };
+    // While a build of the resource is in flight its evicted tags wait:
+    // the build may export the same tag again before it records it.
+    let running = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
+                                  number, trigger, state, build_server_id)
+         SELECT $1, org_id, project_id, environment_id, id, $3, 99, 'deploy', 'building', $3
+         FROM resources WHERE id = $2",
+    )
+    .bind(running)
+    .bind(app)
+    .bind(c.server)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let plan = expect(&c.api.get("/api/v1/instance/registry/gc").await, 200);
+    assert!(
+        !plan["delete"].to_string().contains(&tag_of(evicted).await),
+        "{plan}"
+    );
+    sqlx::query("UPDATE deployments SET state = 'failed' WHERE id = $1")
+        .bind(running)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
     let plan = expect(&c.api.get("/api/v1/instance/registry/gc").await, 200);
     let delete: Vec<String> = serde_json::from_value(plan["delete"].clone()).unwrap();
     assert!(delete.contains(&tag_of(evicted).await), "{plan}");

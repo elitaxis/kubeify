@@ -217,6 +217,11 @@ pub async fn collectable_cache_tags<'e>(
                              WHERE l.backend = 'registry' AND l.registry = c.registry
                                AND l.repository = c.repository AND l.tag = c.tag
                                AND l.evicted_at IS NULL AND l.id <> c.id)
+             -- A build in flight may export this very tag again (its entry
+             -- is recorded only when it ends): wait for it.
+             AND NOT EXISTS (SELECT 1 FROM deployments d
+                             WHERE d.resource_id = c.resource_id
+                               AND d.state IN ('queued', 'building', 'pushing', 'deploying'))
            ORDER BY c.repository, c.tag"#,
         address,
     )
@@ -402,16 +407,31 @@ pub async fn get_run<'e>(
     .await?)
 }
 
-/// The last uncached duration of steps (`(component, platform, step)` →
-/// ms) of a resource.
+/// The last uncached duration of the steps `keys` (`(component,
+/// platform, step)`) of a resource: only those a build's result names.
 pub async fn step_durations<'e>(
     e: impl PgExecutor<'e>,
     resource: Uuid,
+    keys: &[(String, String, String)],
 ) -> Result<Vec<(String, String, String, i64)>, DbError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut c, mut p, mut s) = (Vec::new(), Vec::new(), Vec::new());
+    for (component, platform, step) in keys {
+        c.push(component.clone());
+        p.push(platform.clone());
+        s.push(step.clone());
+    }
     Ok(sqlx::query!(
-        "SELECT component, platform, step, duration_ms FROM build_step_durations
-         WHERE resource_id = $1",
+        "SELECT d.component, d.platform, d.step, d.duration_ms FROM build_step_durations d
+         JOIN UNNEST($2::text[], $3::text[], $4::text[]) AS k(c, p, s)
+           ON d.component = k.c AND d.platform = k.p AND d.step = k.s
+         WHERE d.resource_id = $1",
         resource,
+        &c,
+        &p,
+        &s,
     )
     .fetch_all(e)
     .await?
@@ -419,6 +439,9 @@ pub async fn step_durations<'e>(
     .map(|r| (r.component, r.platform, r.step, r.duration_ms))
     .collect())
 }
+
+/// Most step durations kept per resource (the most recently updated).
+pub const MAX_STEP_DURATIONS_PER_RESOURCE: i64 = 2000;
 
 /// Records the uncached durations of steps that ran.
 pub async fn record_step_durations<'e>(
@@ -453,16 +476,44 @@ pub async fn record_step_durations<'e>(
     Ok(())
 }
 
-/// Forgets step durations not seen for 30 days (in small batches).
-pub async fn prune_step_durations(pool: &PgPool) -> Result<u64, DbError> {
+/// Keeps at most [`MAX_STEP_DURATIONS_PER_RESOURCE`] step durations of a
+/// resource (the most recently updated): a build with ever-changing step
+/// names (a timestamp in a `RUN`) cannot grow the table without bound.
+pub async fn trim_step_durations<'e>(
+    e: impl PgExecutor<'e>,
+    resource: Uuid,
+) -> Result<u64, DbError> {
     Ok(sqlx::query!(
-        "DELETE FROM build_step_durations WHERE ctid IN (
-             SELECT ctid FROM build_step_durations
-             WHERE updated_at < now() - interval '30 days' LIMIT 2000)"
+        "DELETE FROM build_step_durations WHERE resource_id = $1 AND ctid IN (
+             SELECT ctid FROM build_step_durations WHERE resource_id = $1
+             ORDER BY updated_at DESC OFFSET $2)",
+        resource,
+        MAX_STEP_DURATIONS_PER_RESOURCE,
     )
-    .execute(pool)
+    .execute(e)
     .await?
     .rows_affected())
+}
+
+/// Forgets step durations not seen for 30 days, in batches of 2000 until
+/// none is left (at most 100 batches a run, so housekeeping keeps up).
+pub async fn prune_step_durations(pool: &PgPool) -> Result<u64, DbError> {
+    let mut total = 0;
+    for _ in 0..100 {
+        let n = sqlx::query!(
+            "DELETE FROM build_step_durations WHERE ctid IN (
+                 SELECT ctid FROM build_step_durations
+                 WHERE updated_at < now() - interval '30 days' LIMIT 2000)"
+        )
+        .execute(pool)
+        .await?
+        .rows_affected();
+        total += n;
+        if n < 2000 {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 // -------------------------------------------------------- history/analytics

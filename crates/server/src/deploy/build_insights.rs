@@ -124,8 +124,23 @@ pub async fn finish(
     resource: &Resource,
     result: &pb::BuildImageResult,
 ) -> Option<String> {
+    // Only the steps this build ran (never the resource's whole table).
+    let mut keys: Vec<(String, String, String)> = result
+        .steps
+        .iter()
+        .filter(|s| !bc::is_internal_step(&s.name))
+        .map(|s| {
+            (
+                s.component.clone(),
+                s.platform.clone(),
+                bc::step_key(&s.name),
+            )
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
     let known: BTreeMap<(String, String, String), i64> =
-        match idb::step_durations(&state.pool, resource.id.as_uuid()).await {
+        match idb::step_durations(&state.pool, resource.id.as_uuid(), &keys).await {
             Ok(rows) => rows
                 .into_iter()
                 .map(|(c, p, s, d)| ((c, p, s), d))
@@ -150,7 +165,10 @@ pub async fn finish(
             },
         )
         .await?;
-        idb::record_step_durations(&state.pool, resource.id.as_uuid(), &sum.durations).await
+        idb::record_step_durations(&state.pool, resource.id.as_uuid(), &sum.durations).await?;
+        idb::trim_step_durations(&state.pool, resource.id.as_uuid())
+            .await
+            .map(|_| ())
     }
     .await;
     if let Err(e) = saved {

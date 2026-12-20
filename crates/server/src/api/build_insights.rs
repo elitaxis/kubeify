@@ -259,6 +259,33 @@ pub async fn clear_build_cache(
         all.extend(chosen.iter().filter_map(|e| e.server_id));
         sends.extend(all.into_iter().map(|s| (s, String::new())));
     }
+    let local: Vec<Uuid> = chosen
+        .iter()
+        .filter(|e| e.backend == "local")
+        .map(|e| e.id)
+        .collect();
+    let shared: Vec<Uuid> = chosen
+        .iter()
+        .filter(|e| e.backend == "registry")
+        .map(|e| e.id)
+        .collect();
+    let mut servers: Vec<Uuid> = sends.iter().map(|(s, _)| *s).collect();
+    servers.sort_unstable();
+    servers.dedup();
+    // The bookkeeping and its audit event in one transaction; the agents
+    // are told only once it committed.
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    idb::delete_entries(m.conn(), &local).await?;
+    idb::evict(m.conn(), &shared).await?;
+    m.commit(
+        AuditEntry::new("resource.build_cache.clear", resource_audit(&r)).metadata(
+            serde_json::json!({
+                "servers": servers, "branch": branch,
+                "local_entries": local.len(), "registry_entries": shared.len(),
+            }),
+        ),
+    )
+    .await?;
     if let Some(hub) = state.agents.as_ref() {
         for (s, key) in &sends {
             let cmd = AgentCommand::BuildCacheClear(Box::new(pb::BuildCacheClear {
@@ -277,31 +304,6 @@ pub async fn clear_build_cache(
             }
         }
     }
-    let local: Vec<Uuid> = chosen
-        .iter()
-        .filter(|e| e.backend == "local")
-        .map(|e| e.id)
-        .collect();
-    let shared: Vec<Uuid> = chosen
-        .iter()
-        .filter(|e| e.backend == "registry")
-        .map(|e| e.id)
-        .collect();
-    let mut servers: Vec<Uuid> = sends.iter().map(|(s, _)| *s).collect();
-    servers.sort_unstable();
-    servers.dedup();
-    let m = Mutation::begin(&state.pool, &caller).await?;
-    idb::delete_entries(&state.pool, &local).await?;
-    idb::evict(&state.pool, &shared).await?;
-    m.commit(
-        AuditEntry::new("resource.build_cache.clear", resource_audit(&r)).metadata(
-            serde_json::json!({
-                "servers": servers, "branch": branch,
-                "local_entries": local.len(), "registry_entries": shared.len(),
-            }),
-        ),
-    )
-    .await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(BuildCacheCleared {
