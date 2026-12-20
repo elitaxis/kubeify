@@ -4881,6 +4881,49 @@
         }
       }
     },
+    "/api/v1/deployments/{deployment_id}/build-insights": {
+      "get": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "A deployment's build insights: its steps, cache hits and time saved\n(`resource:read`).",
+        "operationId": "getBuildInsights",
+        "parameters": [
+          {
+            "name": "deployment_id",
+            "in": "path",
+            "description": "Deployment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The build.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildInsights"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such deployment, no access, or it built nothing.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/deployments/{deployment_id}/cancel": {
       "post": {
         "tags": [
@@ -15468,6 +15511,187 @@
         }
       }
     },
+    "/api/v1/orgs/{org_id}/builds": {
+      "get": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "The org's builds, newest first: only resources the caller may read\n(`resource:read`; any member of the org may ask).",
+        "operationId": "listOrgBuilds",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "resource_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "server_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "`running`, `succeeded`, `failed` or `cancelled`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "branch",
+            "in": "query",
+            "description": "The Git ref as configured.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Only builds started in the last N days (1–90).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Builds started before this time (RFC 3339; the previous page's\n`next_before`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (1–200, default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Builds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildHistory"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such org (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A filter is invalid.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/builds/analytics": {
+      "get": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Build analytics of the org (count, success rate, p50/p95 duration,\ncache hit rate, time saved) over 7 or 30 days: only resources the\ncaller may read.",
+        "operationId": "getBuildAnalytics",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "description": "UTC calendar days including today: 7 (default) or 30.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Build analytics.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildAnalytics"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such org (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unsupported reporting window.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/orgs/{org_id}/certificates": {
       "get": {
         "tags": [
@@ -19322,13 +19546,13 @@
         }
       }
     },
-    "/api/v1/resources/{resource_id}/build-cache/clear": {
-      "post": {
+    "/api/v1/resources/{resource_id}/build-cache": {
+      "get": {
         "tags": [
           "builds"
         ],
-        "summary": "Clears the resource's build cache on its build servers\n(`resource:update`).",
-        "operationId": "clearBuildCache",
+        "summary": "Lists a resource's build caches (`resource:read`).",
+        "operationId": "listBuildCache",
         "parameters": [
           {
             "name": "resource_id",
@@ -19342,11 +19566,80 @@
           }
         ],
         "responses": {
+          "200": {
+            "description": "Cache entries.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildCacheList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/build-cache/clear": {
+      "post": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Clears the resource's build cache: one branch (`?branch=`) or all of it,\nlocal and shared (`resource:update`). Local caches are removed on their\nbuild servers; shared registry caches are never imported again and\ntheir tags go at the next registry garbage collection.",
+        "operationId": "clearBuildCache",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "branch",
+            "in": "query",
+            "description": "Only this branch (as listed in `branch`); omit to clear everything.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
           "202": {
-            "description": "Clearing on every build server that built it."
+            "description": "Clearing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildCacheCleared"
+                }
+              }
+            }
           },
           "403": {
             "description": "Missing resource:update.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource, or no cache for that branch.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -28998,6 +29291,449 @@
           }
         }
       },
+      "BuildAnalytics": {
+        "type": "object",
+        "description": "The org's build analytics.",
+        "required": [
+          "days",
+          "summary",
+          "daily"
+        ],
+        "properties": {
+          "daily": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BuildDay"
+            },
+            "description": "Oldest first."
+          },
+          "days": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/BuildStats"
+          }
+        }
+      },
+      "BuildCacheCleared": {
+        "type": "object",
+        "description": "What a clear did.",
+        "required": [
+          "local_entries",
+          "registry_entries",
+          "servers"
+        ],
+        "properties": {
+          "local_entries": {
+            "type": "integer",
+            "description": "Local cache directories queued for removal on their build servers.",
+            "minimum": 0
+          },
+          "registry_entries": {
+            "type": "integer",
+            "description": "Registry caches no build imports any more (their tags are deleted\nat the next registry garbage collection).",
+            "minimum": 0
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Build servers a removal was sent to."
+          }
+        }
+      },
+      "BuildCacheEntryView": {
+        "type": "object",
+        "description": "One build cache of a resource.",
+        "required": [
+          "id",
+          "component",
+          "branch",
+          "arch",
+          "backend",
+          "untrusted",
+          "size_bytes",
+          "builds",
+          "hits",
+          "created_at",
+          "last_used_at"
+        ],
+        "properties": {
+          "arch": {
+            "type": "string",
+            "description": "`amd64`, `arm64`, ... (several platforms joined by `_`)."
+          },
+          "backend": {
+            "type": "string",
+            "description": "`local` (on `server_id`) or `registry` (shared by every build server)."
+          },
+          "branch": {
+            "type": "string",
+            "description": "The Git ref the builds were of, as configured."
+          },
+          "builds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Builds that used it, and those that imported a cache."
+          },
+          "component": {
+            "type": "string",
+            "description": "Compose service (\"\" for single-image builds)."
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "hit_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Build steps served from the cache, among all steps of those builds\n(0–1; `null` before a build reported steps)."
+          },
+          "hits": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "last_used_at": {
+            "type": "string"
+          },
+          "reference": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Registry caches: `repository:tag` in the push registry."
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "server_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes (0: unknown, e.g. on an external registry)."
+          },
+          "untrusted": {
+            "type": "boolean",
+            "description": "Written by untrusted code (a fork's pull request; local only)."
+          }
+        }
+      },
+      "BuildCacheList": {
+        "type": "object",
+        "description": "A resource's build caches.",
+        "required": [
+          "setting",
+          "backend",
+          "cache_mb",
+          "used_bytes",
+          "items"
+        ],
+        "properties": {
+          "backend": {
+            "type": "string",
+            "description": "What builds use now: `local`, `registry`, or `none` (cache off)."
+          },
+          "cache_mb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The cap, MiB (0: off).",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BuildCacheEntryView"
+            },
+            "description": "Most recently used first."
+          },
+          "setting": {
+            "type": "string",
+            "description": "`auto`, `local` or `registry` (the resource's setting)."
+          },
+          "used_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes the listed entries hold (known sizes)."
+          }
+        }
+      },
+      "BuildDay": {
+        "type": "object",
+        "description": "A UTC calendar day, including days without builds.",
+        "required": [
+          "date",
+          "stats"
+        ],
+        "properties": {
+          "date": {
+            "type": "string"
+          },
+          "stats": {
+            "$ref": "#/components/schemas/BuildStats"
+          }
+        }
+      },
+      "BuildHistory": {
+        "type": "object",
+        "description": "A page of the org's builds.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BuildHistoryItem"
+            },
+            "description": "Newest first."
+          },
+          "next_before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `before` for the next page (`null`: no more)."
+          }
+        }
+      },
+      "BuildHistoryItem": {
+        "type": "object",
+        "description": "One build of the org.",
+        "required": [
+          "deployment_id",
+          "deployment_number",
+          "resource_id",
+          "resource_name",
+          "project_id",
+          "environment_id",
+          "git_ref",
+          "arch",
+          "cache_backend",
+          "state",
+          "started_at",
+          "total_steps",
+          "cached_steps",
+          "time_saved_ms"
+        ],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "cache_backend": {
+            "type": "string"
+          },
+          "cache_hit_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cached_steps": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deployment_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "deployment_number": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "environment_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "git_ref": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "resource_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "resource_name": {
+            "type": "string"
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "server_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "time_saved_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total_steps": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "BuildInsights": {
+        "type": "object",
+        "description": "A deployment's build.",
+        "required": [
+          "deployment_id",
+          "state",
+          "git_ref",
+          "arch",
+          "cache_backend",
+          "started_at",
+          "total_steps",
+          "cached_steps",
+          "time_saved_ms",
+          "steps",
+          "steps_truncated"
+        ],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "cache_backend": {
+            "type": "string",
+            "description": "`none`, `local` or `registry`."
+          },
+          "cache_hit_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`cached_steps / total_steps` (`null` without steps)."
+          },
+          "cached_steps": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deployment_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "git_ref": {
+            "type": "string"
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`running`, `succeeded`, `failed`, `cancelled`."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BuildStepView"
+            },
+            "description": "In build order, per image."
+          },
+          "steps_truncated": {
+            "type": "boolean",
+            "description": "More steps ran than were kept (1000 at most)."
+          },
+          "time_saved_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total_steps": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "BuildSettings": {
         "type": "object",
         "description": "Where and how a resource builds (spec §5 \"Builds\").",
@@ -29005,6 +29741,10 @@
           "allow_app_server": {
             "type": "boolean",
             "description": "Deprecated and ignored (decision n54): builds run on the resource's\nown server by default, and only the environment's \"require a build\nserver\" setting stops that. Still accepted and kept so older\nclients and stored specs keep working."
+          },
+          "cache_backend": {
+            "$ref": "#/components/schemas/CacheBackend",
+            "description": "Where the build cache lives (decision n87): omitted (`auto`) =\nshared in the registry when the org pushes to the managed registry,\non the build server otherwise; `local` or `registry` to choose.\n`cache_mb` caps either."
           },
           "cache_mb": {
             "type": "integer",
@@ -29035,6 +29775,140 @@
           }
         },
         "additionalProperties": false
+      },
+      "BuildStats": {
+        "type": "object",
+        "description": "Build totals. Durations count finished builds only.",
+        "required": [
+          "total",
+          "running",
+          "succeeded",
+          "failed",
+          "cancelled",
+          "cached_steps",
+          "total_steps",
+          "time_saved_seconds"
+        ],
+        "properties": {
+          "cache_hit_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Build steps served from the cache among all build steps (0–1)."
+          },
+          "cached_steps": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "cancelled": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "failed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "p50_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "p95_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "running": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "succeeded": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "success_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Successes among successes and failures (0–1)."
+          },
+          "time_saved_seconds": {
+            "type": "number",
+            "format": "double",
+            "description": "Sum of the last uncached durations of steps that were cached."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total_steps": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "BuildStepView": {
+        "type": "object",
+        "description": "One step of a build.",
+        "required": [
+          "component",
+          "platform",
+          "name",
+          "duration_ms",
+          "cached",
+          "state",
+          "index"
+        ],
+        "properties": {
+          "cached": {
+            "type": "boolean"
+          },
+          "component": {
+            "type": "string",
+            "description": "Compose service (\"\" for single-image builds)."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "internal": {
+            "type": "boolean",
+            "description": "BuildKit's own step (loading the definition, exporting): not\ncounted as a build step."
+          },
+          "name": {
+            "type": "string",
+            "description": "As BuildKit names it (scrubbed, at most 256 characters)."
+          },
+          "platform": {
+            "type": "string"
+          },
+          "saved_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Cached steps: the last uncached duration of the same step."
+          },
+          "state": {
+            "type": "string",
+            "description": "`done`, `cached`, `error`, `canceled`, `incomplete`."
+          }
+        }
       },
       "Builder": {
         "type": "string",
@@ -29081,6 +29955,15 @@
             "description": "Permissions."
           }
         }
+      },
+      "CacheBackend": {
+        "type": "string",
+        "description": "Where a resource's build cache lives (`build.cache_backend`).",
+        "enum": [
+          "auto",
+          "local",
+          "registry"
+        ]
       },
       "Canary": {
         "type": "object",
