@@ -163,3 +163,20 @@ export function branches<T extends CacheEntryLike>(entries: readonly T[]): { bra
 export function branchName(ref: string): string {
   return ref.replace(/^refs\/heads\//, "")
 }
+
+// Further pages of the build history, tied to the query they were loaded for (org, days, filters).
+export interface MorePages<T> {
+  key: string
+  pages: T[][]
+  next: string | null
+}
+
+// The further pages to show for the current query: none when they were loaded for another one.
+export function pagesFor<T>(more: MorePages<T> | null, key: string): T[][] {
+  return more && more.key === key ? more.pages : []
+}
+
+// Adds a page loaded for `key`, starting over when the pages so far belong to another query.
+export function addPage<T>(prev: MorePages<T> | null, key: string, items: T[], next: string | null): MorePages<T> {
+  return { key, pages: prev && prev.key === key ? [...prev.pages, items] : [items], next }
+}

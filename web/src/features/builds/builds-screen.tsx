@@ -1,7 +1,7 @@
 "use client"
 
 import Link from "next/link"
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Ref } from "@/components/ui/copyable"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
@@ -20,7 +20,7 @@ import type { BuildAnalytics, BuildHistory, BuildHistoryItem, BuildStats } from 
 import { apiKey, useApi, usePolling } from "@/lib/data"
 import { formatDateTime, formatRelative, plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
-import { backendLabel, branchName, buildState, formatMs, formatRate } from "./model"
+import { addPage, backendLabel, branchName, buildState, formatMs, formatRate, type MorePages, pagesFor } from "./model"
 import styles from "./builds.module.css"
 
 const day = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric" })
@@ -159,29 +159,36 @@ function History({ orgId, days }: { orgId: string; days: number }) {
   const [state, setState] = useState("")
   const [branch, setBranch] = useState("")
   const [resourceId, setResourceId] = useState("")
-  const [pages, setPages] = useState<BuildHistoryItem[][]>([])
-  const [pageNext, setPageNext] = useState<string | null>(null)
+  // Further pages belong to the query (org, days, filters) they were loaded for: another query starts from its
+  // first page, and an answer that arrives after the query changed is dropped.
+  const [more, setMore] = useState<MorePages<BuildHistoryItem> | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
   const query = { days, limit: 50, state: state || undefined, branch: branch.trim() || undefined, resource_id: resourceId || undefined }
   const key = apiKey(`/orgs/${orgId}/builds`, query)
+  const current = useRef(key)
+  useEffect(() => {
+    current.current = key
+  }, [key])
   const first = useApi<BuildHistory>(key)
   const live = first.data?.items.some((item) => item.state === "running") ?? false
   usePolling(key, live ? 5000 : 30_000)
+  const pages = useMemo(() => pagesFor(more, key), [more, key])
   const rows = useMemo(() => [...(first.data?.items ?? []), ...pages.flat()], [first.data, pages])
-  const next = pages.length ? pageNext : first.data?.next_before
+  const next = pages.length && more ? more.next : first.data?.next_before
   // The resources seen so far, for the filter.
   const resources = useMemo(() => {
     const seen = new Map<string, string>()
     for (const row of rows) seen.set(row.resource_id, row.resource_name)
     return [...seen.entries()].sort((a, b) => a[1].localeCompare(b[1]))
   }, [rows])
-  const reset = () => setPages([])
+  const reset = () => setMore(null)
   const loadMore = async (before: string) => {
+    const asked = key
     setLoadingMore(true)
     try {
       const page = await api.get<BuildHistory>(`/orgs/${orgId}/builds`, { query: { ...query, before } })
-      setPages((current) => [...current, page.items])
-      setPageNext(page.next_before ?? null)
+      if (current.current !== asked) return
+      setMore((prev) => addPage(prev, asked, page.items, page.next_before ?? null))
     } finally {
       setLoadingMore(false)
     }

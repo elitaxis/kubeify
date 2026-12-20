@@ -2,7 +2,7 @@
 // TypeScript modules directly).
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { backendLabel, barWidth, branches, branchName, buildState, formatBytes, formatMs, formatRate, groupSteps, slowest, stepState } from "../../src/features/builds/model.ts"
+import { addPage, backendLabel, barWidth, branches, branchName, buildState, formatBytes, formatMs, formatRate, groupSteps, pagesFor, slowest, stepState } from "../../src/features/builds/model.ts"
 
 const step = (over) => ({ component: "", platform: "linux/amd64", name: "[1/2] RUN x", duration_ms: 0, cached: false, state: "done", index: 0, internal: false, saved_ms: null, ...over })
 
@@ -86,4 +86,17 @@ test("cache entries group by branch, most recently used first", () => {
   assert.equal(list[1].lastUsed, "2026-12-19T09:00:00Z")
   assert.equal(list[0].sizeBytes, 0)
   assert.deepEqual(branches([]), [])
+})
+
+test("history pages belong to the query they were loaded for", () => {
+  const a = "/orgs/1/builds?days=7"
+  const b = "/orgs/2/builds?days=7"
+  let more = addPage(null, a, [1, 2], "c1")
+  more = addPage(more, a, [3], null)
+  assert.deepEqual(pagesFor(more, a), [[1, 2], [3]])
+  // Another org or range: none of the old rows.
+  assert.deepEqual(pagesFor(more, b), [])
+  // A page for the new query starts over.
+  assert.deepEqual(addPage(more, b, [9], "c9"), { key: b, pages: [[9]], next: "c9" })
+  assert.deepEqual(pagesFor(null, a), [])
 })
