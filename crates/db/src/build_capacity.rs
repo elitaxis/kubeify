@@ -200,22 +200,113 @@ pub async fn wait_for_slot(
     Ok(())
 }
 
-/// Builds waiting for the same group key that queued before this one (and
-/// are still in flight): its place in the queue.
+/// One group of a build's plan as first made (n86): its position, key,
+/// platforms and whether it builds natively.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedGroup {
+    /// Position in the plan (the first keeps the single-build command
+    /// names).
+    pub index: i32,
+    /// Group key.
+    pub key: String,
+    /// Its platforms.
+    pub platforms: Vec<String>,
+    /// Built natively.
+    pub native: bool,
+}
+
+/// The plan a deployment's build was first given, or records `groups` as
+/// that plan (one waiting slot row per group, in one statement) and
+/// returns them. A resumed build therefore runs the same groups under the
+/// same command names, whatever servers exist by then.
+pub async fn fix_plan(
+    conn: &mut PgConnection,
+    deployment: DeploymentId,
+    groups: &[PlannedGroup],
+) -> Result<Vec<PlannedGroup>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT group_index AS "group_index!", group_key, platforms, native FROM build_slots
+           WHERE deployment_id = $1 AND group_index IS NOT NULL
+           ORDER BY group_index"#,
+        deployment as DeploymentId,
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    if !rows.is_empty() {
+        return Ok(rows
+            .into_iter()
+            .map(|r| PlannedGroup {
+                index: r.group_index,
+                key: r.group_key,
+                platforms: r.platforms,
+                native: r.native,
+            })
+            .collect());
+    }
+    let index: Vec<i32> = groups.iter().map(|g| g.index).collect();
+    let keys: Vec<String> = groups.iter().map(|g| g.key.clone()).collect();
+    // Postgres arrays are rectangular: platforms travel joined.
+    let platforms: Vec<String> = groups.iter().map(|g| g.platforms.join(",")).collect();
+    let native: Vec<bool> = groups.iter().map(|g| g.native).collect();
+    sqlx::query!(
+        r#"INSERT INTO build_slots (deployment_id, group_key, platforms, group_index, native)
+           SELECT $1, k, CASE WHEN p = '' THEN '{}'::text[] ELSE string_to_array(p, ',') END, i, n
+           FROM UNNEST($2::int[], $3::text[], $4::text[], $5::bool[]) AS t(i, k, p, n)
+           ON CONFLICT (deployment_id, group_key) DO UPDATE
+               SET group_index = EXCLUDED.group_index, native = EXCLUDED.native"#,
+        deployment as DeploymentId,
+        &index,
+        &keys,
+        &platforms,
+        &native,
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(groups.to_vec())
+}
+
+/// Records which servers may take a waiting group now
+/// (`multiarch::eligible_servers`), so other builds can tell whether it
+/// competes with them.
+pub async fn set_eligible(
+    conn: &mut PgConnection,
+    deployment: DeploymentId,
+    group_key: &str,
+    servers: &[uuid::Uuid],
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE build_slots SET eligible = $3 WHERE deployment_id = $1 AND group_key = $2",
+        deployment as DeploymentId,
+        group_key,
+        servers,
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Builds that queued before this one, still wait and may take one of the
+/// same servers (`eligible`, this group's; a row without its own list
+/// competes by group key): its place in the queue. First come, first
+/// served per server, so another org's busy server never holds it up.
 pub async fn waiting_ahead(
     conn: &mut PgConnection,
     deployment: DeploymentId,
     group_key: &str,
+    eligible: &[uuid::Uuid],
 ) -> Result<i64, DbError> {
     Ok(sqlx::query_scalar!(
         r#"SELECT count(*) AS "n!" FROM build_slots w
            JOIN deployments d ON d.id = w.deployment_id
            JOIN build_slots me ON me.deployment_id = $1 AND me.group_key = $2
-           WHERE w.server_id IS NULL AND w.released_at IS NULL AND w.group_key = $2
+           WHERE w.server_id IS NULL AND w.released_at IS NULL
+             AND CASE WHEN w.eligible IS NULL THEN w.group_key = $2
+                      ELSE w.eligible && $3::uuid[] END
              AND d.state IN ('queued', 'building', 'pushing')
              AND (w.queued_at, w.deployment_id) < (me.queued_at, me.deployment_id)"#,
         deployment as DeploymentId,
         group_key,
+        eligible,
     )
     .fetch_one(&mut *conn)
     .await?)

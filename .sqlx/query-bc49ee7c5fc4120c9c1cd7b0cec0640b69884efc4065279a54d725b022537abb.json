@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_slots SET eligible = $3 WHERE deployment_id = $1 AND group_key = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bc49ee7c5fc4120c9c1cd7b0cec0640b69884efc4065279a54d725b022537abb"
+}

@@ -71,6 +71,8 @@ pub struct BuildPlan {
     pub pool: Pool,
     /// Agent capabilities every build server needs.
     pub caps: Vec<&'static str>,
+    /// Inferred platforms no server may build (left out, with a warning).
+    pub dropped: Vec<String>,
 }
 
 impl BuildPlan {
@@ -224,18 +226,47 @@ fn placement_failure(e: &PlacementError) -> Failure {
     (e.code().to_owned(), e.to_string())
 }
 
+/// Inferred target platforms (no `build.platforms`) keep only what some
+/// server may build (natively for Railpack): a mixed cluster whose build
+/// servers are all amd64, without emulation, builds amd64 as before n86
+/// rather than fail. Returns the platforms and those left out.
+fn inferred_only_buildable(
+    spec: &ResourceSpec,
+    platforms: Vec<String>,
+    all: &[BuildCandidate],
+    chosen: Option<uuid::Uuid>,
+    pool: Pool,
+) -> (Vec<String>, Vec<String>) {
+    if !spec.build.platforms.is_empty() || platforms.is_empty() {
+        return (platforms, Vec::new());
+    }
+    let railpack = spec.builder() == Some(Builder::Railpack);
+    let (kept, dropped) = ma::buildable_platforms(&platforms, all, chosen, pool, railpack);
+    if dropped.is_empty() {
+        (kept, dropped)
+    } else if kept.is_empty() {
+        // Nothing buildable: the build server's own platform, as before.
+        (Vec::new(), platforms)
+    } else {
+        (kept, dropped)
+    }
+}
+
 /// Plans a build: its target platforms, native groups and the server Git
 /// lookups use. Fails early when a group has no server at all
 /// (`no_builder_for_platform`, the n54 codes) or Railpack cannot build the
-/// platforms natively.
+/// platforms natively. The groups are fixed the first time (`build_slots`,
+/// `group_index`): a resumed build runs the plan it was given, never one
+/// made from the servers of the moment.
 pub async fn plan(
     state: &AppState,
     resource: &Resource,
     spec: &ResourceSpec,
-    deploy_server: ServerId,
+    d: &Deployment,
     untrusted: bool,
     upload: bool,
 ) -> Result<BuildPlan, Failure> {
+    let deploy_server = d.server_id;
     let arches = deploy_arches(state, resource, deploy_server).await?;
     let arch_refs: Vec<&str> = arches.iter().map(String::as_str).collect();
     let platforms = ma::target_platforms(&spec.build.platforms, &arch_refs);
@@ -254,19 +285,55 @@ pub async fn plan(
         caps.push(kubeify_core::deploy::context::CAPABILITY);
     }
     let mut conn = state.pool.acquire().await.map_err(db_fail)?;
-    let p = pools(&mut conn, resource.org_id, &caps)
+    let mut p = pools(&mut conn, resource.org_id, &caps)
         .await
         .map_err(db_fail)?;
     let chosen = spec.build.server_id;
+    let (platforms, dropped) = inferred_only_buildable(spec, platforms, &p.all, chosen, pool);
     // Grouped by the servers that exist (whatever their agents' version):
     // a capable-but-outdated server fails with `agent_outdated` below, not
     // with emulation elsewhere.
-    let groups = ma::plan_groups(&platforms, &p.all, chosen, pool);
-    if spec.builder() == Some(Builder::Railpack) {
+    let fresh = ma::plan_groups(&platforms, &p.all, chosen, pool);
+    let planned: Vec<cap::PlannedGroup> = fresh
+        .iter()
+        .enumerate()
+        .map(|(i, g)| cap::PlannedGroup {
+            index: i32::try_from(i).unwrap_or(i32::MAX),
+            key: g.key.clone(),
+            platforms: g.platforms.clone(),
+            native: g.native,
+        })
+        .collect();
+    let fixed = cap::fix_plan(&mut conn, d.id, &planned)
+        .await
+        .map_err(db_fail)?;
+    let resumed = fixed != planned;
+    let groups: Vec<PlatformGroup> = fixed
+        .into_iter()
+        .map(|g| PlatformGroup {
+            key: g.key,
+            platforms: g.platforms,
+            native: g.native,
+        })
+        .collect();
+    // A resumed build keeps its platforms (checked when first planned).
+    let (platforms, dropped) = if resumed {
+        (
+            groups.iter().flat_map(|g| g.platforms.clone()).collect(),
+            Vec::new(),
+        )
+    } else {
+        (platforms, dropped)
+    };
+    if spec.builder() == Some(Builder::Railpack) && !resumed {
         ma::check_railpack(&groups).map_err(|e| placement_failure(&e))?;
     }
     if groups.len() > 1 {
         caps.push(ma::CAPABILITY);
+        // The capable servers with every capability of the fan-out.
+        p = pools(&mut conn, resource.org_id, &caps)
+            .await
+            .map_err(db_fail)?;
     }
     let first = &groups[0];
     let primary = match ma::place(&p.preferred, first, chosen, pool, false) {
@@ -290,11 +357,25 @@ pub async fn plan(
         chosen,
         pool,
         caps,
+        dropped,
     })
 }
 
 /// What the deployment log says about a plan (first attempt).
 pub async fn log_plan(state: &AppState, d: &Deployment, plan: &BuildPlan) {
+    if !plan.dropped.is_empty() {
+        log(
+            state,
+            d.id,
+            "system",
+            &format!(
+                "warning: the servers it deploys to also run {}, which no server that may build it can build; building without {} — servers of that platform cannot run this image: add a build server for it, install emulation (QEMU) on one, or set the resource's build platforms",
+                plan.dropped.join(", "),
+                if plan.dropped.len() == 1 { "it" } else { "them" },
+            ),
+        )
+        .await;
+    }
     if plan.platforms.is_empty() {
         return;
     }
@@ -480,7 +561,11 @@ async fn place_waiting(
         let g = &plan.groups[i];
         let key = g.key.as_str();
         cap::wait_for_slot(&mut tx, d.id, key, &g.platforms).await?;
-        let ahead = cap::waiting_ahead(&mut tx, d.id, key).await?;
+        // First come, first served per server: only builds that may take
+        // one of the same servers are ahead.
+        let eligible = ma::eligible_servers(&p.preferred, g, plan.chosen, plan.pool);
+        cap::set_eligible(&mut tx, d.id, key, &eligible).await?;
+        let ahead = cap::waiting_ahead(&mut tx, d.id, key, &eligible).await?;
         let since = cap::slots_of(&mut *tx, d.id)
             .await?
             .into_iter()
@@ -834,6 +919,9 @@ pub async fn build(
         }
     };
     let mut cancelled = false;
+    // n86: per-platform images pushed so far (`built_images`, for GC).
+    let tag = d.id.as_uuid().simple().to_string();
+    let mut pushed: Vec<Value> = Vec::new();
     let mut wait_logged = vec![false; plan.groups.len()];
     let mut first_failure: Option<(usize, Failure)> = None;
     let mut last_text = String::new();
@@ -1001,6 +1089,27 @@ pub async fn build(
                 cap::release_slot(&state.pool, d.id, &plan.groups[i].key).await?;
                 runs[i] = match (&outcome.state, &outcome.output) {
                     (CommandState::Succeeded, Some(CommandOutput::BuildImage(r))) => {
+                        // The group's tags are recorded at once: a later
+                        // failure, cancellation or index error leaves them
+                        // to registry garbage collection.
+                        if fans_out {
+                            pushed.extend(child_rows(
+                                resource,
+                                target,
+                                &plan.groups[i],
+                                &tag,
+                                r,
+                                None,
+                            ));
+                            bdb::set_deployment_build(
+                                &state.pool,
+                                d.id,
+                                None,
+                                None,
+                                Some(&Value::Array(pushed.clone())),
+                            )
+                            .await?;
+                        }
                         GroupRun::Done {
                             result: (**r).clone(),
                         }
@@ -1169,7 +1278,6 @@ pub async fn build(
     );
     db::set_deployment_state(&state.pool, d.id, DeploymentState::Pushing, stages).await?;
     // The index: per component, every group's image.
-    let tag = d.id.as_uuid().simple().to_string();
     let mut specs = Vec::new();
     for img in &base.images {
         let sources: Vec<String> = results
@@ -1201,12 +1309,12 @@ pub async fn build(
             sources,
         });
     }
-    let src = base.source.clone().unwrap_or_default();
+    // The build's SSRF guard (n88: also when the source is an upload).
     let index = AgentCommand::PushImageIndex(Box::new(pb::PushImageIndex {
         registry: base.registry.clone(),
         images: specs,
-        internal_networks: src.internal_networks.clone(),
-        allowed_hosts: src.allowed_hosts.clone(),
+        internal_networks: base.internal_networks.clone(),
+        allowed_hosts: base.allowed_hosts.clone(),
         org_id: resource.org_id.to_string(),
     }));
     let index_server = servers_of[0].map_or(plan.primary, |(s, _)| s);
@@ -1262,16 +1370,12 @@ pub async fn build(
             builder: first.builder,
             exposed_port: first.exposed_port,
         });
-        let repo = target.repository(resource.org_id, resource.id, &idx.component);
         for (g, r) in plan.groups.iter().zip(&results) {
-            if let Some(b) = r.images.iter().find(|b| b.component == idx.component) {
-                children.push(json!({
-                    "component": idx.component, "registry": target.kind,
-                    "address": target.address, "repository": repo,
-                    "tag": format!("{tag}-{}", g.tag_suffix()), "digest": b.digest,
-                    "pinned": b.pinned, "platforms": g.platforms, "child_of": idx.digest,
-                }));
-            }
+            children.extend(
+                child_rows(resource, target, g, &tag, r, Some(idx.digest.as_str()))
+                    .into_iter()
+                    .filter(|c| c["component"] == idx.component.as_str()),
+            );
         }
     }
     Ok(Ok(Built {
@@ -1280,6 +1384,35 @@ pub async fn build(
         placements,
         groups,
     }))
+}
+
+/// `built_images` rows of one group's per-platform images (`<tag>-<group>`):
+/// `child_of` the index digest once the index is pushed, without it while
+/// the build goes on (GC then collects them with a failed deployment).
+fn child_rows(
+    resource: &Resource,
+    target: &registry::Target,
+    g: &PlatformGroup,
+    tag: &str,
+    r: &pb::BuildImageResult,
+    index: Option<&str>,
+) -> Vec<Value> {
+    r.images
+        .iter()
+        .map(|b| {
+            let mut row = json!({
+                "component": b.component, "registry": target.kind,
+                "address": target.address,
+                "repository": target.repository(resource.org_id, resource.id, &b.component),
+                "tag": format!("{tag}-{}", g.tag_suffix()), "digest": b.digest,
+                "pinned": b.pinned, "platforms": g.platforms,
+            });
+            if let Some(i) = index {
+                row["child_of"] = json!(i);
+            }
+            row
+        })
+        .collect()
 }
 
 /// A resource's build plan as the API shows it (decision n86).
@@ -1336,13 +1469,6 @@ pub async fn preview(
     };
     let arch_refs: Vec<&str> = arches.iter().map(String::as_str).collect();
     let platforms = ma::target_platforms(&spec.build.platforms, &arch_refs);
-    let source = if !spec.build.platforms.is_empty() {
-        "build_platforms"
-    } else if platforms.is_empty() {
-        "build_server"
-    } else {
-        "deploy_servers"
-    };
     let pool = Pool {
         app_server: resource.server_id.and(deploy_server).map(|s| s.as_uuid()),
         require_build_server: !bdb::builds_on_app_servers(&state.pool, resource.environment_id)
@@ -1354,11 +1480,22 @@ pub async fn preview(
         .acquire()
         .await
         .map_err(kubeify_db::DbError::from)?;
-    let p = pools(&mut conn, resource.org_id, &caps).await?;
+    let mut p = pools(&mut conn, resource.org_id, &caps).await?;
     let chosen = spec.build.server_id;
+    // As a deploy would (`plan`): inferred platforms no server builds are
+    // left out, and a fan-out needs `multiarch_builds` on every server.
+    let (platforms, _) = inferred_only_buildable(spec, platforms, &p.all, chosen, pool);
+    let source = if !spec.build.platforms.is_empty() {
+        "build_platforms"
+    } else if platforms.is_empty() {
+        "build_server"
+    } else {
+        "deploy_servers"
+    };
     let groups = ma::plan_groups(&platforms, &p.all, chosen, pool);
     if groups.len() > 1 {
         caps.push(ma::CAPABILITY);
+        p = pools(&mut conn, resource.org_id, &caps).await?;
     }
     let railpack = if spec.builder() == Some(Builder::Railpack) {
         ma::check_railpack(&groups).err()

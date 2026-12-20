@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT group_index AS \"group_index!\", group_key, platforms, native FROM build_slots\n           WHERE deployment_id = $1 AND group_index IS NOT NULL\n           ORDER BY group_index",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "group_index!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_slots",
+            "name": "group_index"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "group_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_slots",
+            "name": "group_key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "platforms",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "build_slots",
+            "name": "platforms"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "native",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "build_slots",
+            "name": "native"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f6cfc6bac32b2bec8c7fdd0bd3dd52914165b90e5522c422ccd9e9a98a78ff1a"
+}

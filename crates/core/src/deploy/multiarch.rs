@@ -488,9 +488,71 @@ pub fn prefer_cached(
     )
 }
 
+/// The servers that may take `group` whatever their load: the chosen
+/// server alone when it builds the group (none while it is not ready),
+/// else every ready server of the pool that can build it (what
+/// [`free_slots`] counts). Two waiting builds compete only when these
+/// overlap: a busy server of one org never holds up a build that only
+/// another org's idle server may take.
+#[must_use]
+pub fn eligible_servers(
+    candidates: &[BuildCandidate],
+    group: &PlatformGroup,
+    chosen: Option<uuid::Uuid>,
+    pool: Pool,
+) -> Vec<uuid::Uuid> {
+    if let Some(id) = chosen
+        && let Some(c) = candidates.iter().find(|c| c.id == id)
+        && (group.buildable_on(c) || (c.platform.is_none() && group.native))
+    {
+        return if c.ready { vec![c.id] } else { Vec::new() };
+    }
+    candidates
+        .iter()
+        .filter(|c| c.ready && pool.admits(c) && group.buildable_on(c))
+        .map(|c| c.id)
+        .collect()
+}
+
+/// Splits inferred target platforms (no `build.platforms`: the platforms
+/// of the servers a resource deploys to) into those some server may build
+/// now and those none may. `native_only` (Railpack): a platform counts
+/// only when a server builds it natively. Explicit platforms are never
+/// split: they fail with the placement's error instead.
+#[must_use]
+pub fn buildable_platforms(
+    platforms: &[String],
+    candidates: &[BuildCandidate],
+    chosen: Option<uuid::Uuid>,
+    pool: Pool,
+    native_only: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for p in platforms {
+        let one = std::slice::from_ref(p);
+        let ok = plan_groups(one, candidates, chosen, pool)
+            .first()
+            .is_some_and(|g| {
+                (g.native || !native_only)
+                    && matches!(
+                        place(candidates, g, chosen, pool, false),
+                        Ok(Placement::Build { .. })
+                    )
+            });
+        if ok {
+            kept.push(p.clone());
+        } else {
+            dropped.push(p.clone());
+        }
+    }
+    (kept, dropped)
+}
+
 /// Whether a waiting group may take a free slot now: first come, first
-/// served per group key: only when more slots are free among its servers
-/// than older builds wait for the same key.
+/// served per server: only when more slots are free among its servers
+/// than older builds wait that may use one of the same servers
+/// ([`eligible_servers`]).
 #[must_use]
 pub const fn may_claim(free_slots: u32, older_waiting: u32) -> bool {
     free_slots > older_waiting
@@ -888,6 +950,49 @@ mod tests {
         assert_eq!(free_slots(&c, &amd, Some(id(2)), DOCKER), 1);
         c[1].ready = false;
         assert_eq!(free_slots(&c, &amd, Some(id(2)), DOCKER), 0);
+    }
+
+    #[test]
+    fn eligible_servers_are_the_pool_that_builds_the_group() {
+        let mut c = vec![
+            cand(1, "x86_64", true),
+            cand(2, "x86_64", true),
+            cand(3, "aarch64", true),
+        ];
+        let amd = PlatformGroup {
+            key: "linux/amd64".into(),
+            platforms: pl(&["linux/amd64"]),
+            native: true,
+        };
+        c[0].running = c[0].limit;
+        // Busy or not, both amd64 build servers may take it; not arm64.
+        assert_eq!(eligible_servers(&c, &amd, None, DOCKER), [id(1), id(2)]);
+        assert_eq!(eligible_servers(&c, &amd, Some(id(2)), DOCKER), [id(2)]);
+        // A server of another org (not ready for this org) is never one.
+        c[1].ready = false;
+        assert_eq!(eligible_servers(&c, &amd, None, DOCKER), [id(1)]);
+        assert!(eligible_servers(&c, &amd, Some(id(2)), DOCKER).is_empty());
+    }
+
+    #[test]
+    fn inferred_platforms_keep_what_some_server_builds() {
+        let mut c = vec![cand(1, "x86_64", true)];
+        let all = pl(&["linux/amd64", "linux/arm64"]);
+        // No arm64 server and no emulation: arm64 is dropped.
+        let (kept, dropped) = buildable_platforms(&all, &c, None, DOCKER, false);
+        assert_eq!(
+            (kept, dropped),
+            (pl(&["linux/amd64"]), pl(&["linux/arm64"]))
+        );
+        // With QEMU it builds by emulation, unless only native counts.
+        c[0].emulates = vec!["linux/arm64".into()];
+        let (kept, _) = buildable_platforms(&all, &c, None, DOCKER, false);
+        assert_eq!(kept, all);
+        let (kept, dropped) = buildable_platforms(&all, &c, None, DOCKER, true);
+        assert_eq!(
+            (kept, dropped),
+            (pl(&["linux/amd64"]), pl(&["linux/arm64"]))
+        );
     }
 
     #[test]

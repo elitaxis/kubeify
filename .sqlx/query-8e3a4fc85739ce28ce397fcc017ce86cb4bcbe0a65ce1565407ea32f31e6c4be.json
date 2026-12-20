@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM build_slots w\n           JOIN deployments d ON d.id = w.deployment_id\n           JOIN build_slots me ON me.deployment_id = $1 AND me.group_key = $2\n           WHERE w.server_id IS NULL AND w.released_at IS NULL\n             AND CASE WHEN w.eligible IS NULL THEN w.group_key = $2\n                      ELSE w.eligible && $3::uuid[] END\n             AND d.state IN ('queued', 'building', 'pushing')\n             AND (w.queued_at, w.deployment_id) < (me.queued_at, me.deployment_id)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8e3a4fc85739ce28ce397fcc017ce86cb4bcbe0a65ce1565407ea32f31e6c4be"
+}

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO build_slots (deployment_id, group_key, platforms, group_index, native)\n           SELECT $1, k, CASE WHEN p = '' THEN '{}'::text[] ELSE string_to_array(p, ',') END, i, n\n           FROM UNNEST($2::int[], $3::text[], $4::text[], $5::bool[]) AS t(i, k, p, n)\n           ON CONFLICT (deployment_id, group_key) DO UPDATE\n               SET group_index = EXCLUDED.group_index, native = EXCLUDED.native",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4Array",
+        "TextArray",
+        "TextArray",
+        "BoolArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2a86b5e978134c8732cf7e458238114bffab09b0cd09aaf41b61d153d0979102"
+}

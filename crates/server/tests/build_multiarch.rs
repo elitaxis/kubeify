@@ -614,3 +614,217 @@ async fn full_build_servers_queue_race_free_then_time_out_or_cancel() {
     cancel(&c, &holder).await;
     assert_eq!(finished(&c, &holder).await["state"], "cancelled");
 }
+
+/// A7: the groups are fixed when the build is first planned (their order
+/// names the commands); a resumed build gets that plan back, whatever
+/// servers exist by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_build_keeps_its_first_plan() {
+    use kubeify_db::build_capacity::{PlannedGroup, fix_plan};
+    let c = setup(&[]).await;
+    let app = insert_server(&c.db, "app-amd", "x86_64", false, ALL_CAPS, json!({})).await;
+    let arm = insert_server(&c.db, "build-arm", "aarch64", true, ALL_CAPS, json!({})).await;
+    let rid = create_app(&c, app, &["linux/amd64", "linux/arm64"]).await;
+    let id = deploy(&c, &rid).await;
+    wait_slots(&c, &id, 2).await;
+    let planned: Vec<(i32, String, Vec<String>, bool)> = sqlx::query_as(
+        "SELECT group_index, group_key, platforms, native FROM build_slots
+         WHERE deployment_id = $1 ORDER BY group_index",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_all(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        planned,
+        vec![
+            (0, "linux/amd64".into(), vec!["linux/amd64".into()], true),
+            (1, "linux/arm64".into(), vec!["linux/arm64".into()], true),
+        ]
+    );
+    // The arm64 server went away: a plan made now would build arm64 by
+    // emulation as one group with amd64 (or not at all). The resumed
+    // build gets its first plan back.
+    let dep = kubeify_core::DeploymentId::from_uuid(Uuid::parse_str(&id).unwrap());
+    let now = vec![PlannedGroup {
+        index: 0,
+        key: "linux/amd64".into(),
+        platforms: vec!["linux/amd64".into(), "linux/arm64".into()],
+        native: false,
+    }];
+    let mut conn = c.db.pool.acquire().await.unwrap();
+    let fixed = fix_plan(&mut conn, dep, &now).await.unwrap();
+    assert_eq!(fixed.len(), 2);
+    assert_eq!(fixed[1].key, "linux/arm64");
+    assert!(fixed.iter().all(|g| g.native && g.platforms.len() == 1));
+    drop(conn);
+    let _ = arm;
+    cancel(&c, &id).await;
+    assert_eq!(finished(&c, &id).await["state"], "cancelled");
+}
+
+/// A9/O1: builds compete only for servers both may use. Org A's build
+/// server is full with an A build waiting; org B's own build server is
+/// idle, so B's build starts at once (not after A's waiter).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_org_never_holds_up_another_orgs_idle_server() {
+    let c = setup(&[("KUBEIFY_DEPLOY_BUILD_QUEUE_TIMEOUT", "120s")]).await;
+    let org_a: Uuid = sqlx::query_scalar("SELECT org_id FROM environments WHERE id = $1")
+        .bind(Uuid::parse_str(&c.env).unwrap())
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap();
+    let org_b = expect(
+        &c.api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let org_b = Uuid::parse_str(&org_b).unwrap();
+    expect(
+        &c.api
+            .put(
+                &format!("/api/v1/orgs/{org_b}/registry"),
+                json!({"mode": "external", "external_url": "registry.example.com/bravo",
+                       "external_username": "ci", "external_password": "registry-pw"}),
+            )
+            .await,
+        200,
+    );
+    let p = expect(
+        &c.api
+            .post(
+                &format!("/api/v1/orgs/{org_b}/projects"),
+                json!({"name": "Bravo", "environments": ["production"]}),
+            )
+            .await,
+        201,
+    );
+    let env_b = p["environments"][0]["id"].as_str().unwrap().to_owned();
+    let dedicate = |server: Uuid, org: Uuid| {
+        let pool = c.db.pool.clone();
+        async move {
+            sqlx::query("UPDATE servers SET dedicated_org_id = $2 WHERE id = $1")
+                .bind(server)
+                .bind(org)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    let app_a = insert_server(&c.db, "app-a", "x86_64", false, ALL_CAPS, json!({})).await;
+    let build_a = insert_server(&c.db, "build-a", "x86_64", true, ALL_CAPS, json!({})).await;
+    let app_b = insert_server(&c.db, "app-b", "x86_64", false, ALL_CAPS, json!({})).await;
+    let build_b = insert_server(&c.db, "build-b", "x86_64", true, ALL_CAPS, json!({})).await;
+    for (s, o) in [
+        (app_a, org_a),
+        (build_a, org_a),
+        (app_b, org_b),
+        (build_b, org_b),
+    ] {
+        dedicate(s, o).await;
+    }
+    for s in [build_a, build_b] {
+        expect(
+            &c.api
+                .patch(
+                    &format!("/api/v1/servers/{s}"),
+                    json!({"build": {"concurrency": 1}}),
+                )
+                .await,
+            200,
+        );
+    }
+    for env in [&c.env, &env_b] {
+        expect(
+            &c.api
+                .put(
+                    &format!("/api/v1/environments/{env}/build-settings"),
+                    json!({"builds_on_app_servers": false}),
+                )
+                .await,
+            200,
+        );
+    }
+    // Org A: one build holds build-a, the next waits for it.
+    let a1 = create_app(&c, app_a, &[]).await;
+    let a2 = create_app(&c, app_a, &[]).await;
+    let d1 = deploy(&c, &a1).await;
+    wait_slots(&c, &d1, 1).await;
+    let d2 = deploy(&c, &a2).await;
+    wait_for(&c, &d2, "A's second build to wait", |d| {
+        build_stage(d).contains("waiting for a build server")
+    })
+    .await;
+    // Org B: its own idle build server takes its build at once.
+    let rb = expect(
+        &c.api
+            .post(
+                &format!("/api/v1/environments/{env_b}/resources"),
+                json!({"name": "bravo-app", "kind": "app", "placement": {"server_id": app_b},
+                       "spec": {"source": {"type": "dockerfile",
+                                           "repository": {"type": "git", "url": URL, "ref": SHA}}}}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let db = deploy(&c, &rb).await;
+    let s = wait_slots(&c, &db, 1).await;
+    assert_eq!(s[0].1, Some(build_b), "{s:?}");
+    let d = deployment(&c, &db).await;
+    assert!(!build_stage(&d).contains("waiting"), "{d}");
+    // A's waiter still waits for build-a.
+    assert!(slots(&c, &d2).await.iter().all(|x| x.1.is_none()));
+    for id in [&db, &d2, &d1] {
+        cancel(&c, id).await;
+        assert_eq!(finished(&c, id).await["state"], "cancelled");
+    }
+}
+
+/// O5: platforms inferred from the servers it deploys to keep only what
+/// some server may build: an arm64 app server whose environment builds
+/// only on an amd64 build server (no emulation) builds as before n86,
+/// with a warning, instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inferred_platforms_no_server_builds_are_left_out() {
+    let c = setup(&[]).await;
+    let app = insert_server(&c.db, "app-arm", "aarch64", false, ALL_CAPS, json!({})).await;
+    let b = insert_server(&c.db, "build-amd", "x86_64", true, ALL_CAPS, json!({})).await;
+    expect(
+        &c.api
+            .put(
+                &format!("/api/v1/environments/{}/build-settings", c.env),
+                json!({"builds_on_app_servers": false}),
+            )
+            .await,
+        200,
+    );
+    let rid = create_app(&c, app, &[]).await;
+    let plan = expect(
+        &c.api
+            .get(&format!("/api/v1/resources/{rid}/build-plan"))
+            .await,
+        200,
+    );
+    assert_eq!(plan["platforms"], json!([]), "{plan}");
+    assert_eq!(plan["groups"][0]["server_name"], "build-amd", "{plan}");
+    let id = deploy(&c, &rid).await;
+    let s = wait_slots(&c, &id, 1).await;
+    assert_eq!(s, vec![(String::new(), Some(b), false, false)]);
+    let log = logs(&c, &id).await;
+    assert!(
+        log.contains("warning: the servers it deploys to also run linux/arm64"),
+        "{log}"
+    );
+    cancel(&c, &id).await;
+    assert_eq!(finished(&c, &id).await["state"], "cancelled");
+    // Listed explicitly, it still fails clearly.
+    let rid = create_app(&c, app, &["linux/arm64"]).await;
+    let id = deploy(&c, &rid).await;
+    let d = finished(&c, &id).await;
+    assert_eq!(d["error_code"], "no_builder_for_platform", "{d}");
+}

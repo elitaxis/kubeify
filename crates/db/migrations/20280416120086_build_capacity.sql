@@ -31,6 +31,15 @@ CREATE TABLE build_slots (
     claimed_at    TIMESTAMPTZ,
     -- The group's build ended: the slot is free again.
     released_at   TIMESTAMPTZ,
+    -- The plan as first made (n86): the group's position (its command's
+    -- idempotency key and build ID) and whether it builds natively. A
+    -- resumed build runs this plan, never one made from the servers of the
+    -- moment.
+    group_index   INTEGER,
+    native        BOOLEAN NOT NULL DEFAULT true,
+    -- While it waits: the servers that may build it (ready, in its pool,
+    -- of its org). Only older waiters sharing one of them are ahead of it.
+    eligible      UUID[],
     PRIMARY KEY (deployment_id, group_key)
 );
 CREATE INDEX build_slots_server_idx ON build_slots (server_id) WHERE server_id IS NOT NULL AND released_at IS NULL;
