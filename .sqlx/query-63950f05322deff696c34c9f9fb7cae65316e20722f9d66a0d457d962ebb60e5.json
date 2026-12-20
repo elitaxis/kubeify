@@ -1,0 +1,112 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT deployment_id AS \"deployment_id: DeploymentId\", group_key, platforms,\n                  server_id AS \"server_id: ServerId\", emulated, queued_at, claimed_at, released_at\n           FROM build_slots WHERE deployment_id = $1 ORDER BY queued_at, group_key",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deployment_id: DeploymentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_slots",
+            "name": "deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "group_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_slots",
+            "name": "group_key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "platforms",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "build_slots",
+            "name": "platforms"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_slots",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "emulated",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "build_slots",
+            "name": "emulated"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "queued_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_slots",
+            "name": "queued_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "claimed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_slots",
+            "name": "claimed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "released_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_slots",
+            "name": "released_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "63950f05322deff696c34c9f9fb7cae65316e20722f9d66a0d457d962ebb60e5"
+}

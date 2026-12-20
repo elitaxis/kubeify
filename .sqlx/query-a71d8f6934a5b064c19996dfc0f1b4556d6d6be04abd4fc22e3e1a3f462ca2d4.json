@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id AS \"server!: ServerId\", count(*) AS \"n!\" FROM (\n               SELECT s.server_id FROM build_slots s\n               JOIN deployments d ON d.id = s.deployment_id\n               WHERE s.server_id IS NOT NULL AND s.released_at IS NULL\n                 AND d.state IN ('queued', 'building', 'pushing')\n               UNION ALL\n               SELECT d.build_server_id FROM deployments d\n               WHERE d.state IN ('building', 'pushing') AND d.build_server_id IS NOT NULL\n                 AND NOT EXISTS (SELECT 1 FROM build_slots s WHERE s.deployment_id = d.id)\n           ) x GROUP BY server_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server!: ServerId",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "a71d8f6934a5b064c19996dfc0f1b4556d6d6be04abd4fc22e3e1a3f462ca2d4"
+}
