@@ -117,6 +117,12 @@ enum Received {
     Refused,
 }
 
+/// An uploaded build context as sent: the raw archive bytes (in the
+/// OpenAPI document a binary string, not an array of numbers).
+#[derive(Debug, ToSchema)]
+#[schema(value_type = String, format = Binary)]
+pub struct BuildContextArchive(pub Vec<u8>);
+
 /// Uploads a build context for `kubeify build` (`deploy:create`): a tar
 /// archive, plain, gzip- or zstd-compressed, streamed as the request body
 /// (any media type; the format is detected). It is checked against the
@@ -126,7 +132,7 @@ enum Received {
 #[utoipa::path(
     post, path = "/api/v1/resources/{resource_id}/build-contexts", tag = "deployments", operation_id = "uploadBuildContext",
     params(("resource_id" = Uuid, Path, description = "Resource ID")),
-    request_body(content = Vec<u8>, content_type = "application/gzip", description = "The context: tar, tar.gz or tar.zst."),
+    request_body(content = BuildContextArchive, content_type = "application/gzip", description = "The context: tar, tar.gz or tar.zst."),
     responses(
         (status = 201, description = "Stored.", body = BuildContextView),
         (status = 400, description = "The upload stopped before the body was complete (`context_incomplete`).", body = Problem, content_type = "application/problem+json"),
