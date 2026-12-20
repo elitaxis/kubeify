@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO build_runs (deployment_id, org_id, resource_id, server_id, git_ref, arch,\n                                 cache_backend)\n         VALUES ($1, $2, $3, $4, $5, $6, $7)\n         ON CONFLICT (deployment_id) DO UPDATE\n         SET server_id = EXCLUDED.server_id, git_ref = EXCLUDED.git_ref, arch = EXCLUDED.arch,\n             cache_backend = EXCLUDED.cache_backend, state = 'running', error_code = NULL,\n             finished_at = NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8a03ff047256288a40896150ad68d186839169e669752652a170fa26d707d813"
+}

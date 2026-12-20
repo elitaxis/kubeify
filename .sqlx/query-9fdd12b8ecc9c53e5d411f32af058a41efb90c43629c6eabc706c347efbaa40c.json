@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_runs SET state = $2, error_code = $3, finished_at = now()\n         WHERE deployment_id = $1 AND state = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9fdd12b8ecc9c53e5d411f32af058a41efb90c43629c6eabc706c347efbaa40c"
+}

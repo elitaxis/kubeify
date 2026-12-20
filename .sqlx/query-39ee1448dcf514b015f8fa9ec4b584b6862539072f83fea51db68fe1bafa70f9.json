@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.repository, c.tag FROM build_cache_entries c\n           JOIN resources r ON r.id = c.resource_id\n           WHERE c.backend = 'registry' AND c.registry = $1 AND c.evicted_at IS NULL\n             AND r.deleted_at IS NULL\n           ORDER BY 1, 2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "repository",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "repository"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tag",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "tag"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "39ee1448dcf514b015f8fa9ec4b584b6862539072f83fea51db68fe1bafa70f9"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_cache_entries SET evicted_at = now()\n         WHERE id = ANY($1) AND evicted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "84c86f6aaccc05269fc617bf1507adfa9f7df2746848114454a645e6badb908e"
+}
