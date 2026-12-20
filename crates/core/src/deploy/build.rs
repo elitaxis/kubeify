@@ -424,6 +424,15 @@ pub struct BuildSettings {
     /// server.
     #[serde(default)]
     pub platforms: Vec<String>,
+    /// Where the build cache lives (decision n87): omitted (`auto`) =
+    /// shared in the registry when the org pushes to the managed registry,
+    /// on the build server otherwise; `local` or `registry` to choose.
+    /// `cache_mb` caps either.
+    #[serde(
+        default,
+        skip_serializing_if = "super::build_cache::CacheBackend::is_auto"
+    )]
+    pub cache_backend: super::build_cache::CacheBackend,
 }
 
 const fn default_cache_mb() -> u32 {
@@ -441,6 +450,7 @@ impl Default for BuildSettings {
             cache_mb: DEFAULT_CACHE_MB,
             timeout_seconds: DEFAULT_BUILD_TIMEOUT,
             platforms: Vec::new(),
+            cache_backend: super::build_cache::CacheBackend::Auto,
         }
     }
 }
