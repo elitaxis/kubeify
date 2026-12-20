@@ -765,7 +765,9 @@ pub fn index_document(entries: Vec<Value>) -> Result<(String, Vec<u8>), RuntimeE
 }
 
 /// Splits `registry/repository[:tag|@digest]` into the repository and the
-/// tag or digest, requiring the registry `address`.
+/// tag or digest, requiring the registry `address`. A reference with both
+/// (`repository:tag@digest`, how builds report what they pushed) gives the
+/// digest; the tag is dropped.
 fn split_ref(r: &str, address: &str) -> Result<(String, String), RuntimeError> {
     let bad = || RuntimeError::new("invalid_command", format!("image reference {r}"));
     ImageRef::parse(r).map_err(|_| bad())?;
@@ -773,7 +775,11 @@ fn split_ref(r: &str, address: &str) -> Result<(String, String), RuntimeError> {
         .strip_prefix(address)
         .and_then(|x| x.strip_prefix('/'))
         .ok_or_else(bad)?;
-    if let Some((repo, d)) = rest.split_once('@') {
+    if let Some((name, d)) = rest.split_once('@') {
+        let repo = match name.rsplit_once(':') {
+            Some((repo, tag)) if !tag.contains('/') => repo,
+            _ => name,
+        };
         return Ok((repo.to_owned(), d.to_owned()));
     }
     match rest.rsplit_once(':') {
@@ -901,6 +907,15 @@ mod tests {
         let d = format!("sha256:{}", "a".repeat(64));
         assert_eq!(
             split_ref(&format!("reg.example:5000/o/r@{d}"), "reg.example:5000").unwrap(),
+            ("o/r".into(), d.clone())
+        );
+        // What a build reports as pinned: the tag goes, the digest stays.
+        assert_eq!(
+            split_ref(
+                &format!("reg.example:5000/o/r:abc-linux-amd64@{d}"),
+                "reg.example:5000"
+            )
+            .unwrap(),
             ("o/r".into(), d)
         );
         assert!(split_ref("other.example/o/r:abc", "reg.example:5000").is_err());
