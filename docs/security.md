@@ -2054,7 +2054,9 @@ runners reach the control plane, Postgres and a build server.
   beneath a link of the archive, devices or FIFOs; links only to targets
   inside the context from their own directory ("some `..`, then names"),
   hard links only to earlier files; caps on entries (200 000), unpacked
-  bytes (4 GiB) and the decompressed stream (bombs). Metadata entries (GNU
+  bytes (4 GiB), the paths remembered while checking (each once, with its
+  kind; 64 MiB, `context_paths_too_large`) and the decompressed stream
+  (bombs). Metadata entries (GNU
   long names and links, PAX headers) are read by the policy itself, each
   capped at 64 KiB from its raw header before any of it is read and at
   most one of a kind pending, so a small, highly compressed upload cannot
@@ -2070,7 +2072,9 @@ runners reach the control plane, Postgres and a build server.
   route is exempt from `server.body_limit` and the request timeout for
   that reason, and has its own: `deploy.build_context_idle_timeout`, 60 s
   without data, and `deploy.build_context_upload_timeout`, 30 min in all);
-  an interrupted or cancelled upload leaves nothing. Per organization at
+  an interrupted or cancelled upload leaves nothing, and one whose control
+  plane went away (silent past the idle timeout) stops counting at once
+  and is deleted by housekeeping. Per organization at
   most `deploy.build_context_max_uploads` (4) uploads run at once (`429
   context_uploads_busy`) and at most `deploy.build_context_org_max_mb`
   (2 GiB) of contexts are stored (`413 context_quota_exceeded`). Contexts
@@ -2081,12 +2085,15 @@ runners reach the control plane, Postgres and a build server.
   channel, only to the build servers the build was dispatched to (one per
   platform group when it is split by architecture, n86), only while that
   deployment is queued or building (`FetchBuildContext`).
-- **Builder and cache.** An upload is local code nobody reviewed. It
-  builds on the org's untrusted BuildKit daemon (the one of fork pull
-  requests: its own layer store, `RUN --mount=type=cache` mounts, socket
-  and network), never the daemon whose layers and cache mounts Git builds
-  reuse, so it cannot poison them; an agent without `untrusted_builds`
-  refuses it (`agent_outdated`). It never writes a build cache that
+- **Builder and cache.** An upload is local code nobody reviewed. Each
+  upload builds on a BuildKit daemon of its own (state volume, layer
+  store, `RUN --mount=type=cache` mounts, socket and network), created for
+  that build and removed with its state when it ends (leftovers of an
+  agent that stopped mid-build are swept once their build is gone). No
+  other build — Git, a fork's pull request, another user's upload or the
+  same user's next one — ever reads what it wrote, and it reads nothing
+  they wrote except the read-only cache imports; agents without
+  `build_context_ephemeral_builder` are refused (`agent_outdated`). It never writes a build cache that
   others read (n87): its cache branch is its uploader's own (`kubeify
   build (<uploader>)`); it may import the resource's branch and default
   branch caches (read only). Its registry access keeps the build's SSRF
@@ -2097,6 +2104,15 @@ runners reach the control plane, Postgres and a build server.
   only when the caller may read secrets (`env:read_secret`); otherwise
   they are left out of that build and the build log names them, never
   their values. Secrets the caller passes with `--secret` always apply.
+  `--deploy` runs the caller's code with the resource's runtime secrets
+  (secret variables and secret files of the release snapshot), so it is
+  refused without `env:read_secret` (`403 upload_deploy_needs_secret_read`,
+  checked on the snapshot before anything is queued); building only is
+  not.
+- **Older control planes.** While a control-plane instance of a release
+  before `kubeify build` is live (its heartbeat announces no
+  `build_only_marker`), uploads are refused (`409 upload_needs_upgrade`):
+  it would never run their jobs.
 - **Build secrets** (`--secret`) are sent in the request body over TLS,
   kept only in the deployment's sealed bundle (org key), sent in the
   sealed `BuildImage`, masked in build output by the agent's scrubber, and

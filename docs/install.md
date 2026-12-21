@@ -2100,8 +2100,11 @@ kubeify build app -f app/docker/Dockerfile --target prod \
 Ctrl-C cancels the build. The build appears in the resource's deployments
 in the dashboard (trigger `build`, or `deploy` with `--deploy`), with a
 log line naming who uploaded the context, and on the **Builds** page.
-Uploaded code builds on the organization's separate (untrusted) BuildKit
-daemon, so it never shares layers or cache mounts with your Git builds.
+Each upload builds on a BuildKit daemon of its own, removed when the
+build ends, so it never shares layers or cache mounts with your Git
+builds, pull requests from forks, other uploads or your own earlier
+uploads; its speed comes from the shared build cache it imports (read
+only). Build servers need a current agent for uploads.
 
 With several platforms (`--platform linux/amd64,linux/arm64`, or the
 resource's own) each builds natively on a build server of its architecture
@@ -2182,7 +2185,19 @@ deployment of a resource runs at a time.
   variables are not given to a Dockerfile you uploaded; pass what the
   build needs with `--secret`, or use a token that may read secrets.
 - **`--secret` file inside the directory**: it is left out of the upload
-  (the CLI says so); the build sees it only as the secret.
+  (the CLI says so); the build sees it only as the secret. Each `--secret`
+  names its source once (`src=` or `source=`, not both).
+- **`403 upload_deploy_needs_secret_read`**: the resource has secret
+  runtime variables or secret files, and `--deploy` would run your
+  uploaded code with them; that needs `env:read_secret`. Build without
+  `--deploy`, deploy from the repository, or use a token that may read
+  secrets.
+- **`409 upload_needs_upgrade`**: a control-plane instance of an earlier
+  release is still running (mid-upgrade); retry once every instance runs
+  this release.
+- **`413 context_paths_too_large`**: the context's paths take more than
+  64 MiB to check (very many, very long paths); ignore what the build does
+  not need in `.dockerignore`.
 - **Certificate errors**: use `--ca-file` with your install's CA, or fix
   the panel's certificate; TLS verification cannot be turned off.
 - `--load` (download the image into the local Docker) and pushing to
@@ -2630,6 +2645,36 @@ Such a run never changed the host (a run that began is `running`), so
 cancelling it loses nothing: its packages are offered again by detection.
 Once the newer release runs again, automatic updates can be turned back
 on.
+
+**Rolling back past `kubeify build`.** Releases before `kubeify build`
+(n88) do not run its `deploy.upload` jobs: an upload queued or building
+when the control plane rolls back stays queued and holds its resource's
+deployment slot, and an older release counts build-only rows (stored as
+`restart`) as if they ran replicas, so its replica display and quota
+checks can be off for those resources. While any control-plane instance
+of an earlier release is live (also mid-upgrade), new uploads are refused
+with `409 upload_needs_upgrade`. Before `kubeify rollback`:
+
+1. let running `kubeify build`s finish, or cancel them (the resource's
+   deployments, Cancel; `POST /deployments/{id}/cancel`);
+2. then roll back.
+
+If the older release is already running, cancel what is left in the
+database (the statement touches only uploads that never ended):
+
+```sh
+docker exec -i kubeify-postgres psql -U kubeify kubeify <<'SQL'
+UPDATE deployments
+   SET state = 'cancelled', finished_at = now(),
+       error_code = 'downgraded',
+       error_message = 'cancelled for a rollback to a release without kubeify build'
+ WHERE config ? 'upload' AND state IN ('queued', 'building', 'pushing', 'deploying');
+SQL
+```
+
+Their `deploy.upload` jobs stay queued under the older release (nothing
+claims them); after the next upgrade they find their deployment ended and
+finish.
 
 **Several control-plane hosts.** Each host is updated in turn; a host's
 update checks only that host's own agent. Contract migrations run once

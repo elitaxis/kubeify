@@ -1041,9 +1041,12 @@ command:
   │  build_context_upload joins the required capabilities (else agent_outdated)
   ├─ BuildImage.context set (deployment_id = the grant), source unset; each platform
   │  group's server is appended to build_contexts.server_ids as its build dispatches
-  ├─ the org's untrusted BuildKit daemon (BuildImage.untrusted, untrusted_builds), the
-  │  build's SSRF guard in BuildImage.internal_networks/allowed_hosts; the resource's
-  │  secret build variables only for callers with env:read_secret
+  ├─ a BuildKit daemon of that build alone, removed when it ends (agent capability
+  │  build_context_ephemeral_builder), the build's SSRF guard in
+  │  BuildImage.internal_networks/allowed_hosts; the resource's secret build
+  │  variables only for callers with env:read_secret; --deploy of a resource with
+  │  runtime secrets needs env:read_secret; refused while an older control plane
+  │  (no build_only_marker in its heartbeat) is live
   ├─ cache (n87): branch `kubeify build (<uploader>)`, importing the resource's branch
   │  then the default branch read only (no poisoning of Git builds or other users)
   ├─ agent: AgentControl.FetchBuildContext (mTLS; a granted server, that deployment,

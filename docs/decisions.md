@@ -4805,6 +4805,22 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     the fan-out's `multiarch_builds` capability as dispatch does.
     (6) `PushImageIndex` takes the SSRF guard from the build, not its Git
     source (uploads have none, n88).
+  - **Council review, round 2 (2026-12-20).** (1) The plan's rows and the
+    capacity queue are apart: a group joins the queue only when it first
+    asks for capacity (`build_slots.waiting_since` and `eligible`, set
+    together); rows of a build still being planned (Git lookups, registry
+    preparation) never compete, and Git time no longer counts as queue
+    time. (2) Fairness is decided per server being claimed: each server's
+    free slots are held for the older waiters that may use *that* server
+    (`ahead_per_server`, `multiarch::reserve_for_waiters`), so a build
+    pinned to a full server never holds up a free one it cannot use.
+    (3) A fan-out's resolved commit is recorded (`deployments.commit_sha`)
+    before any group dispatches and reused by every attempt; once pinned,
+    no lookup (and so no resolver server) is involved any more. (4) Every
+    (repository, tag) a build may push is recorded in `built_images`
+    before dispatch (pending, no digest) and replaced as groups report, so
+    GC also removes what a group pushed before failing on its next
+    component.
   - **With n87 and n88** (merged 2026-12-20): each group gets its own cache
     plan once its server is placed (n87's keys carry the architecture, so
     groups never share a directory or tag), placement prefers the server
@@ -5047,7 +5063,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
       migrated away while it runs. This release reads the marker
       (`Trigger::of_row`) and shows `build`; its replica and quota reads
       skip build-only rows.
-    - *Isolation.* An upload builds on the org's untrusted BuildKit daemon
+    - *Isolation* (superseded by round 2 below: a daemon per upload). An
+      upload builds on the org's untrusted BuildKit daemon
       (`BuildImage.untrusted`, capability `untrusted_builds`), never the
       daemon whose layers and `RUN --mount=type=cache` mounts trusted Git
       builds reuse; its registry cache stays as above (read-only imports
@@ -5083,6 +5100,57 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     - *Build only* changes nothing of the resource: no port or domain
       reconciliation; a retry after the image was pinned finishes
       idempotently. `--platform` follows `build.platforms`' rules.
+  - **Council review, round 2 (2026-12-20).**
+    - *Deploying uploads with secrets.* `--deploy` runs the caller's code
+      with the release's runtime secrets, so when the snapshot carries a
+      secret runtime variable or secret file it needs `env:read_secret`
+      (`403 upload_deploy_needs_secret_read`, checked before anything is
+      queued). Build only is unchanged.
+    - *One daemon per upload, removed after.* The council asked for a
+      persistent untrusted daemon per (org, uploader) with an idle reaper
+      and a per-server cap. Chosen instead, as materially simpler with
+      stronger isolation: an **ephemeral daemon per upload build**
+      (`kubeify-buildkitd-<org>-u<build>`, its own state, socket and
+      network), removed with its state when the build ends; the agent's
+      sweeper removes leftovers whose build is gone. No upload shares
+      cache mounts with any other build — fork pull requests keep their
+      own daemon, other uploaders theirs, and even the same uploader's
+      next build starts clean (an authorized secret written to a cache
+      mount never reaches a later build). Nothing persists, so no reaper,
+      cap or eviction is needed: the daemons alive at once are bounded by
+      the server's build concurrency. The cost is speed — a cold layer
+      store and empty cache mounts per upload, plus a daemon start of a
+      few seconds — offset by the read-only cache imports (the registry
+      cache, or the resource's local cache directories). Agents announce
+      it as `build_context_ephemeral_builder`; uploads need it (the
+      untrusted daemon is no longer used for them).
+    - *Older control planes.* Instances announce what they understand in
+      their heartbeat (`control_plane_instances.features`, new nullable
+      column; this release: `build_only_marker`). While a live instance
+      lacks it (mid-upgrade, or after a rollback with a newer instance
+      still up), uploads are refused (`409 upload_needs_upgrade`). An
+      older release still misreads build-only rows (replicas, quota) and
+      leaves queued `deploy.upload` jobs alone, holding the resource's
+      slot: install.md's rollback section says to cancel uploads first.
+    - *Archive memory.* Each path is remembered once with its kind
+      (duplicates, links, hard-link targets), within a 64 MiB budget
+      (`DEFAULT_MAX_PATH_BYTES`, path bytes plus 64 per entry;
+      `context_paths_too_large`), on both sides.
+    - *Upload leases.* An upload's row is leased for its whole deadline
+      (upload timeout plus the idle timeout); the TTL only starts once it
+      is complete. `last_activity_at` follows the bytes as they arrive (at
+      most every 10 s, not per stored chunk), an expired row is never
+      revived, and an upload silent past the idle timeout plus 30 s (a
+      restarted control plane) stops counting for its org's admission and
+      quota and is deleted by housekeeping. Every stored piece takes the
+      org's lock, as admission does, so concurrent uploads cannot both
+      take the org's last bytes.
+    - *CLI.* Each `--secret` is parsed once; a repeated key (`src` and
+      `source` included) is refused, so the file read is always the file
+      left out of the context. An empty `platforms` list is `too_few`.
+    - *Migrations.* This PR's own migrations were edited in place during
+      review (never released). A database that ran an intermediate
+      revision of this branch must be recreated.
   - **Out of scope (follow-ups):** exposing BuildKit as a buildx driver or
     endpoint; `--load` (the managed registry is mesh-only; it needs a
     control-plane export endpoint) and `--push` elsewhere; incremental

@@ -36209,7 +36209,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The resource cannot build from an upload (`source_not_buildable`). */
+            /** @description The resource cannot build from an upload (`source_not_buildable`), or a control-plane instance of an earlier release is running (`upload_needs_upgrade`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -36218,7 +36218,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Larger than `deploy.build_context_max_mb`, or unpacks beyond the caps (`context_too_large`); or the organization's stored contexts would exceed `deploy.build_context_org_max_mb` (`context_quota_exceeded`). */
+            /** @description Larger than `deploy.build_context_max_mb`, or unpacks beyond the caps (`context_too_large`) or the path budget (`context_paths_too_large`); or the organization's stored contexts would exceed `deploy.build_context_org_max_mb` (`context_quota_exceeded`). */
             413: {
                 headers: {
                     [name: string]: unknown;
@@ -36322,7 +36322,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Missing deploy:create, or refused by a deploy control (`reason`: `source_not_allowed` for environments restricted to allowed repositories, `policy_violation`, `quota_exceeded`). */
+            /** @description Missing deploy:create, or refused by a deploy control (`reason`: `source_not_allowed` for environments restricted to allowed repositories, `policy_violation`, `quota_exceeded`), or `deploy` of a resource with secret runtime variables or files without env:read_secret (`upload_deploy_needs_secret_read`). */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -36331,7 +36331,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A deployment is in progress, the context is not usable (`context_unavailable`), the source cannot build from an upload (`source_not_buildable`), or a protected environment (`approval_required`). */
+            /** @description A deployment is in progress, the context is not usable (`context_unavailable`), the source cannot build from an upload (`source_not_buildable`), a protected environment (`approval_required`), or a control-plane instance of an earlier release is running (`upload_needs_upgrade`). */
             409: {
                 headers: {
                     [name: string]: unknown;
