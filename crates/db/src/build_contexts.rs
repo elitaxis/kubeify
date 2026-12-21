@@ -95,28 +95,43 @@ pub enum Refused {
     Quota,
 }
 
+/// Serializes the upload bookkeeping of one org (transaction-scoped):
+/// admission and every stored piece take it, so two uploads never both
+/// fit the last bytes of the org's cap.
+async fn lock_org(conn: &mut sqlx::PgConnection, org: OrgId) -> Result<(), DbError> {
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtextextended('kubeify.build_contexts:' || $1::uuid::text, 0))",
+        org.as_uuid(),
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Starts an upload (`uploading`) unless its org already has
 /// `max_uploads` in progress or `max_bytes` stored (uploads in progress,
-/// unused ones and those of builds in flight). Serialized per org.
+/// unused ones and those of builds in flight). An upload silent for
+/// `stale` is dead and counts for nothing. Serialized per org.
 pub async fn create_limited(
     pool: &sqlx::PgPool,
     c: &NewContext<'_>,
     max_uploads: i64,
     max_bytes: i64,
+    stale: std::time::Duration,
 ) -> Result<Result<(), Refused>, DbError> {
     let mut tx = pool.begin().await?;
-    sqlx::query!(
-        "SELECT pg_advisory_xact_lock(hashtextextended('kubeify.build_contexts:' || $1, 0))",
-        c.org_id.to_string(),
-    )
-    .execute(&mut *tx)
-    .await?;
+    lock_org(&mut tx, c.org_id).await?;
     let usage = sqlx::query!(
         r#"SELECT count(*) FILTER (WHERE state = 'uploading') AS "uploading!",
                   COALESCE(sum(size_bytes), 0)::BIGINT AS "bytes!"
            FROM build_contexts
-           WHERE org_id = $1 AND (deployment_id IS NOT NULL OR expires_at > now())"#,
+           WHERE org_id = $1
+             AND (deployment_id IS NOT NULL
+                  OR (expires_at > now()
+                      AND (state <> 'uploading'
+                           OR last_activity_at > now() - make_interval(secs => $2::float8))))"#,
         c.org_id as OrgId,
+        stale.as_secs_f64(),
     )
     .fetch_one(&mut *tx)
     .await?;
@@ -160,69 +175,100 @@ pub enum Appended {
 }
 
 /// Stores chunk `seq` of an upload in progress, counting it in the
-/// context's size and keeping the upload alive for `ttl` more (a slow,
-/// steady upload is never deleted mid-stream), unless the org's stored
-/// contexts would exceed `max_bytes`.
+/// context's size and its activity, unless the org's stored contexts
+/// would exceed `max_bytes` (under the org's lock: no two uploads both
+/// take the last bytes). An expired upload is never revived.
 pub async fn append_chunk(
     pool: &sqlx::PgPool,
     id: Uuid,
     seq: i32,
     data: &[u8],
-    ttl: std::time::Duration,
     max_bytes: i64,
+    stale: std::time::Duration,
 ) -> Result<Appended, DbError> {
+    let mut tx = pool.begin().await?;
+    let Some(org) = sqlx::query_scalar!(
+        r#"SELECT org_id AS "org: OrgId" FROM build_contexts
+           WHERE id = $1 AND state = 'uploading' AND expires_at > now()"#,
+        id
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(Appended::Gone);
+    };
+    lock_org(&mut tx, org).await?;
+    let used: i64 = sqlx::query_scalar!(
+        r#"SELECT COALESCE(sum(size_bytes), 0)::BIGINT AS "n!" FROM build_contexts
+           WHERE org_id = $1
+             AND (deployment_id IS NOT NULL
+                  OR (expires_at > now()
+                      AND (state <> 'uploading' OR id = $2
+                           OR last_activity_at > now() - make_interval(secs => $3::float8))))"#,
+        org as OrgId,
+        id,
+        stale.as_secs_f64(),
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if used.saturating_add(i64::try_from(data.len()).unwrap_or(i64::MAX)) > max_bytes {
+        return Ok(Appended::OverQuota);
+    }
     let r = sqlx::query!(
         "WITH c AS (
-             UPDATE build_contexts b
-             SET size_bytes = b.size_bytes + octet_length($3::bytea),
-                 expires_at = GREATEST(b.expires_at, now() + make_interval(secs => $4::float8))
-             WHERE b.id = $1 AND b.state = 'uploading'
-               AND (SELECT COALESCE(sum(o.size_bytes), 0)::BIGINT FROM build_contexts o
-                    WHERE o.org_id = b.org_id
-                      AND (o.deployment_id IS NOT NULL OR o.expires_at > now()))
-                   + octet_length($3::bytea) <= $5::BIGINT
-             RETURNING b.id)
+             UPDATE build_contexts SET size_bytes = size_bytes + octet_length($3::bytea),
+                                       last_activity_at = now()
+             WHERE id = $1 AND state = 'uploading' AND expires_at > now()
+             RETURNING id)
          INSERT INTO build_context_chunks (context_id, seq, data) SELECT id, $2, $3::bytea FROM c",
         id,
         seq,
         data,
-        ttl.as_secs_f64(),
-        max_bytes,
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    if r.rows_affected() == 1 {
-        return Ok(Appended::Stored);
-    }
-    let alive: Option<String> = sqlx::query_scalar!(
-        "SELECT state FROM build_contexts WHERE id = $1 AND state = 'uploading'",
-        id
-    )
-    .fetch_optional(pool)
-    .await?;
-    Ok(if alive.is_some() {
-        Appended::OverQuota
+    tx.commit().await?;
+    Ok(if r.rows_affected() == 1 {
+        Appended::Stored
     } else {
         Appended::Gone
     })
 }
 
-/// Marks an upload complete. `false` when it is gone (expired meanwhile).
+/// Records that bytes of an upload arrived (between chunk rows; callers
+/// throttle it). `false`: the upload is gone or expired (never revived).
+pub async fn touch<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        "UPDATE build_contexts SET last_activity_at = now()
+         WHERE id = $1 AND state = 'uploading' AND expires_at > now()",
+        id
+    )
+    .execute(e)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Marks an upload complete: from now on it is kept for `ttl` unless a
+/// build claims it. `false` when it is gone (expired meanwhile).
 pub async fn finish<'e>(
     e: impl PgExecutor<'e>,
     id: Uuid,
     f: &Finished<'_>,
+    ttl: std::time::Duration,
 ) -> Result<bool, DbError> {
     let r = sqlx::query!(
         "UPDATE build_contexts SET state = 'ready', compression = $2, size_bytes = $3, sha256 = $4,
-                files = $5, unpacked_bytes = $6
-         WHERE id = $1 AND state = 'uploading'",
+                files = $5, unpacked_bytes = $6, last_activity_at = now(),
+                expires_at = now() + make_interval(secs => $7::float8)
+         WHERE id = $1 AND state = 'uploading' AND expires_at > now()",
         id,
         f.compression,
         f.size_bytes,
         f.sha256,
         f.files,
         f.unpacked_bytes,
+        ttl.as_secs_f64(),
     )
     .execute(e)
     .await?;
@@ -334,14 +380,21 @@ pub async fn chunk<'e>(
     .await?)
 }
 
-/// Deletes contexts whose deployment ended and unclaimed ones past their
-/// expiry. Returns how many.
-pub async fn expire<'e>(e: impl PgExecutor<'e>) -> Result<u64, DbError> {
+/// Deletes contexts whose deployment ended, unclaimed ones past their
+/// expiry, and uploads silent for `stale` (their request is gone: a
+/// restarted control plane). Returns how many.
+pub async fn expire<'e>(
+    e: impl PgExecutor<'e>,
+    stale: std::time::Duration,
+) -> Result<u64, DbError> {
     let r = sqlx::query!(
         "DELETE FROM build_contexts c
          WHERE (c.deployment_id IS NULL AND c.expires_at < now())
+            OR (c.state = 'uploading'
+                AND c.last_activity_at < now() - make_interval(secs => $1::float8))
             OR EXISTS (SELECT 1 FROM deployments d WHERE d.id = c.deployment_id
-                       AND d.state IN ('succeeded', 'failed', 'cancelled'))"
+                       AND d.state IN ('succeeded', 'failed', 'cancelled'))",
+        stale.as_secs_f64(),
     )
     .execute(e)
     .await?;

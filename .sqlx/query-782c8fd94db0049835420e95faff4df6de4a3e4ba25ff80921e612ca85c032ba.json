@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(sum(size_bytes), 0)::BIGINT AS \"n!\" FROM build_contexts\n           WHERE org_id = $1\n             AND (deployment_id IS NOT NULL\n                  OR (expires_at > now()\n                      AND (state <> 'uploading' OR id = $2\n                           OR last_activity_at > now() - make_interval(secs => $3::float8))))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "782c8fd94db0049835420e95faff4df6de4a3e4ba25ff80921e612ca85c032ba"
+}

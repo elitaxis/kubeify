@@ -127,13 +127,123 @@ pub fn parse_build_arg(
     })
 }
 
-/// The file a `--secret` spec reads (`src=` / `source=`), if any.
-#[must_use]
-pub fn secret_source(s: &str) -> Option<String> {
-    s.split(',').find_map(|part| {
-        let (k, v) = part.split_once('=')?;
-        matches!(k.trim(), "src" | "source").then(|| v.to_owned())
-    })
+/// A `--secret` spec, parsed once: `id=NAME[,src=FILE|,env=VAR][,type=file|env]`
+/// (`source` is `src`). Every key at most once (also `src` and `source`
+/// together): the file left out of the context is always the one read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretSpec {
+    /// The BuildKit secret id.
+    pub id: String,
+    /// The file it is read from.
+    pub src: Option<String>,
+    /// The variable it is read from.
+    pub env: Option<String>,
+    /// `file` or `env`, when given.
+    pub kind: Option<String>,
+}
+
+impl SecretSpec {
+    /// Parses a spec (nothing is read yet).
+    ///
+    /// # Errors
+    /// A malformed spec, a repeated key, an invalid id.
+    pub fn parse(s: &str) -> Result<Self> {
+        let mut id = None;
+        let mut src = None;
+        let mut var = None;
+        let mut kind = None;
+        for part in s.split(',') {
+            let (k, v) = part.split_once('=').ok_or_else(|| {
+                RemoteError::usage(format!(
+                    "--secret {part:?}: expected key=value (id=NAME,src=FILE or id=NAME,env=VAR)"
+                ))
+            })?;
+            let key = k.trim();
+            let slot = match key {
+                "id" => &mut id,
+                "src" | "source" => &mut src,
+                "env" => &mut var,
+                "type" => &mut kind,
+                other => {
+                    return Err(RemoteError::usage(format!(
+                        "--secret: unknown key {other:?} (id, src, env, type)"
+                    )));
+                }
+            };
+            if slot.is_some() {
+                return Err(RemoteError::usage(format!(
+                    "--secret: {} given twice",
+                    if matches!(key, "src" | "source") {
+                        "src/source"
+                    } else {
+                        key
+                    }
+                )));
+            }
+            *slot = Some(if key == "src" || key == "source" {
+                v.to_owned()
+            } else {
+                v.trim().to_owned()
+            });
+        }
+        let id = id.ok_or_else(|| RemoteError::usage("--secret needs id=NAME"))?;
+        if !kubeify_core::deploy::build::valid_arg_name(&id) {
+            return Err(RemoteError::usage(format!(
+                "--secret id {id:?}: ids are letters, digits and '_' (not starting with a digit)"
+            )));
+        }
+        if src.is_some() && var.is_some() {
+            return Err(RemoteError::usage(format!(
+                "--secret {id}: give src or env, not both"
+            )));
+        }
+        Ok(Self {
+            id,
+            src,
+            env: var,
+            kind,
+        })
+    }
+
+    /// Reads the value.
+    ///
+    /// # Errors
+    /// An unreadable file or unset variable, a mismatching type, too long.
+    pub fn value(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+        read: &dyn Fn(&str) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Zeroizing<String>> {
+        let id = &self.id;
+        let (src, var, kind) = (self.src.clone(), self.env.clone(), self.kind.clone());
+        let value = match (src, var, kind.as_deref()) {
+            (Some(path), None, None | Some("file")) => {
+                let bytes = Zeroizing::new(read(&path).map_err(|e| {
+                    RemoteError::usage(format!("--secret {id}: cannot read {path}: {e}"))
+                })?);
+                String::from_utf8(bytes.to_vec()).map_err(|_| {
+                    RemoteError::usage(format!("--secret {id}: {path} is not UTF-8 text"))
+                })?
+            }
+            (None, v, None | Some("env")) => {
+                let name = v.unwrap_or_else(|| id.clone());
+                env(&name).ok_or_else(|| {
+                    RemoteError::usage(format!("--secret {id}: the variable {name} is not set"))
+                })?
+            }
+            _ => {
+                return Err(RemoteError::usage(format!(
+                    "--secret {id}: type must match src (file) or env"
+                )));
+            }
+        };
+        if value.len() > 500 * 1024 {
+            return Err(RemoteError::usage(format!(
+                "--secret {id}: at most 500 KiB"
+            )));
+        }
+        Ok(Zeroizing::new(value))
+    }
 }
 
 /// A secret's id and value from `id=NAME[,src=FILE|,env=VAR][,type=file|env]`.
@@ -145,66 +255,9 @@ pub fn parse_secret(
     env: &dyn Fn(&str) -> Option<String>,
     read: &dyn Fn(&str) -> std::io::Result<Vec<u8>>,
 ) -> Result<(String, Zeroizing<String>)> {
-    let mut id = None;
-    let mut src = None;
-    let mut var = None;
-    let mut kind = None;
-    for part in s.split(',') {
-        let (k, v) = part.split_once('=').ok_or_else(|| {
-            RemoteError::usage(format!(
-                "--secret {part:?}: expected key=value (id=NAME,src=FILE or id=NAME,env=VAR)"
-            ))
-        })?;
-        match k.trim() {
-            "id" => id = Some(v.trim().to_owned()),
-            "src" | "source" => src = Some(v.to_owned()),
-            "env" => var = Some(v.trim().to_owned()),
-            "type" => kind = Some(v.trim().to_owned()),
-            other => {
-                return Err(RemoteError::usage(format!(
-                    "--secret: unknown key {other:?} (id, src, env, type)"
-                )));
-            }
-        }
-    }
-    let id = id.ok_or_else(|| RemoteError::usage("--secret needs id=NAME"))?;
-    if !kubeify_core::deploy::build::valid_arg_name(&id) {
-        return Err(RemoteError::usage(format!(
-            "--secret id {id:?}: ids are letters, digits and '_' (not starting with a digit)"
-        )));
-    }
-    if src.is_some() && var.is_some() {
-        return Err(RemoteError::usage(format!(
-            "--secret {id}: give src or env, not both"
-        )));
-    }
-    let value = match (src, var, kind.as_deref()) {
-        (Some(path), None, None | Some("file")) => {
-            let bytes = Zeroizing::new(read(&path).map_err(|e| {
-                RemoteError::usage(format!("--secret {id}: cannot read {path}: {e}"))
-            })?);
-            String::from_utf8(bytes.to_vec()).map_err(|_| {
-                RemoteError::usage(format!("--secret {id}: {path} is not UTF-8 text"))
-            })?
-        }
-        (None, v, None | Some("env")) => {
-            let name = v.unwrap_or_else(|| id.clone());
-            env(&name).ok_or_else(|| {
-                RemoteError::usage(format!("--secret {id}: the variable {name} is not set"))
-            })?
-        }
-        _ => {
-            return Err(RemoteError::usage(format!(
-                "--secret {id}: type must match src (file) or env"
-            )));
-        }
-    };
-    if value.len() > 500 * 1024 {
-        return Err(RemoteError::usage(format!(
-            "--secret {id}: at most 500 KiB"
-        )));
-    }
-    Ok((id, Zeroizing::new(value)))
+    let spec = SecretSpec::parse(s)?;
+    let value = spec.value(env, read)?;
+    Ok((spec.id, value))
 }
 
 /// Which resource to build for.
@@ -356,10 +409,16 @@ fn build(
             build_args.insert(k, v);
         }
     }
+    // Each spec parsed once: the file read is the file left out of the
+    // context.
+    let specs: Vec<SecretSpec> = args
+        .secret
+        .iter()
+        .map(|s| SecretSpec::parse(s))
+        .collect::<Result<_>>()?;
     let mut secrets: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
-    for s in &args.secret {
-        let (k, v) = parse_secret(s, &lookup, &read)?;
-        secrets.insert(k, v);
+    for spec in &specs {
+        secrets.insert(spec.id.clone(), spec.value(&lookup, &read)?);
     }
     let platforms: Vec<String> = args
         .platform
@@ -396,10 +455,9 @@ fn build(
     };
 
     // Pack (never the `--secret` files: they travel sealed, apart).
-    let secret_files: Vec<std::path::PathBuf> = args
-        .secret
+    let secret_files: Vec<std::path::PathBuf> = specs
         .iter()
-        .filter_map(|s| secret_source(s))
+        .filter_map(|s| s.src.clone())
         .map(std::path::PathBuf::from)
         .collect();
     let packed = context::pack(&args.path, &dockerfile, &secret_files)?;
@@ -682,16 +740,25 @@ mod tests {
     }
 
     #[test]
-    fn secret_sources() {
-        assert_eq!(
-            secret_source("id=NPM,src=/run/npmrc").as_deref(),
-            Some("/run/npmrc")
-        );
-        assert_eq!(
-            secret_source("type=file,source=./x,id=A").as_deref(),
-            Some("./x")
-        );
-        assert_eq!(secret_source("id=T,env=TOKEN"), None);
+    fn secret_specs_are_parsed_once_without_repeated_keys() {
+        let s = SecretSpec::parse("id=NPM,src=/run/npmrc").unwrap();
+        assert_eq!(s.src.as_deref(), Some("/run/npmrc"));
+        let s = SecretSpec::parse("type=file,source=./x,id=A").unwrap();
+        assert_eq!(s.src.as_deref(), Some("./x"));
+        assert_eq!(SecretSpec::parse("id=T,env=TOKEN").unwrap().src, None);
+        // The file read is the file left out of the context: a second
+        // source (either spelling) is refused, not silently preferred.
+        for bad in [
+            "id=NPM,src=old,source=.npmrc",
+            "id=NPM,src=a,src=b",
+            "id=A,id=B,env=X",
+            "id=A,env=X,env=Y",
+            "id=A,type=file,type=env,src=f",
+        ] {
+            let e = SecretSpec::parse(bad).unwrap_err();
+            assert_eq!(e.exit, ExitCode::Usage, "{bad}");
+            assert!(e.message.contains("twice"), "{bad}: {}", e.message);
+        }
     }
 
     #[test]

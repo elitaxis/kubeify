@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT pg_advisory_xact_lock(hashtextextended('kubeify.build_contexts:' || $1, 0))",
+  "query": "SELECT pg_advisory_xact_lock(hashtextextended('kubeify.build_contexts:' || $1::uuid::text, 0))",
   "describe": {
     "columns": [
       {
@@ -12,12 +12,12 @@
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Uuid"
       ]
     },
     "nullable": [
       null
     ]
   },
-  "hash": "3dac2cd93053153868269f5f3546cb1e142a2105fe35a881740f88bbec1bbb25"
+  "hash": "82151fe0046645a426ff257757b8c08c7871bbecf99e4cfc9f9213d417eb4b29"
 }

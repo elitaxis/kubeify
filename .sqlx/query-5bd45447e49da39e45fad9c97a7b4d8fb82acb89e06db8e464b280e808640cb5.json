@@ -1,16 +1,16 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT state FROM build_contexts WHERE id = $1 AND state = 'uploading'",
+  "query": "SELECT org_id AS \"org: OrgId\" FROM build_contexts\n           WHERE id = $1 AND state = 'uploading' AND expires_at > now()",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "state",
-        "type_info": "Text",
+        "name": "org: OrgId",
+        "type_info": "Uuid",
         "origin": {
           "Table": {
             "table": "build_contexts",
-            "name": "state"
+            "name": "org_id"
           }
         }
       }
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "ee5f6eec2d4a255f3ed6054558347c9c57a73586febbbd78293a19ed4c4f51d7"
+  "hash": "5bd45447e49da39e45fad9c97a7b4d8fb82acb89e06db8e464b280e808640cb5"
 }

@@ -26,7 +26,12 @@ CREATE TABLE build_contexts (
     -- added as its build dispatches.
     server_ids      UUID[]      NOT NULL DEFAULT '{}',
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    expires_at      TIMESTAMPTZ NOT NULL
+    -- An upload's lease covers its upload deadline; once ready, the TTL.
+    expires_at      TIMESTAMPTZ NOT NULL,
+    -- Bytes last arrived (refreshed at most every few seconds): an upload
+    -- silent for longer than the idle timeout is dead (a restarted control
+    -- plane), stops counting against its org and is deleted.
+    last_activity_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX build_contexts_expiry_idx ON build_contexts (expires_at);
 CREATE INDEX build_contexts_resource_idx ON build_contexts (resource_id);

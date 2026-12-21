@@ -602,7 +602,9 @@ pub async fn housekeeping_fast(state: &AppState) -> Result<(), DbError> {
         tracing::warn!(error = %e, "cannot schedule image update checks");
     }
     // Uploaded build contexts whose build ended or that nobody used (n88).
-    if let Err(e) = kubeify_db::build_contexts::expire(&state.pool).await {
+    if let Err(e) =
+        kubeify_db::build_contexts::expire(&state.pool, cli_build::stale_upload(state)).await
+    {
         tracing::warn!(error = %e, "cannot expire build contexts");
     }
     job::reconcile_interrupted(state).await

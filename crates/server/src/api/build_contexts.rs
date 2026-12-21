@@ -102,7 +102,10 @@ fn too_large(cap: u64) -> ApiError {
 }
 
 fn invalid(e: &context::ContextError) -> ApiError {
-    if matches!(e, context::ContextError::TooLarge(_)) {
+    if matches!(
+        e,
+        context::ContextError::TooLarge(_) | context::ContextError::PathsTooLarge(_)
+    ) {
         return ApiError::http(StatusCode::PAYLOAD_TOO_LARGE, Some(e.to_string()))
             .with_extension("reason", json!(e.code()));
     }
@@ -193,8 +196,8 @@ pub struct BuildContextArchive(pub Vec<u8>);
         (status = 400, description = "The upload stopped before the body was complete, sent nothing for `deploy.build_context_idle_timeout` or took longer than `deploy.build_context_upload_timeout` (`context_incomplete`).", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "No, an invalid or an expired token.", body = Problem, content_type = "application/problem+json"),
         (status = 403, description = "Missing deploy:create on the resource (a resource-scoped token for another resource included).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "The resource cannot build from an upload (`source_not_buildable`).", body = Problem, content_type = "application/problem+json"),
-        (status = 413, description = "Larger than `deploy.build_context_max_mb`, or unpacks beyond the caps (`context_too_large`); or the organization's stored contexts would exceed `deploy.build_context_org_max_mb` (`context_quota_exceeded`).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The resource cannot build from an upload (`source_not_buildable`), or a control-plane instance of an earlier release is running (`upload_needs_upgrade`).", body = Problem, content_type = "application/problem+json"),
+        (status = 413, description = "Larger than `deploy.build_context_max_mb`, or unpacks beyond the caps (`context_too_large`) or the path budget (`context_paths_too_large`); or the organization's stored contexts would exceed `deploy.build_context_org_max_mb` (`context_quota_exceeded`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Not a valid archive or refused by the extraction policy (`errors[].code`: `context_malformed`, `context_path_invalid`, `context_link_invalid`, `context_entry_type`, `context_too_many_files`).", body = Problem, content_type = "application/problem+json"),
         (status = 429, description = "The organization has `deploy.build_context_max_uploads` uploads in progress (`context_uploads_busy`).", body = Problem, content_type = "application/problem+json"),
     ),
@@ -216,6 +219,7 @@ pub async fn upload_context(
     let spec: kubeify_core::deploy::spec::ResourceSpec =
         serde_json::from_value(r.spec.clone()).map_err(CoreError::internal)?;
     cli_build::check_source(&spec)?;
+    cli_build::check_control_planes(&state).await?;
     let cap = state.config.deploy.build_context_max_bytes;
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -225,8 +229,14 @@ pub async fn upload_context(
         return Err(too_large(cap));
     }
     let id = Uuid::now_v7();
-    let ttl = time::Duration::try_from(state.config.deploy.build_context_ttl)
-        .unwrap_or(time::Duration::HOUR);
+    // The upload's lease covers its whole deadline (the TTL starts once it
+    // is complete); a silent one is dead long before (`stale_upload`).
+    let lease = time::Duration::try_from(
+        state.config.deploy.build_context_upload_timeout
+            + state.config.deploy.build_context_idle_timeout
+            + std::time::Duration::from_secs(60),
+    )
+    .unwrap_or(time::Duration::HOUR);
     let org_cap = state.config.deploy.build_context_org_max_bytes;
     let created = cdb::create_limited(
         &state.pool,
@@ -236,10 +246,11 @@ pub async fn upload_context(
             resource_id: r.id,
             uploaded_by: caller.user_id(),
             uploaded_label: &caller.label,
-            expires_at: OffsetDateTime::now_utc() + ttl,
+            expires_at: OffsetDateTime::now_utc() + lease,
         },
         i64::from(state.config.deploy.build_context_max_uploads),
         i64::try_from(org_cap).unwrap_or(i64::MAX),
+        cli_build::stale_upload(&state),
     )
     .await?;
     match created {
@@ -314,6 +325,7 @@ pub async fn upload_context(
             files: i64::try_from(stats.entries()).unwrap_or(i64::MAX),
             unpacked_bytes: i64::try_from(stats.unpacked_bytes).unwrap_or(i64::MAX),
         },
+        state.config.deploy.build_context_ttl,
     )
     .await?;
     if !finished {
@@ -367,13 +379,16 @@ async fn receive(
     let idle = state.config.deploy.build_context_idle_timeout;
     let total = state.config.deploy.build_context_upload_timeout;
     let deadline = tokio::time::Instant::now() + total;
-    let ttl = state.config.deploy.build_context_ttl;
+    let stale = cli_build::stale_upload(state);
     let org_cap =
         i64::try_from(state.config.deploy.build_context_org_max_bytes).unwrap_or(i64::MAX);
     let store = |seq: i32, data: Vec<u8>| {
         let pool = state.pool.clone();
-        async move { cdb::append_chunk(&pool, id, seq, &data, ttl, org_cap).await }
+        async move { cdb::append_chunk(&pool, id, seq, &data, org_cap, stale).await }
     };
+    // Activity is recorded as bytes arrive, not only per stored chunk (a
+    // slow upload may take minutes to fill one): at most every 10 s.
+    let mut touched = tokio::time::Instant::now();
     loop {
         // Each piece within the idle timeout, the whole within the
         // upload timeout.
@@ -408,6 +423,12 @@ async fn receive(
             return Ok(Received::TooLarge);
         }
         hash.update(&bytes);
+        if touched.elapsed() >= std::time::Duration::from_secs(10) {
+            if !cdb::touch(&state.pool, id).await? {
+                return Ok(Received::Gone);
+            }
+            touched = tokio::time::Instant::now();
+        }
         // The checker stopped (it refused the archive): its verdict wins.
         if !refused && tx.send(bytes.clone()).await.is_err() {
             refused = true;
@@ -562,8 +583,8 @@ fn validate(req: &BuildRequest) -> Result<CliBuild, ApiError> {
         if ps.is_empty() {
             return Err(ApiError::invalid_field(
                 "platforms",
-                "invalid_platform",
-                "one or more platforms",
+                "too_few",
+                "one or more platforms (omit the field for the resource's own)",
             ));
         }
         // The stored spec's rules (unknown, duplicates, too many).
@@ -600,8 +621,8 @@ fn validate(req: &BuildRequest) -> Result<CliBuild, ApiError> {
     responses(
         (status = 202, description = "Queued (or the deployment an idempotency key already created).", body = DeploymentView),
         (status = 401, description = "No, an invalid or an expired token.", body = Problem, content_type = "application/problem+json"),
-        (status = 403, description = "Missing deploy:create, or refused by a deploy control (`reason`: `source_not_allowed` for environments restricted to allowed repositories, `policy_violation`, `quota_exceeded`).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "A deployment is in progress, the context is not usable (`context_unavailable`), the source cannot build from an upload (`source_not_buildable`), or a protected environment (`approval_required`).", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Missing deploy:create, or refused by a deploy control (`reason`: `source_not_allowed` for environments restricted to allowed repositories, `policy_violation`, `quota_exceeded`), or `deploy` of a resource with secret runtime variables or files without env:read_secret (`upload_deploy_needs_secret_read`).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "A deployment is in progress, the context is not usable (`context_unavailable`), the source cannot build from an upload (`source_not_buildable`), a protected environment (`approval_required`), or a control-plane instance of an earlier release is running (`upload_needs_upgrade`).", body = Problem, content_type = "application/problem+json"),
         (status = 412, description = "A freeze window is active (with `deploy`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid fields.", body = Problem, content_type = "application/problem+json"),
     ),
@@ -635,6 +656,7 @@ pub async fn build_from_context(
     let env = tenancy::get_environment(&state.pool, r.environment_id)
         .await?
         .ok_or_else(|| not_found("environment", r.environment_id))?;
+    cli_build::check_control_planes(&state).await?;
     let trigger = if req.deploy {
         Trigger::Deploy
     } else {

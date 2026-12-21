@@ -87,6 +87,8 @@ fn limits(r: &pb::BuildContextRef) -> Limits {
         } else {
             r.max_files.min(d.max_files)
         },
+        // The same path budget as the control plane's check.
+        max_path_bytes: d.max_path_bytes,
     }
 }
 
@@ -298,7 +300,8 @@ mod tests {
             limits(&r),
             Limits {
                 max_unpacked_bytes: 10,
-                max_files: 3
+                max_files: 3,
+                max_path_bytes: context::DEFAULT_MAX_PATH_BYTES,
             }
         );
     }

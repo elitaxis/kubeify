@@ -19,6 +19,9 @@
 //! - more than [`Limits::max_files`] entries or more than
 //!   [`Limits::max_unpacked_bytes`] of file content (and a decompressed
 //!   stream far beyond that: a decompression bomb);
+//! - more than [`Limits::max_path_bytes`] of entry paths held at once
+//!   (each path is kept once, with its kind, to check duplicates, links
+//!   and hard links: [`DEFAULT_MAX_PATH_BYTES`] by default);
 //! - metadata entries (GNU long names and links, PAX headers) larger than
 //!   [`MAX_METADATA_ENTRY_BYTES`] (checked from the raw header before any
 //!   of it is read), or two of a kind for one entry, so at most a few of
@@ -32,18 +35,28 @@
 //! tar with normalized headers (owner 0:0, modes 0644/0755/0777, no
 //! set-id bits), which is all the agent ever unpacks.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 
 /// Agent capability: `BuildImage.context` (an uploaded build context
 /// fetched with `AgentControl.FetchBuildContext`) instead of a Git source.
 pub const CAPABILITY: &str = "build_context_upload";
+/// Agent capability: a build with `BuildImage.context` runs on a BuildKit
+/// daemon of its own (state, cache mounts, socket and network), removed
+/// when the build ends (n88, council round 2).
+pub const EPHEMERAL_CAPABILITY: &str = "build_context_ephemeral_builder";
 /// Default cap of an uploaded (compressed) context (`deploy.build_context_max_bytes`).
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// Default cap of the unpacked file content of a context.
 pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Default cap of the entries (files, directories, links) of a context.
 pub const DEFAULT_MAX_FILES: u64 = 200_000;
+/// Default cap of the memory the entry paths of one context may take while
+/// it is checked (paths plus [`PATH_ENTRY_OVERHEAD`] each): 200 000 paths of
+/// 4 KiB would otherwise hold about 800 MiB per check.
+pub const DEFAULT_MAX_PATH_BYTES: u64 = 64 * 1024 * 1024;
+/// What each remembered path costs on top of its bytes (the map entry).
+pub const PATH_ENTRY_OVERHEAD: u64 = 64;
 /// Longest entry path (bytes).
 pub const MAX_PATH_BYTES: usize = 4096;
 /// Longest path component (bytes).
@@ -118,6 +131,9 @@ pub struct Limits {
     pub max_unpacked_bytes: u64,
     /// Most entries.
     pub max_files: u64,
+    /// Most bytes of entry paths remembered at once (see
+    /// [`DEFAULT_MAX_PATH_BYTES`]).
+    pub max_path_bytes: u64,
 }
 
 impl Default for Limits {
@@ -125,6 +141,7 @@ impl Default for Limits {
         Self {
             max_unpacked_bytes: DEFAULT_MAX_UNPACKED_BYTES,
             max_files: DEFAULT_MAX_FILES,
+            max_path_bytes: DEFAULT_MAX_PATH_BYTES,
         }
     }
 }
@@ -192,6 +209,11 @@ pub enum ContextError {
     /// Too much content.
     #[error("the build context unpacks to more than {0} bytes")]
     TooLarge(u64),
+    /// Its paths take more than the path budget.
+    #[error(
+        "the build context's paths take more than {0} bytes; use fewer or shorter paths (.dockerignore)"
+    )]
+    PathsTooLarge(u64),
     /// Writing the normalized archive failed (the reader went away).
     #[error("cannot write the build context: {0}")]
     Write(String),
@@ -208,6 +230,7 @@ impl ContextError {
             Self::EntryType { .. } => "context_entry_type",
             Self::TooManyFiles(_) => "context_too_many_files",
             Self::TooLarge(_) => "context_too_large",
+            Self::PathsTooLarge(_) => "context_paths_too_large",
             Self::Write(_) => "context_write_failed",
         }
     }
@@ -536,9 +559,10 @@ fn walk_tar<R: Read, W: Write>(
         compression: Some(compression),
         ..Stats::default()
     };
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut files: HashSet<String> = HashSet::new();
-    let mut links: HashSet<String> = HashSet::new();
+    // Every path once, with its kind (duplicates, entries beneath links,
+    // hard link targets), within the path budget.
+    let mut seen: HashMap<String, Seen> = HashMap::new();
+    let mut path_bytes: u64 = 0;
     let mut archive = tar::Archive::new(input);
     // Raw: long names, long links and PAX headers come as entries of their
     // own, read here under a size cap (`Pending`).
@@ -577,7 +601,7 @@ fn walk_tar<R: Read, W: Write>(
                 reason: "it names the root as a file",
             });
         };
-        if !seen.insert(path.clone()) {
+        if seen.contains_key(&path) {
             return Err(ContextError::PathInvalid {
                 path,
                 reason: "it appears twice",
@@ -587,7 +611,7 @@ fn walk_tar<R: Read, W: Write>(
         let mut prefix = String::new();
         for c in path.split('/') {
             if !prefix.is_empty() {
-                if links.contains(&prefix) {
+                if seen.get(&prefix) == Some(&Seen::Link) {
                     return Err(ContextError::LinkInvalid {
                         path: prefix,
                         reason: "has entries beneath it",
@@ -600,6 +624,15 @@ fn walk_tar<R: Read, W: Write>(
         if stats.entries() >= limits.max_files {
             return Err(ContextError::TooManyFiles(limits.max_files));
         }
+        path_bytes = path_bytes.saturating_add(path.len() as u64 + PATH_ENTRY_OVERHEAD);
+        if path_bytes > limits.max_path_bytes {
+            return Err(ContextError::PathsTooLarge(limits.max_path_bytes));
+        }
+        let remembered = match kind {
+            tar::EntryType::Directory => Seen::Dir,
+            tar::EntryType::Symlink => Seen::Link,
+            _ => Seen::File,
+        };
         let mtime = entry.header().mtime().unwrap_or(0);
         let mode = entry.header().mode().unwrap_or(0o644);
         let mut header = tar::Header::new_gnu();
@@ -614,7 +647,6 @@ fn walk_tar<R: Read, W: Write>(
                 }
                 stats.unpacked_bytes += size;
                 stats.files += 1;
-                files.insert(path.clone());
                 match out.as_deref_mut() {
                     Some(b) => {
                         header.set_entry_type(tar::EntryType::Regular);
@@ -654,7 +686,6 @@ fn walk_tar<R: Read, W: Write>(
             tar::EntryType::Symlink => {
                 let target = check_symlink_target(&path, &link_raw)?;
                 stats.symlinks += 1;
-                links.insert(path.clone());
                 if let Some(b) = out.as_deref_mut() {
                     header.set_entry_type(tar::EntryType::Symlink);
                     header.set_mode(0o777);
@@ -666,13 +697,12 @@ fn walk_tar<R: Read, W: Write>(
                 let target = normalize_path(&link_raw)
                     .ok()
                     .flatten()
-                    .filter(|t| files.contains(t))
+                    .filter(|t| seen.get(t) == Some(&Seen::File))
                     .ok_or_else(|| ContextError::LinkInvalid {
                         path: path.clone(),
                         reason: "is a hard link to something other than an earlier file of the context",
                     })?;
                 stats.files += 1;
-                files.insert(path.clone());
                 if let Some(b) = out.as_deref_mut() {
                     header.set_entry_type(tar::EntryType::Link);
                     header.set_mode(0o644);
@@ -687,6 +717,7 @@ fn walk_tar<R: Read, W: Write>(
                 });
             }
         }
+        seen.insert(path, remembered);
     }
     if pending.any {
         return Err(ContextError::Malformed(
@@ -697,6 +728,17 @@ fn walk_tar<R: Read, W: Write>(
         b.finish().map_err(write)?;
     }
     Ok(stats)
+}
+
+/// What a path of the archive is (each path is remembered once).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// A regular file or a hard link (a hard link may point to it).
+    File,
+    /// A directory.
+    Dir,
+    /// A symbolic link (nothing may be beneath it).
+    Link,
 }
 
 /// Reads an entry for the output builder, remembering a read failure
@@ -854,6 +896,36 @@ mod tests {
             walk::<_, Vec<u8>>(&mut r, &Limits::default(), None).unwrap();
             assert_eq!(r.read, data.len());
         }
+    }
+
+    #[test]
+    fn paths_are_held_once_within_a_budget() {
+        let names: Vec<String> = (0..20).map(|i| format!("dir/file-{i:04}")).collect();
+        let refs: Vec<(&str, T, &str, &[u8])> = names
+            .iter()
+            .map(|n| (n.as_str(), T::Regular, "", &b"x"[..]))
+            .collect();
+        let tar = ustar(&refs);
+        // 20 paths of 13 bytes plus the overhead each.
+        let need = 20 * (13 + PATH_ENTRY_OVERHEAD);
+        let fits = Limits {
+            max_path_bytes: need,
+            ..Limits::default()
+        };
+        assert_eq!(walk::<_, Vec<u8>>(&tar[..], &fits, None).unwrap().files, 20);
+        let tight = Limits {
+            max_path_bytes: need - 1,
+            ..Limits::default()
+        };
+        let e = walk::<_, Vec<u8>>(&tar[..], &tight, None).unwrap_err();
+        assert_eq!(e.code(), "context_paths_too_large");
+        // Kinds still work from the one map: a hard link to a directory
+        // and an entry beneath a link are refused.
+        let tar = ustar(&[("d/", T::Directory, "", b""), ("h", T::Link, "d", b"")]);
+        assert_eq!(check(&tar).unwrap_err().code(), "context_link_invalid");
+        let tar = ustar(&[("l", T::Symlink, ".", b""), ("l/x", T::Regular, "", b"x")]);
+        assert_eq!(check(&tar).unwrap_err().code(), "context_link_invalid");
+        assert!(Limits::default().max_path_bytes == DEFAULT_MAX_PATH_BYTES);
     }
 
     #[test]
@@ -1066,6 +1138,7 @@ mod tests {
         let limits = Limits {
             max_unpacked_bytes: 1 << 20,
             max_files: 10,
+            ..Limits::default()
         };
         let e = walk::<_, Vec<u8>>(&tar[..], &limits, None).unwrap_err();
         assert_eq!(e.code(), "context_too_many_files");
@@ -1074,6 +1147,7 @@ mod tests {
         let limits = Limits {
             max_unpacked_bytes: 1000,
             max_files: 10,
+            ..Limits::default()
         };
         let e = walk::<_, Vec<u8>>(&gz(&tar)[..], &limits, None).unwrap_err();
         assert_eq!(e.code(), "context_too_large");
@@ -1098,6 +1172,7 @@ mod tests {
         let limits = Limits {
             max_unpacked_bytes: 1024 * 1024,
             max_files: 10,
+            ..Limits::default()
         };
         let e = walk::<_, Vec<u8>>(&bomb[..], &limits, None).unwrap_err();
         assert_eq!(e.code(), "context_too_large");
