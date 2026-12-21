@@ -456,6 +456,8 @@ async fn shared_build_cache_across_build_servers() {
     assert_eq!(items.len(), 1, "{cache}");
     assert_eq!(items[0]["backend"], "registry");
     assert_eq!(items[0]["branch"], "main");
+    // Where the default branch's shared cache lives (`<repo>/cache:<key>`).
+    let main_ref = items[0]["reference"].as_str().unwrap().to_owned();
     // The agent measures the cache manifest from its host; a test host that
     // cannot reach the Engine's addresses (Docker Desktop) reads 0.
     let reachable = std::net::TcpStream::connect_timeout(
@@ -494,15 +496,33 @@ async fn shared_build_cache_across_build_servers() {
     );
 
     // A new branch on B (store wiped again): its own cache does not exist,
-    // so it starts from the default branch's.
+    // so it starts from the default branch's (n87): it imports exactly the
+    // default branch's cache and its slow step is served from it. Not every
+    // step need be: the default branch's cache was last written by build
+    // #2, itself served wholly from an imported cache on an empty store,
+    // and BuildKit re-exports only what it resolved there, which may lack
+    // the records of later steps (seen on CI's Docker: `RUN echo two` ran
+    // again while `RUN sleep 3` came from the cache).
     retarget(&api, &rid, &server_b, Some("feature")).await;
     wipe_buildkit(&b, &org.to_string());
     let (d3, log3, i3) = deploy(&api, &rid).await;
     assert_eq!(d3["deployment"]["state"], "succeeded", "{d3}\n{log3}");
     assert!(
-        i3["cached_steps"].as_i64().unwrap() >= 2,
+        log3.lines()
+            .any(|l| l.contains("importing cache manifest from")
+                && l.contains(&format!("/{main_ref}"))),
+        "expected the default branch's cache ({main_ref}): {log3}"
+    );
+    let slow_cached = i3["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["cached"] == true && s["name"].as_str().unwrap().contains("sleep 3"));
+    assert!(
+        slow_cached,
         "expected the default branch's cache: {i3}\n{log3}"
     );
+    assert!(i3["time_saved_ms"].as_i64().unwrap() >= 3000, "{i3}");
     let ran: Vec<&str> = i3["steps"]
         .as_array()
         .unwrap()
