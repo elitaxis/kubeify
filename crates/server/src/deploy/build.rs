@@ -656,6 +656,20 @@ pub async fn run(
         stack: None,
         compose_path: None,
     };
+    // A commit an earlier attempt of this deployment pinned (R5/T3): a
+    // resumed build reads the same compose file and builds the same commit,
+    // never the branch's newer head.
+    if prepared.commit.is_none()
+        && git.is_some()
+        && let Some(pinned) = bdb::deployment_builds(&state.pool, &[d.id])
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|b| b.commit_sha)
+            .filter(|c| kubeify_core::deploy::build::is_commit_sha(c))
+    {
+        prepared.commit = Some(pinned);
+    }
     if let Source::Compose(c) = &source {
         let (text, path) = match (&c.inline, &git) {
             (Some(t), _) => (t.clone(), String::new()),
@@ -698,6 +712,9 @@ pub async fn run(
                     );
                 }
                 prepared.commit = Some(r.commit.clone());
+                // Pinned before anything is built or dispatched: every
+                // later attempt reads this file at this commit.
+                bdb::set_deployment_build(&state.pool, d.id, Some(&r.commit), None, None).await?;
                 log(
                     state,
                     d.id,

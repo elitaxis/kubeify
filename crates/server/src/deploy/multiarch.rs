@@ -1425,6 +1425,19 @@ fn expected_rows(
     tag: &str,
 ) -> Vec<Value> {
     let mut out = Vec::new();
+    // A fan-out's index tags (`<tag>` per component, pushed one after
+    // another by `PushImageIndex`) too: one published before a later
+    // failure must be collectable.
+    if plan.fans_out() {
+        for img in &base.images {
+            out.push(json!({
+                "component": img.component, "registry": target.kind,
+                "address": target.address,
+                "repository": target.repository(resource.org_id, resource.id, &img.component),
+                "tag": tag, "digest": "", "pinned": "", "pending": true,
+            }));
+        }
+    }
     for g in &plan.groups {
         let t = if plan.fans_out() {
             format!("{tag}-{}", g.tag_suffix())
