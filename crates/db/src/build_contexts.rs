@@ -189,8 +189,10 @@ pub async fn append_chunk(
     let mut tx = pool.begin().await?;
     let Some(org) = sqlx::query_scalar!(
         r#"SELECT org_id AS "org: OrgId" FROM build_contexts
-           WHERE id = $1 AND state = 'uploading' AND expires_at > now()"#,
-        id
+           WHERE id = $1 AND state = 'uploading' AND expires_at > now()
+             AND last_activity_at > now() - make_interval(secs => $2::float8)"#,
+        id,
+        stale.as_secs_f64(),
     )
     .fetch_optional(&mut *tx)
     .await?
@@ -219,11 +221,13 @@ pub async fn append_chunk(
              UPDATE build_contexts SET size_bytes = size_bytes + octet_length($3::bytea),
                                        last_activity_at = now()
              WHERE id = $1 AND state = 'uploading' AND expires_at > now()
+               AND last_activity_at > now() - make_interval(secs => $4::float8)
              RETURNING id)
          INSERT INTO build_context_chunks (context_id, seq, data) SELECT id, $2, $3::bytea FROM c",
         id,
         seq,
         data,
+        stale.as_secs_f64(),
     )
     .execute(&mut *tx)
     .await?;
@@ -236,12 +240,19 @@ pub async fn append_chunk(
 }
 
 /// Records that bytes of an upload arrived (between chunk rows; callers
-/// throttle it). `false`: the upload is gone or expired (never revived).
-pub async fn touch<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
+/// throttle it). `false`: the upload is gone, expired or silent for
+/// `stale` (its allowance may be someone else's by now): never revived.
+pub async fn touch<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+    stale: std::time::Duration,
+) -> Result<bool, DbError> {
     Ok(sqlx::query!(
         "UPDATE build_contexts SET last_activity_at = now()
-         WHERE id = $1 AND state = 'uploading' AND expires_at > now()",
-        id
+         WHERE id = $1 AND state = 'uploading' AND expires_at > now()
+           AND last_activity_at > now() - make_interval(secs => $2::float8)",
+        id,
+        stale.as_secs_f64(),
     )
     .execute(e)
     .await?
@@ -250,18 +261,21 @@ pub async fn touch<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError
 }
 
 /// Marks an upload complete: from now on it is kept for `ttl` unless a
-/// build claims it. `false` when it is gone (expired meanwhile).
+/// build claims it. `false` when it is gone (expired, or silent for
+/// `stale` meanwhile: never revived).
 pub async fn finish<'e>(
     e: impl PgExecutor<'e>,
     id: Uuid,
     f: &Finished<'_>,
     ttl: std::time::Duration,
+    stale: std::time::Duration,
 ) -> Result<bool, DbError> {
     let r = sqlx::query!(
         "UPDATE build_contexts SET state = 'ready', compression = $2, size_bytes = $3, sha256 = $4,
                 files = $5, unpacked_bytes = $6, last_activity_at = now(),
                 expires_at = now() + make_interval(secs => $7::float8)
-         WHERE id = $1 AND state = 'uploading' AND expires_at > now()",
+         WHERE id = $1 AND state = 'uploading' AND expires_at > now()
+           AND last_activity_at > now() - make_interval(secs => $8::float8)",
         id,
         f.compression,
         f.size_bytes,
@@ -269,6 +283,7 @@ pub async fn finish<'e>(
         f.files,
         f.unpacked_bytes,
         ttl.as_secs_f64(),
+        stale.as_secs_f64(),
     )
     .execute(e)
     .await?;

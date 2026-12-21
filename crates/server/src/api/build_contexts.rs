@@ -326,6 +326,7 @@ pub async fn upload_context(
             unpacked_bytes: i64::try_from(stats.unpacked_bytes).unwrap_or(i64::MAX),
         },
         state.config.deploy.build_context_ttl,
+        cli_build::stale_upload(&state),
     )
     .await?;
     if !finished {
@@ -424,7 +425,7 @@ async fn receive(
         }
         hash.update(&bytes);
         if touched.elapsed() >= std::time::Duration::from_secs(10) {
-            if !cdb::touch(&state.pool, id).await? {
+            if !cdb::touch(&state.pool, id, stale).await? {
                 return Ok(Received::Gone);
             }
             touched = tokio::time::Instant::now();

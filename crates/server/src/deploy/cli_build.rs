@@ -58,7 +58,9 @@ pub const BUILD_ONLY_MARKER: &str = "build_only_marker";
 /// # Errors
 /// The refusal, or a database error.
 pub async fn check_control_planes(state: &AppState) -> Result<(), ApiError> {
-    let since = time::OffsetDateTime::now_utc() - time::Duration::seconds(30);
+    let since = time::OffsetDateTime::now_utc()
+        - time::Duration::try_from(crate::agents::INSTANCE_STALE_AFTER)
+            .unwrap_or(time::Duration::MINUTE);
     let old =
         kubeify_db::servers::live_instances_without(&state.pool, since, BUILD_ONLY_MARKER).await?;
     if old.is_empty() {

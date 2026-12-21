@@ -1021,6 +1021,40 @@ async fn deploys_need_read_secret_old_planes_block_and_dead_uploads_free_slots()
         .execute(&c.db.pool)
         .await
         .unwrap();
+    // T5: an instance of this release counts (features written with its
+    // heartbeat)...
+    let peer = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO control_plane_instances (id, hostname, version, features, features_at,
+                                              heartbeat_at)
+         VALUES ($1, 'cp-peer', '1.4.6', '{build_only_marker}', now(), now())",
+    )
+    .bind(peer)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let (st, v) = upload(&c.base, &c.app, &reader, tar_gz(CTX)).await;
+    assert_eq!(st, 201, "{v}");
+    // ...until an older release heartbeats under the same instance ID (a
+    // downgrade on the same data directory): its upsert moves heartbeat_at
+    // and leaves the features behind, which then stop counting.
+    sqlx::query(
+        "INSERT INTO control_plane_instances (id, hostname, version) VALUES ($1, 'cp-peer', '1.4.6')
+         ON CONFLICT (id) DO UPDATE SET heartbeat_at = now(), hostname = EXCLUDED.hostname,
+                                        version = EXCLUDED.version",
+    )
+    .bind(peer)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let (st, v) = upload(&c.base, &c.app, &reader, tar_gz(CTX)).await;
+    assert_eq!(st, 409, "{v}");
+    assert_eq!(v["reason"], "upload_needs_upgrade", "{v}");
+    sqlx::query("DELETE FROM control_plane_instances WHERE id = $1")
+        .bind(peer)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
 
     // R7: four uploads of the org left behind by a restarted control plane
     // (silent for minutes) neither block admission nor survive housekeeping.
@@ -1045,6 +1079,39 @@ async fn deploys_need_read_secret_old_planes_block_and_dead_uploads_free_slots()
     }
     let (st, v) = upload(&c.base, &c.app, &reader, tar_gz(CTX)).await;
     assert_eq!(st, 201, "dead uploads must not hold the org's slots: {v}");
+    // T6: a silent upload is never revived (its allowance may be someone
+    // else's): neither by activity nor by a chunk or its completion.
+    let stale_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM build_contexts WHERE uploaded_label = 'gone' LIMIT 1")
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    let stale = Duration::from_secs(90);
+    assert!(!cdb::touch(&c.db.pool, stale_id, stale).await.unwrap());
+    assert_eq!(
+        cdb::append_chunk(&c.db.pool, stale_id, 0, b"x", i64::MAX, stale)
+            .await
+            .unwrap(),
+        cdb::Appended::Gone
+    );
+    let done = cdb::Finished {
+        compression: "gzip",
+        size_bytes: 1,
+        sha256: "00",
+        files: 1,
+        unpacked_bytes: 1,
+    };
+    assert!(
+        !cdb::finish(
+            &c.db.pool,
+            stale_id,
+            &done,
+            Duration::from_secs(3600),
+            stale
+        )
+        .await
+        .unwrap()
+    );
     let gone = cdb::expire(&c.db.pool, Duration::from_secs(90))
         .await
         .unwrap();

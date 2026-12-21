@@ -1342,11 +1342,13 @@ pub async fn instance_heartbeat<'e>(
 ) -> Result<(), DbError> {
     let features: Vec<String> = features.iter().map(|f| (*f).to_owned()).collect();
     sqlx::query!(
-        r#"INSERT INTO control_plane_instances (id, hostname, version, features)
-           VALUES ($1, $2, $3, $4)
+        r#"INSERT INTO control_plane_instances (id, hostname, version, features, features_at,
+                                                heartbeat_at)
+           VALUES ($1, $2, $3, $4, now(), now())
            ON CONFLICT (id) DO UPDATE SET heartbeat_at = now(), hostname = EXCLUDED.hostname,
                                           version = EXCLUDED.version,
-                                          features = EXCLUDED.features"#,
+                                          features = EXCLUDED.features,
+                                          features_at = now()"#,
         id as InstanceId,
         hostname,
         version,
@@ -1358,7 +1360,10 @@ pub async fn instance_heartbeat<'e>(
 }
 
 /// Live instances (heartbeat at or after `since`) whose release does not
-/// announce `feature` (releases before the column write none).
+/// announce `feature`: releases before the column write none, and
+/// features count only while written with the last heartbeat
+/// (`features_at = heartbeat_at`: an older release heartbeating under the
+/// same instance ID leaves them behind).
 pub async fn live_instances_without<'e>(
     e: impl PgExecutor<'e>,
     since: OffsetDateTime,
@@ -1366,7 +1371,9 @@ pub async fn live_instances_without<'e>(
 ) -> Result<Vec<(String, String)>, DbError> {
     Ok(sqlx::query!(
         r#"SELECT hostname, version FROM control_plane_instances
-           WHERE heartbeat_at >= $1 AND (features IS NULL OR NOT ($2 = ANY(features)))
+           WHERE heartbeat_at >= $1
+             AND (features IS NULL OR features_at IS DISTINCT FROM heartbeat_at
+                  OR NOT ($2 = ANY(features)))
            ORDER BY started_at"#,
         since,
         feature,
