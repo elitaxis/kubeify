@@ -107,7 +107,9 @@ pub async fn get(
                 .map_err(|e| unreachable(&e))?;
             send(TokioIo::new(s), req).await
         } else {
-            let path = socket.strip_prefix("unix://").unwrap_or(socket);
+            let path = match super::docker_endpoint(socket) {
+                super::DockerEndpoint::Unix(p) | super::DockerEndpoint::Tcp(p) => p,
+            };
             let s = tokio::net::UnixStream::connect(path)
                 .await
                 .map_err(|e| unreachable(&e))?;

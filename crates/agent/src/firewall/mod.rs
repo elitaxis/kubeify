@@ -304,7 +304,7 @@ impl Exec for HostExec {
     }
 
     async fn docker_bridges(&self, socket: &str) -> Option<BTreeSet<String>> {
-        if !std::path::Path::new(socket).exists() {
+        if !crate::docker::docker_socket_present(socket) {
             return None;
         }
         let client = crate::docker::shared_client(socket)
@@ -331,7 +331,7 @@ impl Exec for HostExec {
     }
 
     async fn kubeify_bridges(&self, socket: &str) -> Option<KubeifyBridges> {
-        if !std::path::Path::new(socket).exists() {
+        if !crate::docker::docker_socket_present(socket) {
             return None;
         }
         let client = crate::docker::shared_client(socket)
@@ -420,15 +420,19 @@ enum BridgeClass {
 
 /// Whether the applied state positively classifies `bridge` as `class`:
 /// Kubeify's table is up, no unconfirmed apply is pending, the last apply
-/// did not fail, and the applied policy lists the bridge in that class
-/// (the live rules are compared with the applied ones separately).
+/// did not fail, and the applied policy lists the bridge in that class (a
+/// build bridge also among the Docker bridges whose metadata rules apply;
+/// the live rules are compared with the applied ones separately).
 fn bridge_confirmed(state: &Applied, bridge: &str, class: BridgeClass) -> bool {
     state.table
         && state.pending.is_none()
         && state.last_error.is_none()
         && state.policy.as_ref().is_some_and(|p| match class {
             BridgeClass::Runner => p.runner_bridges.contains(bridge),
-            BridgeClass::Build => p.build_bridges.contains(bridge),
+            // Both memberships: the build rules (`build_bridges`) and the
+            // metadata/forwarding rules of every Docker bridge (`bridges`);
+            // incomplete discovery can leave it in only one.
+            BridgeClass::Build => p.build_bridges.contains(bridge) && p.bridges.contains(bridge),
         })
 }
 
@@ -2277,7 +2281,12 @@ mod tests {
     fn build_bridges_need_positive_confirmation() {
         let mut policy = Policy::default();
         policy.build_bridges.insert("br-aaaaaaaaaaaa".into());
+        policy.bridges.insert("br-aaaaaaaaaaaa".into());
         policy.runner_bridges.insert("br-ffffffffffff".into());
+        policy.bridges.insert("br-ffffffffffff".into());
+        // Incomplete discovery: in one collection but not the other.
+        policy.build_bridges.insert("br-cccccccccccc".into());
+        policy.bridges.insert("br-dddddddddddd".into());
         let ok = Applied {
             table: true,
             policy: Some(policy),
@@ -2299,6 +2308,17 @@ mod tests {
             &ok,
             "br-aaaaaaaaaaaa",
             BridgeClass::Runner
+        ));
+        // Round 5 (C5): a build bridge needs both memberships.
+        assert!(!bridge_confirmed(
+            &ok,
+            "br-cccccccccccc",
+            BridgeClass::Build
+        ));
+        assert!(!bridge_confirmed(
+            &ok,
+            "br-dddddddddddd",
+            BridgeClass::Build
         ));
         for broken in [
             Applied {

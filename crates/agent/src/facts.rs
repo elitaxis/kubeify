@@ -283,7 +283,7 @@ pub async fn time_sync() -> pb::TimeSync {
 
 fn docker(socket: &str) -> Result<bollard::Docker, String> {
     // A throwaway Engine over TCP (tests only; agents use the socket).
-    if !socket.starts_with("tcp://") && !Path::new(socket).exists() {
+    if !crate::docker::docker_socket_present(socket) {
         return Err("no Docker socket".to_owned());
     }
     crate::docker::shared_client(socket)
