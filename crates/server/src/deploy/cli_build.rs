@@ -40,6 +40,48 @@ use super::snapshot::{self, SecretBundle};
 use crate::error::ApiError;
 use crate::state::AppState;
 
+/// What this release's control plane understands, announced with its
+/// heartbeat (`control_plane_instances.features`).
+pub const CONTROL_PLANE_FEATURES: &[&str] = &[BUILD_ONLY_MARKER];
+
+/// The feature of releases that read build-only deployments
+/// (`config.build_only`) and run `deploy.upload` jobs (n88).
+pub const BUILD_ONLY_MARKER: &str = "build_only_marker";
+
+/// Refuses new uploads while a live control-plane instance runs a release
+/// that does not understand them (`409 upload_needs_upgrade`): during a
+/// rolling upgrade, or after rolling the control plane back, an older
+/// instance would never claim the build's `deploy.upload` job (the
+/// deployment would hold the resource's slot) and miscounts build-only
+/// rows.
+///
+/// # Errors
+/// The refusal, or a database error.
+pub async fn check_control_planes(state: &AppState) -> Result<(), ApiError> {
+    let since = time::OffsetDateTime::now_utc() - time::Duration::seconds(30);
+    let old =
+        kubeify_db::servers::live_instances_without(&state.pool, since, BUILD_ONLY_MARKER).await?;
+    if old.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = old.iter().map(|(h, v)| format!("{h} ({v})")).collect();
+    Err(crate::auth::with_reason(
+        CoreError::Conflict(format!(
+            "control-plane instances of an earlier release are running ({}); `kubeify build` works once every instance runs this release (finish the upgrade)",
+            list.join(", ")
+        )),
+        "upload_needs_upgrade",
+    ))
+}
+
+/// How long an upload may stay silent before it counts as dead (its
+/// request is gone: a restarted control plane): the idle timeout and a
+/// margin for the throttled activity updates.
+#[must_use]
+pub fn stale_upload(state: &AppState) -> std::time::Duration {
+    state.config.deploy.build_context_idle_timeout + std::time::Duration::from_secs(30)
+}
+
 /// What a `kubeify build` asks for (the API request, validated).
 #[derive(Clone, Default)]
 pub struct CliBuild {
@@ -181,16 +223,21 @@ pub async fn check_environment(state: &AppState, env: &Environment) -> Result<()
 /// Unless the caller may read secrets (`may_read_secrets`), the
 /// resource's own secret build variables are left out of the bundle (an
 /// uploaded Dockerfile is the caller's code and could print them); their
-/// names go into `upload.withheld_secrets` for the build log.
+/// names go into `upload.withheld_secrets` for the build log. With
+/// `deploy`, the release runs the caller's code with the resource's
+/// runtime secrets: refused unless they may read them
+/// ([`check_runtime_secrets`]).
 ///
 /// # Errors
-/// The context is not usable (`409 context_unavailable`), or sealing
-/// failed.
+/// The context is not usable (`409 context_unavailable`), the caller may
+/// not deploy it with secrets (`403 upload_deploy_needs_secret_read`), or
+/// sealing failed.
 pub async fn add_to_snapshot(
     state: &AppState,
     resource: &kubeify_db::deploy::Resource,
     cli: &CliBuild,
     may_read_secrets: bool,
+    deploy: bool,
     config: &mut Value,
     secrets: &mut Vec<u8>,
 ) -> Result<(), ApiError> {
@@ -205,6 +252,9 @@ pub async fn add_to_snapshot(
         .ok_or_else(context_unavailable)?;
     let mut bundle =
         snapshot::open_bundle(&state.keyring, resource.org_id, resource.id, secrets).await?;
+    if deploy && !may_read_secrets {
+        check_runtime_secrets(&bundle)?;
+    }
     let withheld = if may_read_secrets {
         Vec::new()
     } else {
@@ -244,6 +294,41 @@ pub async fn add_to_snapshot(
             snapshot::seal_bundle(&state.keyring, resource.org_id, resource.id, &bundle).await?;
     }
     Ok(())
+}
+
+/// Refuses deploying an upload whose release would run with secrets
+/// (`403 upload_deploy_needs_secret_read`): the deployed code is the
+/// caller's, so it could read every secret runtime variable and secret
+/// file of the resource; only a caller who may read secrets
+/// (`env:read_secret`) may do that. Names only in the message.
+///
+/// # Errors
+/// The refusal.
+pub fn check_runtime_secrets(bundle: &SecretBundle) -> Result<(), ApiError> {
+    let mut names: Vec<&str> = bundle
+        .secret_env
+        .iter()
+        .filter(|k| bundle.env.contains_key(*k))
+        .map(String::as_str)
+        .collect();
+    names.extend(
+        bundle
+            .files
+            .iter()
+            .filter(|f| f.secret)
+            .map(|f| f.path.as_str()),
+    );
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        ErrorCode::PermissionDenied,
+        format!(
+            "deploying an uploaded build context runs your code with the resource's secrets ({}); that needs env:read_secret on the resource. Build without --deploy, deploy from the repository, or use a token that may read secrets",
+            names.join(", ")
+        ),
+    )
+    .with_extension("reason", json!("upload_deploy_needs_secret_read")))
 }
 
 /// Removes the resource's secret build variables from a CLI build's
@@ -309,9 +394,13 @@ pub async fn agent_outdated(
     state: &AppState,
     server: &kubeify_db::servers::Server,
 ) -> Result<Option<(String, String)>, kubeify_db::DbError> {
-    let capable = kubeify_db::servers::with_capability(&state.pool, context::CAPABILITY)
-        .await?
-        .contains(&server.id);
+    let mut capable = true;
+    // Fetching uploads, and building each on a daemon of its own.
+    for cap in [context::CAPABILITY, context::EPHEMERAL_CAPABILITY] {
+        capable &= kubeify_db::servers::with_capability(&state.pool, cap)
+            .await?
+            .contains(&server.id);
+    }
     Ok((!capable).then(|| {
         (
             "agent_outdated".to_owned(),
@@ -538,6 +627,26 @@ mod tests {
             line.contains("DB_PASSWORD") && !line.contains("hunter2"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn deploying_an_upload_with_runtime_secrets_needs_read_secret() {
+        let mut b = SecretBundle::default();
+        b.env.insert("PUBLIC".into(), "1".into());
+        assert!(check_runtime_secrets(&b).is_ok());
+        b.env.insert("DB_PASSWORD".into(), "hunter2".into());
+        b.secret_env = vec!["DB_PASSWORD".into()];
+        let e = check_runtime_secrets(&b).unwrap_err();
+        assert_eq!(e.reason(), Some("upload_deploy_needs_secret_read"));
+        let shown = format!("{e:?}");
+        assert!(
+            shown.contains("DB_PASSWORD") && !shown.contains("hunter2"),
+            "{shown}"
+        );
+        // A listed name without a value is no secret.
+        let mut b = SecretBundle::default();
+        b.secret_env = vec!["GONE".into()];
+        assert!(check_runtime_secrets(&b).is_ok());
     }
 
     #[test]

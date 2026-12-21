@@ -1338,19 +1338,44 @@ pub async fn instance_heartbeat<'e>(
     id: InstanceId,
     hostname: &str,
     version: &str,
+    features: &[&str],
 ) -> Result<(), DbError> {
+    let features: Vec<String> = features.iter().map(|f| (*f).to_owned()).collect();
     sqlx::query!(
-        r#"INSERT INTO control_plane_instances (id, hostname, version)
-           VALUES ($1, $2, $3)
+        r#"INSERT INTO control_plane_instances (id, hostname, version, features)
+           VALUES ($1, $2, $3, $4)
            ON CONFLICT (id) DO UPDATE SET heartbeat_at = now(), hostname = EXCLUDED.hostname,
-                                          version = EXCLUDED.version"#,
+                                          version = EXCLUDED.version,
+                                          features = EXCLUDED.features"#,
         id as InstanceId,
         hostname,
         version,
+        &features,
     )
     .execute(e)
     .await?;
     Ok(())
+}
+
+/// Live instances (heartbeat at or after `since`) whose release does not
+/// announce `feature` (releases before the column write none).
+pub async fn live_instances_without<'e>(
+    e: impl PgExecutor<'e>,
+    since: OffsetDateTime,
+    feature: &str,
+) -> Result<Vec<(String, String)>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT hostname, version FROM control_plane_instances
+           WHERE heartbeat_at >= $1 AND (features IS NULL OR NOT ($2 = ANY(features)))
+           ORDER BY started_at"#,
+        since,
+        feature,
+    )
+    .fetch_all(e)
+    .await?
+    .into_iter()
+    .map(|r| (r.hostname, r.version))
+    .collect())
 }
 
 /// Removes this instance's row (clean shutdown).

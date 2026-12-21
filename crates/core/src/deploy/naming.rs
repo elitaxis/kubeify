@@ -131,6 +131,48 @@ pub fn untrusted_build_network(org: Uuid) -> String {
     format!("{}-untrusted", build_network(org))
 }
 
+/// [`LABEL_BUILD_TRUST`] value of the BuildKit daemon of one build from a
+/// context uploaded with `kubeify build` (n88): a daemon, state, socket
+/// and network of that build alone, removed when it ends.
+pub const BUILD_TRUST_UPLOAD: &str = "upload";
+
+/// The BuildKit daemon of one upload's build (`build`: a short key of the
+/// build, [`upload_build_key`]). Nothing it writes outlives the build.
+#[must_use]
+pub fn upload_buildkit_container(org: Uuid, build: &str) -> String {
+    format!("{}-u{build}", buildkit_container(org))
+}
+
+/// The state volume of one upload's daemon.
+#[must_use]
+pub fn upload_buildkit_state_volume(org: Uuid, build: &str) -> String {
+    format!("{}-u{build}", buildkit_state_volume(org))
+}
+
+/// The socket volume of one upload's daemon.
+#[must_use]
+pub fn upload_buildkit_socket_volume(org: Uuid, build: &str) -> String {
+    format!("{}-u{build}", buildkit_socket_volume(org))
+}
+
+/// The build network of one upload's daemon and build.
+#[must_use]
+pub fn upload_build_network(org: Uuid, build: &str) -> String {
+    format!("{}-u{build}", build_network(org))
+}
+
+/// The short key (12 hex characters) of a build ID in an upload daemon's
+/// names.
+#[must_use]
+pub fn upload_build_key(build_id: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(build_id.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The build cache exports of one resource (per branch inside; only this
 /// volume is mounted into the resource's build containers).
 #[must_use]

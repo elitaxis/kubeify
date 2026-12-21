@@ -254,7 +254,7 @@ pub fn untrusted_outdated_failure(name: &str, version: &str) -> (String, String)
     (
         "agent_outdated".to_owned(),
         format!(
-            "the agent on build server {name}{} is too old to build untrusted code (a pull request from a fork, or a context uploaded with `kubeify build`) on a separate BuildKit daemon, so Kubeify will not build it there; update that agent (Servers, {name}, Update agent), or choose another build server",
+            "the agent on build server {name}{} is too old to build untrusted code (a pull request from a fork) on a separate BuildKit daemon, so Kubeify will not build it there; update that agent (Servers, {name}, Update agent), or choose another build server",
             if version.is_empty() {
                 String::new()
             } else {
@@ -579,20 +579,21 @@ pub async fn run(
             log(state, d.id, "system", &line).await;
         }
     }
-    // An uploaded context is local, unreviewed code (n88): it builds on
-    // the org's untrusted BuildKit daemon (its own layer store and
-    // `RUN --mount=type=cache` mounts), never the daemon whose cache Git
-    // builds use. Its registry cache stays upload-specific (`cli_build::
-    // cache_ref`): read only imports of the resource's caches, its own
-    // export.
+    // An uploaded context is local, unreviewed code (n88): it builds on a
+    // BuildKit daemon of its own, removed when the build ends (agents with
+    // `build_context_ephemeral_builder`), never one whose layers or
+    // `RUN --mount=type=cache` mounts another build reuses. Its registry
+    // cache stays upload-specific (`cli_build::cache_ref`): read only
+    // imports of the resource's caches, its own export.
     let isolated = untrusted || upload.is_some();
     // n86: target platforms, native groups, and the server Git lookups
     // run on (each group's build server is placed, by capacity, below).
-    let plan =
-        match super::multiarch::plan(state, resource, &spec, d, isolated, upload.is_some()).await {
-            Ok(p) => p,
-            Err((c, m)) => return fail(c, m),
-        };
+    let plan = match super::multiarch::plan(state, resource, &spec, d, untrusted, upload.is_some())
+        .await
+    {
+        Ok(p) => p,
+        Err((c, m)) => return fail(c, m),
+    };
     let builder = plan.primary;
     bdb::set_deployment_build(&state.pool, d.id, None, Some(builder), None).await?;
     let builder_row = servers_db::get_server(&state.pool, builder).await?;
@@ -602,7 +603,7 @@ pub async fn run(
     // An agent of an earlier release would ignore the builder and build a
     // Dockerfile (or fail on a missing one): say what to do instead.
     if let Some(row) = &builder_row
-        && let Some((c, m)) = agent_outdated_for(state, &spec, isolated, row).await?
+        && let Some((c, m)) = agent_outdated_for(state, &spec, untrusted, row).await?
     {
         return fail(c, m);
     }

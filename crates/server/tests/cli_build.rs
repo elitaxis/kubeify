@@ -577,8 +577,8 @@ async fn granted(db: &TestDatabase, context: Uuid) -> Vec<Uuid> {
 async fn every_build_server_of_a_build_may_fetch_its_context() {
     let c = setup(&[
         kubeify_core::deploy::context::CAPABILITY,
+        kubeify_core::deploy::context::EPHEMERAL_CAPABILITY,
         kubeify_core::deploy::railpack::CAPABILITY,
-        kubeify_core::deploy::build::UNTRUSTED_BUILDS_CAPABILITY,
     ])
     .await;
     // An external registry, so the build gets as far as its dispatch
@@ -640,9 +640,9 @@ async fn every_build_server_of_a_build_may_fetch_its_context() {
     .await;
     let detail = expect(&c.api.get(&format!("/api/v1/deployments/{id}")).await, 200);
     assert_eq!(detail["deployment"]["state"], "building", "{detail}");
-    // The dispatched command (A3, A5): the upload builds on the org's
-    // untrusted BuildKit daemon, and carries the build's SSRF guard
-    // although it has no Git source.
+    // The dispatched command (A3, A5, R2): an upload (marked untrusted;
+    // agents with the ephemeral-builder capability build it on a daemon of
+    // its own), with the build's SSRF guard although it has no Git source.
     let cmd = build_command(&c, &id).await;
     assert!(cmd.untrusted, "an upload must not share the trusted daemon");
     assert!(cmd.source.is_none() && cmd.context.is_some());
@@ -702,7 +702,9 @@ async fn every_build_server_of_a_build_may_fetch_its_context() {
         .execute(&c.db.pool)
         .await
         .unwrap();
-    cdb::expire(&c.db.pool).await.unwrap();
+    cdb::expire(&c.db.pool, Duration::from_secs(90))
+        .await
+        .unwrap();
     assert_eq!(contexts(&c.db).await, 1);
     assert!(
         cdb::readable(&c.db.pool, context, dep, ServerId::from_uuid(arm))
@@ -909,5 +911,143 @@ async fn build_only_rows_stay_readable_and_secrets_need_read_secret() {
         detail["config"]["upload"].get("withheld_secrets").is_none(),
         "{detail}"
     );
+    drop(c.s);
+}
+
+/// R1: deploying an upload runs the caller's code with the resource's
+/// runtime secrets, so it needs env:read_secret; building only does not.
+/// R10: while a control-plane instance of an earlier release is live,
+/// uploads are refused (`upload_needs_upgrade`). R7: uploads silent past
+/// the idle timeout (a restarted control plane) hold no org slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deploys_need_read_secret_old_planes_block_and_dead_uploads_free_slots() {
+    let c = setup(&["host_facts"]).await;
+    expect(
+        &c.api
+            .post(
+                &format!("/api/v1/resources/{}/variables", c.app),
+                json!({"name": "DB_PASSWORD", "value": "runtime-secret-value", "secret": true,
+                       "build": false, "runtime": true}),
+            )
+            .await,
+        201,
+    );
+    let perms = ["deploy:create", "resource:read", "log:read", "project:read"];
+    let deployer = token(&c.db, c.owner, &perms, None, time::Duration::hours(1)).await;
+    let build = format!("/api/v1/resources/{}/builds", c.app);
+    let (st, ctx) = upload(&c.base, &c.app, &deployer, tar_gz(CTX)).await;
+    assert_eq!(st, 201, "{ctx}");
+    let (st, v) = post_bearer(
+        &c.base,
+        &build,
+        &deployer,
+        json!({"context_id": ctx["id"], "deploy": true}),
+    )
+    .await;
+    assert_eq!(st, 403, "{v}");
+    assert_eq!(v["reason"], "upload_deploy_needs_secret_read", "{v}");
+    assert!(
+        v.to_string().contains("DB_PASSWORD") && !v.to_string().contains("runtime-secret-value")
+    );
+    // Nothing was queued; the same context still builds without --deploy.
+    let (st, d) = post_bearer(&c.base, &build, &deployer, json!({"context_id": ctx["id"]})).await;
+    assert_eq!(st, 202, "{d}");
+    let id = d["id"].as_str().unwrap().to_owned();
+    wait_until("the build fails", || async {
+        let (_, v) = c.api.get(&format!("/api/v1/deployments/{id}")).await;
+        v["deployment"]["state"] == "failed"
+    })
+    .await;
+    // With env:read_secret, --deploy is accepted.
+    let mut with = perms.to_vec();
+    with.push("env:read_secret");
+    let reader = token(&c.db, c.owner, &with, None, time::Duration::hours(1)).await;
+    let (st, ctx) = upload(&c.base, &c.app, &reader, tar_gz(CTX)).await;
+    assert_eq!(st, 201, "{ctx}");
+    let (st, d) = post_bearer(
+        &c.base,
+        &build,
+        &reader,
+        json!({"context_id": ctx["id"], "deploy": true}),
+    )
+    .await;
+    assert_eq!(st, 202, "{d}");
+    let id = d["id"].as_str().unwrap().to_owned();
+    wait_until("the deploy fails", || async {
+        let (_, v) = c.api.get(&format!("/api/v1/deployments/{id}")).await;
+        v["deployment"]["state"] == "failed"
+    })
+    .await;
+
+    // R11: an empty platform list says what is wrong.
+    let (st, ctx) = upload(&c.base, &c.app, &reader, tar_gz(CTX)).await;
+    assert_eq!(st, 201, "{ctx}");
+    let (st, v) = post_bearer(
+        &c.base,
+        &build,
+        &reader,
+        json!({"context_id": ctx["id"], "platforms": []}),
+    )
+    .await;
+    assert_eq!(st, 422, "{v}");
+    assert!(v.to_string().contains("too_few"), "{v}");
+    let (st, v) = post_bearer(
+        &c.base,
+        &build,
+        &reader,
+        json!({"context_id": ctx["id"], "platforms": ["linux/amd64", "linux/amd64"]}),
+    )
+    .await;
+    assert_eq!(st, 422, "{v}");
+    assert!(v.to_string().contains("duplicate"), "{v}");
+
+    // R10: a live instance of an earlier release (no features column).
+    let old = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO control_plane_instances (id, hostname, version) VALUES ($1, 'cp-old', '1.4.6')",
+    )
+    .bind(old)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let (st, v) = upload(&c.base, &c.app, &reader, tar_gz(CTX)).await;
+    assert_eq!(st, 409, "{v}");
+    assert_eq!(v["reason"], "upload_needs_upgrade", "{v}");
+    let (st, v) = post_bearer(&c.base, &build, &reader, json!({"context_id": ctx["id"]})).await;
+    assert_eq!(st, 409, "{v}");
+    assert_eq!(v["reason"], "upload_needs_upgrade", "{v}");
+    sqlx::query("DELETE FROM control_plane_instances WHERE id = $1")
+        .bind(old)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+
+    // R7: four uploads of the org left behind by a restarted control plane
+    // (silent for minutes) neither block admission nor survive housekeeping.
+    let (org, resource): (Uuid, Uuid) =
+        sqlx::query_as("SELECT org_id, id FROM resources WHERE id = $1")
+            .bind(Uuid::parse_str(&c.app).unwrap())
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    for _ in 0..4 {
+        sqlx::query(
+            "INSERT INTO build_contexts (id, org_id, resource_id, uploaded_label, expires_at,
+                                         last_activity_at)
+             VALUES ($1, $2, $3, 'gone', now() + interval '30 minutes', now() - interval '10 minutes')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(org)
+        .bind(resource)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    }
+    let (st, v) = upload(&c.base, &c.app, &reader, tar_gz(CTX)).await;
+    assert_eq!(st, 201, "dead uploads must not hold the org's slots: {v}");
+    let gone = cdb::expire(&c.db.pool, Duration::from_secs(90))
+        .await
+        .unwrap();
+    assert!(gone >= 4, "{gone}");
     drop(c.s);
 }

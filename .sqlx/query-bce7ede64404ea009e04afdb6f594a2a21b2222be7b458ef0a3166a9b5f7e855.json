@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO control_plane_instances (id, hostname, version, features)\n           VALUES ($1, $2, $3, $4)\n           ON CONFLICT (id) DO UPDATE SET heartbeat_at = now(), hostname = EXCLUDED.hostname,\n                                          version = EXCLUDED.version,\n                                          features = EXCLUDED.features",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bce7ede64404ea009e04afdb6f594a2a21b2222be7b458ef0a3166a9b5f7e855"
+}

@@ -584,6 +584,7 @@ async fn start_fresh(
                     resource,
                     cli,
                     may_read_secrets,
+                    req.trigger == Trigger::Deploy,
                     &mut config,
                     &mut secrets,
                 )

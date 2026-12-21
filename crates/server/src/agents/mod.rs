@@ -341,6 +341,7 @@ impl AgentHub {
             instance_id,
             &crate::server::hostname(),
             crate::build_info::VERSION,
+            crate::deploy::cli_build::CONTROL_PLANE_FEATURES,
         )
         .await?;
 
@@ -1304,6 +1305,7 @@ impl AgentHub {
             self.instance_id,
             &crate::server::hostname(),
             crate::build_info::VERSION,
+            crate::deploy::cli_build::CONTROL_PLANE_FEATURES,
         )
         .await
         {
