@@ -4933,6 +4933,13 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     a build ran, at most 2000 are kept per resource (the most recently
     updated: step names with a timestamp cannot grow the table), and
     housekeeping prunes the stale ones in batches until none is left.
+  - **Known limit (CI, 2026-12-20).** A build served wholly from an
+    imported registry cache on an empty BuildKit store re-exports the cache
+    from what BuildKit resolved, which may lack the records of later steps;
+    the next build importing that tag then runs those steps again (seen:
+    a new branch got `RUN sleep 3` from the default branch's cache while a
+    later `RUN echo two` ran). The promise is the import and a warm start,
+    not that every step hits.
 - <a id="n88"></a>**2026-12-19, spec §5 (builds) / n53, n54: `kubeify build`, a
   native counterpart to `depot build .` (no Depot service).**
   The owner asked for building a local directory, from a laptop or CI, on
@@ -5204,6 +5211,15 @@ Approved by the project owner on 2026-12-01, before Phase 0.
       covers all); its test sweeps only its own random org. Former
       per-upload networks are removed only when labelled as Kubeify's
       build networks of an upload and named `kubeify-build-<org>-u<key>`.
+  - **Round 5 (2026-12-20).** A build bridge is confirmed only when the
+    applied policy lists it both as a build bridge and among the Docker
+    bridges whose metadata rules apply. The Docker socket setting is read
+    in one place (`docker_endpoint`: a path, `unix://<path>` or
+    `tcp://<addr>`) for every connection and existence check, so a
+    `unix://` setting no longer makes firewall discovery fail (which the
+    confirmation would turn into refused builds). A single build logs
+    `building on server <name>` before its registry is prepared again, as
+    before n86.
   - **Out of scope (follow-ups):** exposing BuildKit as a buildx driver or
     endpoint; `--load` (the managed registry is mesh-only; it needs a
     control-plane export endpoint) and `--push` elsewhere; incremental
