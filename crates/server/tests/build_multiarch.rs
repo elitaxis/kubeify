@@ -658,6 +658,27 @@ async fn a_resumed_build_keeps_its_first_plan() {
     assert_eq!(fixed[1].key, "linux/arm64");
     assert!(fixed.iter().all(|g| g.native && g.platforms.len() == 1));
     drop(conn);
+    // R8: every tag the groups may push was recorded before any dispatch.
+    let built: Value = sqlx::query_scalar("SELECT built_images FROM deployments WHERE id = $1")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap();
+    let simple = Uuid::parse_str(&id).unwrap().simple().to_string();
+    let tags: Vec<&str> = built
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["tag"].as_str().unwrap())
+        .collect();
+    assert!(
+        tags.contains(&format!("{simple}-linux-amd64").as_str()),
+        "{built}"
+    );
+    assert!(
+        tags.contains(&format!("{simple}-linux-arm64").as_str()),
+        "{built}"
+    );
     let _ = arm;
     cancel(&c, &id).await;
     assert_eq!(finished(&c, &id).await["state"], "cancelled");
@@ -827,4 +848,134 @@ async fn inferred_platforms_no_server_builds_are_left_out() {
     let id = deploy(&c, &rid).await;
     let d = finished(&c, &id).await;
     assert_eq!(d["error_code"], "no_builder_for_platform", "{d}");
+}
+
+/// Two build servers of concurrency 1, building only on build servers.
+async fn two_build_servers(c: &Ctx) -> (Uuid, Uuid, Uuid) {
+    let app = insert_server(&c.db, "app-amd", "x86_64", false, ALL_CAPS, json!({})).await;
+    let bs1 = insert_server(&c.db, "bs-1", "x86_64", true, ALL_CAPS, json!({})).await;
+    let bs2 = insert_server(&c.db, "bs-2", "x86_64", true, ALL_CAPS, json!({})).await;
+    for s in [bs1, bs2] {
+        expect(
+            &c.api
+                .patch(
+                    &format!("/api/v1/servers/{s}"),
+                    json!({"build": {"concurrency": 1}}),
+                )
+                .await,
+            200,
+        );
+    }
+    expect(
+        &c.api
+            .put(
+                &format!("/api/v1/environments/{}/build-settings", c.env),
+                json!({"builds_on_app_servers": false}),
+            )
+            .await,
+        200,
+    );
+    (app, bs1, bs2)
+}
+
+async fn app_built_on(c: &Ctx, app: Uuid, build_server: Option<Uuid>) -> String {
+    let mut build = json!({});
+    if let Some(s) = build_server {
+        build["server_id"] = json!(s);
+    }
+    expect(
+        &c.api
+            .post(
+                &format!("/api/v1/environments/{}/resources", c.env),
+                json!({"name": format!("app-{}", &Uuid::now_v7().simple().to_string()[20..]),
+                       "kind": "app", "placement": {"server_id": app},
+                       "spec": {"source": {"type": "dockerfile",
+                                           "repository": {"type": "git", "url": URL, "ref": SHA}},
+                                "build": build}}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// R4 (Opus N1): fairness is per server. W holds BS1; X waits pinned to
+/// BS1. Y may use BS1 or BS2: BS2 is free and X cannot use it, so Y takes
+/// BS2 at once instead of waiting behind X.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiter_for_a_full_server_never_holds_up_a_free_one() {
+    // Three builds of one org at once: more than the default two jobs per
+    // org of the workload class.
+    let c = setup(&[
+        ("KUBEIFY_DEPLOY_BUILD_QUEUE_TIMEOUT", "120s"),
+        ("KUBEIFY_JOBS_CLASSES", "workload=8/4"),
+    ])
+    .await;
+    let (app, bs1, bs2) = two_build_servers(&c).await;
+    let w = deploy(&c, &app_built_on(&c, app, Some(bs1)).await).await;
+    assert_eq!(wait_slots(&c, &w, 1).await[0].1, Some(bs1));
+    let x = deploy(&c, &app_built_on(&c, app, Some(bs1)).await).await;
+    wait_for(&c, &x, "X to wait for BS1", |d| {
+        build_stage(d).contains("waiting for a build server")
+    })
+    .await;
+    let y = deploy(&c, &app_built_on(&c, app, None).await).await;
+    let s = wait_slots(&c, &y, 1).await;
+    assert_eq!(s[0].1, Some(bs2), "{s:?}");
+    assert!(slots(&c, &x).await.iter().all(|r| r.1.is_none()));
+    for id in [&y, &x, &w] {
+        cancel(&c, id).await;
+        assert_eq!(finished(&c, id).await["state"], "cancelled");
+    }
+}
+
+/// R4 (Opus N2): a build still being planned (its rows recorded, no
+/// capacity asked for yet: Git lookups, registry preparation) is never
+/// ahead of anyone, whatever its group key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_of_a_build_being_planned_never_compete() {
+    let c = setup(&[("KUBEIFY_DEPLOY_BUILD_QUEUE_TIMEOUT", "120s")]).await;
+    let (app, _bs1, _bs2) = two_build_servers(&c).await;
+    // Another build in flight, planned (an older row of the same group
+    // key) but not yet waiting for capacity.
+    let planning = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
+                                  number, trigger, state)
+         SELECT $1, org_id, project_id, environment_id, id, $2, 1, 'deploy', 'building'
+         FROM resources WHERE id = $3",
+    )
+    .bind(planning)
+    .bind(app)
+    .bind(Uuid::parse_str(&app_built_on(&c, app, None).await).unwrap())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO build_slots (deployment_id, group_key, platforms, group_index, queued_at)
+         VALUES ($1, 'linux/amd64', '{linux/amd64}', 0, now() - interval '1 hour')",
+    )
+    .bind(planning)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    // Fill BS1 so exactly one free slot is left (BS2).
+    let w = deploy(&c, &app_built_on(&c, app, None).await).await;
+    wait_slots(&c, &w, 1).await;
+    let y = deploy(&c, &app_built_on(&c, app, None).await).await;
+    let s = wait_slots(&c, &y, 1).await;
+    assert!(s[0].1.is_some(), "{s:?}");
+    let d = deployment(&c, &y).await;
+    assert!(!build_stage(&d).contains("1 ahead"), "{d}");
+    sqlx::query("UPDATE deployments SET state = 'failed' WHERE id = $1")
+        .bind(planning)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    for id in [&y, &w] {
+        cancel(&c, id).await;
+        assert_eq!(finished(&c, id).await["state"], "cancelled");
+    }
 }

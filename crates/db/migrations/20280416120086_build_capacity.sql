@@ -37,10 +37,15 @@ CREATE TABLE build_slots (
     -- moment.
     group_index   INTEGER,
     native        BOOLEAN NOT NULL DEFAULT true,
-    -- While it waits: the servers that may build it (ready, in its pool,
-    -- of its org). Only older waiters sharing one of them are ahead of it.
+    -- Set together when the group first asks for capacity (NULL while the
+    -- build is still being planned: Git lookups, registry preparation;
+    -- such rows never compete): since when it waits, and the servers that
+    -- may build it (ready, in its pool, of its org). Older waiters that may
+    -- use a server count against that server's free slots only.
+    waiting_since TIMESTAMPTZ,
     eligible      UUID[],
     PRIMARY KEY (deployment_id, group_key)
 );
 CREATE INDEX build_slots_server_idx ON build_slots (server_id) WHERE server_id IS NOT NULL AND released_at IS NULL;
-CREATE INDEX build_slots_waiting_idx ON build_slots (group_key, queued_at) WHERE server_id IS NULL;
+CREATE INDEX build_slots_waiting_idx ON build_slots (waiting_since)
+    WHERE server_id IS NULL AND waiting_since IS NOT NULL;

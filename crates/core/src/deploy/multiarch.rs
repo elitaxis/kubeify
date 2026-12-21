@@ -549,6 +549,33 @@ pub fn buildable_platforms(
     (kept, dropped)
 }
 
+/// The candidates as a waiting group may claim them: each server's slots
+/// held for the older builds that wait and may use it (`ahead`, per
+/// server), so [`place`] with capacity respected only picks a server with
+/// more free slots than older waiters for that very server. First come,
+/// first served per server: an older build waiting for a full server never
+/// holds up a free one it cannot use.
+#[must_use]
+pub fn reserve_for_waiters(
+    candidates: &[BuildCandidate],
+    ahead: &[(uuid::Uuid, u32)],
+) -> Vec<BuildCandidate> {
+    candidates
+        .iter()
+        .map(|c| {
+            let held = ahead
+                .iter()
+                .filter(|(id, _)| *id == c.id)
+                .map(|(_, n)| *n)
+                .sum::<u32>();
+            BuildCandidate {
+                running: c.running.saturating_add(held),
+                ..c.clone()
+            }
+        })
+        .collect()
+}
+
 /// Whether a waiting group may take a free slot now: first come, first
 /// served per server: only when more slots are free among its servers
 /// than older builds wait that may use one of the same servers
@@ -993,6 +1020,36 @@ mod tests {
             (kept, dropped),
             (pl(&["linux/amd64"]), pl(&["linux/arm64"]))
         );
+    }
+
+    #[test]
+    fn older_waiters_hold_only_the_servers_they_may_use() {
+        // BS1 (id 1) full, BS2 (id 2) free; an older build waits pinned to
+        // BS1 only. A build that may use both takes BS2 at once.
+        let mut c = vec![cand(1, "x86_64", true), cand(2, "x86_64", true)];
+        c[0].limit = 1;
+        c[0].running = 1;
+        c[1].limit = 1;
+        let amd = PlatformGroup {
+            key: "linux/amd64".into(),
+            platforms: pl(&["linux/amd64"]),
+            native: true,
+        };
+        let pool = Pool {
+            app_server: None,
+            require_build_server: true,
+        };
+        let r = reserve_for_waiters(&c, &[(id(1), 1), (id(2), 0)]);
+        assert_eq!(
+            place(&r, &amd, None, pool, true).unwrap(),
+            Placement::Build {
+                server: id(2),
+                emulated: false
+            }
+        );
+        // An older waiter that may use BS2 too keeps BS2 for itself.
+        let r = reserve_for_waiters(&c, &[(id(1), 1), (id(2), 1)]);
+        assert_eq!(place(&r, &amd, None, pool, true).unwrap(), Placement::Wait);
     }
 
     #[test]

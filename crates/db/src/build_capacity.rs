@@ -144,8 +144,11 @@ pub struct BuildSlot {
     pub server_id: Option<ServerId>,
     /// Built by emulation.
     pub emulated: bool,
-    /// Since when it waits (its place in the queue).
+    /// When the plan recorded it.
     pub queued_at: OffsetDateTime,
+    /// Since when it waits for capacity (its place in the queue); `None`
+    /// while the build is still being planned.
+    pub waiting_since: Option<OffsetDateTime>,
     /// When it got its server.
     pub claimed_at: Option<OffsetDateTime>,
     /// When its build ended.
@@ -159,7 +162,8 @@ pub async fn slots_of<'e>(
 ) -> Result<Vec<BuildSlot>, DbError> {
     let rows = sqlx::query!(
         r#"SELECT deployment_id AS "deployment_id: DeploymentId", group_key, platforms,
-                  server_id AS "server_id: ServerId", emulated, queued_at, claimed_at, released_at
+                  server_id AS "server_id: ServerId", emulated, queued_at, waiting_since,
+                  claimed_at, released_at
            FROM build_slots WHERE deployment_id = $1 ORDER BY queued_at, group_key"#,
         deployment as DeploymentId
     )
@@ -174,30 +178,11 @@ pub async fn slots_of<'e>(
             server_id: r.server_id,
             emulated: r.emulated,
             queued_at: r.queued_at,
+            waiting_since: r.waiting_since,
             claimed_at: r.claimed_at,
             released_at: r.released_at,
         })
         .collect())
-}
-
-/// Starts waiting for a slot (keeps the place of a row that waits already,
-/// e.g. after the job resumed on another instance).
-pub async fn wait_for_slot(
-    conn: &mut PgConnection,
-    deployment: DeploymentId,
-    group_key: &str,
-    platforms: &[String],
-) -> Result<(), DbError> {
-    sqlx::query!(
-        r#"INSERT INTO build_slots (deployment_id, group_key, platforms)
-           VALUES ($1, $2, $3) ON CONFLICT (deployment_id, group_key) DO NOTHING"#,
-        deployment as DeploymentId,
-        group_key,
-        platforms,
-    )
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
 }
 
 /// One group of a build's plan as first made (n86): its position, key,
@@ -265,30 +250,69 @@ pub async fn fix_plan(
     Ok(groups.to_vec())
 }
 
-/// Records which servers may take a waiting group now
-/// (`multiarch::eligible_servers`), so other builds can tell whether it
-/// competes with them.
-pub async fn set_eligible(
+/// Asks for capacity for one group: from now on it waits (`waiting_since`,
+/// kept by a row that waits already, e.g. after the job resumed on another
+/// instance) for one of `eligible` (`multiarch::eligible_servers`, set each
+/// time: the servers may change). Rows of a build still being planned
+/// have neither and never compete.
+pub async fn request_capacity(
     conn: &mut PgConnection,
     deployment: DeploymentId,
     group_key: &str,
-    servers: &[uuid::Uuid],
+    platforms: &[String],
+    eligible: &[uuid::Uuid],
 ) -> Result<(), DbError> {
     sqlx::query!(
-        "UPDATE build_slots SET eligible = $3 WHERE deployment_id = $1 AND group_key = $2",
+        r#"INSERT INTO build_slots (deployment_id, group_key, platforms, waiting_since, eligible)
+           VALUES ($1, $2, $3, now(), $4)
+           ON CONFLICT (deployment_id, group_key) DO UPDATE
+               SET waiting_since = COALESCE(build_slots.waiting_since, now()),
+                   eligible = EXCLUDED.eligible"#,
         deployment as DeploymentId,
         group_key,
-        servers,
+        platforms,
+        eligible,
     )
     .execute(&mut *conn)
     .await?;
     Ok(())
 }
 
-/// Builds that queued before this one, still wait and may take one of the
-/// same servers (`eligible`, this group's; a row without its own list
-/// competes by group key): its place in the queue. First come, first
-/// served per server, so another org's busy server never holds it up.
+/// Per server of `eligible`: the builds that asked for capacity before
+/// this group, still wait and may use that server. Each counts against
+/// that server's free slots only (first come, first served per server: a
+/// waiter held up by a full server never holds up a free one).
+pub async fn ahead_per_server(
+    conn: &mut PgConnection,
+    deployment: DeploymentId,
+    group_key: &str,
+    eligible: &[uuid::Uuid],
+) -> Result<Vec<(uuid::Uuid, i64)>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT s.id AS "server!", count(w.deployment_id) AS "n!"
+           FROM UNNEST($3::uuid[]) AS s(id)
+           JOIN build_slots me ON me.deployment_id = $1 AND me.group_key = $2
+           LEFT JOIN build_slots w
+             ON w.server_id IS NULL AND w.released_at IS NULL
+            AND w.waiting_since IS NOT NULL AND s.id = ANY(w.eligible)
+            AND (w.waiting_since, w.deployment_id) < (me.waiting_since, me.deployment_id)
+            AND EXISTS (SELECT 1 FROM deployments d WHERE d.id = w.deployment_id
+                        AND d.state IN ('queued', 'building', 'pushing'))
+           GROUP BY s.id"#,
+        deployment as DeploymentId,
+        group_key,
+        eligible,
+    )
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|r| (r.server, r.n))
+    .collect())
+}
+
+/// Builds that asked for capacity before this group, still wait and may
+/// use one of the same servers: its place in the queue as shown (the
+/// claim itself is decided per server, [`ahead_per_server`]).
 pub async fn waiting_ahead(
     conn: &mut PgConnection,
     deployment: DeploymentId,
@@ -300,10 +324,9 @@ pub async fn waiting_ahead(
            JOIN deployments d ON d.id = w.deployment_id
            JOIN build_slots me ON me.deployment_id = $1 AND me.group_key = $2
            WHERE w.server_id IS NULL AND w.released_at IS NULL
-             AND CASE WHEN w.eligible IS NULL THEN w.group_key = $2
-                      ELSE w.eligible && $3::uuid[] END
+             AND w.waiting_since IS NOT NULL AND w.eligible && $3::uuid[]
              AND d.state IN ('queued', 'building', 'pushing')
-             AND (w.queued_at, w.deployment_id) < (me.queued_at, me.deployment_id)"#,
+             AND (w.waiting_since, w.deployment_id) < (me.waiting_since, me.deployment_id)"#,
         deployment as DeploymentId,
         group_key,
         eligible,

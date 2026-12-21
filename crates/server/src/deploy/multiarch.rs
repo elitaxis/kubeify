@@ -283,6 +283,7 @@ pub async fn plan(
     // server fetches it.
     if upload {
         caps.push(kubeify_core::deploy::context::CAPABILITY);
+        caps.push(kubeify_core::deploy::context::EPHEMERAL_CAPABILITY);
     }
     let mut conn = state.pool.acquire().await.map_err(db_fail)?;
     let mut p = pools(&mut conn, resource.org_id, &caps)
@@ -560,49 +561,52 @@ async fn place_waiting(
     for &i in waiting {
         let g = &plan.groups[i];
         let key = g.key.as_str();
-        cap::wait_for_slot(&mut tx, d.id, key, &g.platforms).await?;
-        // First come, first served per server: only builds that may take
-        // one of the same servers are ahead.
+        // From now on it waits (rows of the plan never competed), for the
+        // servers that may build it.
         let eligible = ma::eligible_servers(&p.preferred, g, plan.chosen, plan.pool);
-        cap::set_eligible(&mut tx, d.id, key, &eligible).await?;
+        cap::request_capacity(&mut tx, d.id, key, &g.platforms, &eligible).await?;
         let ahead = cap::waiting_ahead(&mut tx, d.id, key, &eligible).await?;
+        // First come, first served per server: each server's slots held for
+        // the older builds that may use that server.
+        let held: Vec<(uuid::Uuid, u32)> = cap::ahead_per_server(&mut tx, d.id, key, &eligible)
+            .await?
+            .into_iter()
+            .map(|(s, n)| (s, u32::try_from(n).unwrap_or(u32::MAX)))
+            .collect();
+        let claimable = ma::reserve_for_waiters(&p.preferred, &held);
         let since = cap::slots_of(&mut *tx, d.id)
             .await?
             .into_iter()
             .find(|s| s.group_key == key)
-            .map_or_else(OffsetDateTime::now_utc, |s| s.queued_at);
-        let tick = match ma::place(&p.preferred, g, plan.chosen, plan.pool, true) {
+            .and_then(|s| s.waiting_since)
+            .unwrap_or_else(OffsetDateTime::now_utc);
+        let tick = match ma::place(&claimable, g, plan.chosen, plan.pool, true) {
             Ok(Placement::Build { server, emulated }) => {
                 // Cache affinity (n87): the server with this group's
                 // architecture's local cache, when it may take it now.
                 let server = ma::prefer_cached(
-                    &p.preferred,
+                    &claimable,
                     g,
                     plan.chosen,
                     plan.pool,
                     affinity.get(i).copied().flatten(),
                 )
                 .unwrap_or(server);
-                let free = ma::free_slots(&p.preferred, g, plan.chosen, plan.pool);
-                if ma::may_claim(free, u32::try_from(ahead).unwrap_or(u32::MAX)) {
-                    let id = ServerId::from_uuid(server);
-                    cap::claim_slot(&mut tx, d.id, key, id, emulated).await?;
-                    for list in [&mut p.preferred, &mut p.all] {
-                        if let Some(c) = list.iter_mut().find(|c| c.id == server) {
-                            c.running += 1;
-                        }
+                let id = ServerId::from_uuid(server);
+                cap::claim_slot(&mut tx, d.id, key, id, emulated).await?;
+                for list in [&mut p.preferred, &mut p.all] {
+                    if let Some(c) = list.iter_mut().find(|c| c.id == server) {
+                        c.running += 1;
                     }
-                    Tick::Placed {
-                        server: id,
-                        emulated,
-                        settings: p.settings.get(&id).copied().unwrap_or_default(),
-                        server_name: p
-                            .servers
-                            .get(&id)
-                            .map_or_else(|| id.to_string(), |s| s.name.clone()),
-                    }
-                } else {
-                    Tick::Wait { ahead, since }
+                }
+                Tick::Placed {
+                    server: id,
+                    emulated,
+                    settings: p.settings.get(&id).copied().unwrap_or_default(),
+                    server_name: p
+                        .servers
+                        .get(&id)
+                        .map_or_else(|| id.to_string(), |s| s.name.clone()),
                 }
             }
             Ok(Placement::Wait) => Tick::Wait { ahead, since },
@@ -854,6 +858,19 @@ pub async fn build(
     {
         git.1.clone_into(&mut src.commit);
     }
+    // An earlier attempt's commit (R5): every attempt builds the same.
+    if fans_out
+        && let Some(src) = base.source.as_mut()
+        && src.commit.is_empty()
+        && let Some(pinned) = bdb::deployment_builds(&state.pool, &[d.id])
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|b| b.commit_sha)
+            .filter(|c| kubeify_core::deploy::build::is_commit_sha(c))
+    {
+        src.commit = pinned;
+    }
     if fans_out
         && let Some(src) = base.source.as_mut()
         && src.commit.is_empty()
@@ -872,6 +889,8 @@ pub async fn build(
             Ok(r) => src.commit = r.commit,
             Err((c, m)) => return Ok(Err(End::failed(&c, m, true))),
         }
+        // Recorded before any group dispatches: a resumed job reuses it.
+        bdb::set_deployment_build(&state.pool, d.id, Some(&src.commit), None, None).await?;
     }
     let scrub = scrubber(state, d).await;
     let mut rx = hub.subscribe();
@@ -919,9 +938,20 @@ pub async fn build(
         }
     };
     let mut cancelled = false;
-    // n86: per-platform images pushed so far (`built_images`, for GC).
+    // Every (repository, tag) the groups may push, recorded before any
+    // dispatches (R8): a group that pushed one component and failed on the
+    // next returns no result, so GC must know the tag beforehand. Pushed
+    // groups replace their rows with what they reported.
     let tag = d.id.as_uuid().simple().to_string();
-    let mut pushed: Vec<Value> = Vec::new();
+    let mut pushed: Vec<Value> = expected_rows(resource, target, plan, &base, &tag);
+    bdb::set_deployment_build(
+        &state.pool,
+        d.id,
+        None,
+        None,
+        Some(&Value::Array(pushed.clone())),
+    )
+    .await?;
     let mut wait_logged = vec![false; plan.groups.len()];
     let mut first_failure: Option<(usize, Failure)> = None;
     let mut last_text = String::new();
@@ -1093,14 +1123,13 @@ pub async fn build(
                         // failure, cancellation or index error leaves them
                         // to registry garbage collection.
                         if fans_out {
-                            pushed.extend(child_rows(
-                                resource,
-                                target,
-                                &plan.groups[i],
-                                &tag,
-                                r,
-                                None,
-                            ));
+                            for row in child_rows(resource, target, &plan.groups[i], &tag, r, None)
+                            {
+                                pushed.retain(|p| {
+                                    p["repository"] != row["repository"] || p["tag"] != row["tag"]
+                                });
+                                pushed.push(row);
+                            }
                             bdb::set_deployment_build(
                                 &state.pool,
                                 d.id,
@@ -1384,6 +1413,35 @@ pub async fn build(
         placements,
         groups,
     }))
+}
+
+/// The `built_images` rows of every image a build may push (each group's
+/// copy of each component), pending (no digest) until it reports them.
+fn expected_rows(
+    resource: &Resource,
+    target: &registry::Target,
+    plan: &BuildPlan,
+    base: &pb::BuildImage,
+    tag: &str,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for g in &plan.groups {
+        let t = if plan.fans_out() {
+            format!("{tag}-{}", g.tag_suffix())
+        } else {
+            tag.to_owned()
+        };
+        for img in &base.images {
+            out.push(json!({
+                "component": img.component, "registry": target.kind,
+                "address": target.address,
+                "repository": target.repository(resource.org_id, resource.id, &img.component),
+                "tag": t, "digest": "", "pinned": "", "platforms": g.platforms,
+                "pending": true,
+            }));
+        }
+    }
+    out
 }
 
 /// `built_images` rows of one group's per-platform images (`<tag>-<group>`):
