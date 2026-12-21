@@ -4,7 +4,9 @@
 //! network of an earlier revision — is removed by the sweep, because no
 //! command of this agent process owns it (a container existing is no
 //! evidence of a live build). Needs Docker (`KUBEIFY_REQUIRE_DOCKER=1`
-//! makes its absence a failure).
+//! makes its absence a failure). The sweep is scoped to this test's own
+//! random org (round 4, U2): it never touches another upload build on the
+//! same Docker Engine.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
@@ -96,7 +98,7 @@ async fn leftovers_of_an_upload_build_are_swept() {
     run(a);
 
     let client = bollard::Docker::connect_with_local_defaults().unwrap();
-    let removed = kubeify_agent::docker::build::sweep_upload_builds(&client).await;
+    let removed = kubeify_agent::docker::build::sweep_upload_builds(&client, Some(org)).await;
     assert!(removed.contains(&workspace), "{removed:?}");
     assert!(removed.contains(&network), "{removed:?}");
     for c in [&workspace, &daemon] {
@@ -107,6 +109,6 @@ async fn leftovers_of_an_upload_build_are_swept() {
     }
     assert!(!exists("network", &network), "{network} survived");
     // A second pass finds nothing left.
-    let again = kubeify_agent::docker::build::sweep_upload_builds(&client).await;
+    let again = kubeify_agent::docker::build::sweep_upload_builds(&client, Some(org)).await;
     assert!(!again.contains(&workspace), "{again:?}");
 }

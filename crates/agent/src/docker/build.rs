@@ -982,7 +982,7 @@ pub async fn sweep_builders(rt: &Runtime) -> Result<Vec<String>, RuntimeError> {
             orgs.insert(key, t);
         }
     }
-    out.extend(sweep_upload_builds(&docker).await);
+    out.extend(sweep_upload_builds(&docker, None).await);
     let mut by_age: Vec<(i64, String)> = orgs.into_iter().map(|(o, t)| (t, o)).collect();
     by_age.sort();
     let excess = by_age.len().saturating_sub(MAX_ORG_BUILDERS);
@@ -1053,31 +1053,68 @@ pub async fn sweep_builders(rt: &Runtime) -> Result<Vec<String>, RuntimeError> {
     Ok(out)
 }
 
-/// The builds of uploaded contexts (n88) that commands of this agent
-/// process run now: build ID → commands running it. Only these own an
-/// upload's workspace, daemon and volumes; after a crash or restart the
-/// record starts empty, so everything of an earlier process is swept.
-static UPLOAD_BUILDS: std::sync::Mutex<BTreeMap<String, usize>> =
+/// The state of one upload build (n88) in this agent process: commands
+/// building it, or the sweep removing what an earlier process left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadSlot {
+    /// Commands of this process build it (how many).
+    Claimed(usize),
+    /// The sweep holds it while it removes its containers and volumes.
+    Sweeping,
+}
+
+/// The upload builds of this agent process, by build ID: the one state a
+/// command's admission and the sweep share. Only a claim owns an upload's
+/// workspace, daemon and volumes; after a crash or restart the record
+/// starts empty, so everything of an earlier process is swept. A build
+/// reserved for the sweep cannot be claimed until the sweep is done, and a
+/// claimed one cannot be reserved: the two never run at once.
+static UPLOAD_BUILDS: std::sync::Mutex<BTreeMap<String, UploadSlot>> =
     std::sync::Mutex::new(BTreeMap::new());
 
 /// Holds a build ID in [`UPLOAD_BUILDS`] while its command runs (taken
-/// before anything of the build is created, so a sweep never removes a
-/// build that is starting or retried).
+/// before anything of the build is created).
 pub(crate) struct UploadClaim(String);
 
 impl UploadClaim {
-    pub(crate) fn new(build: &str) -> Self {
-        if let Ok(mut m) = UPLOAD_BUILDS.lock() {
-            *m.entry(build.to_owned()).or_default() += 1;
+    /// Claims `build` unless the sweep holds it.
+    fn try_new(build: &str) -> Option<Self> {
+        let mut m = UPLOAD_BUILDS.lock().ok()?;
+        match m.get_mut(build) {
+            Some(UploadSlot::Sweeping) => None,
+            Some(UploadSlot::Claimed(n)) => {
+                *n += 1;
+                Some(Self(build.to_owned()))
+            }
+            None => {
+                m.insert(build.to_owned(), UploadSlot::Claimed(1));
+                Some(Self(build.to_owned()))
+            }
         }
-        Self(build.to_owned())
+    }
+
+    /// Claims `build`, waiting while the sweep removes leftovers of it (a
+    /// redelivered command then recreates what it needs).
+    pub(crate) async fn acquire(
+        build: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Self, RuntimeError> {
+        loop {
+            if let Some(c) = Self::try_new(build) {
+                return Ok(c);
+            }
+            tokio::select! {
+                () = cancel.cancelled() => return Err(cancelled()),
+                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
     }
 }
 
 impl Drop for UploadClaim {
     fn drop(&mut self) {
         if let Ok(mut m) = UPLOAD_BUILDS.lock()
-            && let Some(n) = m.get_mut(&self.0)
+            && let Some(UploadSlot::Claimed(n)) = m.get_mut(&self.0)
         {
             *n = n.saturating_sub(1);
             if *n == 0 {
@@ -1087,11 +1124,37 @@ impl Drop for UploadClaim {
     }
 }
 
+/// Holds a build ID for the sweep while it removes its leftovers.
+struct SweepReservation(String);
+
+impl SweepReservation {
+    /// Reserves `build` for removal unless a command claims it (or another
+    /// sweep holds it).
+    fn try_new(build: &str) -> Option<Self> {
+        let mut m = UPLOAD_BUILDS.lock().ok()?;
+        if m.contains_key(build) {
+            return None;
+        }
+        m.insert(build.to_owned(), UploadSlot::Sweeping);
+        Some(Self(build.to_owned()))
+    }
+}
+
+impl Drop for SweepReservation {
+    fn drop(&mut self) {
+        if let Ok(mut m) = UPLOAD_BUILDS.lock()
+            && m.get(&self.0) == Some(&UploadSlot::Sweeping)
+        {
+            m.remove(&self.0);
+        }
+    }
+}
+
 /// Whether a command of this agent process builds upload `build` now.
 pub(crate) fn upload_owned(build: &str) -> bool {
     UPLOAD_BUILDS
         .lock()
-        .map(|m| m.contains_key(build))
+        .map(|m| matches!(m.get(build), Some(UploadSlot::Claimed(_))))
         // A poisoned lock: assume owned (never remove a live build).
         .unwrap_or(true)
 }
@@ -1155,11 +1218,15 @@ async fn remove_volume_logged(docker: &Docker, name: &str) -> bool {
 /// runs: their workspace containers (stopped ones too: the workspace
 /// sleeps until removed, its secrets in a tmpfs) and volumes, then their
 /// daemons and the daemons' state and socket volumes; and the per-upload
-/// networks of earlier revisions (they are no longer created). Runs at
-/// agent start and with every [`builder_sweeper`] pass. Failures are logged
-/// and retried at the next pass. Returns what was removed.
-pub async fn sweep_upload_builds(docker: &Docker) -> Vec<String> {
+/// networks of earlier revisions (they are no longer created). Each build
+/// is reserved for the sweep before anything of it is removed, so a
+/// command claiming it meanwhile waits (or the sweep skips it). `org`
+/// limits it to one org's builds (`None`: all, the agent's own sweep).
+/// Runs at agent start and with every [`builder_sweeper`] pass. Failures
+/// are logged and retried at the next pass. Returns what was removed.
+pub async fn sweep_upload_builds(docker: &Docker, org: Option<uuid::Uuid>) -> Vec<String> {
     let owned = |b: &str| upload_owned(b);
+    let in_scope = |o: &str| org.is_none_or(|want| uuid::Uuid::parse_str(o).ok() == Some(want));
     let mut orphans: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
     for role in [naming::ROLE_BUILD, naming::ROLE_BUILDKIT] {
@@ -1171,6 +1238,7 @@ pub async fn sweep_upload_builds(docker: &Docker) -> Vec<String> {
             Err(e) => tracing::warn!(error = %e, "cannot list upload build containers"),
         }
     }
+    let managed = format!("{}=true", naming::LABEL_MANAGED);
     let trust = format!(
         "{}={}",
         naming::LABEL_BUILD_TRUST,
@@ -1180,7 +1248,7 @@ pub async fn sweep_upload_builds(docker: &Docker) -> Vec<String> {
         .list_volumes(Some(bollard::query_parameters::ListVolumesOptions {
             filters: Some(HashMap::from([(
                 "label".to_owned(),
-                vec![format!("{}=true", naming::LABEL_MANAGED), trust.clone()],
+                vec![managed.clone(), trust.clone()],
             )])),
         }))
         .await
@@ -1194,32 +1262,51 @@ pub async fn sweep_upload_builds(docker: &Docker) -> Vec<String> {
         Err(e) => tracing::warn!(error = %e, "cannot list upload build volumes"),
     }
     let mut out = Vec::new();
-    for (org, build) in orphans {
+    for (o, build) in orphans {
+        if !in_scope(&o) {
+            continue;
+        }
+        // Held through every removal; a command claiming it in between
+        // made it owned again: leave it.
+        let Some(_held) = SweepReservation::try_new(&build) else {
+            continue;
+        };
         let workspace = format!("kubeify-build-{build}");
         let mut ok = remove_container_logged(docker, &workspace).await;
         ok &= remove_volume_logged(docker, &format!("{workspace}-ws")).await;
-        if let Ok(b) = Builder::for_upload(&org, &build) {
+        if let Ok(b) = Builder::for_upload(&o, &build) {
             ok &= b.remove(docker).await;
         }
         if ok {
             out.push(workspace);
         }
     }
-    // Per-upload networks of earlier revisions of n88.
+    // Per-upload networks of earlier revisions of n88: Kubeify's build
+    // networks of an upload, named `kubeify-build-<org>-u<key>`.
+    let role = format!("{}={}", naming::LABEL_ROLE, naming::ROLE_BUILDKIT);
     match docker
         .list_networks(Some(bollard::query_parameters::ListNetworksOptions {
-            filters: Some(HashMap::from([("label".to_owned(), vec![trust])])),
+            filters: Some(HashMap::from([(
+                "label".to_owned(),
+                vec![managed, role, trust],
+            )])),
         }))
         .await
     {
         Ok(nets) => {
             for n in nets {
                 let Some(name) = n.name else { continue };
+                let Some(net_org) = legacy_upload_network_org(&name) else {
+                    continue;
+                };
+                if org.is_some_and(|want| want != net_org) {
+                    continue;
+                }
                 match docker.remove_network(&name).await {
                     Ok(()) => out.push(name),
                     Err(e) if docker_status(&e) == Some(404) => {}
                     Err(e) => {
-                        tracing::warn!(network = %name, error = %e, "cannot remove a former upload build network; retrying at the next sweep")
+                        tracing::warn!(network = %name, error = %e, "cannot remove a former upload build network; retrying at the next sweep");
                     }
                 }
             }
@@ -1227,6 +1314,19 @@ pub async fn sweep_upload_builds(docker: &Docker) -> Vec<String> {
         Err(e) => tracing::warn!(error = %e, "cannot list former upload build networks"),
     }
     out
+}
+
+/// The org of a per-upload network of an earlier revision
+/// (`kubeify-build-<org, 32 hex>-u<key, 12 hex>`), `None` for any other
+/// name.
+fn legacy_upload_network_org(name: &str) -> Option<uuid::Uuid> {
+    let rest = name.strip_prefix("kubeify-build-")?;
+    let (org, key) = rest.split_once("-u")?;
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hex(org, 32) || !hex(key, 12) {
+        return None;
+    }
+    uuid::Uuid::parse_str(org).ok()
 }
 
 /// Removes source detection containers (and any workspace volume they
@@ -2524,7 +2624,10 @@ pub async fn build(
     }
     // An uploaded context (n88) builds on a daemon of its own, owned by
     // this command until it ends (before anything of it is created).
-    let _claim = cmd.context.is_some().then(|| UploadClaim::new(&id));
+    let _claim = match cmd.context {
+        Some(_) => Some(UploadClaim::acquire(&id, cancel).await?),
+        None => None,
+    };
     let builder = if cmd.context.is_some() {
         Builder::for_upload(&cmd.org_id, &id)?
     } else {
@@ -3869,8 +3972,8 @@ mod tests {
         // The process record: held while a command runs, released after.
         assert!(!upload_owned(build));
         {
-            let _a = UploadClaim::new(build);
-            let b = UploadClaim::new(build);
+            let _a = UploadClaim::try_new(build).unwrap();
+            let b = UploadClaim::try_new(build).unwrap();
             assert!(upload_owned(build));
             drop(b);
             assert!(upload_owned(build), "another command still builds it");
@@ -3880,6 +3983,70 @@ mod tests {
             orphaned_upload(&l, &|b| upload_owned(b)),
             Some((org, build.to_owned()))
         );
+    }
+
+    /// Round 4 (U3): one state per build for commands and the sweep. A
+    /// claim blocks a reservation, a reservation blocks a claim until it is
+    /// released, and then the claim proceeds.
+    #[test]
+    fn claims_and_sweep_reservations_exclude_each_other() {
+        let build = "0190c0de0000700080000000000000ee";
+        let claim = UploadClaim::try_new(build).unwrap();
+        assert!(
+            SweepReservation::try_new(build).is_none(),
+            "claimed: not swept"
+        );
+        drop(claim);
+        let held = SweepReservation::try_new(build).unwrap();
+        assert!(!upload_owned(build), "a reservation is no owner");
+        assert!(UploadClaim::try_new(build).is_none(), "reserved: wait");
+        assert!(
+            SweepReservation::try_new(build).is_none(),
+            "one sweep at a time"
+        );
+        drop(held);
+        let claim = UploadClaim::try_new(build).unwrap();
+        assert!(upload_owned(build));
+        drop(claim);
+        assert!(!upload_owned(build));
+        // A command waiting for the sweep gets its claim once released.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let held = SweepReservation::try_new(build).unwrap();
+            let cancel = CancellationToken::new();
+            let waiter = UploadClaim::acquire(build, &cancel);
+            tokio::pin!(waiter);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), &mut waiter)
+                    .await
+                    .is_err(),
+                "it waits while the sweep holds the build"
+            );
+            drop(held);
+            let claim = waiter.await.unwrap();
+            assert!(upload_owned(build));
+            drop(claim);
+        });
+    }
+
+    /// Round 4 (U4): only names of the former per-upload networks.
+    #[test]
+    fn former_upload_networks_are_recognized_by_name() {
+        let org = uuid::Uuid::now_v7();
+        let name = format!("kubeify-build-{}-u0123456789ab", org.simple());
+        assert_eq!(legacy_upload_network_org(&name), Some(org));
+        for other in [
+            naming::untrusted_build_network(org),
+            naming::build_network(org),
+            format!("kubeify-build-{}-u0123", org.simple()),
+            "kubeify-build-x-u0123456789ab".to_owned(),
+            "someone-else".to_owned(),
+        ] {
+            assert_eq!(legacy_upload_network_org(&other), None, "{other}");
+        }
     }
 
     /// Council round 2 (R2): each upload builds on a daemon of its own —
