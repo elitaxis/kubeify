@@ -524,11 +524,13 @@ pub async fn pull(
 /// Creates the Docker networks a command will attach containers to
 /// (environment, compose-stack and build networks) ahead of it, so the host
 /// firewall can classify their bridges before anything runs on them.
-/// Returns whether the command uses such networks.
-pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
+/// Returns whether the command uses such networks; `Err` when a build's
+/// network cannot be created (the build must not run on a bridge the
+/// firewall has not classified: it fails closed).
+pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> Result<bool, String> {
     use pb::command::Kind;
     let Ok(docker) = rt.client() else {
-        return false;
+        return Ok(false);
     };
     let workload = match kind {
         Kind::DockerRollout(r) => r.workload.as_ref(),
@@ -550,19 +552,26 @@ pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
             }
             // Each org builds on its own network (untrusted builds on the
             // org's separate untrusted one).
+            // An uploaded context's own daemon (n88) runs there too: the
+            // network its build derives (`Builder::for_upload`).
             let org = uuid::Uuid::parse_str(&b.org_id).ok();
-            return ensure_build_network(&docker, org, b.untrusted).await;
+            let untrusted = b.untrusted || b.context.is_some();
+            return if ensure_build_network(&docker, org, untrusted).await {
+                Ok(true)
+            } else {
+                Err("cannot create the build network".to_owned())
+            };
         }
         // Git lookups run in a helper container on the system build
         // network (no org, no user code).
-        Kind::GitResolve(_) => return ensure_build_network(&docker, None, false).await,
+        Kind::GitResolve(_) => return Ok(ensure_build_network(&docker, None, false).await),
         // Detection reads the checkout and runs `railpack prepare` (no
         // build, no user code) in a helper container of no org.
-        Kind::SourceDetect(_) => return ensure_build_network(&docker, None, false).await,
+        Kind::SourceDetect(_) => return Ok(ensure_build_network(&docker, None, false).await),
         _ => None,
     };
     let Some(w) = workload.filter(|w| !w.host_network && !w.network.is_empty()) else {
-        return false;
+        return Ok(false);
     };
     let mut labels = rollout::base_labels(w);
     labels.remove(naming::LABEL_RESOURCE);
@@ -575,7 +584,7 @@ pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
         l.insert(naming::LABEL_RESOURCE.to_owned(), w.resource_id.clone());
         ok &= ensure_network(&docker, &n.name, l).await.is_ok();
     }
-    ok
+    Ok(ok)
 }
 
 /// Ensures a build network exists: the org's own (`kubeify-build-<org>`)

@@ -132,8 +132,9 @@ pub fn untrusted_build_network(org: Uuid) -> String {
 }
 
 /// [`LABEL_BUILD_TRUST`] value of the BuildKit daemon of one build from a
-/// context uploaded with `kubeify build` (n88): a daemon, state, socket
-/// and network of that build alone, removed when it ends.
+/// context uploaded with `kubeify build` (n88), its volumes and workspace:
+/// a daemon, state and socket of that build alone (on the org's untrusted
+/// build network), removed when it ends.
 pub const BUILD_TRUST_UPLOAD: &str = "upload";
 
 /// The BuildKit daemon of one upload's build (`build`: a short key of the
@@ -153,12 +154,6 @@ pub fn upload_buildkit_state_volume(org: Uuid, build: &str) -> String {
 #[must_use]
 pub fn upload_buildkit_socket_volume(org: Uuid, build: &str) -> String {
     format!("{}-u{build}", buildkit_socket_volume(org))
-}
-
-/// The build network of one upload's daemon and build.
-#[must_use]
-pub fn upload_build_network(org: Uuid, build: &str) -> String {
-    format!("{}-u{build}", build_network(org))
 }
 
 /// The short key (12 hex characters) of a build ID in an upload daemon's

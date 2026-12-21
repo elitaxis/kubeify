@@ -1083,15 +1083,26 @@ impl Executor {
         // bridges (workloads never reach the mesh) before containers start.
         // Fail closed: no container joins a network the firewall has not
         // classified.
-        if let (Some(rt), Some(fw)) = (&self.docker, &self.firewall)
-            && crate::docker::prepare_networks(rt, &kind).await
-            && let Err(e) = refresh_for_networks(fw, FIREWALL_RETRY).await
-        {
-            return result(
-                pb::command_result::Status::Failed,
-                &format!("cannot update the host firewall for the new network: {e}"),
-                "firewall_refresh_failed",
-            );
+        if let (Some(rt), Some(fw)) = (&self.docker, &self.firewall) {
+            match crate::docker::prepare_networks(rt, &kind).await {
+                Ok(true) => {
+                    if let Err(e) = refresh_for_networks(fw, FIREWALL_RETRY).await {
+                        return result(
+                            pb::command_result::Status::Failed,
+                            &format!("cannot update the host firewall for the new network: {e}"),
+                            "firewall_refresh_failed",
+                        );
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    return result(
+                        pb::command_result::Status::Failed,
+                        &format!("cannot prepare the build network: {e}"),
+                        "firewall_refresh_failed",
+                    );
+                }
+            }
         }
         let r = self.run_docker(request_id, kind, timeout, cancel).await;
         if changes_ports
