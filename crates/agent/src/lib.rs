@@ -117,3 +117,21 @@ pub fn agent_info() -> kubeify_proto::agent::v1::AgentInfo {
         os_pretty_name: os.pretty_name,
     }
 }
+
+/// [`agent_info`] as this agent reports it to the control plane. Test
+/// builds only (`hostmaint-sim`): `<state dir>/test-arch` overrides the
+/// architecture, so one host can stand in for servers of two
+/// architectures (multi-arch build tests, n86). Never in release builds.
+#[must_use]
+pub fn agent_info_for(state_dir: &std::path::Path) -> kubeify_proto::agent::v1::AgentInfo {
+    #[cfg_attr(not(feature = "hostmaint-sim"), allow(unused_mut))]
+    let mut info = agent_info();
+    #[cfg(feature = "hostmaint-sim")]
+    if let Ok(arch) = std::fs::read_to_string(state_dir.join("test-arch"))
+        && !arch.trim().is_empty()
+    {
+        arch.trim().clone_into(&mut info.arch);
+    }
+    let _ = state_dir;
+    info
+}

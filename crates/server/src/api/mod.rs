@@ -13,6 +13,9 @@ pub mod audit;
 pub mod auth;
 pub mod auth_admin;
 pub mod backups;
+pub mod build_capacity;
+pub mod build_contexts;
+pub mod build_insights;
 pub mod builds;
 pub mod certs;
 pub mod chat;
@@ -504,6 +507,8 @@ fn resource_routes() -> OpenApiRouter<AppState> {
 fn deployment_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(deployments::deploy_resource))
+        .routes(routes!(build_contexts::upload_context))
+        .routes(routes!(build_contexts::build_from_context))
         .routes(routes!(deployments::redeploy_resource))
         .routes(routes!(deployments::rollback_resource))
         .routes(routes!(deployments::restart_resource))
@@ -523,7 +528,13 @@ fn deployment_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(builds::set_git_token))
         .routes(routes!(builds::delete_git_credentials))
         .routes(routes!(builds::check_resource_git))
-        .routes(routes!(builds::clear_build_cache))
+        .routes(routes!(build_capacity::get_build_plan))
+        // Shared build cache and build insights (n87).
+        .routes(routes!(build_insights::list_build_cache))
+        .routes(routes!(build_insights::clear_build_cache))
+        .routes(routes!(build_insights::get_build_insights))
+        .routes(routes!(build_insights::list_org_builds))
+        .routes(routes!(build_insights::get_build_analytics))
         .routes(routes!(builds::list_git_host_keys))
         .routes(routes!(builds::forget_git_host_keys))
         .routes(routes!(builds::validate_compose))

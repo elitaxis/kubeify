@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT r.id AS \"id: ResourceId\", r.environment_id AS \"environment_id: EnvironmentId\",\n                  r.kind, r.spec, r.desired_state,\n                  (r.current_deployment_id IS NOT NULL) AS \"deployed!\",\n                  d.config -> 'compose' -> 'services' AS \"compose_services?\",\n                  f.config -> 'spec' AS \"inflight_spec?\",\n                  f.replicas AS \"inflight_replicas?\",\n                  f.config -> 'compose' -> 'services' AS \"inflight_compose_services?\"\n           FROM resources r\n           JOIN environments e ON e.id = r.environment_id AND e.deleted_at IS NULL\n           LEFT JOIN deployments d ON d.id = r.current_deployment_id\n           LEFT JOIN LATERAL (\n               SELECT x.config, x.replicas FROM deployments x\n               WHERE x.resource_id = r.id\n                 AND x.state IN ('queued', 'building', 'pushing', 'deploying')\n                 AND x.trigger <> 'stop'\n               ORDER BY x.number DESC LIMIT 1\n           ) f ON TRUE\n           WHERE r.project_id = $1 AND r.deleted_at IS NULL",
+  "query": "SELECT r.id AS \"id: ResourceId\", r.environment_id AS \"environment_id: EnvironmentId\",\n                  r.kind, r.spec, r.desired_state,\n                  (r.current_deployment_id IS NOT NULL) AS \"deployed!\",\n                  d.config -> 'compose' -> 'services' AS \"compose_services?\",\n                  f.config -> 'spec' AS \"inflight_spec?\",\n                  f.replicas AS \"inflight_replicas?\",\n                  f.config -> 'compose' -> 'services' AS \"inflight_compose_services?\"\n           FROM resources r\n           JOIN environments e ON e.id = r.environment_id AND e.deleted_at IS NULL\n           LEFT JOIN deployments d ON d.id = r.current_deployment_id\n           LEFT JOIN LATERAL (\n               SELECT x.config, x.replicas FROM deployments x\n               WHERE x.resource_id = r.id\n                 AND x.state IN ('queued', 'building', 'pushing', 'deploying')\n                 AND x.trigger <> 'stop'\n                 AND x.config -> 'build_only' IS DISTINCT FROM 'true'::jsonb\n               ORDER BY x.number DESC LIMIT 1\n           ) f ON TRUE\n           WHERE r.project_id = $1 AND r.deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -112,5 +112,5 @@
       null
     ]
   },
-  "hash": "62dd325a57be7c21028f21b21c1f02ea0b7edfc7961f3a2479cdcdfd8343d368"
+  "hash": "df4ab5b53637b0f407b75751ece75ae1b0a64ccc171582b9be534e970bc8f1c3"
 }

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO build_slots (deployment_id, group_key, platforms, waiting_since, eligible)\n           VALUES ($1, $2, $3, now(), $4)\n           ON CONFLICT (deployment_id, group_key) DO UPDATE\n               SET waiting_since = COALESCE(build_slots.waiting_since, now()),\n                   eligible = EXCLUDED.eligible",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "TextArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1ad68eeecd729bb3394efa1428b45c2629ac5c202f16221ad76f611af30d36c1"
+}

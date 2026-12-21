@@ -416,14 +416,26 @@ async fn default_port_on_create_and_update() {
     );
     assert_eq!(switched["spec"]["ports"], default, "{switched}");
 
-    // Railpack builds one platform.
-    let bad = expect(
+    // Railpack builds several platforms only as linux/amd64 + linux/arm64,
+    // each natively on a server of its own (n86).
+    expect(
         &c.api
             .post(
                 &format!("/api/v1/environments/{}/resources", c.env),
                 json!({"name": "multi", "kind": "app", "placement": {"server_id": server},
                        "spec": {"source": {"type": "git", "url": URL, "builder": "railpack"},
                                 "build": {"platforms": ["linux/amd64", "linux/arm64"]}}}),
+            )
+            .await,
+        201,
+    );
+    let bad = expect(
+        &c.api
+            .post(
+                &format!("/api/v1/environments/{}/resources", c.env),
+                json!({"name": "multi-386", "kind": "app", "placement": {"server_id": server},
+                       "spec": {"source": {"type": "git", "url": URL, "builder": "railpack"},
+                                "build": {"platforms": ["linux/amd64", "linux/386"]}}}),
             )
             .await,
         422,

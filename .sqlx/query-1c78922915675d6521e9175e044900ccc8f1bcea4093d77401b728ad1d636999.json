@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_contexts SET state = 'ready', compression = $2, size_bytes = $3, sha256 = $4,\n                files = $5, unpacked_bytes = $6, last_activity_at = now(),\n                expires_at = now() + make_interval(secs => $7::float8)\n         WHERE id = $1 AND state = 'uploading' AND expires_at > now()\n           AND last_activity_at > now() - make_interval(secs => $8::float8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Int8",
+        "Float8",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1c78922915675d6521e9175e044900ccc8f1bcea4093d77401b728ad1d636999"
+}

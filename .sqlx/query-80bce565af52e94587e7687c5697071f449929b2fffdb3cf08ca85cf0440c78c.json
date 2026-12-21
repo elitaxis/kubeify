@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_contexts SET last_activity_at = now()\n         WHERE id = $1 AND state = 'uploading' AND expires_at > now()\n           AND last_activity_at > now() - make_interval(secs => $2::float8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "80bce565af52e94587e7687c5697071f449929b2fffdb3cf08ca85cf0440c78c"
+}

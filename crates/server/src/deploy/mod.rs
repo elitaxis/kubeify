@@ -27,11 +27,15 @@
 //! applied by [`ops::start`], the one entry point of every trigger.
 
 pub mod build;
+pub mod build_cache;
+pub mod build_insights;
+pub mod cli_build;
 pub mod controls;
 pub mod dedication;
 pub mod git;
 pub mod image_updates;
 pub mod job;
+pub mod multiarch;
 pub mod ops;
 pub mod placement;
 pub mod policy;
@@ -56,7 +60,9 @@ use crate::jobs::Instrumented;
 use crate::metrics::Metrics;
 use crate::state::AppState;
 
-pub use job::{DeployHandler, DeployJob, ImageUpdateDeployJob, TeardownHandler, TeardownJob};
+pub use job::{
+    DeployHandler, DeployJob, ImageUpdateDeployJob, TeardownHandler, TeardownJob, UploadDeployJob,
+};
 
 /// The user-facing message of a refused managed-registry image.
 pub(crate) fn registry_refusal(e: &kubeify_core::Error) -> String {
@@ -76,7 +82,11 @@ pub fn register(
     };
     registry.register(Instrumented::new(deploy.clone(), metrics.clone()))?;
     registry.register(Instrumented::new(
-        job::ImageUpdateDeployHandler(deploy),
+        job::ImageUpdateDeployHandler(deploy.clone()),
+        metrics.clone(),
+    ))?;
+    registry.register(Instrumented::new(
+        job::UploadDeployHandler(deploy),
         metrics.clone(),
     ))?;
     registry.register(Instrumented::new(
@@ -591,6 +601,12 @@ pub async fn housekeeping_fast(state: &AppState) -> Result<(), DbError> {
     if let Err(e) = image_updates::schedule(state).await {
         tracing::warn!(error = %e, "cannot schedule image update checks");
     }
+    // Uploaded build contexts whose build ended or that nobody used (n88).
+    if let Err(e) =
+        kubeify_db::build_contexts::expire(&state.pool, cli_build::stale_upload(state)).await
+    {
+        tracing::warn!(error = %e, "cannot expire build contexts");
+    }
     job::reconcile_interrupted(state).await
 }
 
@@ -602,6 +618,13 @@ pub async fn housekeeping_slow(state: &AppState) -> Result<(), DbError> {
     purge_due(state).await?;
     if let Err(e) = self::registry::maybe_schedule_gc(state).await {
         tracing::warn!(error = %e, "cannot schedule registry garbage collection");
+    }
+    // Build insights and cache bookkeeping (n87).
+    if let Err(e) = kubeify_db::build_insights::prune_step_durations(&state.pool).await {
+        tracing::warn!(error = %e, "cannot prune build step durations");
+    }
+    if let Err(e) = kubeify_db::build_insights::prune_orphans(&state.pool).await {
+        tracing::warn!(error = %e, "cannot prune build cache entries");
     }
     // Pull request previews (TTL, orphans) and GitHub retention.
     if let Err(e) = crate::github::report::housekeeping(state).await {

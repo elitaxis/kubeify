@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT r.id AS \"id!: ResourceId\",\n                  cur.id AS \"current_id?: DeploymentId\", cur.number AS \"current_number?\",\n                  cur.commit_sha AS \"current_commit?\",\n                  COALESCE(cur.image_digest, cur.image) AS \"current_image?\",\n                  cur.finished_at AS \"deployed_at?\",\n                  lat.id AS \"latest_id?: DeploymentId\", lat.number AS \"latest_number?\",\n                  lat.trigger AS \"latest_trigger?\", lat.state AS \"latest_state?\",\n                  lat.created_at AS \"latest_created_at?\", lat.finished_at AS \"latest_finished_at?\"\n           FROM resources r\n           LEFT JOIN deployments cur ON cur.id = r.current_deployment_id\n           LEFT JOIN LATERAL (\n               SELECT d.id, d.number, d.trigger, d.state, d.created_at, d.finished_at\n               FROM deployments d WHERE d.resource_id = r.id\n               ORDER BY d.number DESC LIMIT 1\n           ) lat ON TRUE\n           WHERE r.id = ANY($1::uuid[])\n             AND (cur.id IS NOT NULL OR lat.id IS NOT NULL)",
+  "query": "SELECT r.id AS \"id!: ResourceId\",\n                  cur.id AS \"current_id?: DeploymentId\", cur.number AS \"current_number?\",\n                  cur.commit_sha AS \"current_commit?\",\n                  COALESCE(cur.image_digest, cur.image) AS \"current_image?\",\n                  cur.finished_at AS \"deployed_at?\",\n                  lat.id AS \"latest_id?: DeploymentId\", lat.number AS \"latest_number?\",\n                  lat.trigger AS \"latest_trigger?\", lat.state AS \"latest_state?\",\n                  lat.created_at AS \"latest_created_at?\", lat.finished_at AS \"latest_finished_at?\"\n           FROM resources r\n           LEFT JOIN deployments cur ON cur.id = r.current_deployment_id\n           LEFT JOIN LATERAL (\n               -- A build-only `kubeify build` (n88) is stored as `restart`.\n               SELECT d.id, d.number,\n                      CASE WHEN d.config -> 'build_only' = 'true'::jsonb THEN 'build'\n                           ELSE d.trigger END AS trigger,\n                      d.state, d.created_at, d.finished_at\n               FROM deployments d WHERE d.resource_id = r.id\n               ORDER BY d.number DESC LIMIT 1\n           ) lat ON TRUE\n           WHERE r.id = ANY($1::uuid[])\n             AND (cur.id IS NOT NULL OR lat.id IS NOT NULL)",
   "describe": {
     "columns": [
       {
@@ -90,12 +90,7 @@
         "ordinal": 8,
         "name": "latest_trigger?",
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "deployments",
-            "name": "trigger"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 9,
@@ -151,5 +146,5 @@
       true
     ]
   },
-  "hash": "e1331b2090c1b0826614277700240310ca36e3bf91973a2b529f8e411578a478"
+  "hash": "df9c035878e0fe7927d451f690ddf098ef16375351a5afd4bf6968a0f99f2bf5"
 }

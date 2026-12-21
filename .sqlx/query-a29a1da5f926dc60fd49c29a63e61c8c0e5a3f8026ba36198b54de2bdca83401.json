@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_runs SET state = 'succeeded', finished_at = now(), commit_sha = $2,\n                total_steps = $3, cached_steps = $4, time_saved_ms = $5, steps = $6,\n                steps_truncated = $7\n         WHERE deployment_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int4",
+        "Int4",
+        "Int8",
+        "Jsonb",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a29a1da5f926dc60fd49c29a63e61c8c0e5a3f8026ba36198b54de2bdca83401"
+}

@@ -14,6 +14,8 @@
 //! - [`dotenv`]: `.env` import/export.
 //! - [`exposure`]: who can reach a resource (a domain, a published port,
 //!   the host's network, or only its environment).
+//! - `context` (feature `context`): uploaded build contexts (`kubeify
+//!   build`, n88) and their extraction policy.
 //! - [`state`]: the deployment state machine, triggers and stages.
 //! - [`policy`]: the runtime policy check run before any workload starts.
 //! - [`ports`]: host port allocation rules.
@@ -24,10 +26,14 @@
 //!   and the agent.
 
 pub mod build;
+pub mod build_cache;
 pub mod compose;
+#[cfg(feature = "context")]
+pub mod context;
 pub mod dotenv;
 pub mod exposure;
 pub mod kubernetes;
+pub mod multiarch;
 pub mod naming;
 pub mod origin;
 pub mod placement;
@@ -42,4 +48,4 @@ pub mod vars;
 pub use origin::{DeployOrigin, OriginKind};
 pub use policy::{RuntimePolicy, Violation};
 pub use spec::{ResourceKind, ResourceSpec, Source};
-pub use state::{DeploymentState, Stage, StageState, Trigger};
+pub use state::{BUILD_ONLY_KEY, DeploymentState, Stage, StageState, Trigger};

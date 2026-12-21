@@ -200,7 +200,9 @@ async fn fallback(dashboard: Option<Arc<ui::Ui>>, req: Request) -> Response {
 /// (streamed, capped; see [`crate::github::webhook`]).
 async fn body_limit(State(limit): State<usize>, req: Request, next: Next) -> Response {
     use tower::{Layer as _, ServiceExt as _};
-    if crate::github::webhook::is_webhook_path(req.uri().path()) {
+    if crate::github::webhook::is_webhook_path(req.uri().path())
+        || crate::api::build_contexts::is_upload_path(req.uri().path())
+    {
         return next.run(req).await;
     }
     let inner = next.map_request(|r: Request<tower_http::body::Limited<axum::body::Body>>| {
@@ -370,6 +372,13 @@ pub async fn problem_safety_net(req: Request, next: Next) -> Response {
 
 /// Bounds handler time; on expiry returns 504 `timeout`.
 pub async fn timeout(State(limit): State<Duration>, req: Request, next: Next) -> Response {
+    // A build context upload streams for as long as the client sends
+    // (capped by size, `deploy.build_context_max_mb`; n88).
+    if *req.method() == http::Method::POST
+        && crate::api::build_contexts::is_upload_path(req.uri().path())
+    {
+        return next.run(req).await;
+    }
     let limit = request_limit(req.method(), req.uri().path(), limit);
     match tokio::time::timeout(limit, next.run(req)).await {
         Ok(response) => response,

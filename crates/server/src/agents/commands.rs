@@ -113,6 +113,9 @@ pub enum AgentCommand {
     /// Builds: fetch a repository and detect how it would build (carries
     /// Git credentials).
     SourceDetect(Box<pb::SourceDetect>),
+    /// Builds: push one image index over the per-platform images of a
+    /// multi-arch build (carries registry credentials; decision n86).
+    PushImageIndex(Box<pb::PushImageIndex>),
     /// TLS (Phase 5): the full certificate set of one Traefik (carries
     /// private keys).
     ApplyCertificates(Box<pb::ApplyCertificates>),
@@ -229,6 +232,7 @@ impl AgentCommand {
             Self::RegistryEnsure(_) => "registry_ensure",
             Self::RegistryGc(_) => "registry_gc",
             Self::SourceDetect(_) => "source_detect",
+            Self::PushImageIndex(_) => "push_image_index",
             Self::ApplyCertificates(_) => "apply_certificates",
             Self::EdgeApplyRouting(_) => "edge_apply_routing",
             Self::K3sInstall(_) => "k3s_install",
@@ -262,7 +266,10 @@ impl AgentCommand {
     #[must_use]
     pub fn carries_secrets(&self) -> bool {
         match self {
-            Self::DockerRollout(_) | Self::BuildImage(_) | Self::RegistryEnsure(_) => true,
+            Self::DockerRollout(_)
+            | Self::BuildImage(_)
+            | Self::RegistryEnsure(_)
+            | Self::PushImageIndex(_) => true,
             Self::ApplyCertificates(_) => true,
             Self::EdgeApplyRouting(_) => true,
             Self::K3sInstall(_) => true,
@@ -302,6 +309,7 @@ impl AgentCommand {
                 .and_then(|w| parse(&w.org_id))
                 .map(OrgHint::Org),
             Self::BuildImage(b) => parse(&b.org_id).map(OrgHint::Org),
+            Self::PushImageIndex(b) => parse(&b.org_id).map(OrgHint::Org),
             Self::GithubRunner(r) => parse(&r.org_id).map(OrgHint::Org),
             Self::DockerVolumeFiles(f) => parse(&f.resource_id).map(OrgHint::Resource),
             Self::BackupRun(b) => parse(&b.backup_id).map(OrgHint::Backup),
@@ -369,6 +377,7 @@ impl AgentCommand {
             Self::RegistryEnsure(c) => pb::command::Kind::RegistryEnsure((**c).clone()),
             Self::RegistryGc(c) => pb::command::Kind::RegistryGc((**c).clone()),
             Self::SourceDetect(c) => pb::command::Kind::SourceDetect((**c).clone()),
+            Self::PushImageIndex(c) => pb::command::Kind::PushImageIndex((**c).clone()),
             Self::ApplyCertificates(c) => pb::command::Kind::ApplyCertificates((**c).clone()),
             Self::EdgeApplyRouting(c) => pb::command::Kind::EdgeApplyRouting((**c).clone()),
             Self::K3sInstall(c) => pb::command::Kind::K3sInstall((**c).clone()),
@@ -472,6 +481,8 @@ pub enum CommandOutput {
     RegistryGc(Box<pb::RegistryGcResult>),
     /// `source_detect`.
     SourceDetected(Box<pb::SourceDetected>),
+    /// `push_image_index`.
+    ImageIndexPushed(Box<pb::ImageIndexPushed>),
     /// `apply_certificates`.
     CertificatesApplied(Box<pb::CertificatesApplied>),
     /// `edge_apply_routing`.
@@ -564,6 +575,9 @@ impl CommandOutput {
             }
             Some(pb::command_result::Output::SourceDetected(r)) => {
                 Self::SourceDetected(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::ImageIndexPushed(r)) => {
+                Self::ImageIndexPushed(Box::new(r.clone()))
             }
             Some(pb::command_result::Output::RegistryGc(r)) => {
                 Self::RegistryGc(Box::new(r.clone()))

@@ -69,7 +69,7 @@ test.describe("collapsible sidebar", () => {
     await expect(sidebar(page)).toBeHidden()
     await expect(page.getByRole("button", { name: /(Collapse|Expand) sidebar/ })).toBeHidden()
     const tabs = page.getByRole("navigation", { name: "Main" })
-    await expect(tabs.getByRole("link")).toHaveText(["Overview", "Projects", "Servers", "Backups", "AI chat", "Settings"])
+    await expect(tabs.getByRole("link")).toHaveText(["Overview", "Projects", "Servers", "Builds", "Backups", "AI chat", "Settings"])
     await page.keyboard.press("[")
     await expect(page.locator("html")).toHaveAttribute("data-sidebar", "expanded")
   })
@@ -89,7 +89,7 @@ test.describe("attention indicators", () => {
     // Red for problems, amber for warnings; the visible names don't change.
     await expect(nav.getByRole("link", { name: /^Servers/ }).locator("[data-attention-dot]:visible")).toHaveAttribute("data-tone", "danger")
     await expect(nav.getByRole("link", { name: /^Settings/ }).locator("[data-attention-dot]:visible")).toHaveAttribute("data-tone", "warning")
-    await expect(nav.getByRole("link")).toHaveText(["Overview", "Projects", "Servers", "Backups", "AI chat", "Settings"])
+    await expect(nav.getByRole("link")).toHaveText(["Overview", "Projects", "Servers", "Builds", "Backups", "AI chat", "Settings"])
 
     // Collapsed, the dot sits on the icon and the name keeps the count.
     await sidebar(page).getByRole("button", { name: "Collapse sidebar" }).click()

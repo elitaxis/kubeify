@@ -144,6 +144,12 @@ getrandom = "0.3.4"
 # WireGuard keys generated on the node (X25519; crates/agent).
 curve25519-dalek = "5.1.0"
 
+# Build contexts uploaded by `kubeify build` (n88; crates/core `context`
+# feature, crates/cli): tar archives, gzip and zstd.
+tar = { version = "0.4.46", default-features = false }
+flate2 = "1.1.11"
+zstd = { version = "0.14.5", default-features = false }
+
 # Secrets encryption and mail (crates/server)
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 base64 = "0.22.1"

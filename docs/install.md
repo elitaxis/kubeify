@@ -498,9 +498,117 @@ pinned images from `mirror.gcr.io` (override with `deploy.buildkit_image`
 dedicated build server when one is online (Add server or the server's
 Settings → Purpose → Dedicated build server; it then runs builds only),
 else on the app's own server, so a single server builds its own apps. An
-environment can require a build server (its Settings → Builds). To build for
-other CPU architectures, install QEMU emulation on the build server
-yourself (`docker run --privileged --rm tonistiigi/binfmt --install all`).
+environment can require a build server (its Settings → Builds). Each app
+builds for the CPU architecture of the server it runs on, natively; see
+[Multi-arch builds and build capacity](#multi-arch-builds-and-build-capacity)
+for several platforms, emulation and limits.
+
+### Multi-arch builds and build capacity
+
+Kubeify builds every target platform **natively** on a server of that
+architecture when one may build it, all platforms in parallel, and pushes one
+multi-platform image (an OCI image index) that every server pulls its own
+platform from ([n86](decisions.md#n86)). No external build service is
+involved.
+
+**What gets built.** With no platforms set, an app builds for the platform of
+the server it runs on (an arm64 server gets an arm64 image even when the
+build server is amd64). Kubernetes-mode apps build for every architecture
+among the cluster's schedulable nodes. Of those inferred platforms, only
+the ones some server may build (natively, or by emulation where a server
+has QEMU; natively only for Railpack) are built: the rest are left out
+with a warning in the deployment log, and with none buildable the build
+server's own platform is built, as before. **Upgrade note:** a mixed
+cluster (amd64 and arm64 nodes) whose build servers are all amd64 without
+emulation therefore keeps building amd64 only, as it did, instead of
+failing; list `build.platforms` (and add an arm64 build server or QEMU) to
+get both. Set platforms to build several:
+Settings → Build → Platforms, e.g. `linux/amd64, linux/arm64`. Under the
+field, *Where it builds* shows which server would build each platform now.
+From the API:
+
+```sh
+# Build linux/amd64 and linux/arm64 from now on (PATCH replaces the spec: send it whole).
+curl -s https://kubeify.example.com/api/v1/resources/<app id> \
+  -H "Authorization: Bearer $KUBEIFY_TOKEN" > app.json
+jq '{spec: (.spec | .build.platforms = ["linux/amd64", "linux/arm64"])}' app.json |
+  curl -X PATCH https://kubeify.example.com/api/v1/resources/<app id> \
+    -H "Authorization: Bearer $KUBEIFY_TOKEN" -H 'Content-Type: application/json' -d @-
+
+# Where each platform would build now (nothing is reserved).
+curl https://kubeify.example.com/api/v1/resources/<app id>/build-plan \
+  -H "Authorization: Bearer $KUBEIFY_TOKEN"
+# {"platforms":["linux/amd64","linux/arm64"],"source":"build_platforms",
+#  "groups":[{"platforms":["linux/amd64"],"native":true,"server_name":"build-x86","busy":false,...},
+#            {"platforms":["linux/arm64"],"native":true,"server_name":"build-arm","busy":false,...}]}
+```
+
+**Where each platform builds.** The same rule as single builds, per
+platform: the resource's chosen build server for the platforms it runs
+natively, else the least busy dedicated build server of that architecture,
+else the app's own server. amd64 servers also build `linux/386`, arm64
+servers `linux/arm/v7` and `linux/arm/v6` (on CPUs that run 32-bit code).
+So for amd64 + arm64 add one dedicated build server of each architecture
+(Add server on the arm64 machine, then Settings → Purpose → Dedicated build
+server). A platform no server runs natively builds by QEMU emulation on a
+server that has it installed (`docker run --privileged --rm
+tonistiigi/binfmt --install all`; the server's facts list it), which the
+deployment log says, and is much slower; with neither, the deploy fails with
+`no_builder_for_platform` before anything builds. Railpack apps (no
+Dockerfile) can build `linux/amd64` and `linux/arm64` together only when
+each has a server of its own.
+
+**The deployment.** The log first says what it builds where (`building for
+linux/amd64, linux/arm64 (the resource's build platforms): linux/amd64
+natively on a linux/amd64 server; linux/arm64 natively on a linux/arm64
+server`), then prefixes each platform's lines (`[linux/arm64] #7 [3/5] RUN
+npm ci`). If one platform fails or you cancel, the other builds stop too.
+The per-platform images are tagged `<deployment>-linux-amd64` and so on next
+to the index; registry garbage collection keeps and removes them with it
+(each is recorded as soon as its platform pushed, so those of a build that
+failed or was cancelled later are collected too). A build resumed on
+another control-plane instance keeps the platform groups it was first
+given.
+Rollbacks reuse the index. Building several native groups needs current agents on
+those build servers (Servers → Update agent), else the deploy fails with
+`agent_outdated`.
+
+**Build capacity.** Each server runs a limited number of builds at once: by
+default half its CPU cores, at least 1 and at most 8 (2 cores: 1 build, 4:
+2, 8: 4, 16 or more: 8). Further builds **wait in line** (first come, first
+served per server: only earlier builds that may use one of the same servers
+are ahead, so another organization's busy build server never holds yours
+up): the deployment's Build stage shows *waiting for a build server (2
+ahead)*, and Cancel works while it waits. A build waiting
+longer than `deploy.build_queue_timeout` (30 minutes) fails with
+`build_queue_timeout`. Change the limit, and cap the CPU and memory each
+BuildKit daemon on the server may use, under Servers → the server →
+Settings → Builds (empty fields: automatic / no limit), or:
+
+```sh
+curl -X PATCH https://kubeify.example.com/api/v1/servers/<server id> \
+  -H "Authorization: Bearer $KUBEIFY_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"build": {"concurrency": 3, "cpus": 6, "memory_mb": 12288}}'
+# The server's "build" now reads
+# {"concurrency":3,"effective_concurrency":3,"running":0,"cpus":6.0,"memory_mb":12288,
+#  "platform":"linux/amd64","emulated_platforms":[]}
+
+# Back to automatic, no limits:
+curl -X PATCH https://kubeify.example.com/api/v1/servers/<server id> \
+  -H "Authorization: Bearer $KUBEIFY_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"build": {}}'
+```
+
+CPU and memory limits apply to each org's daemon when it is next started
+(after 15 idle minutes, or right away when no build of that org runs). A
+build that needs more memory than its daemon may use fails (out of memory);
+raise the limit or remove it.
+
+Each platform keeps its own build cache, and with the cache on the build
+server Kubeify prefers the server that holds that platform's cache when it
+has a free slot: see [Build cache and build insights](#build-cache-and-build-insights).
+Builds from your machine (`kubeify build --platform …`) fan out the same
+way: see [Building from your machine or CI](#building-from-your-machine-or-ci-kubeify-build).
 
 ## Private mesh and firewall
 
@@ -1838,6 +1946,263 @@ real thing once:
 6. In the app's settings on GitHub, "Recent deliveries": every delivery is
    `200`/`202`. Redeliver one: Kubeify answers `200 duplicate`.
 
+## Build cache and build insights
+
+Kubeify keeps a BuildKit cache per resource, branch and architecture, and
+records every build's steps ([n87](decisions.md#n87)).
+
+**Where the cache lives.** By default (`auto`) it is **shared through the
+registry** when your org pushes to Kubeify's managed registry: every build
+server reads it, so a build that lands on another build server, or on a
+fresh one, starts warm. With an external registry it stays **on the build
+server** that built (Kubeify then prefers that server for the next build)
+unless you opt in. A new branch starts from the default branch's cache
+(the GitHub repository's default branch, else `main`, then `master`).
+Pull requests from forks never read or write the shared cache.
+
+Dashboard: open the resource, **Settings → Build cache**. Pick a
+**Location** (Automatic, Shared in the registry, On the build server) and
+**Save**; the table lists each branch's cache (where it is, its size, hit
+rate, last use), with **Clear** per branch and **Clear all build caches**.
+The size cap is **Settings → Build → Cache (MB)** (0 turns the cache off);
+the least recently used branches go first.
+
+API (a token with `resource:update` on the resource):
+
+```sh
+# Share the cache in the registry (also on an external registry).
+spec=$(curl -fsS -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  https://kubeify.example.com/api/v1/resources/$RESOURCE | jq '.spec | .build.cache_backend = "registry"')
+curl -fsS -X PATCH -H "Authorization: Bearer $KUBEIFY_TOKEN" -H 'Content-Type: application/json' \
+  https://kubeify.example.com/api/v1/resources/$RESOURCE -d "{\"spec\": $spec}"
+
+# What is cached (resource:read is enough).
+curl -fsS -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  https://kubeify.example.com/api/v1/resources/$RESOURCE/build-cache | jq '.items[] | {branch, backend, size_bytes, hit_rate}'
+
+# Clear one branch, or everything.
+curl -fsS -X POST -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  "https://kubeify.example.com/api/v1/resources/$RESOURCE/build-cache/clear?branch=feature/login"
+curl -fsS -X POST -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  https://kubeify.example.com/api/v1/resources/$RESOURCE/build-cache/clear
+```
+
+A cleared shared cache is never used again at once; its registry tags go
+at the next registry garbage collection (**Settings → Instance → Registry**,
+or `POST /api/v1/instance/registry/gc`). If the registry refuses or loses
+the cache, the build still succeeds: its log says `[cache] warning: …`. On
+an external registry Kubeify neither measures nor deletes cache tags
+(`buildcache-…` next to your images): use the registry's own retention.
+Builds need agents of this release for the shared cache; older agents keep
+building with their local cache (the deploy log says so).
+
+**Build insights.** Each deployment that built has a **Build** section
+(Resource → Deployments → a deploy): build time, steps cached, cache hit
+rate, time saved, and every BuildKit step with its duration — cached steps
+are marked and show the time they took when they last ran. The **Builds**
+page in the sidebar (shortcut `G` then `U`) shows the org's builds over 7 or
+30 days — count, success rate, p50/p95 duration, cache hit rate, time
+saved — and the history, filtered by outcome, resource or branch.
+
+```sh
+# One deployment's steps.
+curl -fsS -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  https://kubeify.example.com/api/v1/deployments/$DEPLOYMENT/build-insights \
+  | jq '{cached_steps, total_steps, time_saved_ms, steps: [.steps[] | select(.cached) | .name]}'
+
+# The org's analytics and its failed builds of the last 7 days.
+curl -fsS -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  "https://kubeify.example.com/api/v1/orgs/$ORG/builds/analytics?days=30" | jq .summary
+curl -fsS -H "Authorization: Bearer $KUBEIFY_TOKEN" \
+  "https://kubeify.example.com/api/v1/orgs/$ORG/builds?state=failed&days=7" | jq '.items[] | {resource_name, git_ref, error_code}'
+```
+
+Builds that fail report no steps (their log has the details). Analytics
+and history only include resources you may read.
+
+A build split by platform ([Multi-arch builds and build
+capacity](#multi-arch-builds-and-build-capacity)) caches each platform
+separately (each cache row names its architecture) and shows one Build section
+with every platform's steps. Builds from `kubeify build` use a cache of
+their own per uploader (branch `kubeify build (<you>)`), starting from the
+resource's branch cache, so local changes never end up in the cache your
+Git builds use.
+
+## Building from your machine or CI (kubeify build)
+
+`kubeify build` builds a local directory on your Kubeify build servers,
+the way `docker build` does locally (and `depot build .` does on Depot's
+builders): it packs the directory, uploads it, builds it on the resource's
+build server with BuildKit (the same placement, cache and settings as the
+resource's own builds), streams the build log and prints the image digest.
+With `--deploy` the image rolls out as a new release of the resource,
+rolled back like any other. Nothing is installed on your machine but the
+`kubeify` binary; no Docker is needed locally. Design:
+[n88](decisions.md#n88).
+
+The resource must build from a Dockerfile or Git source (an image resource
+has nothing to build; compose stacks build from their repository). Build
+arguments and secret build variables of the resource apply, as do its
+target stage, platforms and timeout, unless the flags below change them.
+
+### Sign in
+
+Create an API token in the dashboard (**Account → API tokens**) with
+`deploy:create` and `project:read` (a token not limited to one resource
+sees resources only with `project:read`), plus `resource:read` and
+`log:read` to follow the build and `org:read` to find resources by name.
+A token limited to one resource (the resource's **Build from CLI**, below)
+needs no `project:read`. Then:
+
+```sh
+kubeify login https://kubeify.example.com     # asks for the token (hidden)
+kubeify whoami
+kubeify logout                                # forgets it locally
+```
+
+`kubeify login` checks the token and stores the URL and token in
+`~/.config/kubeify/config.json` (`$XDG_CONFIG_HOME/kubeify/config.json`,
+or `$KUBEIFY_CONFIG`), readable only by you; a config file others can read
+is refused. Pipe the token with `--token-stdin` in scripts. If your install
+uses a private CA (no public certificate on the panel), pass
+`--ca-file ca.pem` (stored with the login) or set `KUBEIFY_CA_FILE`; TLS is
+always verified. `KUBEIFY_URL` and `KUBEIFY_TOKEN` override the stored
+login, so CI needs no config file. Logging out does not revoke the token:
+revoke it in the dashboard.
+
+### Build, and deploy
+
+```sh
+kubeify build . --resource shop/production/web             # build only
+kubeify build . -r shop/production/web --deploy            # build and deploy
+kubeify build app -f app/docker/Dockerfile --target prod \
+  --build-arg NODE_ENV=production \
+  --secret id=NPM_TOKEN,env=NPM_TOKEN \
+  --platform linux/amd64,linux/arm64 -r 0190c0de-…
+```
+
+| Flag | Meaning |
+|---|---|
+| `PATH` | The build context directory (default `.`). `.dockerignore` in it is honoured (Docker's rules); the Dockerfile and `.dockerignore` are always sent. |
+| `-r`, `--resource` | The resource: its ID, or `name`, `environment/name`, `project/environment/name` (or `KUBEIFY_RESOURCE`). Resource-scoped tokens need the ID. |
+| `--deploy` | Deploy the built image as a new release (freeze windows, policies and quotas apply). Without it the build is a build-only deployment: nothing rolls out. |
+| `-f`, `--file` | The Dockerfile, relative to the current directory and inside `PATH` (default `PATH/Dockerfile`). |
+| `--target` | Target stage. |
+| `--build-arg NAME=VALUE` | Build argument (repeatable); `NAME` alone takes the variable's value. |
+| `--secret id=ID,src=FILE` / `id=ID,env=VAR` | A BuildKit secret for this build (`RUN --mount=type=secret,id=ID`); `id=ID` alone reads the variable `ID`. Sent encrypted, masked in logs, not kept with the release. |
+| `--platform` | Platforms instead of the resource's (repeatable or comma-separated). |
+| `--no-cache` | No cached layers; base images are resolved again. |
+| `--json` | Print the result as JSON on stdout (`deployment_id`, `state`, `image`, `digest`, `deployed`, `error_code`, …). The build log goes to stderr. |
+| `-q`, `--quiet` | Do not stream the build log. |
+| `--override-freeze --reason TEXT` | With `--deploy`, deploy during a freeze window (needs `deploy:override_freeze`). |
+| `--url`, `--ca-file` | Another control plane or CA than the stored login's. |
+
+Ctrl-C cancels the build. The build appears in the resource's deployments
+in the dashboard (trigger `build`, or `deploy` with `--deploy`), with a
+log line naming who uploaded the context, and on the **Builds** page.
+Each upload builds on a BuildKit daemon of its own, removed when the
+build ends, so it never shares layers or cache mounts with your Git
+builds, pull requests from forks, other uploads or your own earlier
+uploads; its speed comes from the shared build cache it imports (read
+only). Build servers need a current agent for uploads.
+
+With several platforms (`--platform linux/amd64,linux/arm64`, or the
+resource's own) each builds natively on a build server of its architecture
+and waits in line when they are busy, as described in [Multi-arch builds and
+build capacity](#multi-arch-builds-and-build-capacity); the upload stays
+available while it waits. Uploads get their own build cache per user,
+warmed from the resource's branch cache ([Build cache and build
+insights](#build-cache-and-build-insights)); `--no-cache` skips it.
+
+Exit codes, for scripts: `0` success, `1` the build or deploy failed (or
+was cancelled), `2` invalid flags or files, `3` not signed in, the token
+was refused or lacks a permission, `4` the control plane could not be
+reached, `5` the control plane refused the request (e.g. `413` context too
+large, `409` resource cannot build from an upload), `130` interrupted.
+
+### CI (GitHub Actions)
+
+Create a token that can only build and deploy the one resource: the
+resource's **Settings → Build → Build from CLI** (permissions
+`deploy:create`, `resource:read`, `log:read`, scoped to that resource; it
+also shows the commands and this workflow step). Store it as the
+repository secret `KUBEIFY_TOKEN`:
+
+```yaml
+name: deploy
+on:
+  push:
+    branches: [main]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Kubeify CLI
+        run: |
+          curl -fsSL https://github.com/elitaxis/kubeify/releases/latest/download/kubeify-x86_64-unknown-linux-musl -o kubeify
+          chmod +x kubeify
+      - name: Build and deploy
+        env:
+          KUBEIFY_URL: https://kubeify.example.com
+          KUBEIFY_TOKEN: ${{ secrets.KUBEIFY_TOKEN }}
+          KUBEIFY_RESOURCE: 0190c0de-0000-7000-8000-000000000000
+        run: ./kubeify build . --deploy --json > result.json
+```
+
+Use the same step without `--deploy` on pull requests to check that the
+image builds. A deploy waits for the resource's other deployments: one
+deployment of a resource runs at a time.
+
+### Troubleshooting
+
+- **`413 context_too_large`**: the packed context is over
+  `deploy.build_context_max_mb` (default 512 MiB compressed; an instance
+  admin can raise it). Add build outputs, `node_modules`, `.git` and data
+  to `.dockerignore`; the CLI prints the context size before uploading.
+- **`422 context_link_invalid` / the CLI refuses a link**: a symbolic link
+  points outside the directory; make it relative and inside, or ignore it.
+- **`409 source_not_buildable`**: the resource runs a prebuilt image (or a
+  compose stack); change its source to a Dockerfile or Git repository.
+- **`agent_outdated`**: update the build server's agent (Servers → the
+  server → Update agent).
+- **`403 source_not_allowed`**: the environment only deploys from allowed
+  repositories; build from the repository instead.
+- **`409 approval_required`**: protected environments need approval,
+  which CLI deploys cannot wait for; build without `--deploy` or deploy
+  from the repository.
+- **`context_unavailable`**: the upload expired (`deploy.build_context_ttl`,
+  1 h) or was already used; run `kubeify build` again.
+- **`429 context_uploads_busy`** / **`413 context_quota_exceeded`**: the
+  organization already has `deploy.build_context_max_uploads` (4) uploads
+  running, or `deploy.build_context_org_max_mb` (2 GiB) of contexts
+  stored (unused uploads expire after the TTL; a build's goes when it
+  ends). **`400 context_incomplete`** also means the upload sent nothing
+  for 60 s or ran over 30 min (`deploy.build_context_idle_timeout`,
+  `deploy.build_context_upload_timeout`).
+- **`warning: the resource's secret build variables … are not passed`**:
+  your token lacks `env:read_secret`, so the resource's secret build
+  variables are not given to a Dockerfile you uploaded; pass what the
+  build needs with `--secret`, or use a token that may read secrets.
+- **`--secret` file inside the directory**: it is left out of the upload
+  (the CLI says so); the build sees it only as the secret. Each `--secret`
+  names its source once (`src=` or `source=`, not both).
+- **`403 upload_deploy_needs_secret_read`**: the resource has secret
+  runtime variables or secret files, and `--deploy` would run your
+  uploaded code with them; that needs `env:read_secret`. Build without
+  `--deploy`, deploy from the repository, or use a token that may read
+  secrets.
+- **`409 upload_needs_upgrade`**: a control-plane instance of an earlier
+  release is still running (mid-upgrade); retry once every instance runs
+  this release.
+- **`413 context_paths_too_large`**: the context's paths take more than
+  64 MiB to check (very many, very long paths); ignore what the build does
+  not need in `.dockerignore`.
+- **Certificate errors**: use `--ca-file` with your install's CA, or fix
+  the panel's certificate; TLS verification cannot be turned off.
+- `--load` (download the image into the local Docker) and pushing to
+  other registries are not available yet.
+
 ## Kubernetes mode
 
 `--mode=k8s` keeps the control plane in Docker (D9); Kubernetes runs your
@@ -2280,6 +2645,36 @@ Such a run never changed the host (a run that began is `running`), so
 cancelling it loses nothing: its packages are offered again by detection.
 Once the newer release runs again, automatic updates can be turned back
 on.
+
+**Rolling back past `kubeify build`.** Releases before `kubeify build`
+(n88) do not run its `deploy.upload` jobs: an upload queued or building
+when the control plane rolls back stays queued and holds its resource's
+deployment slot, and an older release counts build-only rows (stored as
+`restart`) as if they ran replicas, so its replica display and quota
+checks can be off for those resources. While any control-plane instance
+of an earlier release is live (also mid-upgrade), new uploads are refused
+with `409 upload_needs_upgrade`. Before `kubeify rollback`:
+
+1. let running `kubeify build`s finish, or cancel them (the resource's
+   deployments, Cancel; `POST /deployments/{id}/cancel`);
+2. then roll back.
+
+If the older release is already running, cancel what is left in the
+database (the statement touches only uploads that never ended):
+
+```sh
+docker exec -i kubeify-postgres psql -U kubeify kubeify <<'SQL'
+UPDATE deployments
+   SET state = 'cancelled', finished_at = now(),
+       error_code = 'downgraded',
+       error_message = 'cancelled for a rollback to a release without kubeify build'
+ WHERE config ? 'upload' AND state IN ('queued', 'building', 'pushing', 'deploying');
+SQL
+```
+
+Their `deploy.upload` jobs stay queued under the older release (nothing
+claims them); after the next upgrade they find their deployment ended and
+finish.
 
 **Several control-plane hosts.** Each host is updated in turn; a host's
 update checks only that host's own agent. Contract migrations run once

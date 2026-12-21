@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM build_step_durations WHERE ctid IN (\n                 SELECT ctid FROM build_step_durations\n                 WHERE updated_at < now() - interval '30 days' LIMIT 2000)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "3118f29c504054955986c4ccf11dd65e10d5c8dced207d79d6da8bfbdd1594d8"
+}

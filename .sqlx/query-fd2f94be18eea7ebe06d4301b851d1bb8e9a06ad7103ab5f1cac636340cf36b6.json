@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) FILTER (WHERE state = 'uploading') AS \"uploading!\",\n                  COALESCE(sum(size_bytes), 0)::BIGINT AS \"bytes!\"\n           FROM build_contexts\n           WHERE org_id = $1\n             AND (deployment_id IS NOT NULL\n                  OR (expires_at > now()\n                      AND (state <> 'uploading'\n                           OR last_activity_at > now() - make_interval(secs => $2::float8))))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "uploading!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "bytes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "fd2f94be18eea7ebe06d4301b851d1bb8e9a06ad7103ab5f1cac636340cf36b6"
+}

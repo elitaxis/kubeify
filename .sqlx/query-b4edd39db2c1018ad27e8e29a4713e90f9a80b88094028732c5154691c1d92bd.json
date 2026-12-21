@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id AS \"server_id!\" FROM build_cache_entries\n           WHERE resource_id = $1 AND backend = 'local' AND evicted_at IS NULL\n             AND server_id IS NOT NULL AND ($2::text IS NULL OR arch = $2)\n           ORDER BY last_used_at DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_cache_entries",
+            "name": "server_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "b4edd39db2c1018ad27e8e29a4713e90f9a80b88094028732c5154691c1d92bd"
+}

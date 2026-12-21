@@ -274,6 +274,31 @@ async fn deploy_dockerfile_app(
     context: &str,
     build_args: Value,
 ) -> (Value, String) {
+    deploy_dockerfile_app_with(
+        api,
+        dind,
+        env_id,
+        server_id,
+        url,
+        (name, dockerfile, context),
+        build_args,
+        json!({"allow_app_server": true, "timeout_seconds": 900}),
+    )
+    .await
+}
+
+/// [`deploy_dockerfile_app`] with the resource's build settings.
+#[allow(clippy::too_many_arguments)]
+async fn deploy_dockerfile_app_with(
+    api: &Api,
+    dind: &Dind,
+    env_id: &str,
+    server_id: &str,
+    url: &str,
+    (name, dockerfile, context): (&str, &str, &str),
+    build_args: Value,
+    build: Value,
+) -> (Value, String) {
     let r = expect(
         &api.post(
             &format!("/api/v1/environments/{env_id}/resources"),
@@ -282,7 +307,7 @@ async fn deploy_dockerfile_app(
                                        "repository": {"type": "git", "url": url, "ref": "main"},
                                        "dockerfile": dockerfile, "context": context,
                                        "build_args": build_args},
-                            "build": {"allow_app_server": true, "timeout_seconds": 900}}}),
+                            "build": build}}),
         )
         .await,
         201,
@@ -887,22 +912,23 @@ async fn builds_end_to_end() {
     // A build context or Dockerfile that resolves outside the checkout
     // (symbolic links the repository commits) is refused: `/cache` held
     // other resources' caches and `/run/kubeify` the registry token and
-    // build secrets.
+    // build secrets. The local cache backend mounts `/cache` (the managed
+    // registry's default shares the cache in the registry instead, n87).
+    let mut local_cached = Vec::new();
     for (name, dockerfile, context) in [
         ("Leak cache", "Dockerfile.leak", "ctx"),
         ("Leak creds", "Dockerfile.leak", "creds"),
         ("Leak dockerfile", "Dockerfile.creds", "."),
     ] {
-        let (d, log) = deploy_dockerfile_app(
+        let (d, log) = deploy_dockerfile_app_with(
             &api,
             &dind,
             &env_id,
             &server_id,
             &url,
-            name,
-            dockerfile,
-            context,
+            (name, dockerfile, context),
             json!({}),
+            json!({"allow_app_server": true, "timeout_seconds": 900, "cache_backend": "local"}),
         )
         .await;
         eprintln!("[{name}] {}\n{log}", d["deployment"]);
@@ -912,6 +938,7 @@ async fn builds_end_to_end() {
             "{name}: {d}\n{log}"
         );
         assert!(!log.contains("/leak/"), "{name}: {log}");
+        local_cached.push(d["deployment"]["resource_id"].as_str().unwrap().to_owned());
     }
 
     // BuildKit cache mounts are shared inside an org, never across orgs:
@@ -998,13 +1025,23 @@ async fn builds_end_to_end() {
             "{daemons}"
         );
     }
-    // Each resource's build cache is its own volume.
+    // Each resource's local build cache is its own volume (the leak checks
+    // built with the local backend); the app shares its cache in the
+    // managed registry (n87), the default there.
     let vols = dind.ok(&["volume", "ls", "--format", "{{.Name}}"]);
-    assert!(
-        vols.contains(&format!("kubeify-build-cache-{}", rid.replace('-', ""))),
-        "{vols}"
-    );
+    for r in &local_cached {
+        assert!(
+            vols.contains(&format!("kubeify-build-cache-{}", r.replace('-', ""))),
+            "{vols}"
+        );
+    }
     assert!(!vols.lines().any(|v| v == "kubeify-build-cache"), "{vols}");
+    let cache = expect(
+        &api.get(&format!("/api/v1/resources/{rid}/build-cache"))
+            .await,
+        200,
+    );
+    assert_eq!(cache["backend"], "registry", "{cache}");
 
     // A changed SSH host key is refused until the recorded keys are
     // forgotten.

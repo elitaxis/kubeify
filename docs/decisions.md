@@ -4705,3 +4705,526 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     reason under the command. `agent.join_address`, when set, always wins
     (an operator's explicit choice), and `kubeify-server issue-join-token`
     keeps using it or the domain.
+- <a id="n86"></a>**2026-12-19, spec §5 (builds) / n54: native multi-arch
+  builds and build server capacity.**
+  Builds ignored architectures: an amd64 build server silently built an
+  amd64 image for an app on an arm64 server (empty `build.platforms` meant
+  the build server's own), and several platforms ran in one BuildKit under
+  QEMU. Nothing limited how many builds a server ran, and build daemons had
+  no CPU or memory limit. Depot (a hosted builder) is the reference for the
+  behaviour; Kubeify implements it in its own build system, with no Depot
+  integration.
+  - **Target platforms.** `build.platforms`, else the platform of the
+    servers the resource deploys to (Docker: the deployment's server;
+    Kubernetes: the schedulable nodes, `kubernetes.io/arch` else their
+    server's arch; `x86_64` → `linux/amd64`, `aarch64` → `linux/arm64`, …).
+    An unknown architecture keeps the old meaning (the build server's own).
+  - **Native groups** (`kubeify_core::deploy::multiarch::plan_groups`): each
+    platform joins the first server platform that runs it natively
+    (itself; amd64 also runs `386`; arm64 runs `arm/v7`, `arm/v6`) that the
+    chosen build server or a ready server of the pool has. The pool is n54's
+    per platform: dedicated build servers and the resource's own server
+    (any server in Kubernetes mode); other app servers never build. A chosen
+    build server builds the platforms it runs natively; the others are
+    placed automatically. A platform without a native server builds by
+    emulation (its own group) on a pool server whose kernel emulates it
+    (`facts.build_emulation`, read from binfmt_misc; Kubeify never installs
+    QEMU), else the deploy fails early with `no_builder_for_platform`.
+  - **Fan-out.** One `BuildImage` per group, in parallel, each on its own
+    server, pushing `<tag>-<platform>`; the commit is pinned first so every
+    group builds the same one. Then `PushImageIndex` (new agent command,
+    sealed, run by the first group's agent) reads the per-platform
+    manifests by digest and puts one OCI image index (a Docker manifest list
+    when every entry is Docker v2) under `<tag>`; its digest is pinned and
+    deployed, so rollbacks, redeploys and pulls work unchanged. The agent
+    does it, not the control plane, because the agent reaches both the
+    managed registry (mesh only) and external ones, with the credentials
+    the build already had. Logs carry `[platform]` prefixes; a failure,
+    timeout or cancellation of one group cancels the others. A single group
+    (the common case) builds exactly as before: same push tag, build ID and
+    idempotency key, so a job resumed across the upgrade re-attaches.
+  - **Per-platform images are tagged, not untagged.** Depot and `buildx
+    --push-by-digest` push the children untagged; here each is tagged
+    `<tag>-<platform>` and recorded in `built_images` with `child_of` (the
+    index digest). GC counts a child as its index's digest, so it is kept
+    and deleted with the index, and `--delete-untagged` never meets an
+    untagged child of a live index (a long-standing distribution pitfall).
+    The snapshot (`config.build.images`) lists only the index; the groups'
+    servers are in `config.build.servers`.
+  - **Railpack** may build `linux/amd64` + `linux/arm64` together when each
+    platform builds natively on a server of exactly that platform (its tools
+    and plan are per host); otherwise `railpack_single_platform` as before.
+  - **Capacity.** Each server runs at most its build concurrency
+    (`server_build_settings`, else automatic: half its CPU cores, 1–8; 1
+    when unknown), counting held slots and source detections. Placement
+    claims a `build_slots` row per group inside one transaction holding an
+    advisory lock (race-free across instances). When every eligible server
+    is full the group waits — never falling back to emulation — first come,
+    first served per group key (it claims only when more slots are free than
+    older builds wait), shown as `waiting for a build server (N ahead)` in
+    the build stage; after `deploy.build_queue_timeout` (30 min) it fails
+    with `build_queue_timeout`. Cancel works while waiting. Slots of
+    deployments that are no longer in flight never count; deployments of an
+    older control plane (no slot rows) count on their build server as
+    before. Each server's CPU and memory limits apply to its BuildKit
+    daemons (`NanoCpus`/`Memory`, recreated once idle; unset limits leave
+    the daemon hash, so the upgrade recreates nothing).
+  - **Compatibility.** New agent capability `multiarch_builds` (fan-out,
+    index, daemon limits); a build that fans out onto an agent without it
+    fails with `agent_outdated`. Single-group builds work with older agents
+    (they ignore the limits). No spec field was added; Railpack's platform
+    check was relaxed. New tables only (expand).
+  - **Depot does differently:** hosted, per-project builders with 16 CPUs /
+    32 GB each and a persistent NVMe cache per architecture, no queue of
+    the user's (their fleet scales), a `depot` CLI and GitHub OIDC trust,
+    and per-build pricing. Kubeify builds on the user's own servers, so
+    capacity is the user's servers and a queue is the honest answer.
+  - **Out of scope:** autoscaling build servers, per-org quotas or
+    priorities in the queue, a switch to forbid emulation, splitting a group
+    across several servers of one architecture, and SBOM/provenance
+    attestations.
+  - **Council review (2026-12-20).** (1) The queue is first come, first
+    served *per server*, not per group key across the install: a waiting
+    slot records the servers that may take it (`build_slots.eligible`:
+    ready, in its pool, of its org; `multiarch::eligible_servers`), and
+    only older waiters sharing one of them are ahead. Before, an org whose
+    dedicated build server was full held up another org's idle one until
+    `build_queue_timeout`. (2) The plan is fixed when first made
+    (`build_slots.group_index`, `native`, one row per group before any
+    placement): a job resumed on another instance runs those groups under
+    the same command names, never a regrouping from the servers of the
+    moment that could pair a stale two-platform result with a new one.
+    (3) Each group's per-platform tags go into `built_images` as soon as
+    it pushed, so registry GC collects them after a later failure,
+    cancellation or index error. (4) *Inferred* platforms (no
+    `build.platforms`) keep only those some server may build (natively for
+    Railpack), with a log warning; with none, the build server's own as
+    before n86 — a mixed cluster with only amd64 builders and no QEMU
+    keeps deploying instead of failing with `no_builder_for_platform`.
+    Explicit platforms still fail clearly. (5) The plan preview applies
+    the fan-out's `multiarch_builds` capability as dispatch does.
+    (6) `PushImageIndex` takes the SSRF guard from the build, not its Git
+    source (uploads have none, n88).
+  - **Council review, round 2 (2026-12-20).** (1) The plan's rows and the
+    capacity queue are apart: a group joins the queue only when it first
+    asks for capacity (`build_slots.waiting_since` and `eligible`, set
+    together); rows of a build still being planned (Git lookups, registry
+    preparation) never compete, and Git time no longer counts as queue
+    time. (2) Fairness is decided per server being claimed: each server's
+    free slots are held for the older waiters that may use *that* server
+    (`ahead_per_server`, `multiarch::reserve_for_waiters`), so a build
+    pinned to a full server never holds up a free one it cannot use.
+    (3) A fan-out's resolved commit is recorded (`deployments.commit_sha`)
+    before any group dispatches and reused by every attempt; once pinned,
+    no lookup (and so no resolver server) is involved any more. (4) Every
+    (repository, tag) a build may push is recorded in `built_images`
+    before dispatch (pending, no digest) and replaced as groups report, so
+    GC also removes what a group pushed before failing on its next
+    component.
+  - **With n87 and n88** (merged 2026-12-20): each group gets its own cache
+    plan once its server is placed (n87's keys carry the architecture, so
+    groups never share a directory or tag), placement prefers the server
+    holding the group's architecture's local cache when it has a free slot
+    (`multiarch::prefer_cached`), all groups' steps go into the
+    deployment's one `build_runs` row, and clearing the cache reaches every
+    server any group built on (`build_slots`). A `kubeify build` upload
+    (n88) fans out like a Git build: every group's server is granted the
+    context, and the context capability joins the placement's required
+    capabilities.
+- <a id="n87"></a>**2026-12-19, spec §5 (builds) / n5, n53, n54: a shared
+  persistent build cache and build insights, natively (Depot-like, no
+  Depot service).** Builds kept a per-org BuildKit store and a per
+  resource/branch `type=local` cache on whichever server built last, so a
+  build on another build server, or the first build of a new branch,
+  started cold, and nobody could see which steps ran or what the cache
+  saved.
+  - **Backends.** `build.cache_backend` (omitted = `auto`, so stored specs
+    stay byte-identical): `auto` shares the cache in the registry when the
+    org pushes to the managed registry and keeps it local on an external
+    one (no surprise tags on Docker Hub); `registry` opts an external
+    registry in; `local` keeps it on the build server. `cache_mb` caps
+    either; 0 still turns the cache off.
+  - **Registry cache.** BuildKit's `type=registry` cache (`mode=max`,
+    `image-manifest=true`, OCI media types) per resource, component, branch
+    and architecture: `<image repository>/cache:<branch key>-<arch>` on the
+    managed registry (a repository of its own: the push token gains
+    pull/push on exactly that repository, and no resource can pull it as
+    an image, `owns_registry_repository`), `<image repository>:buildcache-…`
+    on an external one (most allow no nested paths). Every build server
+    reads it, so a second build on another server is warm. The export
+    carries `ignore-error=true`: a registry that refuses or loses the cache
+    never fails a build, the agent logs `[cache] warning…` and the entry is
+    not recorded as written; a missing tag is the same import warning.
+  - **Default-branch fallback.** A branch without a cache also imports
+    the default branch's (GitHub's `default_branch` when known, else `main`
+    then `master`): registry refs Kubeify recorded, or the local directory
+    when it exists on that server (`BuildImage.cache_fallback_key`).
+  - **Per architecture.** The key's arch part comes from the target
+    platforms (else the build server's `uname -m`); the native arch keeps
+    the local directory layout of earlier releases, so existing local
+    caches stay warm. A build split by architecture caches each part
+    separately, and steps carry their `platform`.
+  - **Cache affinity (local).** With the local backend the build-server
+    choice prefers the server holding the resource's most recently used
+    cache, when it is ready, in the tier `pick_builder` would choose from
+    (n54: build servers first) and at most one build busier than the least
+    busy one; a chosen build server always wins. With n86's placement this
+    applies per platform group: only servers that build the group, have a
+    free slot (capacity first) and hold that architecture's cache.
+  - **Per platform group (n86).** A build split by architecture plans each
+    group's cache on its own build server (backend, imports, export,
+    local directory and fallback); an outdated agent downgrades only its
+    own group to the local cache, and the build's `cache_backend` is then
+    `local`. Every group's cache use is recorded against its own server;
+    the steps of all groups (each with its `platform`) and their counts
+    are summed into one `build_runs` row.
+  - **Uploads (n88).** A `kubeify build` context is local, unreviewed
+    code, so it never writes a cache that Git builds or other users read:
+    its cache branch is `kubeify build (<uploader>)`, one per uploader, and
+    it imports (read only) the resource's own branch's cache, then the
+    default branch's. `--no-cache` imports nothing.
+  - **Cap and collection.** Entries are recorded per build
+    (`build_cache_entries`: size, builds, hit steps). Over `cache_mb` the
+    least recently used are evicted (never the one just used): local
+    directories by the agent as before, registry entries marked evicted and
+    never imported again; the registry collector deletes evicted, cleared
+    and deleted resources' cache tags and keeps every live one (cache
+    manifests are tagged, so `--delete-untagged` leaves them). Rows of
+    purged resources are pruned. On an external registry Kubeify neither
+    measures (size 0) nor deletes cache tags; use its own retention.
+  - **Trust (n5).** Untrusted builds (a fork's pull request) never touch
+    the registry cache: they use the local backend under a key of their own
+    (`branch_key(ref, untrusted)`) on the org's untrusted daemon and import
+    no default-branch cache, so a fork can neither poison what trusted
+    builds read nor read what they wrote.
+  - **Insights.** The agent parses BuildKit's plain progress into steps
+    (name, duration, cached, state, platform; at most 1000 per build, names
+    scrubbed and capped at 256 characters, control characters dropped,
+    hostile vertex numbers ignored) and reports them with what each image
+    did with its cache (`BuildImageResult.steps`, `.cache`). The control
+    plane stores one `build_runs` row per build (closed as failed or
+    cancelled with its deployment) and the last uncached duration of each
+    step (`build_step_durations`, keyed without BuildKit's `[n/m]`
+    counter); a cached step's "time saved" is that duration. APIs: a
+    deployment's build insights, a resource's cache (list, clear a branch
+    or all), the org's build history and 7/30-day analytics (count,
+    success rate, p50/p95 duration, cache hit rate, time saved), filtered
+    to resources the caller may read.
+  - **Compatibility.** New proto fields use numbers 40+; agents announce
+    `build_cache_registry`. An agent without it gets the local cache (the
+    control plane logs why), reports no steps, and the insights show none.
+  - **What Depot does differently.** Depot runs its own builder fleet with
+    a persistent NVMe cache per project, attached to one native builder per
+    architecture, and shares it between users and CI without a registry
+    round trip; Kubeify keeps builds on the user's servers and shares
+    through the registry (import/export costs a little time per build), plus
+    the build server's own BuildKit store when affinity lands it there.
+  - Not done: insights for failed builds (a failed `BuildImage` returns no
+    output, so their rows carry no steps), cross-resource fallback (a
+    preview environment's resources start from their own cache), size and
+    deletion on external registries, a CLI.
+  - **Council review (2026-12-20).** The agent measures a cache only on
+    the managed registry, through the guarded registry client of image
+    indexes (no automatic redirects); external registries are never asked.
+    The collector skips cache tags of resources with a build in flight (it
+    may export the same tag again before recording it). Clearing a cache
+    updates its entries in the audited transaction and asks the agents
+    only once that committed. Step durations are read only for the steps
+    a build ran, at most 2000 are kept per resource (the most recently
+    updated: step names with a timestamp cannot grow the table), and
+    housekeeping prunes the stale ones in batches until none is left.
+  - **Known limit (CI, 2026-12-20).** A build served wholly from an
+    imported registry cache on an empty BuildKit store re-exports the cache
+    from what BuildKit resolved, which may lack the records of later steps;
+    the next build importing that tag then runs those steps again (seen:
+    a new branch got `RUN sleep 3` from the default branch's cache while a
+    later `RUN echo two` ran). The promise is the import and a warm start,
+    not that every step hits.
+- <a id="n88"></a>**2026-12-19, spec §5 (builds) / n53, n54: `kubeify build`, a
+  native counterpart to `depot build .` (no Depot service).**
+  The owner asked for building a local directory, from a laptop or CI, on
+  Kubeify's own build servers. It is an addition to the Depot-like builds
+  effort (n86 multi-arch and capacity, n87 shared cache and insights), and
+  it reuses that pipeline rather than adding a second one.
+  - **One pipeline.** A CLI build is a deployment of the resource whose
+    snapshot carries `upload` (the context ID, Dockerfile path, target,
+    build arguments, platforms, `no_cache`, secret *names*, the uploader).
+    The same build job (`deploy::build::run`) picks the build server,
+    mints the registry token, and sends the same `BuildImage`, with
+    `context` (`BuildContextRef`) instead of a Git `source`. Placement,
+    caches, insights, platforms and capacity therefore apply as for a Git
+    build, and the image lands in the resource's repository like any build.
+    The upload's `--platform` replaces the resource's before n86 plans the
+    groups, so an upload can fan out across native build servers. Cache
+    (n87): an upload writes only its uploader's own cache branch
+    (`kubeify build (<uploader>)`) and imports the resource's branch, then
+    the default branch, read only, so local code never poisons what Git
+    builds or other users import.
+  - **Build only, or deploy.** Without `--deploy` the deployment has the
+    trigger `build` (stored as `restart` + `config.build_only`, see the
+    council review below): it ends after the push (stages `roll_out` and
+    `healthy` skipped, `result.build_only`), is never current, is not a
+    release (not a rollback target, not counted by retention) and changes
+    no desired state or quota; its image stays in the registry until the
+    next registry garbage collection. With `--deploy` it is a normal
+    `deploy`: freeze windows, policies, quotas and allowed sources apply,
+    and the release is rolled back (by digest, no rebuild) like any other.
+    The CLI waits for the outcome either way and prints the pinned image
+    (digest) on stdout (`--json`: an object).
+  - **Where the bytes live: Postgres, not streamed to the agent.** The
+    upload is stored in `build_context_chunks` (1 MiB `bytea` rows) under a
+    `build_contexts` row. Streaming the request straight to the build agent
+    would need the instance receiving the upload to also hold that agent's
+    control stream (with several control-plane instances it usually does
+    not), the build server to be chosen and free before the upload ends,
+    and a retry of the build attempt would need the upload again. Postgres
+    is already the only shared state between instances (the runner
+    snapshots do the same, capped at 64 MiB); the cost is write amplification
+    for large contexts, bounded by `deploy.build_context_max_mb` (default
+    512) and short lives: a context is deleted when its build ends, or
+    after `deploy.build_context_ttl` (1 h) when no build used it
+    (housekeeping). An object store would avoid the database load but is
+    not something every install has.
+  - **Moving it to the build server.** `AgentControl.FetchBuildContext`
+    on the agent's mTLS channel (the runner snapshot pattern): only the
+    servers the build was dispatched to (`build_contexts.server_ids`, one
+    added per platform group as its build is dispatched, n86), only for
+    that deployment (`BuildContextRef.deployment_id`: a group's `BuildImage`
+    has its own `build_id`), only while it is queued or building — which
+    includes waiting for build capacity, so a queued build never loses its
+    context to the TTL (a claimed context is only deleted once its
+    deployment ended). The agent checks the size and the SHA-256 recorded
+    at upload. Gated on the capability `build_context_upload`, which joins
+    the placement's required capabilities (capable servers are preferred);
+    when no capable server can take a group the build fails with
+    `agent_outdated` naming the server to update.
+  - **Extraction policy, checked twice.** `kubeify_core::deploy::context`
+    is one policy the control plane applies while the upload streams (so
+    a hostile or broken archive is refused with `422` and never stored)
+    and the agent applies again on the way into the workspace (the agent
+    trusts nobody's bytes, including the control plane's database):
+    tar, tar.gz or tar.zst (detected); regular files, directories,
+    symlinks and hard links only; no absolute paths, `..`, control
+    characters, over-long or too deep paths, duplicate paths or entries
+    beneath a symlink of the archive; symlink targets "some `..`, then
+    names" staying inside the root from the link's own directory (with the
+    previous two rules no chain of links can escape, see the module's
+    docs); hard links only to an earlier regular file; caps of 200 000
+    entries and 4 GiB unpacked, and a decompressed-stream cap against
+    bombs. The agent re-writes what it accepted as a normalized tar (owner
+    0:0, modes 0644/0755/0777) and only that reaches `tar -x` in the build
+    container, inside the build workspace volume; BuildKit's existing
+    `realpath` checks of the Dockerfile and context still run.
+  - **Authentication and authorization.** API tokens (`kbt_`, n79 scopes):
+    both routes need `deploy:create` on the resource, so a token scoped
+    to one resource builds only that resource. `kubeify login` checks the
+    token (`GET /me`) and stores URL and token in
+    `~/.config/kubeify/config.json` (0600 in a 0700 directory; a file
+    others can read is refused); `KUBEIFY_URL` / `KUBEIFY_TOKEN` override
+    it so CI needs no file. The token is never a flag (shell history),
+    never printed (`Debug`/`Display` redact it, error texts are scrubbed),
+    and only sent over HTTPS (plain HTTP to loopback only), with redirects
+    off. TLS is verified against the public roots, or only against
+    `--ca-file` / `KUBEIFY_CA_FILE` for a private CA.
+  - **Refusals.** Image sources (`409 source_not_buildable`: nothing to
+    build, and a Dockerfile in the upload would silently replace what the
+    resource says it runs); compose stacks (same code: their file and every
+    built service come from the repository; follow-up below);
+    environments restricted to allowed repositories (`403
+    source_not_allowed`: a local directory is no repository or branch);
+    protected environments with `--deploy` (`409 approval_required`: an
+    approval can take longer than an upload is kept, and approvers would
+    approve code they cannot see; build-only is allowed). Secrets
+    (`--secret id=…,src=…|env=…`) travel in the request body over TLS,
+    go into the deployment's sealed bundle as secret build variables
+    (masked in logs, sent in the sealed `BuildImage`), and are removed
+    from the release once it is built.
+  - **Records.** `build_context.upload` and `deployment.build` /
+    `deployment.deploy` audit events (with the context ID, SHA-256 and
+    size), and the build log's first lines name the uploader, size,
+    entry count and hash.
+  - **What Depot does differently.** Depot hosts BuildKit and the CLI
+    talks BuildKit's own session protocol to a remote builder (the buildx
+    driver): the context is synced incrementally, `--load`/`--push` stream
+    results, builds are per project with OIDC trust for CI. Kubeify keeps
+    BuildKit private on the build servers (n54), so the CLI sends one
+    archive per build (no incremental sync: `.dockerignore` matters) and
+    the result is an image in the resource's registry.
+  - **Council review (2026-12-20).**
+    - *Rolling updates and rollbacks of the control plane.* A CLI build
+      (build only or `--deploy`) runs under a new job kind, `deploy.upload`
+      (the `deploy.image_update` pattern, n68): a `deploy.run` worker of an
+      older release would ignore `config.upload` and build and deploy the
+      repository's head. A build-only deployment is **stored as the trigger
+      `restart` with `config.build_only: true`**; the trigger `CHECK` is
+      not widened. Chosen over the alternatives because every release
+      already decodes `restart` and none treats it as a release: an older
+      control plane (mid-upgrade, or after `kubeify rollback`) lists the
+      row (no 500 decoding an unknown trigger), never offers it as a
+      rollback target, never counts it for retention, collects its image
+      at registry GC and posts no GitHub status for it. Storing it as
+      `deploy` plus a flag would make older releases offer an image built
+      from unreviewed local code as a rollback target and keep it as a
+      release; a new trigger behind a guarded state (n68/n70) would still
+      500 on the deployments list of an older release, which cannot be
+      migrated away while it runs. This release reads the marker
+      (`Trigger::of_row`) and shows `build`; its replica and quota reads
+      skip build-only rows.
+    - *Isolation* (superseded by round 2 below: a daemon per upload). An
+      upload builds on the org's untrusted BuildKit daemon
+      (`BuildImage.untrusted`, capability `untrusted_builds`), never the
+      daemon whose layers and `RUN --mount=type=cache` mounts trusted Git
+      builds reuse; its registry cache stays as above (read-only imports
+      of the resource's caches, its own per-uploader export). It may share
+      the untrusted daemon with fork pull requests: neither is read by a
+      trusted build.
+    - *Secrets.* The resource's secret build variables are passed to an
+      uploaded Dockerfile only when the caller holds `env:read_secret`
+      (it could print them); otherwise they are left out of that build
+      and the log names them (`upload.withheld_secrets`). `--secret`
+      values always apply and get a random revision ID per upload
+      (`upload.secret_revisions`) for Railpack's cache fingerprint;
+      uploaded build arguments count by value there. The CLI leaves the
+      `--secret` files out of the packed context (by inode).
+    - *Network.* `BuildImage.internal_networks` / `allowed_hosts` (fields
+      42, 43) carry the SSRF guard apart from the Git source, set on every
+      build; agents with `build_context_upload` (new in this release, so
+      every one of them reads the fields) use them for an upload.
+    - *Archives.* Metadata entries (GNU long names/links, PAX headers) are
+      read by the policy in raw mode, each capped at 64 KiB from its
+      header before it is read and one of a kind pending (tar 0.4 would
+      buffer them whole); the format is detected from up to 262 bytes
+      gathered across reads; after the archive's end the input is read to
+      its end (padding, compression trailers). The agent hashes and counts
+      every byte even when the policy stopped reading, and always checks
+      size and SHA-256 before the context counts as complete.
+    - *Uploads.* `deploy.build_context_idle_timeout` (60 s) and
+      `deploy.build_context_upload_timeout` (30 min); per org at most
+      `deploy.build_context_max_uploads` (4) in progress and
+      `deploy.build_context_org_max_mb` (2048) stored; each stored piece
+      pushes the expiry out by the TTL; a cancelled request deletes what it
+      stored.
+    - *Build only* changes nothing of the resource: no port or domain
+      reconciliation; a retry after the image was pinned finishes
+      idempotently. `--platform` follows `build.platforms`' rules.
+  - **Council review, round 2 (2026-12-20).**
+    - *Deploying uploads with secrets.* `--deploy` runs the caller's code
+      with the release's runtime secrets, so when the snapshot carries a
+      secret runtime variable or secret file it needs `env:read_secret`
+      (`403 upload_deploy_needs_secret_read`, checked before anything is
+      queued). Build only is unchanged.
+    - *One daemon per upload, removed after.* The council asked for a
+      persistent untrusted daemon per (org, uploader) with an idle reaper
+      and a per-server cap. Chosen instead, as materially simpler with
+      stronger isolation: an **ephemeral daemon per upload build**
+      (`kubeify-buildkitd-<org>-u<build>`, its own state and socket;
+      round 3: on the org's untrusted build network), removed with its
+      state when the build ends; the agent's sweeper removes leftovers
+      whose build is gone. No upload shares
+      cache mounts with any other build — fork pull requests keep their
+      own daemon, other uploaders theirs, and even the same uploader's
+      next build starts clean (an authorized secret written to a cache
+      mount never reaches a later build). Nothing persists, so no reaper,
+      cap or eviction is needed: the daemons alive at once are bounded by
+      the server's build concurrency. The cost is speed — a cold layer
+      store and empty cache mounts per upload, plus a daemon start of a
+      few seconds — offset by the read-only cache imports (the registry
+      cache, or the resource's local cache directories). Agents announce
+      it as `build_context_ephemeral_builder`; uploads need it (the
+      untrusted daemon is no longer used for them).
+    - *Older control planes.* Instances announce what they understand in
+      their heartbeat (`control_plane_instances.features`, new nullable
+      column; this release: `build_only_marker`). While a live instance
+      lacks it (mid-upgrade, or after a rollback with a newer instance
+      still up), uploads are refused (`409 upload_needs_upgrade`). An
+      older release still misreads build-only rows (replicas, quota) and
+      leaves queued `deploy.upload` jobs alone, holding the resource's
+      slot: install.md's rollback section says to cancel uploads first.
+    - *Archive memory.* Each path is remembered once with its kind
+      (duplicates, links, hard-link targets), within a 64 MiB budget
+      (`DEFAULT_MAX_PATH_BYTES`, path bytes plus 64 per entry;
+      `context_paths_too_large`), on both sides.
+    - *Upload leases.* An upload's row is leased for its whole deadline
+      (upload timeout plus the idle timeout); the TTL only starts once it
+      is complete. `last_activity_at` follows the bytes as they arrive (at
+      most every 10 s, not per stored chunk), an expired row is never
+      revived, and an upload silent past the idle timeout plus 30 s (a
+      restarted control plane) stops counting for its org's admission and
+      quota and is deleted by housekeeping. Every stored piece takes the
+      org's lock, as admission does, so concurrent uploads cannot both
+      take the org's last bytes.
+    - *CLI.* Each `--secret` is parsed once; a repeated key (`src` and
+      `source` included) is refused, so the file read is always the file
+      left out of the context. An empty `platforms` list is `too_few`.
+    - *Migrations.* This PR's own migrations were edited in place during
+      review (never released). A database that ran an intermediate
+      revision of this branch must be recreated.
+  - **Council review, round 3 (2026-12-20).**
+    - *Network.* An upload's daemon and workspace run on the org's
+      untrusted build bridge — the one `prepare_networks` creates and the
+      host firewall classifies before the command runs (mesh, metadata and
+      registry rules as for fork builds) — not a bridge of their own, which
+      was created later without a firewall refresh and drew on Docker's
+      small address pool. Concurrent upload builds of one org (and its
+      fork builds) therefore share that firewalled bridge, never BuildKit
+      state. Preparing the network now fails the build closed (no build on
+      an unclassified bridge). The sweeper removes per-upload networks of
+      earlier revisions by label and logs what it cannot remove.
+    - *Ownership.* Whether an upload build is live is decided by the
+      agent's own record of the build commands it runs now (taken before
+      anything of the build is created), never by containers existing: a
+      stopped workspace proves nothing. At agent start and every sweep
+      (5 minutes) the upload workspaces, their volumes, daemons and the
+      daemons' volumes no running command owns are removed; failures are
+      logged and retried. A retried command takes the record before it
+      reuses anything, so the sweep never races it.
+    - *Compose.* A repository-backed compose build reads the commit an
+      earlier attempt pinned before resolving its file, and pins the commit
+      it read before building or dispatching anything.
+    - *Index tags.* A fan-out also records each component's index tag
+      (`<tag>`) as pending before dispatch.
+    - *Features.* `control_plane_instances.features_at` is written with
+      `features` in the heartbeat's upsert; features count only while it
+      equals `heartbeat_at`, so an older release heartbeating under the
+      same instance ID (a downgrade on the same data directory) no longer
+      inherits them. Liveness uses the instances' own cutoff (60 s).
+    - *Stale uploads.* Activity updates, stored pieces and completion all
+      refuse an upload silent past the stale cutoff, as admission ignores
+      it: its allowance may already be someone else's.
+  - **Council review, round 4 (2026-12-20).**
+    - *Positive firewall confirmation.* A refresh reports success with
+      the last applied policy when Docker cannot be enumerated, so it may
+      predate a new bridge. On a host whose firewall Kubeify manages, an
+      untrusted build (a fork's pull request, an uploaded context) runs
+      only once the applied policy lists its exact bridge as a build
+      bridge, the table is up, nothing is pending, the last apply did not
+      fail and the live rules are those applied (as GitHub runners'
+      bridges); otherwise it fails closed (`firewall_refresh_failed`). A
+      build whose network cannot be prepared (Docker unreachable) fails
+      too. Hosts where Kubeify does not manage the firewall are unchanged.
+    - *Claims and the sweep.* One state per upload build is shared by a
+      command's admission and the sweep: the sweep reserves a build before
+      removing anything of it and holds it through every removal; a
+      command finding it reserved waits, then recreates what it needs; a
+      claimed build is never reserved.
+    - *Scope.* The sweep can be limited to one org (the agent's own pass
+      covers all); its test sweeps only its own random org. Former
+      per-upload networks are removed only when labelled as Kubeify's
+      build networks of an upload and named `kubeify-build-<org>-u<key>`.
+  - **Round 5 (2026-12-20).** A build bridge is confirmed only when the
+    applied policy lists it both as a build bridge and among the Docker
+    bridges whose metadata rules apply. The Docker socket setting is read
+    in one place (`docker_endpoint`: a path, `unix://<path>` or
+    `tcp://<addr>`) for every connection and existence check, so a
+    `unix://` setting no longer makes firewall discovery fail (which the
+    confirmation would turn into refused builds). A single build logs
+    `building on server <name>` before its registry is prepared again, as
+    before n86.
+  - **Out of scope (follow-ups):** exposing BuildKit as a buildx driver or
+    endpoint; `--load` (the managed registry is mesh-only; it needs a
+    control-plane export endpoint) and `--push` elsewhere; incremental
+    context sync; compose resources (`--component`); a Dockerfile outside
+    the context; GitHub OIDC trust and org tokens instead of personal
+    tokens; approval for CLI deploys; build-only runs in parallel with a
+    resource's deploys (a CLI build occupies the resource's deployment
+    slot like any deploy).

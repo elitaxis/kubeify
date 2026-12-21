@@ -283,7 +283,7 @@ pub async fn time_sync() -> pb::TimeSync {
 
 fn docker(socket: &str) -> Result<bollard::Docker, String> {
     // A throwaway Engine over TCP (tests only; agents use the socket).
-    if !socket.starts_with("tcp://") && !Path::new(socket).exists() {
+    if !crate::docker::docker_socket_present(socket) {
         return Err("no Docker socket".to_owned());
     }
     crate::docker::shared_client(socket)
@@ -459,7 +459,41 @@ pub async fn host_facts(src: &FactsSource) -> pb::HostFacts {
             .take(256)
             .map(ToString::to_string)
             .collect(),
+        build_emulation: build_emulation(std::path::Path::new("/proc/sys/fs/binfmt_misc")),
     }
+}
+
+/// QEMU interpreters registered in binfmt_misc (`qemu-<arch>` entries, as
+/// `tonistiigi/binfmt --install` makes them) and the platforms each lets
+/// this host run by emulation. Only enabled entries count; the host's own
+/// platform is never listed.
+const QEMU_PLATFORMS: &[(&str, &[&str])] = &[
+    ("qemu-x86_64", &["linux/amd64"]),
+    ("qemu-i386", &["linux/386"]),
+    ("qemu-aarch64", &["linux/arm64"]),
+    ("qemu-arm", &["linux/arm/v7", "linux/arm/v6"]),
+    ("qemu-ppc64le", &["linux/ppc64le"]),
+    ("qemu-s390x", &["linux/s390x"]),
+    ("qemu-riscv64", &["linux/riscv64"]),
+];
+
+/// Platforms this host runs by emulation (see [`QEMU_PLATFORMS`]).
+#[must_use]
+pub fn build_emulation(binfmt_dir: &std::path::Path) -> Vec<String> {
+    let own = kubeify_core::deploy::multiarch::server_platform(std::env::consts::ARCH);
+    let mut out = Vec::new();
+    for (entry, platforms) in QEMU_PLATFORMS {
+        let text = std::fs::read_to_string(binfmt_dir.join(entry)).unwrap_or_default();
+        if !text.lines().next().is_some_and(|l| l.trim() == "enabled") {
+            continue;
+        }
+        for p in *platforms {
+            if Some(*p) != own && !out.iter().any(|o: &String| o == p) {
+                out.push((*p).to_owned());
+            }
+        }
+    }
+    out
 }
 
 /// Everything for the `metrics_snapshot` command.
@@ -516,6 +550,25 @@ mod tests {
         assert_eq!(m.total, 1_024_000);
         assert_eq!(m.available, 512_000);
         assert_eq!(m.swap_total, 0);
+    }
+
+    #[test]
+    fn reads_qemu_emulators_from_binfmt_misc() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("qemu-s390x"),
+            "enabled\ninterpreter /usr/bin/qemu-s390x\nflags: F\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("qemu-riscv64"), "disabled\n").unwrap();
+        std::fs::write(dir.path().join("qemu-arm"), "enabled\n").unwrap();
+        std::fs::write(dir.path().join("status"), "enabled\n").unwrap();
+        let got = build_emulation(dir.path());
+        assert!(got.contains(&"linux/s390x".to_owned()), "{got:?}");
+        assert!(got.contains(&"linux/arm/v7".to_owned()), "{got:?}");
+        assert!(got.contains(&"linux/arm/v6".to_owned()), "{got:?}");
+        assert!(!got.contains(&"linux/riscv64".to_owned()), "{got:?}");
+        assert!(build_emulation(&dir.path().join("missing")).is_empty());
     }
 
     #[test]

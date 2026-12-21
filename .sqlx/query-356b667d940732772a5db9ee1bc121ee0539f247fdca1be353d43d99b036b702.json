@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.size_bytes, c.sha256 AS \"sha256!\",\n                  (SELECT count(*) FROM build_context_chunks k WHERE k.context_id = c.id) AS \"chunks!\"\n           FROM build_contexts c JOIN deployments d ON d.id = c.deployment_id\n           WHERE c.id = $1 AND c.deployment_id = $2 AND $3 = ANY(c.server_ids) AND c.state = 'ready'\n             AND c.sha256 IS NOT NULL AND d.state IN ('queued', 'building')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "size_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "size_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "sha256!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "chunks!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "356b667d940732772a5db9ee1bc121ee0539f247fdca1be353d43d99b036b702"
+}

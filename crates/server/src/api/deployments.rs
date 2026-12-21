@@ -33,7 +33,7 @@ use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, Problem};
 use crate::http::origin;
 use crate::state::AppState;
 
-fn not_found(kind: &'static str, id: impl ToString) -> ApiError {
+pub(crate) fn not_found(kind: &'static str, id: impl ToString) -> ApiError {
     CoreError::NotFound {
         kind,
         id: id.to_string(),
@@ -186,7 +186,7 @@ pub struct DeploymentView {
     pub duration_seconds: Option<i64>,
 }
 
-fn view(
+pub(crate) fn view(
     d: &Deployment,
     current: Option<kubeify_core::DeploymentId>,
 ) -> Result<DeploymentView, ApiError> {
@@ -207,12 +207,13 @@ fn view(
         origin: serde_json::from_value(d.config["origin"].clone()).ok(),
         source_type: d.config["source"]["type"].as_str().map(str::to_owned),
         builder: built_with(&d.config),
-        // Only deploys build; redeploys and rollbacks reuse a release.
-        build_server_id: (d.trigger == "deploy")
+        // Only deploys (and build-only `kubeify build`s) build; redeploys
+        // and rollbacks reuse a release.
+        build_server_id: matches!(d.trigger()?, Trigger::Deploy | Trigger::Build)
             .then(|| d.config["build"]["server_id"].as_str())
             .flatten()
             .and_then(|s| Uuid::parse_str(s).ok()),
-        built_images: (d.trigger == "deploy")
+        built_images: matches!(d.trigger()?, Trigger::Deploy | Trigger::Build)
             .then(|| d.config["build"]["images"].as_array())
             .flatten()
             .map(|a| {

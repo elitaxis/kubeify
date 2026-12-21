@@ -1,0 +1,220 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT deployment_id, org_id, resource_id, server_id, git_ref, commit_sha, arch,\n                  cache_backend, state, error_code, started_at, finished_at, total_steps,\n                  cached_steps, time_saved_ms, steps, steps_truncated\n           FROM build_runs WHERE deployment_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deployment_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "resource_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "server_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "git_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "git_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "commit_sha",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "commit_sha"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "cache_backend",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "cache_backend"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "error_code"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "total_steps",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "total_steps"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "cached_steps",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "cached_steps"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "time_saved_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "time_saved_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "steps",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "steps"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "steps_truncated",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "build_runs",
+            "name": "steps_truncated"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e47ce9939e50d80030ddcffb7851d5a09bd06d4ede947e1c9d44fc865b1feb94"
+}

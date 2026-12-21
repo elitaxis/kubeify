@@ -1914,7 +1914,29 @@ container, and the private mesh only on the managed registry's port (see
 memory and disk, and the privileged daemons' host access — give untrusted
 tenants their own build servers (`build.server_id`, labels). Builds never
 run on the app's (production) server unless the resource or the
-environment allows it.
+environment allows it. A server's build settings ([n86](decisions.md#n86))
+cap how many builds it runs at once and give each of its BuildKit daemons a
+CPU and memory limit (Docker `NanoCpus`/`Memory`, no extra swap): they
+bound how much one org's builds take from the others and from the apps of an
+app server, they are not an isolation boundary (the daemons stay
+privileged).
+
+**Multi-arch index push** (n86). A build for several native groups pushes
+each group's image (`<tag>-<platform>`) and then sends `PushImageIndex`,
+sealed like `BuildImage` (it carries the same registry credentials: the
+managed registry's push token, scoped to the build's repositories, or the
+org's external username/password) and recorded for the org's purge. The
+agent reads each per-platform manifest by digest (refusing a body whose
+SHA-256 does not match), takes the platform from it or its config blob, and
+puts one index under the tag; sources must be pinned by digest in the same
+repository as the index (nothing is copied between repositories). Toward
+external registries it applies the builds' SSRF guard to the registry, to
+the token realm a `WWW-Authenticate: Bearer` challenge names (HTTPS only)
+and to a blob redirect (followed by hand, without credentials); requests
+never follow redirects on their own. Credentials go only to the registry
+(Basic after a `Basic` challenge) or the guarded realm. Emulation
+(`facts.build_emulation`, read from `/proc/sys/fs/binfmt_misc`) is only a
+placement hint: Kubeify never installs QEMU.
 
 **Build context.** The build context and the Dockerfile are resolved inside
 the build container (`realpath`, following every symbolic link the
@@ -1985,6 +2007,139 @@ deploy is requested and when the deploy job asks for pull credentials
 commands and are scrubbed from output. External registry passwords are
 encrypted with the org key. Images are deployed by digest; garbage
 collection deletes only images no current, in-flight or kept release runs.
+
+**Shared build cache** ([n87](decisions.md#n87)). On the managed registry
+a resource's BuildKit cache lives in repositories of its own,
+`<org>/<resource>[-<service>]/cache`: a build's push token gains pull and
+push on exactly those (same lifetime as the build's token), and no
+resource can pull them as images (`owns_registry_repository` accepts only
+`<org>/<resource>[-<service>]`), so another resource, project or org can
+neither read nor write them. The agent refuses cache refs on any registry
+other than the one the build pushes to, so credentials go nowhere else.
+**Poisoning across trust levels:** a cache is keyed by branch, and a
+cached layer is reused by any build whose steps match — so untrusted code
+must never write a cache that trusted builds read (n5). Untrusted builds (a
+fork's pull request, or anything in a fork's preview environment) never
+use the registry cache: no cache scope is minted for them, they build on
+the org's untrusted daemon with a local cache under a key of their own
+(`branch_key(ref, untrusted)`), and they import no default-branch cache, so
+they read no trusted build's intermediate layers either. Trusted branches
+of one resource do share: a branch imports the default branch's cache
+(that is the point), and anyone who can push a branch can already deploy
+it. Step names in build insights come from the scrubbed build output and
+are scrubbed again and capped; cache warnings are scrubbed too. On an
+external registry (opt-in, `cache_backend: registry`) cache tags sit next
+to the images with the org's own credentials; Kubeify does not delete them.
+
+### Build contexts uploaded from the CLI ([n88](decisions.md#n88))
+
+`kubeify build` adds a trust boundary: archives from users' laptops and CI
+runners reach the control plane, Postgres and a build server.
+
+- **Who.** Both routes need `deploy:create` on the resource (resource-scoped
+  tokens included: a token scoped to one resource can neither upload for
+  nor build another). A context belongs to the resource it was uploaded
+  for and builds once; the build log and the audit log
+  (`build_context.upload`, `deployment.build`/`deployment.deploy` with the
+  SHA-256) name who uploaded what. Environments restricted to allowed
+  repositories refuse uploads (a local directory is no allowed
+  repository), and protected environments refuse `--deploy` (no approval
+  of unseen code); build-only runs push only to the resource's own
+  repository and never run anything.
+- **Archive policy, twice.** The control plane checks every entry while the
+  upload streams and stores nothing it refuses; the agent checks again,
+  independently, before anything reaches the build workspace
+  (`kubeify_core::deploy::context`): only files, directories and links;
+  no absolute paths, `..`, control characters, duplicate paths, entries
+  beneath a link of the archive, devices or FIFOs; links only to targets
+  inside the context from their own directory ("some `..`, then names"),
+  hard links only to earlier files; caps on entries (200 000), unpacked
+  bytes (4 GiB), the paths remembered while checking (each once, with its
+  kind; 64 MiB, `context_paths_too_large`) and the decompressed stream
+  (bombs). Metadata entries (GNU
+  long names and links, PAX headers) are read by the policy itself, each
+  capped at 64 KiB from its raw header before any of it is read and at
+  most one of a kind pending, so a small, highly compressed upload cannot
+  make either side buffer gigabytes of "names". The format is detected
+  however the upload is split, and the input is read to its end after the
+  archive's (padding, the gzip/zstd trailer). The agent unpacks a
+  normalized re-write (owner 0:0, no set-id bits), never the upload, with
+  `tar` inside the build container and its workspace volume, not on the
+  host. The size and SHA-256 recorded at upload are checked against every
+  byte the agent receives, also when the policy stopped reading early.
+- **Size and lifetime.** `deploy.build_context_max_mb` (default 512 MiB,
+  compressed) is enforced from `Content-Length` and while streaming (the
+  route is exempt from `server.body_limit` and the request timeout for
+  that reason, and has its own: `deploy.build_context_idle_timeout`, 60 s
+  without data, and `deploy.build_context_upload_timeout`, 30 min in all);
+  an interrupted or cancelled upload leaves nothing, and one whose control
+  plane went away (silent past the idle timeout) stops counting at once
+  and is deleted by housekeeping. Per organization at
+  most `deploy.build_context_max_uploads` (4) uploads run at once (`429
+  context_uploads_busy`) and at most `deploy.build_context_org_max_mb`
+  (2 GiB) of contexts are stored (`413 context_quota_exceeded`). Contexts
+  are deleted when their build ends, and unused ones after
+  `deploy.build_context_ttl` (counted again from every piece that arrives,
+  so a slow upload is never deleted mid-stream).
+- **Transport to the build server.** Only over the agent's mTLS control
+  channel, only to the build servers the build was dispatched to (one per
+  platform group when it is split by architecture, n86), only while that
+  deployment is queued or building (`FetchBuildContext`).
+- **Builder and cache.** An upload is local code nobody reviewed. Each
+  upload builds on a BuildKit daemon of its own (state volume, layer
+  store, `RUN --mount=type=cache` mounts and socket), created for that
+  build and removed with its state when it ends. It runs on the org's
+  untrusted build bridge, created and classified by the host firewall
+  before the command runs (a build fails closed otherwise): concurrent
+  upload builds of one org and its fork builds share that firewalled
+  bridge, never BuildKit state. Where Kubeify manages the firewall, an
+  upload (or a fork's) build starts only once the applied rules
+  positively list its exact bridge as a build bridge (not a policy kept
+  from before the bridge existed); otherwise it fails closed. What an
+  agent that stopped mid-build left
+  (workspace, its secret tmpfs and volume, daemon and volumes) is removed
+  at the agent's next start or sweep: only the build commands the agent
+  runs own them, not containers that happen to exist. No
+  other build — Git, a fork's pull request, another user's upload or the
+  same user's next one — ever reads what it wrote, and it reads nothing
+  they wrote except the read-only cache imports; agents without
+  `build_context_ephemeral_builder` are refused (`agent_outdated`). It never writes a build cache that
+  others read (n87): its cache branch is its uploader's own (`kubeify
+  build (<uploader>)`); it may import the resource's branch and default
+  branch caches (read only). Its registry access keeps the build's SSRF
+  guard (internal networks, allowed hosts), carried in the command
+  although there is no Git source.
+- **The resource's secrets.** The resource's secret build variables reach
+  an uploaded Dockerfile (code the caller wrote, which could print them)
+  only when the caller may read secrets (`env:read_secret`); otherwise
+  they are left out of that build and the build log names them, never
+  their values. Secrets the caller passes with `--secret` always apply.
+  `--deploy` runs the caller's code with the resource's runtime secrets
+  (secret variables and secret files of the release snapshot), so it is
+  refused without `env:read_secret` (`403 upload_deploy_needs_secret_read`,
+  checked on the snapshot before anything is queued); building only is
+  not.
+- **Older control planes.** While a control-plane instance of a release
+  before `kubeify build` is live (its heartbeat announces no
+  `build_only_marker`), uploads are refused (`409 upload_needs_upgrade`):
+  it would never run their jobs.
+- **Build secrets** (`--secret`) are sent in the request body over TLS,
+  kept only in the deployment's sealed bundle (org key), sent in the
+  sealed `BuildImage`, masked in build output by the agent's scrubber, and
+  removed from the release when it is saved after the build. The snapshot
+  records their ids only (and a random revision ID per upload for
+  Railpack's cache fingerprint, never derived from the value). The CLI
+  leaves the `--secret` files out of the context it packs (by inode, so a
+  hard link of one too) and says so.
+- **The CLI's token.** Stored with `kubeify login` in
+  `~/.config/kubeify/config.json`, created 0600 in a 0700 directory; a
+  file others can read is refused. `KUBEIFY_TOKEN` (CI secrets) overrides
+  it. There is no token flag (shell history, `ps`); the token is read
+  without echo or from stdin. It is redacted in `Debug`/`Display` and
+  scrubbed from error messages, never sent to another URL than the one it
+  was stored for, never over plain HTTP except to loopback, and redirects
+  are not followed. TLS is verified (public roots, or only the CA given
+  with `--ca-file` / `KUBEIFY_CA_FILE`).
 
 ## Operations (Phase 3): terminals, logs, files, databases, jobs
 

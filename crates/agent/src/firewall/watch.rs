@@ -116,7 +116,7 @@ async fn network_events(socket: String, kick: mpsc::Sender<()>, stop: Cancellati
     let mut backoff = Duration::from_secs(1);
     loop {
         let started = Instant::now();
-        if Path::new(&socket).exists()
+        if crate::docker::docker_socket_present(&socket)
             && let Ok(docker) = crate::docker::shared_client(&socket)
         {
             let filters = std::collections::HashMap::from([
@@ -167,9 +167,6 @@ async fn network_events(socket: String, kick: mpsc::Sender<()>, stop: Cancellati
 pub async fn run(fw: Arc<Manager>, paths: Paths, stop: CancellationToken) {
     let socket = crate::config::AgentConfig::load(&paths)
         .map_or_else(|_| "/var/run/docker.sock".to_owned(), |c| c.docker_socket);
-    let socket = socket
-        .strip_prefix("unix://")
-        .map_or(socket.clone(), str::to_owned);
     let (kick_tx, mut kick) = mpsc::channel::<()>(1);
     let events = tokio::spawn(network_events(socket, kick_tx, stop.child_token()));
     let files = watched(&paths);

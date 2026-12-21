@@ -225,7 +225,7 @@ certificate renewals, mail and notifications behind them.
 | `control` | `mail.send`, `auth.account_mail`, `notify.deliver`, `github.webhook`, `github.deploy_later`, `dev.demo` | 4 | — |
 | `retention` | `backup.prune` (waits on an agent for each copy it deletes, so never in `control`) | 2 | — |
 | `acme` | `cert.issue` | 3 | 1 per key: `acme:<owner>` (new orders, forced renewals), `acme-renew:<owner>` (scheduled renewals, priority 10) |
-| `workload` | `deploy.run` (builds run inside it), `deploy.image_update`, `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
+| `workload` | `deploy.run` (builds run inside it), `deploy.image_update`, `deploy.upload`, `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
 | `backup` | `backup.run`, `backup.restore`, `backup.restore_test`, `self_backup.run` | 2 | 2 per organization |
 | `delivery` | `cert.distribute` | 2 | 1 per server |
 | `maintenance` | `host_update.guarded`, `host_update.run`, `self_update.run`, `cluster.operation`, `registry.gc` | 2 | — (their schedulers limit them) |
@@ -843,6 +843,45 @@ A dedicated build server runs builds only: placement refuses it
 ended up there are refused, and a server becomes one only while no live
 resource is placed there and it is not a cluster node.
 
+**Native multi-arch builds and build capacity** (`deploy::multiarch`,
+`kubeify_core::deploy::multiarch`, [n86](decisions.md#n86)):
+
+```text
+ target platforms  build.platforms, else the platform of the servers the resource deploys to
+                   (Docker: its server's arch; Kubernetes: the schedulable nodes' kubernetes.io/arch)
+ native groups     a platform joins the first server platform that runs it natively and that the
+                   chosen server, or a ready server of the pool, has (amd64 also runs 386; arm64
+                   runs arm/v7, arm/v6); none → its own emulated group (QEMU in binfmt_misc, from
+                   the host facts' build_emulation), none of those → no_builder_for_platform
+ per group         a slot on a server of the group (build_slots under an advisory lock): the chosen
+                   server, else the least busy build server, else the app's own server; all full →
+                   wait ("waiting for a build server (N ahead)", first come, first served per group),
+                   longer than deploy.build_queue_timeout → build_queue_timeout
+ build             one BuildImage per group, in parallel, logs prefixed [linux/amd64]; a failure or
+                   a cancellation cancels the other groups
+ index             several groups: each pushes <tag>-<platform> (pinned by digest), then
+                   PushImageIndex (sealed, on the first group's server) puts one OCI image index
+                   under <tag>; its digest is pinned and deployed
+```
+
+The pool is the n54 one per platform: dedicated build servers and the
+resource's own server (any ready server in Kubernetes mode); other app
+servers never build. A native group never falls back to emulation because
+its servers are busy: it waits. A chosen build server builds every platform
+it runs natively; the other platforms are placed automatically. Each server
+runs at most its build concurrency (`server_build_settings.concurrency`, else
+half its CPU cores, 1 to 8; source detections count too); its BuildKit
+daemons get the server's CPU and memory limits (`BuildImage.
+builder_cpu_millis` / `builder_memory_bytes`, applied when the daemon is
+recreated once idle). Slots of deployments that are no longer queued or
+building never count; a resumed job finds its slots and re-attaches to its
+commands (idempotency keys `deploy:<id>:build[:<group>]`). A build that fans
+out pins its commit first (`git_resolve` on the first group's server), so
+every group builds the same one. Fan-out, the index and daemon limits need
+the agent capability `multiarch_builds` (`agent_outdated` otherwise).
+`GET /resources/{id}/build-plan` shows the platforms and where each group
+would build now.
+
 **Builder choice: an agent-managed `buildkitd` container**, not `docker
 buildx`. The agent only speaks the Docker Engine API (no Docker CLI or
 buildx plugin is assumed on hosts), so it runs the pinned BuildKit image
@@ -878,14 +917,45 @@ build). After each build the agent evicts the least recently used branch
 caches of the resource beyond `build.cache_mb` (0 disables the cache).
 `POST /resources/{id}/build-cache/clear` removes them.
 
+**Shared cache** (`deploy::build_cache`, [n87](decisions.md#n87)). The
+second layer can live in the registry instead, shared by every build
+server: `build.cache_backend` (`auto` = registry on the managed registry,
+local on an external one; `local`; `registry`). The control plane plans
+each build's cache — backend (untrusted builds and agents without
+`build_cache_registry` fall back to local), the key
+(`kubeify_core::deploy::build_cache`: resource, component, branch key,
+arch from the platforms or the server's `uname -m`), the refs to import
+(this branch's and the default branch's, when recorded live) and to export
+(`<image repo>/cache:<branch>-<arch>`, `mode=max`, `image-manifest=true`,
+`ignore-error=true`), and the push token's extra scope (pull/push on the
+cache repository). After the build it records `build_cache_entries` from
+the agent's `BuildImageResult.cache`, evicts the least recently used
+entries over `cache_mb` (registry ones are marked evicted; the registry
+collector deletes their tags) and, for the local backend, the build-server
+choice prefers the server with the warmest cache (`prefer_affinity`).
+
+```text
+ build server A ──export──▶ registry <org>/<res>/cache:<main>-amd64 ◀──import── build server B
+                                       <org>/<res>/cache:<dev>-amd64  (new branch: imports main's too)
+```
+
+**Build insights.** The agent parses BuildKit's plain progress
+(`#5 [2/4] RUN …`, `#5 DONE 1.2s`, `#5 CACHED`) into steps (bounded,
+scrubbed; `docker/build_insights.rs`) and returns them; the control plane
+stores a `build_runs` row per build (started with the build, closed by
+the deployment's end), the last uncached duration per step
+(`build_step_durations`) for "time saved", and serves a deployment's
+insights, the org's history and analytics (Builds page).
+
 **Build inputs.** Non-secret build variables become build arguments
 (explicit `build_args` win); secret build variables become BuildKit
 secrets (`RUN --mount=type=secret,id=NAME`), written to the build
 container's tmpfs and never passed as arguments, environment or layers.
 `build.platforms` (e.g. `linux/amd64`, `linux/arm64`) builds a
-multi-platform image when the build server supports them (QEMU emulation is
-optional and installed by the admin: the build fails with
-`platform_unsupported` naming what the server can build).
+multi-platform image, each platform natively where a server of it exists
+(see above); emulation is optional and installed by the admin (an emulated
+group whose server cannot build it after all fails with
+`platform_unsupported`, naming what the server can build).
 
 **Registry** (`deploy::registry`). The managed registry (`kubeify-registry`,
 CNCF distribution v3, pinned) runs on the control-plane host or a chosen
@@ -912,8 +982,13 @@ leader every `deploy.registry_gc_interval`, or `POST
 /instance/registry/gc`): `kubeify_core::deploy::build::gc_select` keeps
 every digest run by the current release, a deployment in flight or one of
 the last `keep_images` releases of the resource (rollbacks reference by
-digest), deletes the other built tags and runs the registry's garbage
-collector (`--delete-untagged`). It never starts while a build is in flight
+digest), deletes the other built tags — plus the build cache tags no build
+uses any more (evicted, cleared, or of deleted resources; live cache tags
+are never selected) — and runs the registry's garbage
+collector (`--delete-untagged`). The per-platform images of an index are
+recorded in `built_images` with `child_of` (the index digest) and tagged
+`<tag>-<platform>`: they are kept and deleted with their index, so the
+collector never sees them untagged while the index lives. It never starts while a build is in flight
 and builds wait for it before pushing.
 
 **Compose** (`kubeify_core::deploy::compose`). The file is parsed with a
@@ -936,9 +1011,62 @@ already updated running (reported in the error); roll back to restore the
 previous release.
 
 **Agent commands** (`proto: GitResolve`, `BuildImage`, `BuildCacheClear`,
-`RegistryEnsure`, `RegistryGc`): `BuildImage`, `RegistryEnsure` and
-`GitResolve` with credentials are sealed like rollouts; `BuildImage` is the
+`RegistryEnsure`, `RegistryGc`, `PushImageIndex`): `BuildImage`,
+`RegistryEnsure`, `PushImageIndex` and `GitResolve` with credentials are
+sealed like rollouts; `BuildImage` is the
 only long-running kind (timeout up to five hours).
+
+**Builds from the CLI (`kubeify build`, [n88](decisions.md#n88)).** A
+local directory instead of a Git checkout, through the same job and agent
+command:
+
+```text
+ kubeify build [PATH] -r <resource> [--deploy]       (crates/cli: remote::, commands::build)
+  ├─ pack       PATH minus .dockerignore → tar.gz (temp file, SHA-256); links leading
+  │             outside refused here already
+  ├─ upload     POST /resources/{id}/build-contexts   (Bearer kbt_…, deploy:create)
+  │             server: streams the body into build_context_chunks (1 MiB bytea rows) while
+  │             kubeify_core::deploy::context::walk checks it on a blocking thread;
+  │             size cap deploy.build_context_max_mb, 413/422/400; audited
+  ├─ build      POST /resources/{id}/builds → ops::start(trigger build | deploy,
+  │             upload: CliBuild): snapshot.upload (overrides, secret ids), secrets into
+  │             the sealed bundle, the context claimed by the deployment (one build each)
+  ├─ follow     GET /deployments/{id}/logs?after=…, GET /deployments/{id} (1 s polls);
+  │             Ctrl-C → POST /deployments/{id}/cancel
+  └─ result     stdout: the pinned image (--json: an object); exit 0/1/2/3/4/5/130
+
+ deploy.upload → build::run            (deploy::cli_build helpers, delimited in run();
+                                        a job kind older control planes do not claim)
+  ├─ the upload's platforms replace the resource's before multiarch::plan (n86);
+  │  build_context_upload joins the required capabilities (else agent_outdated)
+  ├─ BuildImage.context set (deployment_id = the grant), source unset; each platform
+  │  group's server is appended to build_contexts.server_ids as its build dispatches
+  ├─ a BuildKit daemon of that build alone (on the org's firewalled untrusted
+  │  bridge), removed when it ends, orphans swept by the agent (capability
+  │  build_context_ephemeral_builder), the build's SSRF guard in
+  │  BuildImage.internal_networks/allowed_hosts; the resource's secret build
+  │  variables only for callers with env:read_secret; --deploy of a resource with
+  │  runtime secrets needs env:read_secret; refused while an older control plane
+  │  (no build_only_marker in its heartbeat) is live
+  ├─ cache (n87): branch `kubeify build (<uploader>)`, importing the resource's branch
+  │  then the default branch read only (no poisoning of Git builds or other users)
+  ├─ agent: AgentControl.FetchBuildContext (mTLS; a granted server, that deployment,
+  │  while it is queued or building, capacity waits included) → size + SHA-256 check
+  │  → walk again → normalized tar → `tar -x` in the build container's /workspace →
+  │  the usual buildctl path
+  ├─ trigger build (stored `restart` + config.build_only): ends succeeded after the
+  │  push (no roll-out, no port change, never current)
+  └─ trigger deploy: pinned, rolled out, a release like any other; the build's
+     secrets are removed from the sealed bundle before it is saved
+ housekeeping   deletes contexts whose deployment ended, and unclaimed ones after
+                deploy.build_context_ttl (pushed out by every stored piece)
+ limits         per org: build_context_max_uploads in progress, build_context_org_max_mb
+                stored; per upload: idle and overall timeouts
+```
+
+Several control-plane instances work unchanged: the bytes are in
+Postgres, so the instance that received the upload, the one running the
+job and the one holding the build server's control stream can all differ.
 
 ## Operations (Phase 3)
 

@@ -108,7 +108,18 @@ pub enum Trigger {
     Start,
     /// Change the replica count of the current release.
     Scale,
+    /// Build only (`kubeify build` without `--deploy`, n88): build and push
+    /// the image from an uploaded context; nothing rolls out, and the
+    /// result is never a release (not current, not a rollback target).
+    /// Stored as [`Trigger::stored`] (`restart`) with
+    /// [`BUILD_ONLY_KEY`] in the snapshot, so releases before n88 decode
+    /// every row.
+    Build,
 }
+
+/// The snapshot member (`config.build_only: true`) that marks a build-only
+/// deployment (n88), stored with the trigger `restart`.
+pub const BUILD_ONLY_KEY: &str = "build_only";
 
 impl Trigger {
     /// Every trigger.
@@ -120,6 +131,7 @@ impl Trigger {
         Self::Stop,
         Self::Start,
         Self::Scale,
+        Self::Build,
     ];
 
     /// Stored name.
@@ -133,10 +145,32 @@ impl Trigger {
             Self::Stop => "stop",
             Self::Start => "start",
             Self::Scale => "scale",
+            Self::Build => "build",
         }
     }
 
-    /// Parses a stored name.
+    /// The name stored in `deployments.trigger`: [`Self::as_str`], except
+    /// for [`Self::Build`], which is stored as `restart` (a trigger every
+    /// release decodes and none treats as a release) and told apart by
+    /// [`BUILD_ONLY_KEY`] in the snapshot (n88).
+    #[must_use]
+    pub const fn stored(self) -> &'static str {
+        match self {
+            Self::Build => "restart",
+            other => other.as_str(),
+        }
+    }
+
+    /// The trigger of a stored row: its stored name and its snapshot.
+    #[must_use]
+    pub fn of_row(stored: &str, config: &serde_json::Value) -> Option<Self> {
+        if config.get(BUILD_ONLY_KEY) == Some(&serde_json::Value::Bool(true)) {
+            return Some(Self::Build);
+        }
+        Self::parse(stored)
+    }
+
+    /// Parses a name (the API's; stored rows go through [`Self::of_row`]).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|v| v.as_str() == s)
@@ -248,6 +282,20 @@ mod tests {
         }
         assert!(Trigger::Rollback.creates_release());
         assert!(!Trigger::Scale.creates_release());
+        // Build-only rows store a trigger releases before n88 decode.
+        let before_n88 = [
+            "deploy", "redeploy", "rollback", "restart", "stop", "start", "scale",
+        ];
+        for t in Trigger::ALL {
+            assert!(before_n88.contains(&t.stored()), "{t:?}");
+        }
+        assert!(!Trigger::Build.creates_release());
+        let only = serde_json::json!({BUILD_ONLY_KEY: true});
+        assert_eq!(Trigger::of_row("restart", &only), Some(Trigger::Build));
+        assert_eq!(
+            Trigger::of_row("restart", &serde_json::json!({})),
+            Some(Trigger::Restart)
+        );
         assert_eq!(Stage::ALL.len(), 5);
     }
 }

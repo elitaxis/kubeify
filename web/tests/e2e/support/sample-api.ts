@@ -335,6 +335,8 @@ export function sampleData(now: number, options: SampleOptions = {}) {
     },
     facts_at: iso(-60_000, now),
     metrics: { cpu_percent: cpu, memory_total_bytes: memGb * GB, memory_available_bytes: memGb * GB * (1 - mem / 100), disk_total_bytes: 200 * GB, disk_available_bytes: 200 * GB * (1 - disk / 100), at: iso(-8000, now) },
+    // Build capacity (n86), as the API reports it: automatic, half the cores.
+    build: { concurrency: null, effective_concurrency: Math.min(8, Math.max(1, Math.floor(cores / 2))), running: 0, cpus: null, memory_mb: null, platform: "linux/amd64", emulated_platforms: [] },
   })
   const servers = [server(SERVERS.ams1, "ams-1", "203.0.113.11", 4, 16, 31, 58, 41), server(SERVERS.ams2, "ams-2", "203.0.113.12", 4, 16, 47, 71, 63), server(SERVERS.fra1, "fra-1", "198.51.100.7", 2, 8, 12, 34, 88)]
 

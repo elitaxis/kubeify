@@ -108,6 +108,12 @@ pub struct HostFactsView {
     /// out as published host ports.
     #[serde(default)]
     pub listening_ports: Vec<ListeningPortView>,
+    /// Platforms the host runs by emulation (QEMU in binfmt_misc, e.g.
+    /// `linux/arm64` on an amd64 host): builds may target them there when
+    /// no server runs them natively (decision n86). Empty from older
+    /// agents.
+    #[serde(default)]
+    pub build_emulation: Vec<String>,
 }
 
 /// A port in use on the host.
@@ -178,6 +184,13 @@ impl From<&pb::HostFacts> for HostFactsView {
                         protocol: if p.protocol == "udp" { "udp" } else { "tcp" }.to_owned(),
                     })
                 })
+                .collect(),
+            build_emulation: f
+                .build_emulation
+                .iter()
+                .filter(|p| kubeify_core::deploy::build::PLATFORMS.contains(&p.as_str()))
+                .take(16)
+                .cloned()
                 .collect(),
         }
     }

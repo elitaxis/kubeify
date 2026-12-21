@@ -29,7 +29,6 @@ use kubeify_db::queue::{JobContext, JobError};
 use kubeify_db::servers::{self as servers_db, CommandState, ServerStatus};
 use kubeify_proto::agent::v1 as pb;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::job::{End, Relay, log, relay};
 use super::snapshot::{self, SecretBundle, ServiceEnv};
@@ -199,6 +198,14 @@ pub async fn choose_builder_for(
             ..*c
         })
         .collect();
+    // Cache affinity (n87): the server with this resource's local cache.
+    if let Some(s) = super::build_cache::affinity(
+        state, resource, spec, untrusted, &preferred, app, require, None,
+    )
+    .await
+    {
+        return Ok(s);
+    }
     pick_builder(&preferred, spec.build.server_id, app, require)
         .or_else(|_| pick_builder(&candidates, spec.build.server_id, app, require))
         .map(ServerId::from_uuid)
@@ -459,19 +466,38 @@ fn railpack_secrets_hash(
                 .collect()
         })
         .unwrap_or_default();
+    // A `kubeify build` (n88): its build arguments are literals (they
+    // replace a variable of the same name), its secrets carry a fresh
+    // revision per upload.
+    let upload = super::cli_build::of(config);
+    let upload_args: Vec<&str> = upload
+        .as_ref()
+        .map(|u| u.build_args.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let upload_revisions: BTreeMap<&str, &str> = upload
+        .as_ref()
+        .map(|u| {
+            u.secret_revisions
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut tokens = BTreeMap::new();
     for (k, v) in args {
         let token = match fingerprints.get(k.as_str()) {
-            Some(f) => variable_token(f),
-            None => literal_token(v),
+            Some(f) if !upload_args.contains(&k.as_str()) => variable_token(f),
+            _ => literal_token(v),
         };
         tokens.insert(k.clone(), token);
     }
     for k in secrets {
-        tokens.insert(
-            k.clone(),
-            variable_token(fingerprints.get(k.as_str()).copied().unwrap_or("unknown")),
-        );
+        let revision = upload_revisions
+            .get(k.as_str())
+            .or_else(|| fingerprints.get(k.as_str()))
+            .copied()
+            .unwrap_or("unknown");
+        tokens.insert(k.clone(), variable_token(revision));
     }
     secrets_hash(&tokens)
 }
@@ -535,14 +561,40 @@ pub async fn run(
     // Docker mode builds next to the app (the deployment's server); a
     // Kubernetes-mode resource has no server of its own (the deployment's
     // is the anchor this same rule chose).
-    let app_server = resource.server_id.map(|_| d.server_id);
     // A fork's pull request builds on a separate per-org BuildKit daemon,
     // which only agents announcing it run.
     let untrusted = untrusted_build(state, resource, &d.config).await?;
-    let builder = match choose_builder_for(state, resource, &spec, app_server, untrusted).await {
-        Ok(b) => b,
+    // `kubeify build` (n88): a context uploaded by the CLI instead of Git;
+    // its platforms (if any) replace the resource's before planning.
+    let upload = super::cli_build::of(&d.config);
+    if let Some(p) = upload.as_ref().and_then(|u| u.platforms.clone()) {
+        spec.build.platforms = p;
+    }
+    // Who uploaded what comes first, also when the build cannot start.
+    if ctx.attempt() == 1
+        && let Some(u) = &upload
+    {
+        log(state, d.id, "system", &super::cli_build::origin_line(u)).await;
+        if let Some(line) = super::cli_build::withheld_line(u) {
+            log(state, d.id, "system", &line).await;
+        }
+    }
+    // An uploaded context is local, unreviewed code (n88): it builds on a
+    // BuildKit daemon of its own, removed when the build ends (agents with
+    // `build_context_ephemeral_builder`), never one whose layers or
+    // `RUN --mount=type=cache` mounts another build reuses. Its registry
+    // cache stays upload-specific (`cli_build::cache_ref`): read only
+    // imports of the resource's caches, its own export.
+    let isolated = untrusted || upload.is_some();
+    // n86: target platforms, native groups, and the server Git lookups
+    // run on (each group's build server is placed, by capacity, below).
+    let plan = match super::multiarch::plan(state, resource, &spec, d, untrusted, upload.is_some())
+        .await
+    {
+        Ok(p) => p,
         Err((c, m)) => return fail(c, m),
     };
+    let builder = plan.primary;
     bdb::set_deployment_build(&state.pool, d.id, None, Some(builder), None).await?;
     let builder_row = servers_db::get_server(&state.pool, builder).await?;
     let builder_name = builder_row
@@ -555,18 +607,51 @@ pub async fn run(
     {
         return fail(c, m);
     }
+    if let (Some(_), Some(row)) = (&upload, &builder_row)
+        && let Some((c, m)) = super::cli_build::agent_outdated(state, row).await?
+    {
+        return fail(c, m);
+    }
     if ctx.attempt() == 1 {
-        log(
-            state,
-            d.id,
-            "system",
-            &format!("building on server {builder_name}"),
-        )
-        .await;
+        super::multiarch::log_plan(state, d, &plan).await;
+        // Where it builds, before the registry and the source are prepared
+        // (as before n86: a build that fails there still says where it was
+        // going to build). A build split by platform logs each group's
+        // server as it starts; one landing elsewhere (capacity) says so.
+        if !plan.fans_out() {
+            log(
+                state,
+                d.id,
+                "system",
+                &format!("building on server {builder_name}"),
+            )
+            .await;
+        }
     }
 
     // What: the repository and, for compose, the stack.
-    let git = source.git().map(|(u, r)| (u.to_owned(), r.to_owned()));
+    let git = source
+        .git()
+        .filter(|_| upload.is_none())
+        .map(|(u, r)| (u.to_owned(), r.to_owned()));
+    // An upload's cache (n87 × n88): see `cli_build::cache_ref`.
+    let upload_cache_ref = upload.as_ref().map(super::cli_build::cache_ref);
+    // Build insights (n87): the build's row; the deployment's end closes it.
+    super::build_insights::start(
+        state,
+        d.id,
+        resource,
+        builder,
+        upload_cache_ref
+            .as_deref()
+            .or(git.as_ref().map(|g| g.1.as_str()))
+            .unwrap_or(""),
+        &builder_row.as_ref().map_or_else(String::new, |s| {
+            kubeify_core::deploy::build_cache::arch_key(&plan.platforms, &s.arch)
+        }),
+        "none",
+    )
+    .await;
     if let Some((url, _)) = &git
         && GitUrl::parse(url).is_err()
     {
@@ -584,6 +669,20 @@ pub async fn run(
         stack: None,
         compose_path: None,
     };
+    // A commit an earlier attempt of this deployment pinned (R5/T3): a
+    // resumed build reads the same compose file and builds the same commit,
+    // never the branch's newer head.
+    if prepared.commit.is_none()
+        && git.is_some()
+        && let Some(pinned) = bdb::deployment_builds(&state.pool, &[d.id])
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|b| b.commit_sha)
+            .filter(|c| kubeify_core::deploy::build::is_commit_sha(c))
+    {
+        prepared.commit = Some(pinned);
+    }
     if let Source::Compose(c) = &source {
         let (text, path) = match (&c.inline, &git) {
             (Some(t), _) => (t.clone(), String::new()),
@@ -626,6 +725,9 @@ pub async fn run(
                     );
                 }
                 prepared.commit = Some(r.commit.clone());
+                // Pinned before anything is built or dispatched: every
+                // later attempt reads this file at this commit.
+                bdb::set_deployment_build(&state.pool, d.id, Some(&r.commit), None, None).await?;
                 log(
                     state,
                     d.id,
@@ -736,12 +838,24 @@ pub async fn run(
         }
     }
 
+    if let (Some(u), Some(b)) = (&upload, builds.first_mut()) {
+        b.context = ".".to_owned();
+        b.dockerfile = u.dockerfile.clone();
+        b.args.extend(u.build_args.clone());
+        if let Some(t) = &u.target {
+            b.target = t.clone();
+        }
+    }
     let mut built: Vec<Value> = Vec::new();
+    // n86: per-platform images an index lists, and where each group built.
+    let mut build_children: Vec<Value> = Vec::new();
+    let mut build_servers: Vec<Value> = Vec::new();
     let mut built_with_railpack = false;
     // The builder the main image resolved to, and its Dockerfile's port.
     let mut main_build: Option<(kubeify_core::deploy::railpack::Resolved, Option<u16>)> = None;
     let mut pinned_by_component: BTreeMap<String, String> = BTreeMap::new();
     if builds.is_empty() {
+        super::build_insights::nothing_built(state, d.id).await;
         set_stage(
             stages,
             Stage::Build,
@@ -750,11 +864,15 @@ pub async fn run(
         );
         set_stage(stages, Stage::Push, StageState::Skipped, None);
     } else {
-        let Some((url, git_ref)) = git.clone() else {
-            return fail(
-                "compose_build_needs_repository".into(),
-                "building needs a repository".into(),
-            );
+        let (url, git_ref) = match (&upload, git.clone()) {
+            (Some(_), _) => (String::new(), String::new()),
+            (None, Some(g)) => g,
+            (None, None) => {
+                return fail(
+                    "compose_build_needs_repository".into(),
+                    "building needs a repository".into(),
+                );
+            }
         };
         // Garbage collection must not run while we push.
         for _ in 0..120 {
@@ -797,6 +915,42 @@ pub async fn run(
             .map(|b| target.repository(resource.org_id, resource.id, &b.component))
             .collect();
         let timeout = Duration::from_secs(u64::from(spec.build.timeout_seconds));
+        // Shared build cache (n87): each platform group gets its own plan
+        // once its build server is known (`multiarch::build`); the push
+        // token covers the cache repositories of every image up front.
+        let cache_request = super::build_cache::Request {
+            git_ref: upload_cache_ref.clone().unwrap_or_else(|| git_ref.clone()),
+            untrusted,
+            // An upload starts from the cache of the resource's own branch
+            // (read only), then the default branch's.
+            fallback_refs: match &upload {
+                Some(_) => source
+                    .git()
+                    .map(|(_, r)| vec![r.to_owned()])
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            },
+            images: builds
+                .iter()
+                .zip(&repos)
+                .map(|(b, r)| (b.component.clone(), r.clone()))
+                .collect(),
+        };
+        let expected_backend = super::build_cache::expected_backend(&spec, untrusted, &target)
+            .map_or("none", kubeify_core::deploy::build_cache::Resolved::as_str);
+        let run_arch = builder_row.as_ref().map_or_else(String::new, |s| {
+            kubeify_core::deploy::build_cache::arch_key(&plan.platforms, &s.arch)
+        });
+        super::build_insights::start(
+            state,
+            d.id,
+            resource,
+            builder,
+            &cache_request.git_ref,
+            &run_arch,
+            expected_backend,
+        )
+        .await;
         let reg = if target.kind == "managed" {
             let token = registry::token(
                 state,
@@ -806,8 +960,14 @@ pub async fn run(
                         repository: r.clone(),
                         actions: vec!["pull", "push"],
                     })
+                    .chain(super::build_cache::token_access_for(
+                        &spec,
+                        untrusted,
+                        &target,
+                        &cache_request.images,
+                    ))
                     .collect::<Vec<_>>(),
-                timeout + Duration::from_secs(1800),
+                timeout + state.config.deploy.build_queue_timeout + Duration::from_secs(1800),
             )
             .await
             .map_err(|e| JobError::retryable(e.to_string()))?;
@@ -828,28 +988,40 @@ pub async fn run(
             }
         };
         let commit = prepared.commit.clone();
-        let src = git::source_spec(
-            state,
-            resource.org_id,
-            resource.id,
-            &url,
-            &git_ref,
-            commit.as_deref(),
-        )
-        .await
-        .map_err(|e| JobError::permanent(e.to_string()))?;
-        let cache_key = (spec.build.cache_mb > 0).then(|| {
-            format!(
-                "{}/{}",
-                resource.id.as_uuid().simple(),
-                &hex::encode(Sha256::digest(git_ref.as_bytes()))[..16]
-            )
-        });
-        let cmd = AgentCommand::BuildImage(Box::new(pb::BuildImage {
+        let (src, upload_ref) = match &upload {
+            None => (
+                Some(
+                    git::source_spec(
+                        state,
+                        resource.org_id,
+                        resource.id,
+                        &url,
+                        &git_ref,
+                        commit.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| JobError::permanent(e.to_string()))?,
+                ),
+                None,
+            ),
+            // Each group's build server is granted the context when its
+            // build is dispatched (`multiarch::build`).
+            Some(u) => match super::cli_build::context_ref(state, u, d).await? {
+                Ok(r) => (None, Some(r)),
+                Err((c, m)) => return fail(c, m),
+            },
+        };
+        // The SSRF guard of builds, for every build (n88: an upload has no
+        // Git source to carry it).
+        let internal_networks = git::internal_networks(state)
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
+        // The cache fields are set per group (`CachePlan::apply`).
+        let base = pb::BuildImage {
             build_id: d.id.as_uuid().simple().to_string(),
             resource_id: resource.id.to_string(),
             org_id: resource.org_id.to_string(),
-            source: Some(src),
+            source: src,
             images: builds
                 .iter()
                 .zip(&repos)
@@ -874,6 +1046,8 @@ pub async fn run(
                     } else {
                         railpack_secrets_hash(&d.config, &b.args, &bundle.build_secret)
                     },
+                    cache_imports: Vec::new(),
+                    cache_export: String::new(),
                 })
                 .collect(),
             secrets: bundle
@@ -881,63 +1055,69 @@ pub async fn run(
                 .iter()
                 .filter_map(|k| bundle.build_env.get(k).map(|v| (k.clone(), v.clone())))
                 .collect(),
-            platforms: spec.build.platforms.clone(),
+            platforms: plan.platforms.clone(),
             registry: Some(reg),
-            cache_key: cache_key.unwrap_or_default(),
             cache_max_bytes: u64::from(spec.build.cache_mb) * 1024 * 1024,
-            untrusted,
+            untrusted: isolated,
             // "Rebuild with updated base" (the resource's Security tab).
-            refresh_base: d.config["refresh_base"].as_bool().unwrap_or(false),
+            refresh_base: d.config["refresh_base"].as_bool().unwrap_or(false)
+                || upload.as_ref().is_some_and(|u| u.no_cache),
             buildkit_image: state.config.deploy.buildkit_image.clone(),
             builder_keep_bytes: state.config.deploy.builder_cache_bytes,
             railpack: builds
                 .iter()
                 .any(|b| b.builder.may_use_railpack())
                 .then(railpack_tools),
-        }));
-        set_stage(
+            context: upload_ref,
+            internal_networks,
+            allowed_hosts: state.config.deploy.allowed_internal_hosts.clone(),
+            ..Default::default()
+        };
+        // n86: one build per platform group (waiting for build capacity),
+        // in parallel; several groups end in one image index.
+        let group_builds: Vec<super::multiarch::GroupBuilt>;
+        let result = match super::multiarch::build(
+            state,
+            hub,
+            resource,
+            &spec,
+            d,
             stages,
-            Stage::Build,
-            StageState::Running,
-            Some(&format!("building on {builder_name}")),
-        );
-        db::set_deployment_state(&state.pool, d.id, DeploymentState::Building, stages).await?;
-        let rec = hub
-            .dispatch(
-                builder,
-                &cmd,
-                &dispatch_opts(d, "build", timeout + Duration::from_secs(300)),
+            ctx,
+            &plan,
+            base,
+            &target,
+            timeout,
+            (&url, &git_ref),
+            &cache_request,
+        )
+        .await?
+        {
+            Ok(b) => {
+                build_children = b.children;
+                build_servers = b.placements;
+                group_builds = b.groups;
+                b.result
+            }
+            Err(end) => return Ok(Err(end)),
+        };
+        if upload.is_none() {
+            match git::after_fetch(
+                state,
+                resource.org_id,
+                Some(resource.id),
+                &url,
+                &result.host_keys,
+                result.host_keys_scanned,
             )
             .await
-            .map_err(|e| JobError::retryable(e.to_string()))?;
-        db::set_deployment_command(&state.pool, d.id, rec.id).await?;
-        let out = relay(state, hub, d, stages, rec.id, ctx, Relay::Build).await?;
-        let result = match (&out.state, &out.output) {
-            (CommandState::Succeeded, Some(CommandOutput::BuildImage(r))) => (**r).clone(),
-            (CommandState::Cancelled, _) => {
-                let (c, m) = failure(&out);
-                return Ok(Err(End::cancelled(&c, m)));
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(p)) => return fail(p.code.to_owned(), p.message),
+                Err(e) => return Err(JobError::retryable(e.to_string())),
             }
-            _ => {
-                let (c, m) = failure(&out);
-                return fail(c, m);
-            }
-        };
-        match git::after_fetch(
-            state,
-            resource.org_id,
-            Some(resource.id),
-            &url,
-            &result.host_keys,
-            result.host_keys_scanned,
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(p)) => return fail(p.code.to_owned(), p.message),
-            Err(e) => return Err(JobError::retryable(e.to_string())),
+            prepared.commit = Some(result.commit.clone());
         }
-        prepared.commit = Some(result.commit.clone());
         for img in &result.images {
             let requested = builds
                 .iter()
@@ -984,6 +1164,34 @@ pub async fn run(
                     .map(|r| (r, u16::try_from(img.exposed_port).ok().filter(|p| *p > 0)));
             }
         }
+        // Shared build cache and build insights (n87): each group's cache
+        // is recorded against its own build server; the steps of every
+        // group (merged into `result` by `multiarch::build`) go into the
+        // deployment's one `build_runs` row.
+        for g in &group_builds {
+            for line in
+                super::build_cache::record(state, resource, &spec, &g.cache, g.server, &g.result)
+                    .await
+            {
+                log(state, d.id, "system", &line).await;
+            }
+        }
+        let used_backend = super::multiarch::used_backend(&group_builds);
+        if used_backend != expected_backend {
+            super::build_insights::start(
+                state,
+                d.id,
+                resource,
+                builder,
+                &cache_request.git_ref,
+                &run_arch,
+                used_backend,
+            )
+            .await;
+        }
+        if let Some(line) = super::build_insights::finish(state, d.id, resource, &result).await {
+            log(state, d.id, "system", &line).await;
+        }
         set_stage(stages, Stage::Build, StageState::Succeeded, None);
         set_stage(
             stages,
@@ -998,12 +1206,16 @@ pub async fn run(
             )),
         );
     }
+    // The per-platform images are recorded for registry GC (kept with
+    // their index), not deployed: they stay out of the snapshot.
+    let mut recorded = built.clone();
+    recorded.extend(build_children);
     bdb::set_deployment_build(
         &state.pool,
         d.id,
         prepared.commit.as_deref(),
         None,
-        (!built.is_empty()).then_some(&Value::Array(built.clone())),
+        (!recorded.is_empty()).then_some(&Value::Array(recorded)),
     )
     .await?;
 
@@ -1013,7 +1225,12 @@ pub async fn run(
     // live on that port yet, so nothing moves under live traffic. After
     // that the port is fixed; a build listening elsewhere only warns.
     let mut moved_port = None;
-    if let Some((resolved, exposed)) = main_build {
+    // A build-only `kubeify build` (n88) changes nothing of the resource:
+    // its port (and the domains that follow it) stay as they are.
+    let build_only = d
+        .trigger()
+        .is_ok_and(|t| t == kubeify_core::deploy::Trigger::Build);
+    if let Some((resolved, exposed)) = main_build.filter(|_| !build_only) {
         let mut candidate = spec.clone();
         let mut applied = false;
         if let Some((old, new)) = candidate.reconcile_default_port(resolved, exposed) {
@@ -1092,6 +1309,9 @@ pub async fn run(
     }
     config["commit"] = prepared.commit.clone().map_or(Value::Null, Value::String);
     config["build"] = json!({"server_id": builder.as_uuid(), "images": built});
+    if !build_servers.is_empty() && !plan.platforms.is_empty() {
+        config["build"]["servers"] = Value::Array(build_servers);
+    }
     let image_digest = if let Some(stack) = &prepared.stack {
         let mut services = Vec::new();
         bundle.services.clear();
@@ -1159,6 +1379,9 @@ pub async fn run(
         Err((c, m)) => return fail(c, m),
     };
     config["image_digest"] = Value::String(image_digest.clone());
+    if let Some(u) = &upload {
+        super::cli_build::strip_secrets(&mut bundle, u);
+    }
     let hash = snapshot::hash_config(&config);
     let sealed = snapshot::seal_bundle(&state.keyring, resource.org_id, resource.id, &bundle)
         .await
@@ -1968,6 +2191,37 @@ mod tests {
         let mut changed = args("production");
         changed.insert("LITERAL".into(), "2".into());
         assert_ne!(a, railpack_secrets_hash(&config("f1"), &changed, &secrets));
+    }
+
+    #[test]
+    fn railpack_secrets_hash_follows_uploaded_secrets_and_arguments() {
+        let config = |rev: &str, arg: &str| {
+            serde_json::json!({
+                "variables": [
+                    {"name": "NPM_TOKEN", "secret": true, "value": null, "fingerprint": "f1"},
+                    {"name": "NODE_ENV", "secret": false, "value": "production", "fingerprint": "f-env"}
+                ],
+                "upload": {"context_id": uuid::Uuid::nil(), "dockerfile": "Dockerfile",
+                           "sha256": "", "size_bytes": 0, "files": 0, "uploaded_by": "ada",
+                           "secrets": ["NPM_TOKEN"], "build_args": {"NODE_ENV": arg},
+                           "secret_revisions": {"NPM_TOKEN": rev}}
+            })
+        };
+        let secrets = vec!["NPM_TOKEN".to_owned()];
+        let args = |v: &str| BTreeMap::from([("NODE_ENV".to_owned(), v.to_owned())]);
+        let a = railpack_secrets_hash(&config("r1", "dev"), &args("dev"), &secrets);
+        // A new upload of the secret: a new revision, a new hash, although
+        // the resource's variable did not change.
+        assert_ne!(
+            a,
+            railpack_secrets_hash(&config("r2", "dev"), &args("dev"), &secrets)
+        );
+        // An uploaded build argument counts by its value, not by the
+        // resource variable of the same name.
+        assert_ne!(
+            a,
+            railpack_secrets_hash(&config("r1", "test"), &args("test"), &secrets)
+        );
     }
 
     #[test]

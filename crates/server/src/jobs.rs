@@ -181,6 +181,7 @@ pub const CLASSES: &[BuiltinClass] = &[
         kinds: &[
             "deploy.run",
             "deploy.image_update",
+            "deploy.upload",
             "resource.teardown",
             "k8s.teardown",
             "cron.run",
@@ -269,6 +270,7 @@ mod tests {
             crate::auth::account_mail::AccountMailJob::KIND,
             crate::deploy::job::DeployJob::KIND,
             crate::deploy::job::ImageUpdateDeployJob::KIND,
+            crate::deploy::job::UploadDeployJob::KIND,
             crate::deploy::job::TeardownJob::KIND,
             crate::k8s::TeardownJob::KIND,
             crate::ops::cron::CronRunJob::KIND,
@@ -315,6 +317,7 @@ mod tests {
             crate::certs::issue::IssueJob::KIND,
             crate::deploy::job::DeployJob::KIND,
             crate::deploy::job::ImageUpdateDeployJob::KIND,
+            crate::deploy::job::UploadDeployJob::KIND,
         ] {
             assert!(!control.kinds.contains(&k), "{k} is in the control class");
         }

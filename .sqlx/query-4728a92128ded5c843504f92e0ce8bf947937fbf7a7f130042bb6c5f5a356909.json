@@ -1,0 +1,196 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", resource_id AS \"resource_id: ResourceId\",\n                  uploaded_by AS \"uploaded_by: UserId\", uploaded_label, state, compression,\n                  size_bytes, sha256, files, unpacked_bytes,\n                  deployment_id AS \"deployment_id: DeploymentId\", server_ids,\n                  created_at, expires_at\n           FROM build_contexts WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "uploaded_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "uploaded_by"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "uploaded_label",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "uploaded_label"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "compression",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "compression"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "size_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "size_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "files",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "files"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "unpacked_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "unpacked_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "deployment_id: DeploymentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "server_ids",
+        "type_info": "UuidArray",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "server_ids"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "4728a92128ded5c843504f92e0ce8bf947937fbf7a7f130042bb6c5f5a356909"
+}

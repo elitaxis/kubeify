@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT org_id AS \"org: OrgId\" FROM build_contexts\n           WHERE id = $1 AND state = 'uploading' AND expires_at > now()\n             AND last_activity_at > now() - make_interval(secs => $2::float8)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "build_contexts",
+            "name": "org_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6e0f24b9fb437f2601d5c22b544dc1cb4533d99121e5094b868832d0cfc25c57"
+}

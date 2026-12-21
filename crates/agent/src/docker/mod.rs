@@ -18,11 +18,13 @@
 //! mounts under its state directory.
 
 pub mod build;
+pub(crate) mod build_context;
 pub mod channel;
 pub mod edge;
 pub mod engine_http;
 pub mod files;
 pub(crate) mod github_runner;
+pub mod image_index;
 pub mod jobs;
 pub mod logs;
 pub mod ops;
@@ -150,17 +152,50 @@ pub const CLIENT_TIMEOUT_SECS: u64 = 300;
 /// client pools its connections, so sharing it saves a new connection (and
 /// client) per call; a restarted Engine is reached again on the next
 /// request. A missing socket is not remembered: the next call tries again.
+/// Where a Docker socket setting points: `tcp://host:port` (tests), or a
+/// Unix socket given as a path or as `unix:///path`. Every connection and
+/// existence check goes through this one reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockerEndpoint<'a> {
+    /// `tcp://<addr>`.
+    Tcp(&'a str),
+    /// The socket's path (`unix://` stripped).
+    Unix(&'a str),
+}
+
+/// Reads a Docker socket setting ([`DockerEndpoint`]).
+#[must_use]
+pub fn docker_endpoint(socket: &str) -> DockerEndpoint<'_> {
+    if let Some(addr) = socket.strip_prefix("tcp://") {
+        DockerEndpoint::Tcp(addr)
+    } else {
+        DockerEndpoint::Unix(socket.strip_prefix("unix://").unwrap_or(socket))
+    }
+}
+
+/// Whether the Docker socket a setting names may be connected to: a Unix
+/// socket that exists, or any TCP address (tests).
+#[must_use]
+pub fn docker_socket_present(socket: &str) -> bool {
+    match docker_endpoint(socket) {
+        DockerEndpoint::Tcp(_) => true,
+        DockerEndpoint::Unix(path) => std::path::Path::new(path).exists(),
+    }
+}
+
 pub fn shared_client(socket: &str) -> Result<Docker, bollard::errors::Error> {
     static CLIENTS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Docker>>> =
         std::sync::LazyLock::new(Default::default);
     if let Some(d) = CLIENTS.lock().ok().and_then(|c| c.get(socket).cloned()) {
         return Ok(d);
     }
-    let docker = if let Some(addr) = socket.strip_prefix("tcp://") {
-        Docker::connect_with_http(addr, CLIENT_TIMEOUT_SECS, bollard::API_DEFAULT_VERSION)?
-    } else {
-        let path = socket.strip_prefix("unix://").unwrap_or(socket);
-        Docker::connect_with_unix(path, CLIENT_TIMEOUT_SECS, bollard::API_DEFAULT_VERSION)?
+    let docker = match docker_endpoint(socket) {
+        DockerEndpoint::Tcp(addr) => {
+            Docker::connect_with_http(addr, CLIENT_TIMEOUT_SECS, bollard::API_DEFAULT_VERSION)?
+        }
+        DockerEndpoint::Unix(path) => {
+            Docker::connect_with_unix(path, CLIENT_TIMEOUT_SECS, bollard::API_DEFAULT_VERSION)?
+        }
     };
     if let Ok(mut c) = CLIENTS.lock() {
         c.entry(socket.to_owned()).or_insert_with(|| docker.clone());
@@ -522,11 +557,20 @@ pub async fn pull(
 /// Creates the Docker networks a command will attach containers to
 /// (environment, compose-stack and build networks) ahead of it, so the host
 /// firewall can classify their bridges before anything runs on them.
-/// Returns whether the command uses such networks.
-pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
+/// Returns whether the command uses such networks; `Err` when a build's
+/// network cannot be created (the build must not run on a bridge the
+/// firewall has not classified: it fails closed).
+pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> Result<bool, String> {
     use pb::command::Kind;
-    let Ok(docker) = rt.client() else {
-        return false;
+    let docker = match rt.client() {
+        Ok(d) => d,
+        // A build must not start without its classified network.
+        Err(e) if matches!(kind, Kind::BuildImage(_)) => {
+            return Err(format!(
+                "cannot reach Docker to prepare the build network: {e}"
+            ));
+        }
+        Err(_) => return Ok(false),
     };
     let workload = match kind {
         Kind::DockerRollout(r) => r.workload.as_ref(),
@@ -548,19 +592,26 @@ pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
             }
             // Each org builds on its own network (untrusted builds on the
             // org's separate untrusted one).
+            // An uploaded context's own daemon (n88) runs there too: the
+            // network its build derives (`Builder::for_upload`).
             let org = uuid::Uuid::parse_str(&b.org_id).ok();
-            return ensure_build_network(&docker, org, b.untrusted).await;
+            let untrusted = b.untrusted || b.context.is_some();
+            return if ensure_build_network(&docker, org, untrusted).await {
+                Ok(true)
+            } else {
+                Err("cannot create the build network".to_owned())
+            };
         }
         // Git lookups run in a helper container on the system build
         // network (no org, no user code).
-        Kind::GitResolve(_) => return ensure_build_network(&docker, None, false).await,
+        Kind::GitResolve(_) => return Ok(ensure_build_network(&docker, None, false).await),
         // Detection reads the checkout and runs `railpack prepare` (no
         // build, no user code) in a helper container of no org.
-        Kind::SourceDetect(_) => return ensure_build_network(&docker, None, false).await,
+        Kind::SourceDetect(_) => return Ok(ensure_build_network(&docker, None, false).await),
         _ => None,
     };
     let Some(w) = workload.filter(|w| !w.host_network && !w.network.is_empty()) else {
-        return false;
+        return Ok(false);
     };
     let mut labels = rollout::base_labels(w);
     labels.remove(naming::LABEL_RESOURCE);
@@ -573,7 +624,40 @@ pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
         l.insert(naming::LABEL_RESOURCE.to_owned(), w.resource_id.clone());
         ok &= ensure_network(&docker, &n.name, l).await.is_ok();
     }
-    ok
+    Ok(ok)
+}
+
+/// The bridge an untrusted build (a fork's pull request, or an uploaded
+/// context, n88) runs on: its network's ID and driver options, for the
+/// firewall's positive confirmation (`Manager::build_bridge_ready`).
+/// `Ok(None)` for other commands and trusted builds.
+///
+/// # Errors
+/// Docker is unreachable or the network is missing (fail closed).
+pub async fn untrusted_build_bridge(
+    rt: &Runtime,
+    kind: &pb::command::Kind,
+) -> Result<Option<(String, HashMap<String, String>)>, String> {
+    let pb::command::Kind::BuildImage(b) = kind else {
+        return Ok(None);
+    };
+    if !(b.untrusted || b.context.is_some()) {
+        return Ok(None);
+    }
+    let org =
+        uuid::Uuid::parse_str(&b.org_id).map_err(|_| "the build names no valid org".to_owned())?;
+    let name = naming::untrusted_build_network(org);
+    let docker = rt.client().map_err(|e| e.to_string())?;
+    let n = docker
+        .inspect_network(
+            &name,
+            None::<bollard::query_parameters::InspectNetworkOptions>,
+        )
+        .await
+        .map_err(|e| format!("cannot inspect the build network {name}: {e}"))?;
+    let id =
+        n.id.ok_or_else(|| format!("the build network {name} has no ID"))?;
+    Ok(Some((id, n.options.unwrap_or_default())))
 }
 
 /// Ensures a build network exists: the org's own (`kubeify-build-<org>`)
@@ -767,6 +851,28 @@ pub async fn tail_logs(docker: &Docker, name: &str, lines: usize) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 5 (C6): a socket set as a path or as `unix://<path>` is the
+    /// same socket for every connection and existence check.
+    #[test]
+    fn docker_sockets_read_the_same_in_both_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("docker.sock");
+        std::fs::write(&sock, b"").unwrap();
+        let plain = sock.display().to_string();
+        let uri = format!("unix://{plain}");
+        assert_eq!(docker_endpoint(&plain), DockerEndpoint::Unix(&plain));
+        assert_eq!(docker_endpoint(&uri), DockerEndpoint::Unix(&plain));
+        assert!(docker_socket_present(&plain));
+        assert!(docker_socket_present(&uri));
+        let gone = format!("unix://{}", dir.path().join("none.sock").display());
+        assert!(!docker_socket_present(&gone));
+        assert_eq!(
+            docker_endpoint("tcp://127.0.0.1:2375"),
+            DockerEndpoint::Tcp("127.0.0.1:2375")
+        );
+        assert!(docker_socket_present("tcp://127.0.0.1:2375"));
+    }
 
     /// Docker delivers exec output in chunks of up to ~32 KiB: a response
     /// spread over several chunks is kept whole up to the limit, and cut

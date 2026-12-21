@@ -757,6 +757,7 @@ impl Executor {
                 | Kind::BuildCacheClear(_)
                 | Kind::RegistryEnsure(_)
                 | Kind::RegistryGc(_)
+                | Kind::PushImageIndex(_)
                 | Kind::EdgeApplyRouting(_)),
             ) => {
                 self.execute_docker(request_id, k, duration(command.timeout.as_ref()), cancel)
@@ -1082,15 +1083,49 @@ impl Executor {
         // bridges (workloads never reach the mesh) before containers start.
         // Fail closed: no container joins a network the firewall has not
         // classified.
-        if let (Some(rt), Some(fw)) = (&self.docker, &self.firewall)
-            && crate::docker::prepare_networks(rt, &kind).await
-            && let Err(e) = refresh_for_networks(fw, FIREWALL_RETRY).await
-        {
-            return result(
-                pb::command_result::Status::Failed,
-                &format!("cannot update the host firewall for the new network: {e}"),
-                "firewall_refresh_failed",
-            );
+        if let (Some(rt), Some(fw)) = (&self.docker, &self.firewall) {
+            match crate::docker::prepare_networks(rt, &kind).await {
+                Ok(true) => {
+                    if let Err(e) = refresh_for_networks(fw, FIREWALL_RETRY).await {
+                        return result(
+                            pb::command_result::Status::Failed,
+                            &format!("cannot update the host firewall for the new network: {e}"),
+                            "firewall_refresh_failed",
+                        );
+                    }
+                    // Untrusted code (a fork's pull request, an uploaded
+                    // context) runs only once the applied rules positively
+                    // classify its exact bridge: a refresh may have kept an
+                    // older policy (Docker not enumerable) that predates it.
+                    match crate::docker::untrusted_build_bridge(rt, &kind).await {
+                        Ok(None) => {}
+                        Ok(Some((id, options))) => {
+                            if !fw.build_bridge_ready(&id, &options).await {
+                                return result(
+                                    pb::command_result::Status::Failed,
+                                    "the managed firewall could not confirm its build rules for this build's network (Docker could not be listed, a change awaits `kubeify-agent firewall confirm`, or the last apply failed); the untrusted build does not run, retry once the firewall is applied",
+                                    "firewall_refresh_failed",
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            return result(
+                                pb::command_result::Status::Failed,
+                                &format!("cannot confirm the build network's firewall rules: {e}"),
+                                "firewall_refresh_failed",
+                            );
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    return result(
+                        pb::command_result::Status::Failed,
+                        &format!("cannot prepare the build network: {e}"),
+                        "firewall_refresh_failed",
+                    );
+                }
+            }
         }
         let r = self.run_docker(request_id, kind, timeout, cancel).await;
         if changes_ports
@@ -1258,7 +1293,9 @@ impl Executor {
                 }
             }
             Kind::BuildImage(b) => {
-                match crate::docker::build::build(rt, &b, &report, &cancel).await {
+                match crate::docker::build::build(rt, &b, &self.runner_cache, &report, &cancel)
+                    .await
+                {
                     Ok(out) => ok(Output::BuildImage(out)),
                     Err(e) => failed(e, None),
                 }
@@ -1278,6 +1315,13 @@ impl Executor {
                 Ok(out) => ok(Output::RegistryGc(out)),
                 Err(e) => failed(e, None),
             },
+            Kind::PushImageIndex(i) => {
+                let overrides = crate::docker::image_index::test_connect_overrides(rt.state_dir());
+                match crate::docker::image_index::push_with(&i, overrides, &report, &cancel).await {
+                    Ok(out) => ok(Output::ImageIndexPushed(out)),
+                    Err(e) => failed(e, None),
+                }
+            }
             // Routing (Phase 5).
             Kind::EdgeApplyRouting(r) => {
                 let docker = match rt.client() {

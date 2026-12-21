@@ -419,11 +419,22 @@ pub struct BuildSettings {
     /// Longest a build may run, in seconds (60–14400, default 1800).
     #[serde(default = "default_build_timeout")]
     pub timeout_seconds: u32,
-    /// Target platforms (`linux/amd64`, `linux/arm64`, ...). Empty: the
-    /// build server's own platform. Others need QEMU emulation on the build
-    /// server.
+    /// Target platforms (`linux/amd64`, `linux/arm64`, ...). Each builds
+    /// natively on a server of its architecture where one exists, in
+    /// parallel, and several are pushed as one image index (decision n86);
+    /// without one, by QEMU emulation on a build server that has it. Empty:
+    /// the platform of the servers the resource deploys to.
     #[serde(default)]
     pub platforms: Vec<String>,
+    /// Where the build cache lives (decision n87): omitted (`auto`) =
+    /// shared in the registry when the org pushes to the managed registry,
+    /// on the build server otherwise; `local` or `registry` to choose.
+    /// `cache_mb` caps either.
+    #[serde(
+        default,
+        skip_serializing_if = "super::build_cache::CacheBackend::is_auto"
+    )]
+    pub cache_backend: super::build_cache::CacheBackend,
 }
 
 const fn default_cache_mb() -> u32 {
@@ -441,6 +452,7 @@ impl Default for BuildSettings {
             cache_mb: DEFAULT_CACHE_MB,
             timeout_seconds: DEFAULT_BUILD_TIMEOUT,
             platforms: Vec::new(),
+            cache_backend: super::build_cache::CacheBackend::Auto,
         }
     }
 }
@@ -462,23 +474,44 @@ impl BuildSettings {
                 format!("between 60 and {MAX_BUILD_TIMEOUT}"),
             );
         }
-        let mut seen = BTreeSet::new();
-        if self.platforms.len() > PLATFORMS.len() {
-            p.push("build/platforms", "too_many", "too many platforms");
-        }
-        for (i, pl) in self.platforms.iter().enumerate() {
-            if !PLATFORMS.contains(&pl.as_str()) {
-                p.push(
-                    &format!("build/platforms/{i}"),
-                    "platform_unknown",
-                    format!("one of {}", PLATFORMS.join(", ")),
-                );
-            }
-            if !seen.insert(pl) {
-                p.push(&format!("build/platforms/{i}"), "duplicate", "listed twice");
-            }
+        for (field, code, message) in check_platforms(&self.platforms) {
+            p.push(&format!("build/{field}"), code, message);
         }
     }
+}
+
+/// The problems of a list of target platforms (the resource's
+/// `build.platforms`, or a `kubeify build --platform` override): too many,
+/// unknown, listed twice. Fields are relative (`platforms`,
+/// `platforms/<i>`).
+#[must_use]
+pub fn check_platforms(platforms: &[String]) -> Vec<(String, &'static str, String)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    if platforms.len() > PLATFORMS.len() {
+        out.push((
+            "platforms".to_owned(),
+            "too_many",
+            "too many platforms".to_owned(),
+        ));
+    }
+    for (i, pl) in platforms.iter().enumerate() {
+        if !PLATFORMS.contains(&pl.as_str()) {
+            out.push((
+                format!("platforms/{i}"),
+                "platform_unknown",
+                format!("one of {}", PLATFORMS.join(", ")),
+            ));
+        }
+        if !seen.insert(pl) {
+            out.push((
+                format!("platforms/{i}"),
+                "duplicate",
+                "listed twice".to_owned(),
+            ));
+        }
+    }
+    out
 }
 
 /// A server that could run a build.

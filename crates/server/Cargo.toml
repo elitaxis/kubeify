@@ -19,7 +19,7 @@ name = "kubeify-server"
 path = "src/main.rs"
 
 [dependencies]
-kubeify-core = { workspace = true, features = ["openapi"] }
+kubeify-core = { workspace = true, features = ["openapi", "context"] }
 kubeify-db.workspace = true
 kubeify-proto.workspace = true
 kubeify-backup.workspace = true
@@ -119,6 +119,11 @@ kubeify-backup = { workspace = true, features = ["test-local-roots"] }
 kubeify-server = { path = ".", features = ["test-auth", "test-cluster"] }
 kubeify-agent = { path = "../agent", features = ["hostmaint-sim"] }
 kubeify-db = { workspace = true, features = ["testing"] }
+# `kubeify build` against a real server (n88): the CLI library and
+# hand-made (hostile) archives.
+kubeify-cli = { path = "../cli" }
+tar.workspace = true
+flate2.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 tempfile.workspace = true

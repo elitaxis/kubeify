@@ -537,6 +537,7 @@ pub async fn quota_resources<'e>(
                WHERE x.resource_id = r.id
                  AND x.state IN ('queued', 'building', 'pushing', 'deploying')
                  AND x.trigger <> 'stop'
+                 AND x.config -> 'build_only' IS DISTINCT FROM 'true'::jsonb
                ORDER BY x.number DESC LIMIT 1
            ) f ON TRUE
            WHERE r.project_id = $1 AND r.deleted_at IS NULL"#,

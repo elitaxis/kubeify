@@ -142,6 +142,9 @@ service AgentControl {
   // Separate streams keep bulk dependency data out of the command outbox.
   rpc RestoreRunnerCache(RunnerCacheRequest) returns (stream RunnerCacheChunk);
   rpc SaveRunnerCache(stream RunnerCacheChunk) returns (RunnerCacheSaved);
+  // The build context a running `BuildImage` names (`BuildImage.context`,
+  // n88): only the build server it was dispatched to, while it builds.
+  rpc FetchBuildContext(BuildContextRequest) returns (stream BuildContextChunk);
 
   // Renews the agent's client certificate using its current (still valid)
   // certificate for authentication. Same response shape as enrollment.
@@ -295,6 +298,11 @@ message Command {
     // Fetches a repository and reports how it would build (Dockerfile or
     // Railpack detection). Answered with `source_detected`.
     SourceDetect source_detect = 65;
+    // Native multi-arch builds (n86): pushes one OCI image index over the
+    // per-platform images a fan-out built. Sealed: carries registry
+    // credentials. Answered with `image_index_pushed`. Needs the
+    // `multiarch_builds` capability.
+    PushImageIndex push_image_index = 69;
 
     // Operations (Phase 3). Tags 40+ are reserved for operations commands.
     // An interactive PTY (container exec or host shell); input arrives as
@@ -563,6 +571,7 @@ message CommandResult {
     RegistryStatus registry_status = 62;
     RegistryGcResult registry_gc = 63;
     SourceDetected source_detected = 64;
+    ImageIndexPushed image_index_pushed = 69;
 
     // Operations (Phase 3).
     ChannelClosed channel_closed = 40;
@@ -633,6 +642,10 @@ message HostFacts {
   // plane never lets user-supplied hosts point at the control-plane
   // host's addresses (SSRF guard).
   repeated string host_addresses = 14;
+  // Platforms this host runs by emulation (QEMU registered in
+  // binfmt_misc, e.g. `linux/arm64` on an amd64 host): its builds may
+  // target them when no server runs them natively (decision n86).
+  repeated string build_emulation = 20;
 }
 
 message ListeningPort {
@@ -1242,6 +1255,18 @@ message BuildImageSpec {
   // their values. Empty from older control planes: the agent then uses a
   // random value (no cached layers that read variables, no leak).
   string secrets_hash = 10;
+
+  // --- Shared build cache (decision n87; field numbers 40+ are kept for
+  // it so they never clash with other build additions).
+  // BuildKit registry cache refs (`registry/repository:tag`) to import, in
+  // order (this branch's, then the default branch's). When any of these or
+  // `cache_export` is set, the image uses the registry cache instead of
+  // the local cache directory (`BuildImage.cache_key`). Agents without
+  // `build_cache_registry` ignore both and use the local cache.
+  repeated string cache_imports = 40;
+  // The registry cache ref this build exports to (mode=max, OCI image
+  // manifest; an export failure only warns). "" = import only.
+  string cache_export = 41;
 }
 
 // A pinned tool archive (`.tar.gz` holding one binary).
@@ -1317,6 +1342,50 @@ message BuildImage {
   // not imported; it is refreshed). Agents of earlier releases ignore it
   // and build as usual.
   bool refresh_base = 15;
+  // Limits of the org's BuildKit daemon on this server (decision n86, the
+  // server's build settings): CPU in millicores and memory in bytes, 0 =
+  // none. A change recreates the daemon once no build of the org runs.
+  // Agents without the `multiarch_builds` capability ignore them.
+  uint32 builder_cpu_millis = 30;
+  uint64 builder_memory_bytes = 31;
+
+  // --- Shared build cache (decision n87).
+  // Local cache only: the directory key (`<resource>/<branch>`, as
+  // `cache_key`) of the default branch, imported as well when it exists on
+  // this server (a new branch starts from the default branch's cache).
+  string cache_fallback_key = 40;
+
+  // --- `kubeify build` (decision n88).
+  // A build context uploaded with `kubeify build` (agents announcing
+  // `build_context_upload`), fetched with `AgentControl.FetchBuildContext`
+  // and unpacked under the extraction policy instead of cloning `source`
+  // (then unset).
+  BuildContextRef context = 41;
+  // The SSRF guard of builds (see `GitSourceSpec`), carried apart from
+  // the Git source so a build without one (`context`) keeps it: external
+  // registries and token realms resolving into these networks are refused
+  // unless listed in `allowed_hosts`. Set on every build; agents with
+  // `build_context_upload` read it when `source` is unset.
+  repeated string internal_networks = 42;
+  repeated string allowed_hosts = 43;
+}
+
+// An uploaded build context (`BuildImage.context`).
+message BuildContextRef {
+  // `build_contexts.id`.
+  string context_id = 1;
+  // SHA-256 (hex) of the stored (compressed) bytes: the agent refuses a
+  // context whose bytes do not match.
+  string sha256 = 2;
+  uint64 size_bytes = 3;
+  // Caps the agent enforces while unpacking (0: its defaults).
+  uint64 max_unpacked_bytes = 4;
+  uint64 max_files = 5;
+  // The deployment whose grant the agent fetches under
+  // (`BuildContextRequest.build_id`): a build split by platform (n86)
+  // runs one `BuildImage` per group with its own `build_id`, all under
+  // the deployment's grant. Empty: `BuildImage.build_id`.
+  string deployment_id = 6;
 }
 
 message BuiltImage {
@@ -1331,6 +1400,41 @@ message BuiltImage {
   // Dockerfile builds: the first TCP port the built stage `EXPOSE`s (0:
   // none), for a resource whose port Kubeify chose.
   uint32 exposed_port = 5;
+}
+
+// One image index to push (`PushImageIndex`).
+message ImageIndexSpec {
+  // Compose service ("" for single-image builds).
+  string component = 1;
+  // Where the index goes: `registry/repository:tag`.
+  string push_ref = 2;
+  // The per-platform images it lists, pinned by digest, all in the same
+  // repository as `push_ref` (`registry/repository@sha256:...`). An image
+  // index among them contributes its own platform manifests.
+  repeated string sources = 3;
+}
+
+// Pushes one OCI image index per entry of `images` to `registry` (decision
+// n86): the manifests of the sources are read, flattened into one index
+// (one entry per platform; a platform listed twice is refused) and put
+// under the tag of `push_ref`. Nothing is built or copied: the sources are
+// in the same repository.
+message PushImageIndex {
+  BuildRegistry registry = 1;
+  repeated ImageIndexSpec images = 2;
+  // The SSRF guard of builds (see `GitSourceSpec`): external registries
+  // and token realms resolving into these networks are refused unless
+  // listed in `allowed_hosts`.
+  repeated string internal_networks = 3;
+  repeated string allowed_hosts = 4;
+  // The org the images belong to (its deletion purges the sealed command).
+  string org_id = 5;
+}
+
+message ImageIndexPushed {
+  // One per `PushImageIndex.images`, in order: `digest` and `pinned` name
+  // the index.
+  repeated BuiltImage images = 1;
 }
 
 // Fetches `source` (shallow) into a scratch container and reports what a
@@ -1380,6 +1484,52 @@ message BuildImageResult {
   // Steps served from the cache / total steps (informational).
   uint32 cached_steps = 5;
   uint32 total_steps = 6;
+
+  // --- Build insights and the shared cache (decision n87).
+  // The steps of every image's build, parsed from BuildKit's plain
+  // progress (at most 1000, names scrubbed and capped). Agents of earlier
+  // releases send none.
+  repeated BuildStep steps = 40;
+  // More steps ran than `steps` holds.
+  bool steps_truncated = 41;
+  // What each image did with its build cache.
+  repeated BuildCacheUse cache = 42;
+}
+
+// One BuildKit step (vertex) of an image's build.
+message BuildStep {
+  // Compose service ("" for single-image builds).
+  string component = 1;
+  // `linux/amd64`, ...: from the step's name in multi-platform builds,
+  // else the build's own platform.
+  string platform = 2;
+  // As BuildKit names it (`[build 2/4] RUN npm ci`), scrubbed, at most 256
+  // characters.
+  string name = 3;
+  // Wall time BuildKit reported (`DONE 1.2s`); 0 when cached.
+  uint64 duration_ms = 4;
+  bool cached = 5;
+  // "done", "cached", "error", "canceled" or "incomplete" (no end seen).
+  string state = 6;
+  // Order of the step within its image's build.
+  uint32 index = 7;
+}
+
+// How one image's build used its cache.
+message BuildCacheUse {
+  string component = 1;
+  // "local" or "registry".
+  string backend = 2;
+  // A cache was imported (registry: an import ran without an error;
+  // local: a cache directory existed).
+  bool imported = 3;
+  // The cache was exported (written) without an error.
+  bool exported = 4;
+  // Size of what was exported, bytes (0: unknown).
+  uint64 size_bytes = 5;
+  // Why reading or writing the cache failed (scrubbed, short); the build
+  // went on without it.
+  string warning = 6;
 }
 
 // Removes build cache directories of a resource (one key, or all with an
@@ -2451,3 +2601,16 @@ message RunnerCacheChunk {
   bool complete = 3;
 }
 message RunnerCacheSaved {}
+
+// `FetchBuildContext`: the context and the build (`BuildImage.build_id`)
+// that names it.
+message BuildContextRequest {
+  string context_id = 1;
+  string build_id = 2;
+}
+// The stored bytes in order; a final empty frame with complete=true marks
+// the end (a stream without it is truncated).
+message BuildContextChunk {
+  bytes data = 1;
+  bool complete = 2;
+}

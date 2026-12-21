@@ -627,9 +627,17 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   agent was told to stop); label each in plain language, security ones
   with a warning tone; a node flapping between a few mesh errors records
   each `mesh_error` once a day), "Test connection" `POST /servers/{id}/ping`
-  (`round_trip_ms`, `relayed_by`), rename/labels/purpose `PATCH /servers/{id}
-  {name?, labels?, purpose?}` (`409` when the name is taken, also when two renames
-  race; `purpose: builds` is refused with `409` and `reason`
+  (`round_trip_ms`, `relayed_by`), rename/labels/purpose/build settings
+  `PATCH /servers/{id} {name?, labels?, purpose?, build?}` (`409` when the
+  name is taken, also when two renames race; `build {concurrency?, cpus?,
+  memory_mb?}` replaces all three build settings, an omitted or `null` one
+  going back to its default: concurrency 1–64 (default automatic, half the
+  CPU cores, 1–8), `cpus` 0.1–1024 and `memory_mb` 512–4194304 per BuildKit
+  daemon (default no limit), `422` with `build/<field>` `out_of_range`
+  otherwise ([n86](decisions.md#n86)); every server carries `build
+  {concurrency, effective_concurrency, running, cpus, memory_mb, platform,
+  emulated_platforms}` and `facts.build_emulation` (platforms its kernel
+  emulates); `purpose: builds` is refused with `409` and `reason`
   `workloads_present` while live resources are placed there or deploying
   there, `server_in_cluster` for a cluster node), remove `DELETE /servers/{id} {"confirm": name}` (explain: the
   agent stops, workloads are not touched, run `kubeify uninstall` on the
@@ -696,7 +704,12 @@ audited.
 | `PUT /resources/{id}/git/token` | `resource:update` | `{token, username?}` for HTTPS repositories (write-only; default user `x-access-token`) |
 | `DELETE /resources/{id}/git/credentials` | `resource:update` | |
 | `POST /resources/{id}/git/check` | `resource:update` | resolves the ref on a build server now: `{ok, code?, message?, commit?, host_key_fingerprints[], host_keys_recorded, server_id?}`; records host keys on first use; audited |
-| `POST /resources/{id}/build-cache/clear` | `resource:update` | `202`; clears the resource's caches on every server that built it |
+| `GET /resources/{id}/build-plan` | `resource:read` | where a deploy would build now ([n86](decisions.md#n86)), nothing reserved: `{platforms[], source: build_platforms\|deploy_servers\|build_server, groups[{platforms[], native, server_id?, server_name?, busy, error_code?, message?}]}` — `busy`: that server runs its build concurrency, the build would wait; `error_code`: `no_builder_for_platform`, `railpack_single_platform`, `no_build_server`, `build_server_unavailable`, `build_server_required` |
+| `GET /resources/{id}/build-cache` | `resource:read` | [n87](decisions.md#n87): `{setting (auto\|local\|registry), backend (local\|registry\|none, what builds use now), cache_mb, used_bytes, items[{id, component, branch, arch, backend, server_id?, server_name?, reference? (registry: repository:tag), untrusted, size_bytes (0 = unknown), builds, hits, hit_rate? (0–1: cached steps among build steps), created_at, last_used_at}]}`, most recently used first |
+| `POST /resources/{id}/build-cache/clear[?branch=]` | `resource:update` | `202 {local_entries, registry_entries, servers[]}`; without `branch`: every cache (the cache volume on every server that built it, and the shared registry caches); with `branch` (as listed, `refs/heads/` optional): that branch only; no cache for it: `404 not_found`. Registry caches are never imported again at once and their tags are deleted at the next registry garbage collection. Audited `resource.build_cache.clear` |
+| `GET /deployments/{id}/build-insights` | `resource:read` | `{deployment_id, state (running\|succeeded\|failed\|cancelled), error_code?, server_id?, git_ref, commit?, arch, cache_backend (none\|local\|registry), started_at, finished_at?, duration_ms?, total_steps, cached_steps, cache_hit_rate?, time_saved_ms, steps[{component, platform, name, duration_ms, cached, state (done\|cached\|error\|canceled\|incomplete), index, internal, saved_ms?}], steps_truncated}`; `404` when the deployment built nothing. Failed builds have no steps |
+| `GET /orgs/{id}/builds` | any org member; rows filtered to `resource:read` | history, newest first: `?resource_id&server_id&state&branch&days (1–90)&before (RFC 3339, the previous page's next_before)&limit (1–200, 50)` → `{items[{deployment_id, deployment_number, resource_id, resource_name, project_id, environment_id, server_id?, server_name?, git_ref, commit?, arch, cache_backend, state, error_code?, started_at, finished_at?, duration_ms?, total_steps, cached_steps, cache_hit_rate?, time_saved_ms}], next_before?}`; `422` `invalid_state`, `out_of_range`, `invalid_time` |
+| `GET /orgs/{id}/builds/analytics?days=7\|30` | any org member; filtered to `resource:read` | `{days, summary, daily[{date, stats}]}`, `stats`: `{total, running, succeeded, failed, cancelled, success_rate?, p50_seconds?, p95_seconds?, cache_hit_rate?, cached_steps, total_steps, time_saved_seconds}` (durations of finished builds; `null` without data); other windows `422 invalid_window` |
 | `GET/PUT /environments/{id}/build-settings` | `project:read` on the environment / `settings:manage` | `{builds_on_app_servers}` (default `true`): builds may run on the resources' own servers when no dedicated build server is online; `false` = "Require a build server" ([n54](decisions.md#n54)) |
 | `POST /environments/{id}/compose/validate` | `resource:create` | dry run: `{compose, path?, repository?}` → `{valid, services[], volumes[], errors[], unknown_variables[]}` (always `200`) |
 | `POST /environments/{id}/source/detect` | `resource:create` (+ `resource:update` on `resource_id`) | runs where a build would (a dedicated build server, else any ready server unless the environment requires a build server), nothing saved: `{source (git or dockerfile, as for create), resource_id?, build_server_id?, app_server_id?}` → `{builder: dockerfile\|railpack\|null, requested_builder, commit?, dockerfile_path?, railpack?: {providers[], framework?, language_version?, package_manager?, build_command?, start_command?, version}, port?, problems[{code, message, hint}], warnings[{code, message, hint}], server_id?}` (always `200`; `problems` covers nothing to build, no access, unknown ref, missing root directory, a `railpack.json` leading outside the repository, no eligible/capable/free build server, a checkout too large for the 512 MiB workspace (`workspace_full`), a plan over 512 KiB; `warnings`: `commands_ignored`, `build_variables_not_applied`). Build variables are not applied. An explicit `build_server_id` must qualify like an automatic choice; `app_server_id` (where the resource will run, the create flow's Server fold) is only a hint, as for the build: build servers first, then that server, and ignored when the environment requires a build server. Credential reuse (`resource_id`) and first-use host keys are audited. Own 6-minute request timeout; an identical request while one runs waits for it |
@@ -704,6 +717,8 @@ audited.
 | `GET/PUT /orgs/{id}/registry` | `provider:manage` | `{mode: managed\|external, external_url?, external_username?, external_password? (write-only)}` |
 | `GET/PUT /instance/registry`, `POST …/ensure` | `instance:servers` | managed registry: `enabled`, `server_id` (null = control-plane host), `port` (8447), `address`, `running_on`, `tls_not_after`, `last_error`, `gc_*` |
 | `GET/POST /instance/registry/gc` | `instance:servers` | GET: dry run (`delete[]` as `repository:tag`); POST: run now (`202 {job_id}`) |
+| `POST /resources/{id}/build-contexts` | `deploy:create` | `kubeify build` ([n88](decisions.md#n88)): the body is a tar, tar.gz or tar.zst build context (detected; any `Content-Type`), streamed and checked against the extraction policy while it arrives; `201 {id, resource_id, size_bytes, sha256, compression, files, unpacked_bytes, expires_at}`. Not limited by `server.body_limit` or `server.request_timeout`; `413` (reason `context_too_large`) beyond `deploy.build_context_max_mb` (declared or streamed) or the unpacked caps; `422` with `errors[].code` `context_malformed` (also: a metadata entry, GNU long name/link or PAX header, over 64 KiB), `context_path_invalid`, `context_link_invalid`, `context_entry_type`, `context_too_many_files`; `400 context_incomplete` when the body stops early, sends nothing for `deploy.build_context_idle_timeout` (60 s) or takes longer than `deploy.build_context_upload_timeout` (30 min) (nothing is kept; neither is anything of a cancelled request); `409 upload_needs_upgrade` while a control-plane instance of an earlier release is live; `413 context_paths_too_large` beyond the 64 MiB path budget of the check; `429 context_uploads_busy` with `deploy.build_context_max_uploads` (4) uploads of the org in progress; `413 context_quota_exceeded` beyond `deploy.build_context_org_max_mb` (2048) of the org's stored contexts; `409 source_not_buildable` for image and compose sources. Audited `build_context.upload` |
+| `POST /resources/{id}/builds` | `deploy:create` (+ `deploy:override_freeze` with `override_freeze`) | `{context_id, deploy?, dockerfile?, target?, build_args?, secrets? (write-only, by id), platforms?, no_cache?, idempotency_key?, reason?, override_freeze?}` → `202` deployment: trigger `build` (build only, ends after the push, never a release; stored as `restart` with `config.build_only`, so releases before n88 read the row) or, with `deploy`, `deploy` (a release, deploy controls apply). Its job is `deploy.upload` (older control planes leave it alone). `platforms` follows the resource setting's rules (`422 platform_unknown`, `duplicate`, `too_many`; `too_few` for an empty list). Without `env:read_secret` the resource's secret build variables are left out of the build (named in `config.upload.withheld_secrets` and the build log); `secrets` always apply. With `deploy`, a resource with secret runtime variables or secret files needs `env:read_secret` (`403 upload_deploy_needs_secret_read`). `409 upload_needs_upgrade` while an older control plane is live. Each upload builds on a BuildKit daemon of its own, removed after (agents need `build_context_ephemeral_builder`). A context builds once (`409 context_unavailable` after, or when expired or of another resource); `409 source_not_buildable`, `409 approval_required` (protected environment with `deploy`), `403 source_not_allowed` (environment restricted to allowed repositories). The snapshot's `upload` names the overrides and secret ids (never values) |
 
 Source and build settings are part of the resource spec (`PATCH
 /resources/{id}`):
@@ -714,8 +729,13 @@ Source and build settings are part of the resource spec (`PATCH
             "dockerfile": "docker/Dockerfile", "context": ".",
             "build_args": {"NODE_ENV": "production"}, "target": "prod"},
  "build": {"server_id": null, "allow_app_server": false, "cache_mb": 4096,
-           "timeout_seconds": 1800, "platforms": ["linux/amd64"]}}
+           "timeout_seconds": 1800, "platforms": ["linux/amd64"],
+           "cache_backend": "registry"}}
 ```
+
+`build.cache_backend` ([n87](decisions.md#n87)): omitted = `auto` (shared
+in the registry on the managed registry, local on an external one),
+`local` or `registry`; `cache_mb` caps either (0 = no cache).
 
 `{"type": "git", "url": …, "ref": …, "dockerfile": …, …}` is the same
 build with the repository inline. Compose: `{"type": "compose",
@@ -756,7 +776,10 @@ sources) or `queued → building → pushing → deploying → succeeded`
 `source_type`, `builder` (`dockerfile` or `railpack`, what the build
 used: `null` for image and compose sources and before the build; redeploys
 and rollbacks show their release's), `build_server_id` and `built_images`
-(pinned references; only on deploys that built); rollbacks and redeploys reuse the stored
+(pinned references; only on deploys and build-only `build`s that built);
+trigger `build` (`kubeify build` without `--deploy`) ends `succeeded`
+after the push with `roll_out`/`healthy` `skipped` and is never current
+or a rollback target; rollbacks and redeploys reuse the stored
 digest (their `build`/`push` stages are `skipped`). The deploy preview
 resolves the ref now and shows `diff.commit {before, after}` (or
 `commit_error` when no build server could check). `stages[]` lists `queued, build, push, roll_out, healthy`
@@ -772,8 +795,31 @@ like `health: waiting for the new replicas to become healthy`).
 `git_repository_not_found`, `git_fetch_failed`, `build_context_missing`,
 `build_failed`, `push_failed`, `platform_unsupported`,
 `registry_unavailable`, `compose_invalid`, `compose_file_missing`,
-`port_conflict`, …; `kept_previous: true`
-means the previous release kept serving.
+`port_conflict`, multi-arch and capacity ([n86](decisions.md#n86)):
+`no_builder_for_platform` (no server runs a target platform natively or
+emulates it), `build_queue_timeout` (every server that may build it stayed
+at its build concurrency for `deploy.build_queue_timeout`, 30 min by
+default; only earlier builds that may use one of the same servers are
+ahead), `agent_outdated` (a build server's agent lacks
+`multiarch_builds` for a build that targets several native groups),
+`image_index_conflict` (two groups produced the same platform),
+`railpack_single_platform` (Railpack with platforms that cannot each build
+natively on a server of their own), CLI uploads ([n88](decisions.md#n88)):
+`context_unavailable` (the context expired or was deleted),
+`agent_outdated` (a build server's agent cannot fetch uploads),
+`context_malformed`, `context_path_invalid`, `context_link_invalid`,
+`context_entry_type`, `context_too_many_files`, `context_too_large` (the
+agent's own check), `source_not_buildable`, `agent_outdated` (an agent
+without `build_context_ephemeral_builder`: each upload builds on a daemon
+of its own), `context_paths_too_large`,
+…; `kept_previous: true` means
+the previous release kept serving. While a build waits for capacity its
+`build` stage reads `waiting for a build server (N ahead)` (per platform
+group when it fans out: `linux/arm64: waiting for a build server (1 ahead);
+linux/amd64: building …`); cancel works while it waits. A build that fans
+out logs each group's lines prefixed with its platforms (`[linux/arm64] #5
+[2/4] RUN …`), and its snapshot records `config.build.servers[{platforms,
+server_id, emulated}]`.
 
 ### Resource screens (Phase 3)
 

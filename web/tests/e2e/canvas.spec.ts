@@ -266,7 +266,7 @@ test.describe("canvas", () => {
   test("the rail's links carry their G chords; only shortcuts that work are shown", async ({ page }) => {
     await openCanvas(page)
     const rail = page.getByRole("navigation", { name: "Main" })
-    await expect(rail.getByRole("link")).toHaveText(["Overview", "Projects", "Servers", "Backups", "AI chat", "Settings"])
+    await expect(rail.getByRole("link")).toHaveText(["Overview", "Projects", "Servers", "Builds", "Backups", "AI chat", "Settings"])
     await rail.getByRole("link", { name: "Servers" }).hover()
     await expect(page.getByRole("tooltip")).toContainText("Shortcut: G then S")
     await page.keyboard.press("Control+k")

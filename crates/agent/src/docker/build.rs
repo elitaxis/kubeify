@@ -6,7 +6,12 @@
 //!                           org's first build, stopped when idle; untrusted
 //!                           builds (pull requests from forks) run on the
 //!                           org's separate `…-<org>-untrusted` daemon with
-//!                           its own state, socket and network
+//!                           its own state, socket and network; a build of
+//!                           an uploaded context (`kubeify build`, n88) on
+//!                           a daemon of its own (`…-<org>-u<build>`, its
+//!                           own state and socket, on the org's firewalled
+//!                           untrusted build network), removed with its
+//!                           state when the build ends
 //!    state volume      the org's layer cache and `RUN --mount=type=cache`
 //!                      store (garbage-collected to a size; least recently
 //!                      used orgs' state is dropped beyond a count)
@@ -57,6 +62,10 @@ use super::{Report, Runtime, RuntimeError, docker_status, list_managed, stage, s
 #[path = "build_railpack.rs"]
 mod railpack;
 
+// Build insights and the shared build cache (decision n87).
+#[path = "build_insights.rs"]
+mod insights;
+
 /// The BuildKit socket inside the daemon and build containers.
 const SOCKET_DIR: &str = "/run/buildkit";
 /// A daemon with no build for this long is stopped (its state is kept).
@@ -94,6 +103,9 @@ pub(super) enum Stdin {
         /// Its expected SHA-256, lowercase hex.
         sha256: String,
     },
+    /// Pieces produced while the exec runs (an uploaded build context,
+    /// n88); the end of the channel ends the input.
+    Stream(tokio::sync::mpsc::Receiver<bytes::Bytes>),
 }
 
 /// Copies `from` to `to` in pieces, returning the SHA-256 (hex) of what
@@ -303,6 +315,16 @@ async fn run(
                         ));
                     }
                 }
+                Stdin::Stream(mut rx) => loop {
+                    let next = tokio::select! {
+                        () = cancel.cancelled() => return Err(cancelled()),
+                        n = rx.recv() => n,
+                    };
+                    match next {
+                        Some(b) => input.write_all(&b).await.map_err(writing)?,
+                        None => break,
+                    }
+                },
             }
             let _ = input.shutdown().await;
         }
@@ -347,6 +369,30 @@ async fn run(
         .map_err(|e| RuntimeError::docker("build_failed", "exec in the build container", &e))?;
     ran.code = inspect.exit_code.unwrap_or(-1);
     Ok(ran)
+}
+
+/// Runs a command in a build workspace with `stdin`: its exit code and
+/// standard error (n88: unpacking an uploaded context).
+pub(super) async fn run_in(
+    docker: &Docker,
+    ws: &Workspace,
+    cmd: Vec<String>,
+    stdin: Option<Stdin>,
+    cancel: &CancellationToken,
+    scrub: &Scrubber,
+) -> Result<(i64, String), RuntimeError> {
+    let r = run(
+        docker,
+        &ws.container,
+        cmd,
+        Vec::new(),
+        stdin,
+        cancel,
+        scrub,
+        &mut |_, _| {},
+    )
+    .await?;
+    Ok((r.code, r.stderr))
 }
 
 /// Runs a command whose output only matters on failure.
@@ -450,6 +496,11 @@ pub(crate) struct Builder {
     pub(crate) socket: String,
     /// The org's own build network.
     pub(crate) network: String,
+    /// One upload's own daemon (n88): the build ID it serves (its build
+    /// container's label). Removed with its state when the build ends; it
+    /// runs on the org's untrusted build network (prepared and classified
+    /// by the firewall before the command runs, like a fork's build).
+    pub(crate) upload: Option<String>,
 }
 
 impl Builder {
@@ -467,6 +518,7 @@ impl Builder {
                 state: naming::untrusted_buildkit_state_volume(id),
                 socket: naming::untrusted_buildkit_socket_volume(id),
                 network: naming::untrusted_build_network(id),
+                upload: None,
             }
         } else {
             Self {
@@ -476,8 +528,44 @@ impl Builder {
                 state: naming::buildkit_state_volume(id),
                 socket: naming::buildkit_socket_volume(id),
                 network: naming::build_network(id),
+                upload: None,
             }
         })
+    }
+
+    /// The daemon of one build from an uploaded context (n88, council
+    /// rounds 2 and 3): its own state, `RUN --mount=type=cache` store and
+    /// socket, shared with no other build — not another upload, not a
+    /// fork's pull request, not the same uploader's next build — and
+    /// removed when the build ends ([`Builder::remove`]). Its layers come
+    /// from the read-only cache imports instead. Its network is the org's
+    /// untrusted build bridge, which `prepare_networks` creates and the
+    /// host firewall classifies before the command runs (concurrent
+    /// uploads and forks of one org share that bridge, never BuildKit
+    /// state).
+    pub(crate) fn for_upload(org: &str, build_id: &str) -> Result<Self, RuntimeError> {
+        let id = uuid::Uuid::parse_str(org)
+            .map_err(|_| RuntimeError::new("invalid_command", "the build names no valid org"))?;
+        let key = naming::upload_build_key(build_id);
+        Ok(Self {
+            org: id.to_string(),
+            untrusted: true,
+            container: naming::upload_buildkit_container(id, &key),
+            state: naming::upload_buildkit_state_volume(id, &key),
+            socket: naming::upload_buildkit_socket_volume(id, &key),
+            network: naming::untrusted_build_network(id),
+            upload: Some(build_id.to_owned()),
+        })
+    }
+
+    /// Removes an upload's daemon and its volumes (its build ended, or it
+    /// was left behind). Failures are logged and retried by the next
+    /// sweep. The shared untrusted network stays.
+    pub(crate) async fn remove(&self, docker: &Docker) -> bool {
+        let mut ok = remove_container_logged(docker, &self.container).await;
+        ok &= remove_volume_logged(docker, &self.state).await;
+        ok &= remove_volume_logged(docker, &self.socket).await;
+        ok
     }
 
     /// The key of this daemon in the usage record (`<org>` or
@@ -506,16 +594,27 @@ impl Builder {
             (naming::LABEL_ROLE, naming::ROLE_BUILDKIT),
             (naming::LABEL_BUILD_ORG, self.org.as_str()),
         ];
-        if self.untrusted {
+        if let Some(build) = &self.upload {
+            l.push((naming::LABEL_BUILD_TRUST, naming::BUILD_TRUST_UPLOAD));
+            l.push((naming::LABEL_BUILD, build.as_str()));
+        } else if self.untrusted {
             l.push((naming::LABEL_BUILD_TRUST, naming::BUILD_TRUST_UNTRUSTED));
         }
         l
     }
 
     /// Labels of the org's build network (the host firewall treats it as
-    /// a build network).
+    /// a build network): an upload's daemon runs on the org's untrusted
+    /// network, labelled as `prepare_networks` creates it.
     pub(crate) fn network_labels(&self) -> HashMap<String, String> {
-        labels(&self.own_labels())
+        let mut l = vec![
+            (naming::LABEL_ROLE, naming::ROLE_BUILDKIT),
+            (naming::LABEL_BUILD_ORG, self.org.as_str()),
+        ];
+        if self.untrusted {
+            l.push((naming::LABEL_BUILD_TRUST, naming::BUILD_TRUST_UNTRUSTED));
+        }
+        labels(&l)
     }
 
     fn labels(&self, extra: &[(&str, &str)]) -> HashMap<String, String> {
@@ -526,8 +625,13 @@ impl Builder {
         l
     }
 
-    /// Whether a build of this org runs now.
+    /// Whether a build of this org runs now (an upload's daemon: whether
+    /// a command of this agent process builds it, [`upload_owned`]; a
+    /// container that exists is no evidence).
     async fn busy(&self, docker: &Docker) -> Result<bool, RuntimeError> {
+        if let Some(build) = &self.upload {
+            return Ok(upload_owned(build));
+        }
         Ok(!list_managed(
             docker,
             &[
@@ -540,6 +644,48 @@ impl Builder {
     }
 }
 
+/// CPU and memory limits of a BuildKit daemon (the build server's
+/// settings, decision n86): millicores and bytes, 0 = none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DaemonLimits {
+    pub(crate) cpu_millis: u32,
+    pub(crate) memory_bytes: u64,
+}
+
+impl DaemonLimits {
+    /// The limits a build asks for (out-of-range values are ignored).
+    pub(crate) fn of(cmd: &pb::BuildImage) -> Self {
+        use kubeify_core::deploy::multiarch as m;
+        let mib = cmd.builder_memory_bytes / (1024 * 1024);
+        Self {
+            cpu_millis: if (m::MIN_BUILDER_CPU_MILLIS..=m::MAX_BUILDER_CPU_MILLIS)
+                .contains(&cmd.builder_cpu_millis)
+            {
+                cmd.builder_cpu_millis
+            } else {
+                0
+            },
+            memory_bytes: if (u64::from(m::MIN_BUILDER_MEMORY_MB)
+                ..=u64::from(m::MAX_BUILDER_MEMORY_MB))
+                .contains(&mib)
+            {
+                cmd.builder_memory_bytes
+            } else {
+                0
+            },
+        }
+    }
+
+    /// Docker's `NanoCpus` and `Memory` (`None`: unlimited). Swap is not
+    /// granted beyond the memory limit.
+    fn host_config(self) -> (Option<i64>, Option<i64>, Option<i64>) {
+        let cpus = (self.cpu_millis > 0).then(|| i64::from(self.cpu_millis) * 1_000_000);
+        let mem =
+            (self.memory_bytes > 0).then(|| i64::try_from(self.memory_bytes).unwrap_or(i64::MAX));
+        (cpus, mem, mem)
+    }
+}
+
 /// Starts (or reuses) an org's BuildKit daemon. A configuration change
 /// recreates it only when none of the org's builds is running.
 async fn ensure_buildkitd(
@@ -548,6 +694,7 @@ async fn ensure_buildkitd(
     image: &str,
     keep_bytes: u64,
     registry: Option<&pb::BuildRegistry>,
+    limits: DaemonLimits,
     report: &dyn Report,
 ) -> Result<(), RuntimeError> {
     super::ensure_network(docker, &b.network, b.network_labels()).await?;
@@ -565,6 +712,12 @@ async fn ensure_buildkitd(
     h.update(b.network.as_bytes());
     if let Some(r) = registry {
         h.update(&r.ca_pem);
+    }
+    // Limits change the hash only when set: daemons of earlier releases
+    // (none) are not recreated by the upgrade.
+    if limits != DaemonLimits::default() {
+        h.update(limits.cpu_millis.to_le_bytes());
+        h.update(limits.memory_bytes.to_le_bytes());
     }
     let hash = hex(&h.finalize()[..12]);
     let current = docker
@@ -608,6 +761,7 @@ async fn ensure_buildkitd(
         force_remove(docker, &b.container).await;
     }
     super::pull(docker, image, None, &super::ops::Quiet).await?;
+    let (nano_cpus, memory, memory_swap) = limits.host_config();
     let body = ContainerCreateBody {
         image: Some(image.to_owned()),
         cmd: Some(vec![
@@ -624,6 +778,10 @@ async fn ensure_buildkitd(
             // (namespaces, overlay mounts). It is Kubeify's own
             // infrastructure, never a user workload.
             privileged: Some(true),
+            // The build server's limits for its build daemons (n86).
+            nano_cpus,
+            memory,
+            memory_swap,
             network_mode: Some(b.network.clone()),
             // Started on demand and stopped when idle: not restarted by
             // the Engine on its own.
@@ -783,6 +941,11 @@ pub async fn sweep_builders(rt: &Runtime) -> Result<Vec<String>, RuntimeError> {
     // or state volume here, by usage-record key.
     let key_of = |l: &HashMap<String, String>| {
         let org = l.get(naming::LABEL_BUILD_ORG)?;
+        // An upload's own daemon is not an org's (swept below).
+        if l.get(naming::LABEL_BUILD_TRUST).map(String::as_str) == Some(naming::BUILD_TRUST_UPLOAD)
+        {
+            return None;
+        }
         Some(
             if l.get(naming::LABEL_BUILD_TRUST).map(String::as_str)
                 == Some(naming::BUILD_TRUST_UNTRUSTED)
@@ -812,12 +975,14 @@ pub async fn sweep_builders(rt: &Runtime) -> Result<Vec<String>, RuntimeError> {
         }))
         .await
         .map_err(|e| RuntimeError::docker("builder_failed", "listing volumes", &e))?;
-    for v in vols.volumes.unwrap_or_default() {
+    let volumes = vols.volumes.unwrap_or_default();
+    for v in &volumes {
         if let Some(key) = key_of(&v.labels) {
             let t = used.get(&key).copied().unwrap_or(0);
             orgs.insert(key, t);
         }
     }
+    out.extend(sweep_upload_builds(&docker, None).await);
     let mut by_age: Vec<(i64, String)> = orgs.into_iter().map(|(o, t)| (t, o)).collect();
     by_age.sort();
     let excess = by_age.len().saturating_sub(MAX_ORG_BUILDERS);
@@ -886,6 +1051,282 @@ pub async fn sweep_builders(rt: &Runtime) -> Result<Vec<String>, RuntimeError> {
         }
     }
     Ok(out)
+}
+
+/// The state of one upload build (n88) in this agent process: commands
+/// building it, or the sweep removing what an earlier process left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadSlot {
+    /// Commands of this process build it (how many).
+    Claimed(usize),
+    /// The sweep holds it while it removes its containers and volumes.
+    Sweeping,
+}
+
+/// The upload builds of this agent process, by build ID: the one state a
+/// command's admission and the sweep share. Only a claim owns an upload's
+/// workspace, daemon and volumes; after a crash or restart the record
+/// starts empty, so everything of an earlier process is swept. A build
+/// reserved for the sweep cannot be claimed until the sweep is done, and a
+/// claimed one cannot be reserved: the two never run at once.
+static UPLOAD_BUILDS: std::sync::Mutex<BTreeMap<String, UploadSlot>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Holds a build ID in [`UPLOAD_BUILDS`] while its command runs (taken
+/// before anything of the build is created).
+pub(crate) struct UploadClaim(String);
+
+impl UploadClaim {
+    /// Claims `build` unless the sweep holds it.
+    fn try_new(build: &str) -> Option<Self> {
+        let mut m = UPLOAD_BUILDS.lock().ok()?;
+        match m.get_mut(build) {
+            Some(UploadSlot::Sweeping) => None,
+            Some(UploadSlot::Claimed(n)) => {
+                *n += 1;
+                Some(Self(build.to_owned()))
+            }
+            None => {
+                m.insert(build.to_owned(), UploadSlot::Claimed(1));
+                Some(Self(build.to_owned()))
+            }
+        }
+    }
+
+    /// Claims `build`, waiting while the sweep removes leftovers of it (a
+    /// redelivered command then recreates what it needs).
+    pub(crate) async fn acquire(
+        build: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Self, RuntimeError> {
+        loop {
+            if let Some(c) = Self::try_new(build) {
+                return Ok(c);
+            }
+            tokio::select! {
+                () = cancel.cancelled() => return Err(cancelled()),
+                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    }
+}
+
+impl Drop for UploadClaim {
+    fn drop(&mut self) {
+        if let Ok(mut m) = UPLOAD_BUILDS.lock()
+            && let Some(UploadSlot::Claimed(n)) = m.get_mut(&self.0)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Holds a build ID for the sweep while it removes its leftovers.
+struct SweepReservation(String);
+
+impl SweepReservation {
+    /// Reserves `build` for removal unless a command claims it (or another
+    /// sweep holds it).
+    fn try_new(build: &str) -> Option<Self> {
+        let mut m = UPLOAD_BUILDS.lock().ok()?;
+        if m.contains_key(build) {
+            return None;
+        }
+        m.insert(build.to_owned(), UploadSlot::Sweeping);
+        Some(Self(build.to_owned()))
+    }
+}
+
+impl Drop for SweepReservation {
+    fn drop(&mut self) {
+        if let Ok(mut m) = UPLOAD_BUILDS.lock()
+            && m.get(&self.0) == Some(&UploadSlot::Sweeping)
+        {
+            m.remove(&self.0);
+        }
+    }
+}
+
+/// Whether a command of this agent process builds upload `build` now.
+pub(crate) fn upload_owned(build: &str) -> bool {
+    UPLOAD_BUILDS
+        .lock()
+        .map(|m| matches!(m.get(build), Some(UploadSlot::Claimed(_))))
+        // A poisoned lock: assume owned (never remove a live build).
+        .unwrap_or(true)
+}
+
+/// The (org, build) of an upload's container or volume (`labels`) that
+/// no running command owns (`owned`): to be removed.
+fn orphaned_upload(
+    labels: &HashMap<String, String>,
+    owned: &dyn Fn(&str) -> bool,
+) -> Option<(String, String)> {
+    if labels.get(naming::LABEL_BUILD_TRUST).map(String::as_str) != Some(naming::BUILD_TRUST_UPLOAD)
+    {
+        return None;
+    }
+    let org = labels.get(naming::LABEL_BUILD_ORG)?;
+    let build = labels.get(naming::LABEL_BUILD)?;
+    (!owned(build)).then(|| (org.clone(), build.clone()))
+}
+
+/// Removes a container (gone already counts as removed); logs a failure.
+async fn remove_container_logged(docker: &Docker, name: &str) -> bool {
+    match docker
+        .remove_container(
+            name,
+            Some(bollard::query_parameters::RemoveContainerOptions {
+                force: true,
+                v: false,
+                link: false,
+            }),
+        )
+        .await
+    {
+        Ok(()) => true,
+        Err(e) if docker_status(&e) == Some(404) => true,
+        Err(e) => {
+            tracing::warn!(container = name, error = %e, "cannot remove an upload build's container; retrying at the next sweep");
+            false
+        }
+    }
+}
+
+/// Removes a volume (gone already counts as removed); logs a failure.
+async fn remove_volume_logged(docker: &Docker, name: &str) -> bool {
+    match docker
+        .remove_volume(
+            name,
+            Some(bollard::query_parameters::RemoveVolumeOptions { force: true }),
+        )
+        .await
+    {
+        Ok(()) => true,
+        Err(e) if docker_status(&e) == Some(404) => true,
+        Err(e) => {
+            tracing::warn!(volume = name, error = %e, "cannot remove an upload build's volume; retrying at the next sweep");
+            false
+        }
+    }
+}
+
+/// Removes everything of upload builds (n88) no command of this process
+/// runs: their workspace containers (stopped ones too: the workspace
+/// sleeps until removed, its secrets in a tmpfs) and volumes, then their
+/// daemons and the daemons' state and socket volumes; and the per-upload
+/// networks of earlier revisions (they are no longer created). Each build
+/// is reserved for the sweep before anything of it is removed, so a
+/// command claiming it meanwhile waits (or the sweep skips it). `org`
+/// limits it to one org's builds (`None`: all, the agent's own sweep).
+/// Runs at agent start and with every [`builder_sweeper`] pass. Failures
+/// are logged and retried at the next pass. Returns what was removed.
+pub async fn sweep_upload_builds(docker: &Docker, org: Option<uuid::Uuid>) -> Vec<String> {
+    let owned = |b: &str| upload_owned(b);
+    let in_scope = |o: &str| org.is_none_or(|want| uuid::Uuid::parse_str(o).ok() == Some(want));
+    let mut orphans: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    for role in [naming::ROLE_BUILD, naming::ROLE_BUILDKIT] {
+        match list_managed(docker, &[(naming::LABEL_ROLE, role)]).await {
+            Ok(list) => orphans.extend(
+                list.iter()
+                    .filter_map(|c| c.labels.as_ref().and_then(|l| orphaned_upload(l, &owned))),
+            ),
+            Err(e) => tracing::warn!(error = %e, "cannot list upload build containers"),
+        }
+    }
+    let managed = format!("{}=true", naming::LABEL_MANAGED);
+    let trust = format!(
+        "{}={}",
+        naming::LABEL_BUILD_TRUST,
+        naming::BUILD_TRUST_UPLOAD
+    );
+    match docker
+        .list_volumes(Some(bollard::query_parameters::ListVolumesOptions {
+            filters: Some(HashMap::from([(
+                "label".to_owned(),
+                vec![managed.clone(), trust.clone()],
+            )])),
+        }))
+        .await
+    {
+        Ok(v) => orphans.extend(
+            v.volumes
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|v| orphaned_upload(&v.labels, &owned)),
+        ),
+        Err(e) => tracing::warn!(error = %e, "cannot list upload build volumes"),
+    }
+    let mut out = Vec::new();
+    for (o, build) in orphans {
+        if !in_scope(&o) {
+            continue;
+        }
+        // Held through every removal; a command claiming it in between
+        // made it owned again: leave it.
+        let Some(_held) = SweepReservation::try_new(&build) else {
+            continue;
+        };
+        let workspace = format!("kubeify-build-{build}");
+        let mut ok = remove_container_logged(docker, &workspace).await;
+        ok &= remove_volume_logged(docker, &format!("{workspace}-ws")).await;
+        if let Ok(b) = Builder::for_upload(&o, &build) {
+            ok &= b.remove(docker).await;
+        }
+        if ok {
+            out.push(workspace);
+        }
+    }
+    // Per-upload networks of earlier revisions of n88: Kubeify's build
+    // networks of an upload, named `kubeify-build-<org>-u<key>`.
+    let role = format!("{}={}", naming::LABEL_ROLE, naming::ROLE_BUILDKIT);
+    match docker
+        .list_networks(Some(bollard::query_parameters::ListNetworksOptions {
+            filters: Some(HashMap::from([(
+                "label".to_owned(),
+                vec![managed, role, trust],
+            )])),
+        }))
+        .await
+    {
+        Ok(nets) => {
+            for n in nets {
+                let Some(name) = n.name else { continue };
+                let Some(net_org) = legacy_upload_network_org(&name) else {
+                    continue;
+                };
+                if org.is_some_and(|want| want != net_org) {
+                    continue;
+                }
+                match docker.remove_network(&name).await {
+                    Ok(()) => out.push(name),
+                    Err(e) if docker_status(&e) == Some(404) => {}
+                    Err(e) => {
+                        tracing::warn!(network = %name, error = %e, "cannot remove a former upload build network; retrying at the next sweep");
+                    }
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "cannot list former upload build networks"),
+    }
+    out
+}
+
+/// The org of a per-upload network of an earlier revision
+/// (`kubeify-build-<org, 32 hex>-u<key, 12 hex>`), `None` for any other
+/// name.
+fn legacy_upload_network_org(name: &str) -> Option<uuid::Uuid> {
+    let rest = name.strip_prefix("kubeify-build-")?;
+    let (org, key) = rest.split_once("-u")?;
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hex(org, 32) || !hex(key, 12) {
+        return None;
+    }
+    uuid::Uuid::parse_str(org).ok()
 }
 
 /// Removes source detection containers (and any workspace volume they
@@ -1013,7 +1454,7 @@ static DETECTIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 
 /// A build container with its workspace; removed (with the workspace) by
 /// [`Workspace::close`].
-struct Workspace {
+pub(super) struct Workspace {
     container: String,
     volume: String,
 }
@@ -1043,7 +1484,10 @@ impl Workspace {
         if let Some(o) = &org {
             own.push((naming::LABEL_BUILD_ORG, o));
         }
-        if untrusted {
+        if with.builder.as_ref().is_some_and(|b| b.upload.is_some()) {
+            // An upload's workspace: owned by its command, swept without.
+            own.push((naming::LABEL_BUILD_TRUST, naming::BUILD_TRUST_UPLOAD));
+        } else if untrusted {
             own.push((naming::LABEL_BUILD_TRUST, naming::BUILD_TRUST_UNTRUSTED));
         }
         if with.limited {
@@ -1300,7 +1744,7 @@ fn git_error(stderr: &str) -> RuntimeError {
 /// guard cannot resolve (DNS error, timeout, no address) is refused too,
 /// with a retryable "unreachable" code: letting the tool resolve it first
 /// would skip the check (a transient or split-horizon DNS failure).
-async fn check_host(
+pub(crate) async fn check_host(
     what: &str,
     host: &str,
     port: u16,
@@ -1942,7 +2386,7 @@ fn valid_cache_key(k: &str) -> bool {
 
 /// Host and port of a registry address (`host[:port]`, IPv6 in brackets;
 /// 443 by default).
-fn registry_host(address: &str) -> (String, u16) {
+pub(crate) fn registry_host(address: &str) -> (String, u16) {
     if let Some(rest) = address.strip_prefix('[')
         && let Some((h, tail)) = rest.split_once(']')
     {
@@ -2109,14 +2553,16 @@ impl Progress {
 pub async fn build(
     rt: &Runtime,
     cmd: &pb::BuildImage,
+    clients: &super::build_context::Clients,
     report: &dyn Report,
     cancel: &CancellationToken,
 ) -> Result<pb::BuildImageResult, RuntimeError> {
-    let src = cmd
-        .source
-        .as_ref()
-        .ok_or_else(|| RuntimeError::new("invalid_command", "no source"))?;
-    let url = parse_git_url(src)?;
+    // A context uploaded with `kubeify build` (n88) instead of Git.
+    let git = match (&cmd.context, &cmd.source) {
+        (Some(_), _) => None,
+        (None, Some(src)) => Some((src, parse_git_url(src)?)),
+        (None, None) => return Err(RuntimeError::new("invalid_command", "no source")),
+    };
     let id: String = cmd
         .build_id
         .chars()
@@ -2158,27 +2604,35 @@ pub async fn build(
             ));
         }
     }
-    check_host(
-        "Git host",
-        &url.host,
-        url.port,
-        &src.internal_networks,
-        &src.allowed_hosts,
-    )
-    .await?;
-    // An external registry (the managed one, on the mesh, has a CA bundle).
-    if registry.ca_pem.is_empty() {
-        let (host, port) = registry_host(&registry.address);
+    if let Some((src, url)) = &git {
         check_host(
-            "registry",
-            &host,
-            port,
+            "Git host",
+            &url.host,
+            url.port,
             &src.internal_networks,
             &src.allowed_hosts,
         )
         .await?;
     }
-    let builder = Builder::of(&cmd.org_id, cmd.untrusted)?;
+    // An external registry (the managed one, on the mesh, has a CA bundle).
+    // An upload has no Git source: the build's own copy of the rules
+    // applies (n88).
+    if registry.ca_pem.is_empty() {
+        let (host, port) = registry_host(&registry.address);
+        let (internal, allowed) = network_rules(cmd);
+        check_host("registry", &host, port, internal, allowed).await?;
+    }
+    // An uploaded context (n88) builds on a daemon of its own, owned by
+    // this command until it ends (before anything of it is created).
+    let _claim = match cmd.context {
+        Some(_) => Some(UploadClaim::acquire(&id, cancel).await?),
+        None => None,
+    };
+    let builder = if cmd.context.is_some() {
+        Builder::for_upload(&cmd.org_id, &id)?
+    } else {
+        Builder::of(&cmd.org_id, cmd.untrusted)?
+    };
     // `<resource>/<branch>`: the resource names the cache volume, the
     // branch the directory inside it.
     let cache: Option<(String, String, String)> = (!cmd.cache_key.is_empty()
@@ -2194,7 +2648,10 @@ pub async fn build(
                 branch.to_owned(),
             ))
         });
-    let mut secrets = git_scrubber(src);
+    let mut secrets = git
+        .as_ref()
+        .map(|(s, _)| git_scrubber(s))
+        .unwrap_or_default();
     secrets.extend(cmd.secrets.values().cloned());
     secrets.extend(
         [registry.password.clone(), registry.token.clone()]
@@ -2205,20 +2662,79 @@ pub async fn build(
     let docker = rt.client()?;
 
     stage(report, 5, "build", "preparing the builder");
-    touch_builder(rt.state_dir(), &builder.key());
-    ensure_buildkitd(
+    if builder.upload.is_none() {
+        touch_builder(rt.state_dir(), &builder.key());
+    }
+    let out = build_on(
+        rt,
         &docker,
         &builder,
+        cmd,
+        &id,
+        cache.as_ref(),
+        source_of(cmd, git.as_ref(), clients)?,
+        registry,
+        &scrub,
+        report,
+        cancel,
+    )
+    .await;
+    // An upload's daemon goes with its build, whatever the outcome (a
+    // failure is logged; the sweep retries it once this command ends).
+    if builder.upload.is_some() {
+        builder.remove(&docker).await;
+    } else {
+        touch_builder(rt.state_dir(), &builder.key());
+    }
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    out
+}
+
+/// Where a build's source comes from.
+fn source_of<'a>(
+    cmd: &'a pb::BuildImage,
+    git: Option<&'a (&'a pb::GitSourceSpec, GitUrl)>,
+    clients: &'a super::build_context::Clients,
+) -> Result<Fetch<'a>, RuntimeError> {
+    match (git, &cmd.context) {
+        (Some(g), _) => Ok(Fetch::Git(g.0, &g.1)),
+        (None, Some(c)) => Ok(Fetch::Upload(c, clients)),
+        (None, None) => Err(RuntimeError::new("invalid_command", "no source")),
+    }
+}
+
+/// The part of [`build`] that runs on the started daemon.
+#[allow(clippy::too_many_arguments)]
+async fn build_on(
+    rt: &Runtime,
+    docker: &Docker,
+    builder: &Builder,
+    cmd: &pb::BuildImage,
+    id: &str,
+    cache: Option<&(String, String, String)>,
+    source: Fetch<'_>,
+    registry: &pb::BuildRegistry,
+    scrub: &Scrubber,
+    report: &dyn Report,
+    cancel: &CancellationToken,
+) -> Result<pb::BuildImageResult, RuntimeError> {
+    let docker = docker.clone();
+    ensure_buildkitd(
+        &docker,
+        builder,
         &cmd.buildkit_image,
         cmd.builder_keep_bytes,
         Some(registry),
+        DaemonLimits::of(cmd),
         report,
     )
     .await?;
     let ws = Workspace::open(
         &docker,
         &cmd.buildkit_image,
-        &id,
+        id,
         Mounts {
             cache: cache.as_ref().map(|(v, r, _)| (v.clone(), r.clone())),
             builder: Some(builder.clone()),
@@ -2226,17 +2742,16 @@ pub async fn build(
         },
     )
     .await?;
-    let branch = cache.as_ref().map(|(_, _, b)| b.as_str());
+    let branch = cache.map(|(_, _, b)| b.as_str());
     let out = build_in(
         &docker,
         &ws,
         cmd,
-        src,
-        &url,
+        source,
         registry,
         branch,
         rt.state_dir(),
-        &scrub,
+        scrub,
         report,
         cancel,
     )
@@ -2246,10 +2761,6 @@ pub async fn build(
         evict_cache(&docker, &ws, branch, cmd.cache_max_bytes, &never, report).await;
     }
     ws.close(&docker).await;
-    touch_builder(rt.state_dir(), &builder.key());
-    if cancel.is_cancelled() {
-        return Err(cancelled());
-    }
     out
 }
 
@@ -2463,13 +2974,28 @@ async fn exposed(
     }
 }
 
+/// The SSRF guard of a build: its Git source's rules, else the command's
+/// own copy (`BuildImage.internal_networks`, an upload, n88).
+pub(crate) fn network_rules(cmd: &pb::BuildImage) -> (&[String], &[String]) {
+    match &cmd.source {
+        Some(src) if cmd.context.is_none() => (&src.internal_networks, &src.allowed_hosts),
+        _ => (&cmd.internal_networks, &cmd.allowed_hosts),
+    }
+}
+
+/// Where a build's source comes from: a Git checkout, or a context
+/// uploaded with `kubeify build` (n88).
+enum Fetch<'a> {
+    Git(&'a pb::GitSourceSpec, &'a GitUrl),
+    Upload(&'a pb::BuildContextRef, &'a super::build_context::Clients),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_in(
     docker: &Docker,
     ws: &Workspace,
     cmd: &pb::BuildImage,
-    src: &pb::GitSourceSpec,
-    url: &GitUrl,
+    source: Fetch<'_>,
     registry: &pb::BuildRegistry,
     cache: Option<&str>,
     state_dir: &std::path::Path,
@@ -2482,13 +3008,32 @@ async fn build_in(
     for (k, v) in &cmd.secrets {
         extra.push((format!("secrets/{k}"), v.clone().into_bytes()));
     }
-    stage(report, 10, "build", &format!("fetching {}", src.url));
-    let (keys, scanned) = prepare_git(docker, ws, src, url, extra, cancel, scrub, report).await?;
-    let commit = fetch(docker, ws, src, url, cancel, scrub, report).await?;
-    report.log(
-        pb::log_chunk::Stream::System,
-        &format!("[fetch] checked out {commit}"),
-    );
+    let (keys, scanned, commit) = match source {
+        Fetch::Git(src, url) => {
+            stage(report, 10, "build", &format!("fetching {}", src.url));
+            let (keys, scanned) =
+                prepare_git(docker, ws, src, url, extra, cancel, scrub, report).await?;
+            let commit = fetch(docker, ws, src, url, cancel, scrub, report).await?;
+            report.log(
+                pb::log_chunk::Stream::System,
+                &format!("[fetch] checked out {commit}"),
+            );
+            (keys, scanned, commit)
+        }
+        Fetch::Upload(c, clients) => {
+            stage(report, 10, "build", "unpacking the uploaded build context");
+            write_secrets(docker, ws, &extra, cancel).await?;
+            // The deployment's grant (one `BuildImage` per platform
+            // group, each with its own build ID, shares it, n86).
+            let grant = if c.deployment_id.is_empty() {
+                cmd.build_id.as_str()
+            } else {
+                c.deployment_id.as_str()
+            };
+            super::build_context::fetch(docker, ws, c, grant, clients, cancel, report).await?;
+            (Vec::new(), false, String::new())
+        }
+    };
     if !cmd.platforms.is_empty() {
         let have = supported_platforms(docker, ws, cancel).await;
         let missing: Vec<&String> = cmd
@@ -2753,30 +3298,28 @@ async fn build_in(
                 );
             }
         }
-        if let Some(key) = cache {
-            let comp = if img.component.is_empty() {
-                "_"
-            } else {
-                img.component.as_str()
-            };
-            let dir = format!("/cache/{key}/{comp}");
-            // `key` is the branch: the volume at /cache is this resource's.
-            let exists = quiet(
-                docker,
-                &ws.container,
-                &["test", "-f", &format!("{dir}/index.json")],
-                cancel,
-                scrub,
-            )
-            .await?;
-            if exists.code == 0 && !cmd.refresh_base {
-                args.extend(["--import-cache".into(), format!("type=local,src={dir}")]);
-            }
-            args.extend([
-                "--export-cache".into(),
-                format!("type=local,dest={dir},mode=max"),
-            ]);
-        }
+        // Build cache (n87): the shared registry cache when the control
+        // plane sent refs, else the local directory (`key` is the branch:
+        // the volume at /cache is this resource's).
+        let registry_cache = insights::registry_args(img, registry, cmd.refresh_base, &mut args)?;
+        let local_cache = match (cache, &registry_cache) {
+            (Some(key), None) => Some((
+                key,
+                insights::local_args(
+                    docker,
+                    ws,
+                    cmd,
+                    key,
+                    &img.component,
+                    &mut args,
+                    cancel,
+                    scrub,
+                    report,
+                )
+                .await?,
+            )),
+            _ => None,
+        };
         stage(
             report,
             pct,
@@ -2787,6 +3330,7 @@ async fn build_in(
             },
         );
         let mut progress = Progress::default();
+        let mut steps = insights::StepParser::default();
         let r = run(
             docker,
             &ws.container,
@@ -2796,6 +3340,7 @@ async fn build_in(
             cancel,
             scrub,
             &mut |stream, line| {
+                steps.line(line);
                 if progress.line(line) {
                     report.progress(
                         Some(pct + 5),
@@ -2870,6 +3415,20 @@ async fn build_in(
         );
         let _ = parsed;
         report.log(pb::log_chunk::Stream::System, &format!("[push] {pinned}"));
+        insights::finish_image(
+            docker,
+            ws,
+            steps,
+            img,
+            cmd,
+            registry_cache,
+            local_cache,
+            registry,
+            scrub,
+            report,
+            &mut result,
+        )
+        .await;
         result.images.push(pb::BuiltImage {
             component: img.component.clone(),
             digest,
@@ -2877,7 +3436,7 @@ async fn build_in(
             builder: used.as_str().to_owned(),
             exposed_port,
         });
-        if let Some(key) = cache {
+        if let (Some(key), Some(_)) = (cache, local_cache) {
             let comp = if img.component.is_empty() {
                 "_"
             } else {
@@ -3032,6 +3591,54 @@ fn railpack_secrets_hash(img: &pb::BuildImageSpec) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploads_keep_the_network_rules_of_builds() {
+        let rules = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let git = pb::BuildImage {
+            source: Some(pb::GitSourceSpec {
+                internal_networks: rules(&["10.0.0.0/8"]),
+                allowed_hosts: rules(&["git.internal"]),
+                ..Default::default()
+            }),
+            internal_networks: rules(&["10.0.0.0/8"]),
+            ..Default::default()
+        };
+        assert_eq!(network_rules(&git).1, ["git.internal"]);
+        // An upload: no Git source, the command's own rules (never none).
+        let upload = pb::BuildImage {
+            context: Some(pb::BuildContextRef::default()),
+            internal_networks: rules(&["10.0.0.0/8", "100.64.0.0/10"]),
+            allowed_hosts: rules(&["registry.internal:5000"]),
+            ..Default::default()
+        };
+        let (internal, allowed) = network_rules(&upload);
+        assert_eq!(internal, ["10.0.0.0/8", "100.64.0.0/10"]);
+        assert_eq!(allowed, ["registry.internal:5000"]);
+    }
+
+    #[test]
+    fn daemon_limits_come_from_the_build_server_settings() {
+        let cmd = |cpu: u32, mem_mb: u64| pb::BuildImage {
+            builder_cpu_millis: cpu,
+            builder_memory_bytes: mem_mb * 1024 * 1024,
+            ..Default::default()
+        };
+        let l = DaemonLimits::of(&cmd(1500, 4096));
+        assert_eq!(l.cpu_millis, 1500);
+        assert_eq!(
+            l.host_config(),
+            (
+                Some(1_500_000_000),
+                Some(4096 * 1024 * 1024),
+                Some(4096 * 1024 * 1024)
+            )
+        );
+        // Unset or out of range: unlimited.
+        assert_eq!(DaemonLimits::of(&cmd(0, 0)), DaemonLimits::default());
+        assert_eq!(DaemonLimits::of(&cmd(10, 100)), DaemonLimits::default());
+        assert_eq!(DaemonLimits::default().host_config(), (None, None, None));
+    }
 
     fn split(scrub: &Scrubber, chunks: &[&[u8]]) -> Vec<(String, bool)> {
         let mut out = Vec::new();
@@ -3333,6 +3940,157 @@ mod tests {
         assert_eq!(Builder::of_key(&t.key()).unwrap().container, t.container);
         assert!(Builder::of_key(&format!("{org}:other")).is_err());
         assert!(Builder::of("not-an-org", true).is_err());
+    }
+
+    /// Round 3 (T2): an upload's containers and volumes belong to the
+    /// command building it in this process; without one they are swept,
+    /// whatever containers exist.
+    #[test]
+    fn uploads_are_swept_unless_a_command_owns_them() {
+        let org = uuid::Uuid::now_v7().to_string();
+        let build = "0190c0de0000700080000000000000ff";
+        let l = HashMap::from([
+            (
+                naming::LABEL_BUILD_TRUST.to_owned(),
+                naming::BUILD_TRUST_UPLOAD.to_owned(),
+            ),
+            (naming::LABEL_BUILD_ORG.to_owned(), org.clone()),
+            (naming::LABEL_BUILD.to_owned(), build.to_owned()),
+        ]);
+        assert_eq!(
+            orphaned_upload(&l, &|_| false),
+            Some((org.clone(), build.to_owned()))
+        );
+        assert_eq!(orphaned_upload(&l, &|_| true), None);
+        // A fork's or an org's daemon is never an upload's.
+        let mut fork = l.clone();
+        fork.insert(
+            naming::LABEL_BUILD_TRUST.to_owned(),
+            naming::BUILD_TRUST_UNTRUSTED.to_owned(),
+        );
+        assert_eq!(orphaned_upload(&fork, &|_| false), None);
+        // The process record: held while a command runs, released after.
+        assert!(!upload_owned(build));
+        {
+            let _a = UploadClaim::try_new(build).unwrap();
+            let b = UploadClaim::try_new(build).unwrap();
+            assert!(upload_owned(build));
+            drop(b);
+            assert!(upload_owned(build), "another command still builds it");
+        }
+        assert!(!upload_owned(build));
+        assert_eq!(
+            orphaned_upload(&l, &|b| upload_owned(b)),
+            Some((org, build.to_owned()))
+        );
+    }
+
+    /// Round 4 (U3): one state per build for commands and the sweep. A
+    /// claim blocks a reservation, a reservation blocks a claim until it is
+    /// released, and then the claim proceeds.
+    #[test]
+    fn claims_and_sweep_reservations_exclude_each_other() {
+        let build = "0190c0de0000700080000000000000ee";
+        let claim = UploadClaim::try_new(build).unwrap();
+        assert!(
+            SweepReservation::try_new(build).is_none(),
+            "claimed: not swept"
+        );
+        drop(claim);
+        let held = SweepReservation::try_new(build).unwrap();
+        assert!(!upload_owned(build), "a reservation is no owner");
+        assert!(UploadClaim::try_new(build).is_none(), "reserved: wait");
+        assert!(
+            SweepReservation::try_new(build).is_none(),
+            "one sweep at a time"
+        );
+        drop(held);
+        let claim = UploadClaim::try_new(build).unwrap();
+        assert!(upload_owned(build));
+        drop(claim);
+        assert!(!upload_owned(build));
+        // A command waiting for the sweep gets its claim once released.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let held = SweepReservation::try_new(build).unwrap();
+            let cancel = CancellationToken::new();
+            let waiter = UploadClaim::acquire(build, &cancel);
+            tokio::pin!(waiter);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), &mut waiter)
+                    .await
+                    .is_err(),
+                "it waits while the sweep holds the build"
+            );
+            drop(held);
+            let claim = waiter.await.unwrap();
+            assert!(upload_owned(build));
+            drop(claim);
+        });
+    }
+
+    /// Round 4 (U4): only names of the former per-upload networks.
+    #[test]
+    fn former_upload_networks_are_recognized_by_name() {
+        let org = uuid::Uuid::now_v7();
+        let name = format!("kubeify-build-{}-u0123456789ab", org.simple());
+        assert_eq!(legacy_upload_network_org(&name), Some(org));
+        for other in [
+            naming::untrusted_build_network(org),
+            naming::build_network(org),
+            format!("kubeify-build-{}-u0123", org.simple()),
+            "kubeify-build-x-u0123456789ab".to_owned(),
+            "someone-else".to_owned(),
+        ] {
+            assert_eq!(legacy_upload_network_org(&other), None, "{other}");
+        }
+    }
+
+    /// Council round 2 (R2): each upload builds on a daemon of its own —
+    /// not the org's, not the untrusted one forks use, not another
+    /// upload's — labelled with its build so the sweeper removes it when
+    /// the build is gone, and still a build bridge for the firewall.
+    #[test]
+    fn uploads_get_a_daemon_of_their_own() {
+        let id = uuid::Uuid::now_v7();
+        let org = id.to_string();
+        let t = Builder::of(&org, false).unwrap();
+        let fork = Builder::of(&org, true).unwrap();
+        let a = Builder::for_upload(&org, "0190c0de00007000800000000000000a").unwrap();
+        let b = Builder::for_upload(&org, "0190c0de00007000800000000000000b").unwrap();
+        for other in [&t, &fork, &b] {
+            assert_ne!(a.container, other.container);
+            assert_ne!(a.state, other.state);
+            assert_ne!(a.socket, other.socket);
+        }
+        assert!(a.container.len() <= 64, "{}", a.container);
+        // Round 3 (T1): on the org's untrusted bridge, exactly as
+        // `prepare_networks` creates it (the firewall classified it before
+        // the command ran), never a network of its own.
+        assert_eq!(a.network, fork.network);
+        assert_eq!(a.network, naming::untrusted_build_network(id));
+        assert_eq!(a.network_labels(), fork.network_labels());
+        // Its own containers and volumes say whose build they are.
+        let own = labels(&a.own_labels());
+        assert_eq!(
+            own.get(naming::LABEL_BUILD_TRUST).map(String::as_str),
+            Some(naming::BUILD_TRUST_UPLOAD)
+        );
+        assert_eq!(
+            own.get(naming::LABEL_BUILD).map(String::as_str),
+            Some("0190c0de00007000800000000000000a")
+        );
+        // The same build always names the same daemon (a retried command
+        // finds and removes it).
+        assert_eq!(
+            Builder::for_upload(&org, "0190c0de00007000800000000000000a")
+                .unwrap()
+                .container,
+            a.container
+        );
     }
 
     #[test]

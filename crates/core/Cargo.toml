@@ -15,6 +15,9 @@ default = []
 sqlx = ["dep:sqlx"]
 # Derive `utoipa::ToSchema` for API-facing domain types (enabled by `kubeify-server`).
 openapi = ["dep:utoipa"]
+# The build context archive policy (`deploy::context`, n88): enabled by the
+# server, the agent and the CLI.
+context = ["dep:tar", "dep:flate2", "dep:zstd"]
 
 [dependencies]
 base64.workspace = true
@@ -28,8 +31,14 @@ uuid.workspace = true
 zeroize.workspace = true
 sqlx = { workspace = true, optional = true }
 utoipa = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
+tar.workspace = true
+flate2.workspace = true
+zstd.workspace = true
 
 [lints]
 workspace = true

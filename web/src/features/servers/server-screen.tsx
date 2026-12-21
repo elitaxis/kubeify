@@ -25,6 +25,7 @@ import { dockerVersion, isBuildServer, labelList, osName, POLL_MS, PURPOSE_OPTIO
 import { UpdatedAgo } from "./parts"
 import { HostShellTab, WorkloadsTab } from "./server-operations"
 import { ServerOverview } from "./server-overview"
+import { BuildCapacitySection } from "./build-capacity"
 import { DedicationSection } from "./dedication"
 import { GithubRunnersSection } from "./github-runners"
 import { ServerRoutingSection } from "./server-routing"
@@ -135,6 +136,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
         </form>
       </Section>
       {removed ? null : <PurposeSection key={server.purpose} server={server} canManage={editable} />}
+      {removed ? null : <BuildCapacitySection key={`builds-${JSON.stringify(server.build)}`} server={server} canManage={editable} />}
       {removed ? null : (
         <DedicationSection
           key={server.dedicated_org_id ?? "shared"}
