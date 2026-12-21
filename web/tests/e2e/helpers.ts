@@ -6,6 +6,7 @@ export const sections = [
   { path: "/overview", label: "Overview", heading: "Overview" },
   { path: "/projects", label: "Projects", heading: "Projects" },
   { path: "/servers", label: "Servers", heading: "Servers" },
+  { path: "/builds", label: "Builds", heading: "Builds" },
   { path: "/backups", label: "Backups", heading: "Backups" },
   { path: "/chat", label: "AI chat", heading: "AI chat" },
   { path: "/settings", label: "Settings", heading: "Settings" },
