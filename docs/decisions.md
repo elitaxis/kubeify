@@ -5184,6 +5184,26 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     - *Stale uploads.* Activity updates, stored pieces and completion all
       refuse an upload silent past the stale cutoff, as admission ignores
       it: its allowance may already be someone else's.
+  - **Council review, round 4 (2026-12-20).**
+    - *Positive firewall confirmation.* A refresh reports success with
+      the last applied policy when Docker cannot be enumerated, so it may
+      predate a new bridge. On a host whose firewall Kubeify manages, an
+      untrusted build (a fork's pull request, an uploaded context) runs
+      only once the applied policy lists its exact bridge as a build
+      bridge, the table is up, nothing is pending, the last apply did not
+      fail and the live rules are those applied (as GitHub runners'
+      bridges); otherwise it fails closed (`firewall_refresh_failed`). A
+      build whose network cannot be prepared (Docker unreachable) fails
+      too. Hosts where Kubeify does not manage the firewall are unchanged.
+    - *Claims and the sweep.* One state per upload build is shared by a
+      command's admission and the sweep: the sweep reserves a build before
+      removing anything of it and holds it through every removal; a
+      command finding it reserved waits, then recreates what it needs; a
+      claimed build is never reserved.
+    - *Scope.* The sweep can be limited to one org (the agent's own pass
+      covers all); its test sweeps only its own random org. Former
+      per-upload networks are removed only when labelled as Kubeify's
+      build networks of an upload and named `kubeify-build-<org>-u<key>`.
   - **Out of scope (follow-ups):** exposing BuildKit as a buildx driver or
     endpoint; `--load` (the managed registry is mesh-only; it needs a
     control-plane export endpoint) and `--push` elsewhere; incremental

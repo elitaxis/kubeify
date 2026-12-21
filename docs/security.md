@@ -2092,7 +2092,11 @@ runners reach the control plane, Postgres and a build server.
   untrusted build bridge, created and classified by the host firewall
   before the command runs (a build fails closed otherwise): concurrent
   upload builds of one org and its fork builds share that firewalled
-  bridge, never BuildKit state. What an agent that stopped mid-build left
+  bridge, never BuildKit state. Where Kubeify manages the firewall, an
+  upload (or a fork's) build starts only once the applied rules
+  positively list its exact bridge as a build bridge (not a policy kept
+  from before the bridge existed); otherwise it fails closed. What an
+  agent that stopped mid-build left
   (workspace, its secret tmpfs and volume, daemon and volumes) is removed
   at the agent's next start or sweep: only the build commands the agent
   runs own them, not containers that happen to exist. No
