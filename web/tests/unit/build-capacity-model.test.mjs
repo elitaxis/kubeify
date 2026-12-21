@@ -59,3 +59,11 @@ test("the plan says where its platforms come from", () => {
   assert.equal(sourceLine({ platforms: ["linux/arm64"], source: "deploy_servers" }), "Builds linux/arm64: the platform of the servers it runs on.")
   assert.match(sourceLine({ platforms: [], source: "build_server" }), /build server’s own platform/)
 })
+
+test("a server without build settings (an older API, a fixture) still reads", () => {
+  assert.equal(concurrencyLine(undefined, 4), "2 builds at a time, automatic from 4 CPU cores")
+  assert.equal(concurrencyLine(null, null), "1 build at a time, automatic")
+  assert.equal(usageLine(undefined), "Unknown")
+  assert.equal(platformsLine(undefined), "Its architecture is unknown.")
+  assert.deepEqual(draftFrom(undefined), { concurrency: null, cpus: null, memoryMb: null })
+})

@@ -46,8 +46,10 @@ export function payloadOf(draft: BuildDraft): { concurrency: number | null; cpus
   return { concurrency: draft.concurrency, cpus: draft.cpus, memory_mb: draft.memoryMb }
 }
 
-// "2 at a time, automatic from 4 CPU cores" or "3 at a time".
-export function concurrencyLine(build: Pick<ServerBuild, "concurrency" | "effective_concurrency">, cores: number | null | undefined): string {
+// "2 at a time, automatic from 4 CPU cores" or "3 at a time". A server row without `build` (an older control plane,
+// or a fixture) reads as automatic from its cores.
+export function concurrencyLine(build: Pick<ServerBuild, "concurrency" | "effective_concurrency"> | null | undefined, cores: number | null | undefined): string {
+  if (!build) return `${plural(autoConcurrency(cores))}${cores ? `, automatic from ${cores} CPU core${cores === 1 ? "" : "s"}` : ", automatic"}`
   const n = build.effective_concurrency
   const count = `${n} build${n === 1 ? "" : "s"} at a time`
   if (build.concurrency !== null && build.concurrency !== undefined) return count
@@ -55,14 +57,19 @@ export function concurrencyLine(build: Pick<ServerBuild, "concurrency" | "effect
 }
 
 // "Builds linux/amd64 natively, and linux/arm64 by emulation."
-export function platformsLine(build: Pick<ServerBuild, "platform" | "emulated_platforms">): string {
-  const native = build.platform ? `Builds ${build.platform} natively` : "Its architecture is unknown"
-  const emulated = build.emulated_platforms ?? []
+export function platformsLine(build: Pick<ServerBuild, "platform" | "emulated_platforms"> | null | undefined): string {
+  const native = build?.platform ? `Builds ${build.platform} natively` : "Its architecture is unknown"
+  const emulated = build?.emulated_platforms ?? []
   if (emulated.length === 0) return `${native}.`
   return `${native}, and ${emulated.join(", ")} by emulation.`
 }
 
 // "1 running of 2" for the overview.
-export function usageLine(build: Pick<ServerBuild, "running" | "effective_concurrency">): string {
+export function usageLine(build: Pick<ServerBuild, "running" | "effective_concurrency"> | null | undefined): string {
+  if (!build) return "Unknown"
   return `${build.running} running of ${build.effective_concurrency}`
+}
+
+function plural(n: number): string {
+  return `${n} build${n === 1 ? "" : "s"} at a time`
 }
