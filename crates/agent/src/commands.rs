@@ -1093,6 +1093,29 @@ impl Executor {
                             "firewall_refresh_failed",
                         );
                     }
+                    // Untrusted code (a fork's pull request, an uploaded
+                    // context) runs only once the applied rules positively
+                    // classify its exact bridge: a refresh may have kept an
+                    // older policy (Docker not enumerable) that predates it.
+                    match crate::docker::untrusted_build_bridge(rt, &kind).await {
+                        Ok(None) => {}
+                        Ok(Some((id, options))) => {
+                            if !fw.build_bridge_ready(&id, &options).await {
+                                return result(
+                                    pb::command_result::Status::Failed,
+                                    "the managed firewall could not confirm its build rules for this build's network (Docker could not be listed, a change awaits `kubeify-agent firewall confirm`, or the last apply failed); the untrusted build does not run, retry once the firewall is applied",
+                                    "firewall_refresh_failed",
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            return result(
+                                pb::command_result::Status::Failed,
+                                &format!("cannot confirm the build network's firewall rules: {e}"),
+                                "firewall_refresh_failed",
+                            );
+                        }
+                    }
                 }
                 Ok(false) => {}
                 Err(e) => {

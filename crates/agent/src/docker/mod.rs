@@ -529,8 +529,15 @@ pub async fn pull(
 /// firewall has not classified: it fails closed).
 pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> Result<bool, String> {
     use pb::command::Kind;
-    let Ok(docker) = rt.client() else {
-        return Ok(false);
+    let docker = match rt.client() {
+        Ok(d) => d,
+        // A build must not start without its classified network.
+        Err(e) if matches!(kind, Kind::BuildImage(_)) => {
+            return Err(format!(
+                "cannot reach Docker to prepare the build network: {e}"
+            ));
+        }
+        Err(_) => return Ok(false),
     };
     let workload = match kind {
         Kind::DockerRollout(r) => r.workload.as_ref(),
@@ -585,6 +592,39 @@ pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> Result<
         ok &= ensure_network(&docker, &n.name, l).await.is_ok();
     }
     Ok(ok)
+}
+
+/// The bridge an untrusted build (a fork's pull request, or an uploaded
+/// context, n88) runs on: its network's ID and driver options, for the
+/// firewall's positive confirmation (`Manager::build_bridge_ready`).
+/// `Ok(None)` for other commands and trusted builds.
+///
+/// # Errors
+/// Docker is unreachable or the network is missing (fail closed).
+pub async fn untrusted_build_bridge(
+    rt: &Runtime,
+    kind: &pb::command::Kind,
+) -> Result<Option<(String, HashMap<String, String>)>, String> {
+    let pb::command::Kind::BuildImage(b) = kind else {
+        return Ok(None);
+    };
+    if !(b.untrusted || b.context.is_some()) {
+        return Ok(None);
+    }
+    let org =
+        uuid::Uuid::parse_str(&b.org_id).map_err(|_| "the build names no valid org".to_owned())?;
+    let name = naming::untrusted_build_network(org);
+    let docker = rt.client().map_err(|e| e.to_string())?;
+    let n = docker
+        .inspect_network(
+            &name,
+            None::<bollard::query_parameters::InspectNetworkOptions>,
+        )
+        .await
+        .map_err(|e| format!("cannot inspect the build network {name}: {e}"))?;
+    let id =
+        n.id.ok_or_else(|| format!("the build network {name} has no ID"))?;
+    Ok(Some((id, n.options.unwrap_or_default())))
 }
 
 /// Ensures a build network exists: the org's own (`kubeify-build-<org>`)

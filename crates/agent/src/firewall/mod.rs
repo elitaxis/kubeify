@@ -409,6 +409,29 @@ pub struct Settings {
     pub ufw_default_deny: bool,
 }
 
+/// The class a bridge must have in the applied policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeClass {
+    /// A GitHub runner's own bridge.
+    Runner,
+    /// A build network (an org's, its untrusted one, the system one).
+    Build,
+}
+
+/// Whether the applied state positively classifies `bridge` as `class`:
+/// Kubeify's table is up, no unconfirmed apply is pending, the last apply
+/// did not fail, and the applied policy lists the bridge in that class
+/// (the live rules are compared with the applied ones separately).
+fn bridge_confirmed(state: &Applied, bridge: &str, class: BridgeClass) -> bool {
+    state.table
+        && state.pending.is_none()
+        && state.last_error.is_none()
+        && state.policy.as_ref().is_some_and(|p| match class {
+            BridgeClass::Runner => p.runner_bridges.contains(bridge),
+            BridgeClass::Build => p.build_bridges.contains(bridge),
+        })
+}
+
 /// What was applied (`firewall.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Applied {
@@ -1756,15 +1779,35 @@ impl Manager {
         let Some(bridge) = plan::docker_bridge_name(network_id, &Default::default()) else {
             return false;
         };
+        self.bridge_applied(&bridge, BridgeClass::Runner).await
+    }
+
+    /// Managed hosts must have applied the build rules (mesh closed but the
+    /// registry, no metadata) for this exact build bridge before untrusted
+    /// code (a fork's pull request, an uploaded context, n88) builds on it:
+    /// a refresh reports success with the last applied policy when Docker
+    /// cannot be enumerated, which may predate the bridge. Hosts where
+    /// Kubeify does not manage the firewall: always ready.
+    pub(crate) async fn build_bridge_ready(
+        &self,
+        network_id: &str,
+        options: &std::collections::HashMap<String, String>,
+    ) -> bool {
+        if !self.settings().await.managed {
+            return true;
+        }
+        let Some(bridge) = plan::docker_bridge_name(network_id, options) else {
+            return false;
+        };
+        self.bridge_applied(&bridge, BridgeClass::Build).await
+    }
+
+    /// Whether the applied policy classifies `bridge` as `class` and the
+    /// live rules are those applied.
+    async fn bridge_applied(&self, bridge: &str, class: BridgeClass) -> bool {
         let _g = self.lock.lock().await;
         let state = self.load();
-        if !state.table
-            || state.pending.is_some()
-            || state.last_error.is_some()
-            || !state
-                .policy
-                .is_some_and(|p| p.runner_bridges.contains(&bridge))
-        {
+        if !bridge_confirmed(&state, bridge, class) {
             return false;
         }
         let baseline = match state.backend {
@@ -2223,6 +2266,63 @@ mod tests {
             managed: true,
             public_tcp: vec![80, 443, 8443],
             ..Settings::default()
+        }
+    }
+
+    /// Round 4 (U1): a build bridge counts only when the applied policy
+    /// lists it as a build bridge, the table is up, no apply is pending
+    /// and the last one did not fail; a refresh that kept an older policy
+    /// (Docker could not be enumerated) does not.
+    #[test]
+    fn build_bridges_need_positive_confirmation() {
+        let mut policy = Policy::default();
+        policy.build_bridges.insert("br-aaaaaaaaaaaa".into());
+        policy.runner_bridges.insert("br-ffffffffffff".into());
+        let ok = Applied {
+            table: true,
+            policy: Some(policy),
+            ..Applied::default()
+        };
+        assert!(bridge_confirmed(&ok, "br-aaaaaaaaaaaa", BridgeClass::Build));
+        // A bridge the applied policy predates, or of another class.
+        assert!(!bridge_confirmed(
+            &ok,
+            "br-bbbbbbbbbbbb",
+            BridgeClass::Build
+        ));
+        assert!(!bridge_confirmed(
+            &ok,
+            "br-ffffffffffff",
+            BridgeClass::Build
+        ));
+        assert!(!bridge_confirmed(
+            &ok,
+            "br-aaaaaaaaaaaa",
+            BridgeClass::Runner
+        ));
+        for broken in [
+            Applied {
+                table: false,
+                ..ok.clone()
+            },
+            Applied {
+                pending: Some("token".into()),
+                ..ok.clone()
+            },
+            Applied {
+                last_error: Some("apply failed".into()),
+                ..ok.clone()
+            },
+            Applied {
+                policy: None,
+                ..ok.clone()
+            },
+        ] {
+            assert!(!bridge_confirmed(
+                &broken,
+                "br-aaaaaaaaaaaa",
+                BridgeClass::Build
+            ));
         }
     }
 
