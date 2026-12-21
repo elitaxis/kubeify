@@ -9,7 +9,7 @@ test.describe("phone", () => {
     await hydrated(page)
     await expect(page.getByRole("complementary", { name: "Sidebar" })).toBeHidden()
     const tabs = page.getByRole("navigation", { name: "Main" })
-    await expect(tabs.getByRole("link")).toHaveText(["Overview", "Projects", "Servers", "Backups", "AI chat", "Settings"])
+    await expect(tabs.getByRole("link")).toHaveText(["Overview", "Projects", "Servers", "Builds", "Backups", "AI chat", "Settings"])
     await expect(tabs).toBeInViewport()
     await tabs.getByRole("link", { name: "Backups" }).click()
     await expect(page).toHaveURL(/\/backups$/)

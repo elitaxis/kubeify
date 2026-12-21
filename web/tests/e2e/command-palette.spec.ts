@@ -35,6 +35,7 @@ test("arrow keys move the highlight", async ({ page }) => {
   await page.keyboard.press("ArrowDown")
   await page.keyboard.press("ArrowDown")
   await page.keyboard.press("ArrowDown")
+  await page.keyboard.press("ArrowDown")
   await expect(options.filter({ hasText: "Backups" })).toHaveAttribute("data-highlighted", "")
   await page.keyboard.press("Enter")
   await expect(page).toHaveURL(/\/backups$/)

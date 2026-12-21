@@ -2028,7 +2028,7 @@ their own per uploader (branch `kubeify build (<you>)`), starting from the
 resource's branch cache, so local changes never end up in the cache your
 Git builds use.
 
-## Building from your machine or CI (`kubeify build`)
+## Building from your machine or CI (kubeify build)
 
 `kubeify build` builds a local directory on your Kubeify build servers,
 the way `docker build` does locally (and `depot build .` does on Depot's
