@@ -979,3 +979,43 @@ async fn rows_of_a_build_being_planned_never_compete() {
         assert_eq!(finished(&c, id).await["state"], "cancelled");
     }
 }
+
+/// CI round 5 (C1): a build that fails while its registry is prepared (here
+/// the managed registry, whose control-plane host has no enrolled agent)
+/// still says where it was going to build, before the failure, as before
+/// n86 (the browser core flows wait for that line).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_names_its_server_before_the_registry_is_prepared() {
+    let c = setup(&[]).await;
+    let org: Uuid = sqlx::query_scalar("SELECT org_id FROM environments WHERE id = $1")
+        .bind(Uuid::parse_str(&c.env).unwrap())
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap();
+    expect(
+        &c.api
+            .put(
+                &format!("/api/v1/orgs/{org}/registry"),
+                json!({"mode": "managed"}),
+            )
+            .await,
+        200,
+    );
+    let app = insert_server(&c.db, "app-amd", "x86_64", false, ALL_CAPS, json!({})).await;
+    let rid = create_app(&c, app, &[]).await;
+    let id = deploy(&c, &rid).await;
+    let d = finished(&c, &id).await;
+    assert_eq!(d["error_code"], "registry_unavailable", "{d}");
+    let log = logs(&c, &id).await;
+    let named = log
+        .find("building on server app-amd")
+        .unwrap_or_else(|| panic!("{log}"));
+    // Said once, and before the failure.
+    assert_eq!(
+        log.matches("building on server app-amd").count(),
+        1,
+        "{log}"
+    );
+    let failed = log.find("registry").unwrap_or(usize::MAX);
+    assert!(named < failed, "{log}");
+}

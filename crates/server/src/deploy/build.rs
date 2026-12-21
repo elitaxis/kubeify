@@ -614,6 +614,19 @@ pub async fn run(
     }
     if ctx.attempt() == 1 {
         super::multiarch::log_plan(state, d, &plan).await;
+        // Where it builds, before the registry and the source are prepared
+        // (as before n86: a build that fails there still says where it was
+        // going to build). A build split by platform logs each group's
+        // server as it starts; one landing elsewhere (capacity) says so.
+        if !plan.fans_out() {
+            log(
+                state,
+                d.id,
+                "system",
+                &format!("building on server {builder_name}"),
+            )
+            .await;
+        }
     }
 
     // What: the repository and, for compose, the stack.

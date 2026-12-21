@@ -982,7 +982,10 @@ pub async fn build(
                 first_failure.get_or_insert((i, f));
                 continue;
             }
-            {
+            // A single native build on the server the run already named
+            // (`build::run` logs it before preparing the registry).
+            let said = !fans_out && !emulated && server == plan.primary;
+            if !said {
                 let what = if g.platforms.is_empty() {
                     format!("building on server {name}")
                 } else if emulated {
