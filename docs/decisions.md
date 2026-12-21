@@ -5110,9 +5110,10 @@ Approved by the project owner on 2026-12-01, before Phase 0.
       persistent untrusted daemon per (org, uploader) with an idle reaper
       and a per-server cap. Chosen instead, as materially simpler with
       stronger isolation: an **ephemeral daemon per upload build**
-      (`kubeify-buildkitd-<org>-u<build>`, its own state, socket and
-      network), removed with its state when the build ends; the agent's
-      sweeper removes leftovers whose build is gone. No upload shares
+      (`kubeify-buildkitd-<org>-u<build>`, its own state and socket;
+      round 3: on the org's untrusted build network), removed with its
+      state when the build ends; the agent's sweeper removes leftovers
+      whose build is gone. No upload shares
       cache mounts with any other build — fork pull requests keep their
       own daemon, other uploaders theirs, and even the same uploader's
       next build starts clean (an authorized secret written to a cache
@@ -5151,6 +5152,38 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     - *Migrations.* This PR's own migrations were edited in place during
       review (never released). A database that ran an intermediate
       revision of this branch must be recreated.
+  - **Council review, round 3 (2026-12-20).**
+    - *Network.* An upload's daemon and workspace run on the org's
+      untrusted build bridge — the one `prepare_networks` creates and the
+      host firewall classifies before the command runs (mesh, metadata and
+      registry rules as for fork builds) — not a bridge of their own, which
+      was created later without a firewall refresh and drew on Docker's
+      small address pool. Concurrent upload builds of one org (and its
+      fork builds) therefore share that firewalled bridge, never BuildKit
+      state. Preparing the network now fails the build closed (no build on
+      an unclassified bridge). The sweeper removes per-upload networks of
+      earlier revisions by label and logs what it cannot remove.
+    - *Ownership.* Whether an upload build is live is decided by the
+      agent's own record of the build commands it runs now (taken before
+      anything of the build is created), never by containers existing: a
+      stopped workspace proves nothing. At agent start and every sweep
+      (5 minutes) the upload workspaces, their volumes, daemons and the
+      daemons' volumes no running command owns are removed; failures are
+      logged and retried. A retried command takes the record before it
+      reuses anything, so the sweep never races it.
+    - *Compose.* A repository-backed compose build reads the commit an
+      earlier attempt pinned before resolving its file, and pins the commit
+      it read before building or dispatching anything.
+    - *Index tags.* A fan-out also records each component's index tag
+      (`<tag>`) as pending before dispatch.
+    - *Features.* `control_plane_instances.features_at` is written with
+      `features` in the heartbeat's upsert; features count only while it
+      equals `heartbeat_at`, so an older release heartbeating under the
+      same instance ID (a downgrade on the same data directory) no longer
+      inherits them. Liveness uses the instances' own cutoff (60 s).
+    - *Stale uploads.* Activity updates, stored pieces and completion all
+      refuse an upload silent past the stale cutoff, as admission ignores
+      it: its allowance may already be someone else's.
   - **Out of scope (follow-ups):** exposing BuildKit as a buildx driver or
     endpoint; `--load` (the managed registry is mesh-only; it needs a
     control-plane export endpoint) and `--push` elsewhere; incremental

@@ -1041,7 +1041,8 @@ command:
   │  build_context_upload joins the required capabilities (else agent_outdated)
   ├─ BuildImage.context set (deployment_id = the grant), source unset; each platform
   │  group's server is appended to build_contexts.server_ids as its build dispatches
-  ├─ a BuildKit daemon of that build alone, removed when it ends (agent capability
+  ├─ a BuildKit daemon of that build alone (on the org's firewalled untrusted
+  │  bridge), removed when it ends, orphans swept by the agent (capability
   │  build_context_ephemeral_builder), the build's SSRF guard in
   │  BuildImage.internal_networks/allowed_hosts; the resource's secret build
   │  variables only for callers with env:read_secret; --deploy of a resource with

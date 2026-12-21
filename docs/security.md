@@ -2087,9 +2087,15 @@ runners reach the control plane, Postgres and a build server.
   deployment is queued or building (`FetchBuildContext`).
 - **Builder and cache.** An upload is local code nobody reviewed. Each
   upload builds on a BuildKit daemon of its own (state volume, layer
-  store, `RUN --mount=type=cache` mounts, socket and network), created for
-  that build and removed with its state when it ends (leftovers of an
-  agent that stopped mid-build are swept once their build is gone). No
+  store, `RUN --mount=type=cache` mounts and socket), created for that
+  build and removed with its state when it ends. It runs on the org's
+  untrusted build bridge, created and classified by the host firewall
+  before the command runs (a build fails closed otherwise): concurrent
+  upload builds of one org and its fork builds share that firewalled
+  bridge, never BuildKit state. What an agent that stopped mid-build left
+  (workspace, its secret tmpfs and volume, daemon and volumes) is removed
+  at the agent's next start or sweep: only the build commands the agent
+  runs own them, not containers that happen to exist. No
   other build — Git, a fork's pull request, another user's upload or the
   same user's next one — ever reads what it wrote, and it reads nothing
   they wrote except the read-only cache imports; agents without
