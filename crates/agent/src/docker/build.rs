@@ -1034,6 +1034,21 @@ pub async fn sweep_builders(rt: &Runtime) -> Result<Vec<String>, RuntimeError> {
     Ok(out)
 }
 
+/// When a volume was created (Unix seconds; 0 when unknown). Read through
+/// bollard's own serializer: the field's type depends on bollard's `time`
+/// feature (a string in the agent's own build, a timestamp when another
+/// crate of the workspace enables it), its JSON is RFC 3339 either way.
+fn volume_created(v: &bollard::models::Volume) -> i64 {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|j| {
+            j["CreatedAt"].as_str().and_then(|t| {
+                time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+            })
+        })
+        .map_or(0, time::OffsetDateTime::unix_timestamp)
+}
+
 /// Removes upload daemons (n88) whose build is gone: left behind by an
 /// agent that stopped mid-build. Only those older than `idle` seconds (a
 /// daemon starts before its build container exists).
@@ -1063,7 +1078,7 @@ async fn sweep_upload_builders(
     }
     for v in volumes {
         if let Some(k) = upload(&v.labels) {
-            let created = v.created_at.map_or(0, time::OffsetDateTime::unix_timestamp);
+            let created = volume_created(v);
             let e = found.entry(k).or_insert(created);
             *e = (*e).max(created);
         }
