@@ -21,8 +21,7 @@ import styles from "@/features/shared/screens.module.css"
 const trail = [{ label: "Settings", href: "/settings" as Route }]
 
 const modes: { value: RegistrationMode; label: string; description: string }[] = [
-  { value: "disabled", label: "Closed", description: "Nobody can sign up on their own." },
-  { value: "invite_only", label: "Invite only", description: "New accounts come only from an invite." },
+  { value: "disabled", label: "Invite only", description: "New accounts come only from an invite." },
   { value: "email_domain", label: "Email domains", description: "Anyone with an email address at the domains below can sign up." },
   { value: "open", label: "Open", description: "Anyone who can reach this Kubeify can sign up." },
 ]

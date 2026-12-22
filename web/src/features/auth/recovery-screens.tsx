@@ -47,7 +47,7 @@ export function SignupScreen() {
   if (!options.data || !ready) return <SkeletonLines lines={4} label="Loading…" />
 
   const mode = options.data.registration_mode
-  if (!invite && (mode === "disabled" || mode === "invite_only")) {
+  if (!invite && mode === "disabled") {
     return (
       <div className={styles.form}>
         <AuthHeading title="Sign-up is closed" lead="Joining is by invitation only. Ask an organization admin to invite you." />

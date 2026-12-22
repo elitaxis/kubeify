@@ -357,7 +357,7 @@ export function KitGallery() {
               value={registration}
               onValueChange={setRegistration}
               options={[
-                { value: "disabled", label: "Closed", description: "Only admins add people, by invite." },
+                { value: "disabled", label: "Invite only", description: "New accounts come only from an invite." },
                 { value: "open", label: "Open", description: "Anyone who can reach this instance can sign up." },
               ]}
             />

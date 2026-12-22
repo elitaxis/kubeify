@@ -27,11 +27,10 @@ use crate::state::AppState;
 #[serde(rename_all = "snake_case")]
 #[schema(as = RegistrationMode)]
 pub enum RegistrationModeDto {
-    /// No public sign-up (default). A valid invite still lets the invited
-    /// person create an account for the invited address.
+    /// New accounts only through a valid invite (default). `invite_only` is
+    /// accepted as another name for it.
+    #[serde(alias = "invite_only")]
     Disabled,
-    /// New accounts only through a valid invite.
-    InviteOnly,
     /// Sign-up for the listed email domains (and invites).
     EmailDomain,
     /// Anyone may sign up.
@@ -42,7 +41,6 @@ impl From<RegistrationMode> for RegistrationModeDto {
     fn from(m: RegistrationMode) -> Self {
         match m {
             RegistrationMode::Disabled => Self::Disabled,
-            RegistrationMode::InviteOnly => Self::InviteOnly,
             RegistrationMode::EmailDomain => Self::EmailDomain,
             RegistrationMode::Open => Self::Open,
         }
@@ -53,7 +51,6 @@ impl From<RegistrationModeDto> for RegistrationMode {
     fn from(m: RegistrationModeDto) -> Self {
         match m {
             RegistrationModeDto::Disabled => Self::Disabled,
-            RegistrationModeDto::InviteOnly => Self::InviteOnly,
             RegistrationModeDto::EmailDomain => Self::EmailDomain,
             RegistrationModeDto::Open => Self::Open,
         }

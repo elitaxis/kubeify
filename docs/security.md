@@ -1164,8 +1164,9 @@ decides. Everything below produces that identity.
 - **Email verification**: single-use `kbv_` links (24 hours). Accounts
   created by self sign-up (no invite) cannot sign in until verified when
   mail is configured; `email_domain` registration requires mail.
-- **Registration policy**: the mode (`disabled` by default, `invite_only`,
-  `email_domain`, `open`) governs sign-up *without* an invite. A valid,
+- **Registration policy**: the mode (`disabled`, the default, shown as
+  "Invite only"; `email_domain`; `open`; the older `invite_only` still reads
+  as `disabled`) governs sign-up *without* an invite. A valid,
   pending invite always allows creating an account for the invited
   address, in every mode (spec §2 treats public registration and invite
   links separately); the invite is bound to that email and single use.
