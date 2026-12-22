@@ -38,8 +38,9 @@ test("org certificates: upload, DNS provider, wildcard order and the certificate
   // Upload: a mismatched key is refused with the reason next to the field.
   const shop = selfSigned([`shop.${zone}`, `www.shop.${zone}`], 60)
   const other = selfSigned([`shop.${zone}`], 60)
-  // Empty: the empty state offers ordering, and uploading through its link.
-  await page.getByRole("button", { name: "upload your own" }).click()
+  // Empty: the empty state offers uploading through its link. The domains suite runs beside this one, and a domain it
+  // adds can already have asked for a certificate: then the page head has the button.
+  await page.getByRole("button", { name: /^(upload your own|Upload certificate)$/ }).click()
   const upload = page.getByRole("dialog", { name: "Upload a certificate" })
   await upload.getByLabel("Name").fill("Shop")
   await upload.getByLabel("Certificate chain").fill(shop.chain)
