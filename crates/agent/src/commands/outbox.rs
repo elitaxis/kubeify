@@ -61,8 +61,7 @@ fn chunk_len(env: &pb::Envelope) -> usize {
 /// The system line reporting dropped output.
 fn dropped_notice(request_id: &str, d: Dropped) -> pb::Envelope {
     let text = format!(
-        "[kubeify-agent: {} line(s), {} byte(s) of output dropped: the connection to the control \
-         plane could not keep up]\n",
+        "[kubeify-agent: Output lost because the connection to the main Kubeify server was too slow. Lines: {}. Bytes: {}.]\n",
         d.lines, d.bytes
     );
     envelope(
@@ -364,8 +363,10 @@ mod tests {
         let dropped_lines: u64 = notices
             .iter()
             .map(|(_, t)| {
-                t.trim_start_matches("[kubeify-agent: ")
-                    .split(' ')
+                t.split_once("Lines: ")
+                    .unwrap()
+                    .1
+                    .split('.')
                     .next()
                     .unwrap()
                     .parse::<u64>()
@@ -514,7 +515,7 @@ mod tests {
         assert_eq!(last.request_id, "quiet");
         let c = chunk(last).unwrap();
         assert_eq!(c.stream, i32::from(pb::log_chunk::Stream::System));
-        assert!(String::from_utf8_lossy(&c.data).contains("1 line(s), 5 byte(s)"));
+        assert!(String::from_utf8_lossy(&c.data).contains("Lines: 1. Bytes: 5."));
     }
 
     /// The task holds frames while there is no stream and sends them, in

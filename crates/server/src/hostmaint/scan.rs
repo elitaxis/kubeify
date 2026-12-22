@@ -47,20 +47,27 @@ pub async fn detect(
     let outcome = hub
         .run(server.id, &AgentCommand::HostUpdatesScan { refresh }, &opts)
         .await
-        .map_err(|e| CoreError::Unavailable(format!("cannot reach the agent: {e}")));
+        .map_err(|e| {
+            CoreError::Unavailable(format!(
+                "Kubeify couldn’t reach the server. Check its connection. Details: {e}"
+            ))
+        });
     let report = match outcome {
         Ok(o) if o.state == CommandState::Succeeded => match o.output {
             Some(CommandOutput::HostUpdates(r)) => ScanReport::from(&*r),
             _ => {
-                let msg = "the agent sent no update report (update the agent)";
+                let msg = "The server didn’t report available updates. Update the Kubeify agent.";
                 db::scan_failed(&state.pool, server.id.as_uuid(), now, msg).await?;
                 return Err(CoreError::Unavailable(msg.into()));
             }
         },
         Ok(o) => {
-            let msg = o
-                .error_message
-                .unwrap_or_else(|| format!("the detection ended {}", o.state.as_str()));
+            let msg = o.error_message.unwrap_or_else(|| {
+                format!(
+                    "The update check ended with this result: {}",
+                    o.state.as_str()
+                )
+            });
             db::scan_failed(&state.pool, server.id.as_uuid(), now, &msg).await?;
             return Err(CoreError::Unavailable(msg));
         }
@@ -69,8 +76,9 @@ pub async fn detect(
             return Err(e);
         }
     };
-    let value = serde_json::to_value(&report)
-        .map_err(|e| CoreError::Internal(format!("cannot store the update report: {e}").into()))?;
+    let value = serde_json::to_value(&report).map_err(|e| {
+        CoreError::Internal(format!("Kubeify couldn’t save the update report. Details: {e}").into())
+    })?;
     db::put_scan(&state.pool, server.id.as_uuid(), now, &value).await?;
     let list = items_for(state, server, &report).await?;
     announce(state, server, &list).await;

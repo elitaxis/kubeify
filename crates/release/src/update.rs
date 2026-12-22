@@ -15,8 +15,7 @@ use crate::manifest::{Channel, DEP_POSTGRES, Manifest};
 pub enum Refusal {
     /// Not newer than what runs (downgrades go through `rollback` only).
     #[error(
-        "Kubeify {installed} is installed; {target} is not newer. Downgrades are not updates \
-         (use rollback to return to the previous release)"
+        "You’re running Kubeify {installed}. Version {target} isn’t newer. Use rollback to return to the previous version."
     )]
     NotNewer {
         /// Installed version.
@@ -26,7 +25,7 @@ pub enum Refusal {
     },
     /// The installed version is older than the release's
     /// `min_compatible_version`.
-    #[error("Kubeify {installed} cannot update directly to {target}; update to {min} first")]
+    #[error("To update Kubeify from {installed} to {target}, install {min} first.")]
     TooOld {
         /// Installed version.
         installed: Version,
@@ -37,8 +36,7 @@ pub enum Refusal {
     },
     /// The bundled Postgres major version would change.
     #[error(
-        "{target} bundles Postgres {to} but the database runs Postgres {from}; a major \
-         Postgres upgrade needs a data migration the updater does not perform"
+        "Kubeify {target} uses PostgreSQL {to}. Your database uses PostgreSQL {from}. Move your data to the new database version separately before updating."
     )]
     PostgresMajor {
         /// Requested version.
@@ -251,25 +249,25 @@ pub enum HealthVerdict {
 pub fn host_verdict(h: HostHealth, waited: Duration, deadline: Duration) -> HealthVerdict {
     if h.host_reported_failure {
         return HealthVerdict::Failed(
-            "the host's update did not pass its readiness checks and was rolled back there".into(),
+            "The server failed its health checks and rolled back the update.".into(),
         );
     }
     let missing = if !h.host_reported_success {
-        Some("the host's update is still running".to_owned())
+        Some("The server is still updating".to_owned())
     } else if h.instances_on_target < h.instances_expected {
         Some(format!(
-            "{} of {} control-plane instances run the new release",
+            "{} of {} main Kubeify servers are running the new version",
             h.instances_on_target, h.instances_expected
         ))
     } else if !h.agent_connected {
-        Some("the host's agent has not reconnected on the new release".to_owned())
+        Some("The Kubeify agent hasn’t reconnected with the new version".to_owned())
     } else {
         None
     };
     match missing {
         None => HealthVerdict::Healthy,
         Some(why) if waited >= deadline => {
-            HealthVerdict::Failed(format!("health check timed out: {why}"))
+            HealthVerdict::Failed(format!("The health check timed out. {why}."))
         }
         Some(why) => HealthVerdict::Waiting(why),
     }
@@ -331,10 +329,10 @@ impl Step {
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Preflight => "Preflight",
-            Self::ControlPlane => "Control plane",
-            Self::Contract => "Contract migrations",
-            Self::Agents => "Agents",
+            Self::Preflight => "Check before updating",
+            Self::ControlPlane => "Main Kubeify server",
+            Self::Contract => "Finish database changes",
+            Self::Agents => "Update Kubeify agents",
         }
     }
 

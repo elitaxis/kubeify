@@ -223,7 +223,7 @@ pub fn check_environment_slug(fields: &mut Fields, field: &str, slug: Option<&Sl
         fields.push(
             field,
             "name_reserved",
-            format!("environment slugs starting with '{PREVIEW_SLUG_PREFIX}' are reserved for pull request previews"),
+            format!("Kubeify reserves short names beginning with “{PREVIEW_SLUG_PREFIX}” for pull request previews. Choose another short name."),
         );
     }
 }
@@ -286,7 +286,7 @@ pub fn check_confirm(confirm: &str, expected: &str) -> Result<(), ApiError> {
         Err(ApiError::invalid_field(
             "confirm",
             "confirmation_mismatch",
-            format!("type '{expected}' to confirm"),
+            format!("Type “{expected}” to confirm."),
         ))
     }
 }
@@ -335,13 +335,13 @@ impl Fields {
 pub fn check_description(fields: &mut Fields, field: &str, d: &str) -> String {
     let d = d.trim();
     if d.chars().count() > 1000 {
-        fields.push(field, "description_too_long", "at most 1000 characters");
+        fields.push(field, "description_too_long", "Use up to 1000 characters.");
     }
     if d.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
         fields.push(
             field,
             "description_control_char",
-            "must not contain control characters",
+            "Remove control characters.",
         );
     }
     d.to_owned()
@@ -362,7 +362,7 @@ pub fn name_and_slug(
                 fields.push(
                     "slug",
                     "slug_required",
-                    "cannot derive a slug from the name; provide one",
+                    "Kubeify couldn’t make a short name from this name. Enter one yourself.",
                 );
                 None
             }
@@ -498,7 +498,7 @@ pub async fn resolve_scope(
         (None, Some(_)) => Err(ApiError::invalid_field(
             "project_id",
             "required",
-            "environment_id requires project_id",
+            "Choose a project when selecting an environment.",
         )),
         (Some(p), env) => {
             let project = load_project(state, caller, ProjectId::from_uuid(p), false).await?;

@@ -135,7 +135,7 @@ pub fn resolve_networks(
         if p.node_pod_cidrs.is_empty() {
             String::new()
         } else {
-            format!(" (its nodes use {})", join(&p.node_pod_cidrs))
+            format!(" (its servers use {})", join(&p.node_pod_cidrs))
         }
     };
     let k3s_pods: Option<IpNet> = k3s::DEFAULT_CLUSTER_CIDR.parse().ok();
@@ -148,7 +148,10 @@ pub fn resolve_networks(
                 fields.push(
                     "cluster_cidr",
                     "cidr_mismatch",
-                    format!("does not contain every node's pod range{}", hint()),
+                    format!(
+                        "The range doesn’t include all addresses for app copies on every server{}.",
+                        hint()
+                    ),
                 );
                 None
             }
@@ -162,8 +165,7 @@ pub fn resolve_networks(
                     "cluster_cidr",
                     "cluster_networks_required",
                     format!(
-                        "Kubeify cannot tell this cluster's pod network{}: give it (the tenant \
-                         egress policy excludes it)",
+                        "Enter the cluster’s address range for app copies{}. Kubeify needs it to restrict outgoing traffic.",
                         hint()
                     ),
                 );
@@ -198,8 +200,7 @@ pub fn resolve_networks(
                 fields.push(
                     "service_cidr",
                     "cluster_networks_required",
-                    "Kubeify cannot tell this cluster's Service network: give it (the tenant \
-                     egress policy excludes it)",
+                    "Enter the cluster’s service address range so Kubeify can restrict outgoing traffic.",
                 );
                 None
             }

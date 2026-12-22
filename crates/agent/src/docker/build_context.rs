@@ -107,7 +107,7 @@ async fn download(
     let mut client = clients
         .borrow()
         .clone()
-        .ok_or_else(|| unavailable("not connected to the control plane"))?;
+        .ok_or_else(|| unavailable("This server isn’t connected to the main Kubeify server."))?;
     let mut stream = client
         .fetch_build_context(pb::BuildContextRequest {
             context_id: r.context_id.clone(),

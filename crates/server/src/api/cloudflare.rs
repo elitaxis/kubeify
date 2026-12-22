@@ -209,7 +209,7 @@ fn clean_token(t: &str) -> Result<String, ApiError> {
         return Err(ApiError::invalid_field(
             "api_token",
             "token_invalid",
-            "paste the API token Cloudflare showed (one line, no spaces)",
+            "Paste the Cloudflare API token on one line without spaces.",
         ));
     }
     Ok(t.to_owned())
@@ -224,7 +224,7 @@ fn clean_account(a: Option<&str>) -> Result<Option<String>, ApiError> {
         Some(_) => Err(ApiError::invalid_field(
             "account_id",
             "account_invalid",
-            "a Cloudflare account ID (letters and digits)",
+            "Enter the Cloudflare account ID using letters and numbers.",
         )),
     }
 }
@@ -242,14 +242,18 @@ async fn verify(state: &AppState, token: &str, account: Option<&str>) -> Result<
     .await
     {
         Ok(o) => o,
-        Err(_) => Outcome::bare("error", Some("Cloudflare did not answer in time".into())),
+        Err(_) => Outcome::bare(
+            "error",
+            Some("Cloudflare didn’t respond in time. Try again.".into()),
+        ),
     };
     if out.status == "failed" {
         return Err(ApiError::invalid_field(
             "api_token",
             "token_refused",
-            out.error
-                .unwrap_or_else(|| "Cloudflare refused the token".into()),
+            out.error.unwrap_or_else(|| {
+                "Cloudflare rejected the token. Check it or create a new one.".into()
+            }),
         ));
     }
     Ok(out)
@@ -324,7 +328,7 @@ async fn refuse_duplicate(
         .find(|c| c.token_id.as_deref() == Some(token_id.as_str()) && Some(c.id) != except)
     {
         return Err(CoreError::Conflict(format!(
-            "this token is already connected as \"{}\"",
+            "This token is already connected as “{}”.",
             c.name
         ))
         .into());
@@ -653,11 +657,11 @@ impl Leftovers {
     /// Why one custom hostname's removal is stuck.
     fn why(l: &kubeify_db::custom_hostnames::Leftover) -> String {
         match l.blocked.as_deref() {
-            Some("auth") => "the token is refused".to_owned(),
-            Some("zone_gone") => "the zone is no longer in the account".to_owned(),
+            Some("auth") => "Cloudflare rejected the token".to_owned(),
+            Some("zone_gone") => "The domain is no longer in this Cloudflare account".to_owned(),
             _ => match &l.last_error {
-                Some(e) => format!("failing for more than a day: {e}"),
-                None => "failing for more than a day".to_owned(),
+                Some(e) => format!("The connection has failed for more than a day. Details: {e}"),
+                None => "The connection has failed for more than a day".to_owned(),
             },
         }
     }
@@ -710,21 +714,21 @@ impl Leftovers {
         let removing = self.removing();
         if !removing.is_empty() {
             parts.push(format!(
-                "{} customer domain(s) being removed ({})",
+                "customer domains still being removed ({}): {}",
                 removing.len(),
                 short_list(&removing)
             ));
         }
         if !stuck.is_empty() {
             parts.push(format!(
-                "{} customer domain(s) whose removal cannot succeed as things stand: {}",
+                "customer domains that can’t be removed ({}): {}",
                 stuck.len(),
                 short_list(&stuck)
             ));
         }
         if !self.released().is_empty() {
             parts.push(format!(
-                "the records of names it no longer manages, which stay as they are ({})",
+                "records Kubeify no longer manages, which will stay in place ({})",
                 short_list(self.released())
             ));
         }
@@ -745,11 +749,11 @@ impl Leftovers {
     ) -> ApiError {
         let removing = !self.removing().is_empty();
         let advice = if removing {
-            "; try again in a minute: customer domains are never left at Cloudflare while Kubeify can still remove them (Cloudflare bills them)"
+            ". Try again in a minute. Cloudflare charges for customer domains, so Kubeify must finish removing them first."
         } else if self.has_stuck() {
-            ". Update the token or add the zone back to let Kubeify remove them, or delete anyway to leave all of it at Cloudflare as it is (Cloudflare keeps billing the customer domains and sending their visitors to your servers until you remove them in its dashboard)"
+            ". Update the token or add the zone back so Kubeify can remove them. If you delete anyway, everything stays at Cloudflare. Cloudflare keeps charging for customer domains and sending visitors to your servers until you remove them in Cloudflare’s dashboard."
         } else {
-            ". Wait a minute for Kubeify to clean up (remove the domains first, or turn off DNS management to keep the records as yours), or delete anyway to leave all of it at Cloudflare as it is"
+            ". Remove the domains first or turn off DNS management to keep the records, then wait a minute. If you delete anyway, everything stays at Cloudflare."
         };
         let reason = if removing {
             reason_wait
@@ -989,7 +993,7 @@ async fn list(state: &AppState, owner: Owner) -> Result<CloudflareConnectionList
             .into_iter()
             .map(|n| {
                 let message = format!(
-                    "{} of {}'s domains ({}{}) are in zones only the instance's Cloudflare connection holds. Since the instance has several organizations, Kubeify no longer keeps their DNS records, origin certificates and SSL rules through it (the records stay at Cloudflare as they are). Connect {}'s own Cloudflare token under that organization's Settings → Cloudflare.",
+                    "{} of {}’s domains ({}{}) rely on the shared Cloudflare connection. Because this Kubeify now has several organizations, Kubeify stopped managing their DNS records, server certificates and SSL rules. Existing Cloudflare records stay in place. Connect {}’s own token under Settings → Cloudflare.",
                     n.count,
                     n.org_name,
                     n.hostnames.iter().take(3).cloned().collect::<Vec<_>>().join(", "),

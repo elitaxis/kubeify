@@ -129,7 +129,7 @@ fn unreachable_error(what: &str, e: &ureq::Error) -> RuntimeError {
     RuntimeError::new(
         "registry_unreachable",
         format!(
-            "cannot reach the registry ({what}): {}",
+            "Kubeify couldn’t reach the image registry ({what}). Details: {}",
             kubeify_core::validate::net::short_summary(&e.to_string(), 200)
         ),
     )
@@ -209,7 +209,7 @@ impl Client {
             if certs.is_empty() {
                 return Err(RuntimeError::new(
                     "invalid_command",
-                    "the registry's CA bundle holds no certificate",
+                    "The image registry’s certificate file contains no certificates. Check the file.",
                 ));
             }
             tls = tls.root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)));
@@ -372,7 +372,7 @@ impl Client {
                 let Some(rest) = realm.strip_prefix("https://") else {
                     return Err(RuntimeError::new(
                         "push_failed",
-                        "the registry's token service is not HTTPS; refusing to send credentials",
+                        "Kubeify won’t send sign-in details over an unencrypted connection. Set up HTTPS for the image registry’s token service.",
                     ));
                 };
                 let host_port = rest.split(['/', '?']).next().unwrap_or_default();
@@ -396,7 +396,10 @@ impl Client {
                 if a.status != 200 {
                     return Err(RuntimeError::new(
                         "push_failed",
-                        format!("the registry's token service answered {}", a.status),
+                        format!(
+                            "Kubeify couldn’t get access to the image registry. The token service returned {}.",
+                            a.status
+                        ),
                     ));
                 }
                 let v: Value = serde_json::from_slice(&a.body).unwrap_or_default();
@@ -407,7 +410,7 @@ impl Client {
                 if token.is_empty() {
                     return Err(RuntimeError::new(
                         "push_failed",
-                        "the registry's token service returned no token",
+                        "The image registry’s sign-in service didn’t return an access token.",
                     ));
                 }
                 Auth::Bearer(token.to_owned())
@@ -476,13 +479,17 @@ impl Client {
             404 => {
                 return Err(RuntimeError::new(
                     "push_failed",
-                    format!("the registry has no {repo}@{reference} (was it removed?)"),
+                    format!(
+                        "The image registry has no image at {repo}@{reference}. Check whether it was removed."
+                    ),
                 ));
             }
             s => {
                 return Err(RuntimeError::new(
                     "push_failed",
-                    format!("reading {repo}@{reference}: the registry answered {s}"),
+                    format!(
+                        "Kubeify couldn’t read {repo}@{reference}. The image registry returned {s}."
+                    ),
                 ));
             }
         }
@@ -490,7 +497,7 @@ impl Client {
             return Err(RuntimeError::new(
                 "push_failed",
                 format!(
-                    "the registry returned a manifest for {repo}@{reference} that does not match its digest"
+                    "The file from the image registry for {repo}@{reference} doesn’t match its fingerprint."
                 ),
             ));
         }
@@ -532,13 +539,13 @@ impl Client {
             200 => Err(RuntimeError::new(
                 "push_failed",
                 format!(
-                    "the registry returned a blob for {repo}@{digest} that does not match its digest"
+                    "The image file for {repo}@{digest} from the image registry doesn’t match the requested version."
                 ),
             )),
             401 | 403 => Err(refused(a.status)),
             s => Err(RuntimeError::new(
                 "push_failed",
-                format!("reading {repo}@{digest}: the registry answered {s}"),
+                format!("Kubeify couldn’t read {repo}@{digest}. The image registry returned {s}."),
             )),
         }
     }
@@ -572,7 +579,7 @@ impl Client {
                 return Err(RuntimeError::new(
                     "push_failed",
                     format!(
-                        "pushing {repo}:{reference}: the registry answered {s}: {}",
+                        "Kubeify couldn’t upload {repo}:{reference}. The image registry returned {s}: {}",
                         kubeify_core::validate::net::short_summary(&detail, 200)
                     ),
                 ));
@@ -582,7 +589,7 @@ impl Client {
             return Err(RuntimeError::new(
                 "push_failed",
                 format!(
-                    "the registry stored {repo}:{reference} as {} although it is {digest}",
+                    "The image registry saved {repo}:{reference} as {} instead of the expected version {digest}.",
                     a.digest
                 ),
             ));
@@ -611,7 +618,10 @@ impl Client {
         if a.status != 202 || a.location.is_empty() {
             return Err(RuntimeError::new(
                 "push_failed",
-                format!("starting an upload: the registry answered {}", a.status),
+                format!(
+                    "Kubeify couldn’t start the upload. The image registry returned {}.",
+                    a.status
+                ),
             ));
         }
         let loc = if a.location.starts_with("https://") {
@@ -636,7 +646,10 @@ impl Client {
         if a.status != 201 {
             return Err(RuntimeError::new(
                 "push_failed",
-                format!("uploading a blob: the registry answered {}", a.status),
+                format!(
+                    "Kubeify couldn’t upload the image file. The image registry returned {}.",
+                    a.status
+                ),
             ));
         }
         Ok(digest)
@@ -647,7 +660,7 @@ fn refused(status: u16) -> RuntimeError {
     RuntimeError::new(
         "push_failed",
         format!(
-            "the registry refused the build's credentials ({status}); check the org's registry username and password (Settings, Registry)"
+            "The image registry rejected the sign-in details for this build. Check the organization’s username and password in Settings → Registry. Details: {status}"
         ),
     )
 }
@@ -679,7 +692,7 @@ async fn entries_of(client: &Client, repo: &str, digest: &str) -> Result<Vec<Val
     let doc: Value = serde_json::from_slice(&body).map_err(|e| {
         RuntimeError::new(
             "push_failed",
-            format!("{repo}@{digest} is not a valid manifest: {e}"),
+            format!("Kubeify couldn’t read the list of files for {repo}@{digest}. Details: {e}"),
         )
     })?;
     match ct.as_str() {
@@ -701,7 +714,7 @@ async fn entries_of(client: &Client, repo: &str, digest: &str) -> Result<Vec<Val
             if !config.starts_with("sha256:") {
                 return Err(RuntimeError::new(
                     "push_failed",
-                    format!("{repo}@{digest} names no config"),
+                    format!("The image {repo}@{digest} doesn’t list its configuration file."),
                 ));
             }
             let cfg: Value =
@@ -716,7 +729,7 @@ async fn entries_of(client: &Client, repo: &str, digest: &str) -> Result<Vec<Val
             if platform_key(&platform).is_none() {
                 return Err(RuntimeError::new(
                     "push_failed",
-                    format!("{repo}@{digest} does not say its platform"),
+                    format!("The image {repo}@{digest} doesn’t say which platform it runs on."),
                 ));
             }
             Ok(vec![json!({
@@ -728,7 +741,7 @@ async fn entries_of(client: &Client, repo: &str, digest: &str) -> Result<Vec<Val
         }
         other => Err(RuntimeError::new(
             "push_failed",
-            format!("{repo}@{digest} has an unsupported media type '{other}'"),
+            format!("The image {repo}@{digest} uses a format Kubeify can’t read (“{other}”)."),
         )),
     }
 }
@@ -745,14 +758,14 @@ pub fn index_document(entries: Vec<Value>) -> Result<(String, Vec<u8>), RuntimeE
         if !seen.insert(key.clone()) {
             return Err(RuntimeError::new(
                 "image_index_conflict",
-                format!("two builds produced an image for {key}; each platform may be built once"),
+                format!("Two builds produced an image for {key}. Build each platform only once."),
             ));
         }
     }
     if entries.is_empty() {
         return Err(RuntimeError::new(
             "push_failed",
-            "the per-platform builds produced no image",
+            "None of the platform builds produced an image.",
         ));
     }
     let media = if entries.iter().all(|e| e["mediaType"] == DOCKER_MANIFEST) {
@@ -769,7 +782,12 @@ pub fn index_document(entries: Vec<Value>) -> Result<(String, Vec<u8>), RuntimeE
 /// (`repository:tag@digest`, how builds report what they pushed) gives the
 /// digest; the tag is dropped.
 fn split_ref(r: &str, address: &str) -> Result<(String, String), RuntimeError> {
-    let bad = || RuntimeError::new("invalid_command", format!("image reference {r}"));
+    let bad = || {
+        RuntimeError::new(
+            "invalid_command",
+            format!("Check the image name and version in “{r}”."),
+        )
+    };
     ImageRef::parse(r).map_err(|_| bad())?;
     let rest = r
         .strip_prefix(address)
@@ -814,11 +832,11 @@ pub async fn push_with(
     let registry = cmd
         .registry
         .as_ref()
-        .ok_or_else(|| RuntimeError::new("invalid_command", "no registry"))?;
+        .ok_or_else(|| RuntimeError::new("invalid_command", "Choose an image registry first."))?;
     if cmd.images.is_empty() {
         return Err(RuntimeError::new(
             "invalid_command",
-            "no image index to push",
+            "There’s no list of platform images to upload.",
         ));
     }
     let client = Client::with_connect_overrides(
@@ -835,13 +853,13 @@ pub async fn push_with(
         if tag.starts_with("sha256:") || !super::build::valid_tag(&repo, &tag) {
             return Err(RuntimeError::new(
                 "invalid_command",
-                format!("index tag {}", img.push_ref),
+                format!("Check the version tag in “{}”.", img.push_ref),
             ));
         }
         if img.sources.is_empty() || img.sources.len() > MAX_SOURCES {
             return Err(RuntimeError::new(
                 "invalid_command",
-                format!("an index lists 1 to {MAX_SOURCES} images"),
+                format!("Choose 1 to {MAX_SOURCES} images for the list of platforms."),
             ));
         }
         let mut entries = Vec::new();
@@ -853,7 +871,7 @@ pub async fn push_with(
             if src_repo != repo || !digest.starts_with("sha256:") {
                 return Err(RuntimeError::new(
                     "invalid_command",
-                    format!("{s} is not pinned in {repo}"),
+                    format!("Choose an exact version from {repo} instead of “{s}”."),
                 ));
             }
             entries.extend(entries_of(&client, &repo, &digest).await?);

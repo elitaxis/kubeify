@@ -187,7 +187,7 @@ impl BackupAgent {
         if self.mesh_tls().is_none() {
             return Err(RuntimeError::new(
                 "identity_missing",
-                "the agent has no node identity",
+                "Kubeify couldn’t load this server’s identity.",
             ));
         }
         // The certificate is re-read as it is renewed (every ~14 days),
@@ -285,7 +285,12 @@ impl BackupAgent {
             .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t.seconds).ok())
             .unwrap_or_else(time::OffsetDateTime::now_utc);
 
-        stage(report, 2, "destinations", "connecting to the destinations");
+        stage(
+            report,
+            2,
+            "destinations",
+            "Connecting to backup destinations",
+        );
         let mut opened = Vec::new();
         let mut open_failures = Vec::new();
         for spec in &cmd.destinations {
@@ -297,7 +302,7 @@ impl BackupAgent {
                 Err(e) => {
                     report.log(
                         pb::log_chunk::Stream::System,
-                        &format!("destination {}: {}", spec.id, e.message),
+                        &format!("Destination {}: {}", spec.id, e.message),
                     );
                     open_failures.push(pb::BackupDestinationOutcome {
                         id: spec.id.clone(),
@@ -312,7 +317,7 @@ impl BackupAgent {
             return Err(RuntimeError::new(
                 "backup_destinations_failed",
                 format!(
-                    "no destination is reachable: {}",
+                    "Kubeify couldn’t reach any backup destination. Details: {}",
                     open_failures
                         .iter()
                         .map(|o| format!("{}: {}", o.id, o.error))
@@ -346,7 +351,7 @@ impl BackupAgent {
         } else if cmd.scope == kubeify_core::selfbackup::SCOPE {
             return Err(RuntimeError::new(
                 "invalid_command",
-                "a Kubeify self-backup needs the manifest signing key",
+                "Kubeify needs a signing key to protect the list of backup files.",
             ));
         }
         let total = cmd.artifacts.len().max(1);
@@ -408,7 +413,7 @@ impl BackupAgent {
                         h.remove().await;
                     }
                     writer.abort().await;
-                    return Err(RuntimeError::new("cancelled", "the backup was cancelled"));
+                    return Err(RuntimeError::new("cancelled", "Cancelled the backup."));
                 }
             };
             if let Some(h) = &helper {
@@ -418,7 +423,7 @@ impl BackupAgent {
                 Ok(entry) => report.log(
                     pb::log_chunk::Stream::System,
                     &format!(
-                        "{}: {} bytes → {} stored (SHA-256 {})",
+                        "{}: {} bytes before storage, {} stored (fingerprint: SHA-256 {}).",
                         entry.name, entry.plaintext_size, entry.stored_size, entry.stored_sha256
                     ),
                 ),
@@ -428,7 +433,7 @@ impl BackupAgent {
                 }
             }
         }
-        stage(report, 95, "manifest", "writing the manifest");
+        stage(report, 95, "manifest", "Saving the list of backup files");
         let rep = writer
             .finish()
             .await
@@ -483,7 +488,7 @@ impl BackupAgent {
         if !destination::valid_key(&cmd.dir) {
             return Err(RuntimeError::new("invalid_command", "backup directory"));
         }
-        stage(report, 2, "manifest", "reading the manifest");
+        stage(report, 2, "manifest", "Reading the list of backup files");
         let src = self.open(spec).await?;
         let manifest = artifact::read_manifest(src.as_ref(), &cmd.dir)
             .await
@@ -494,13 +499,13 @@ impl BackupAgent {
         if manifest.meta.backup_id != backup_id {
             return Err(RuntimeError::new(
                 "restore_verify_failed",
-                "the manifest belongs to another backup",
+                "This file list belongs to a different backup.",
             ));
         }
         if !cmd.expected_manifest_mac.is_empty() && manifest.mac != cmd.expected_manifest_mac {
             return Err(RuntimeError::new(
                 "restore_verify_failed",
-                "the manifest differs from the one recorded when the backup was made",
+                "The list of backup files has changed since Kubeify made the backup.",
             ));
         }
         let mut wanted = Vec::new();
@@ -512,7 +517,7 @@ impl BackupAgent {
                 .ok_or_else(|| {
                     RuntimeError::new(
                         "restore_verify_failed",
-                        format!("the backup has no artifact {}", a.name),
+                        format!("The backup doesn’t include the file {}.", a.name),
                     )
                 })?
                 .clone();
@@ -546,7 +551,7 @@ impl BackupAgent {
                         r.map_err(|e| RuntimeError::new("restore_download_failed", e.to_string()))?;
                     }
                     () = cancel.cancelled() => {
-                        return Err(RuntimeError::new("cancelled", "the restore was cancelled"));
+                        return Err(RuntimeError::new("cancelled", "Cancelled the restore."));
                     }
                 }
                 stage(report, pct + 2, "verify", &entry.name);
@@ -556,7 +561,7 @@ impl BackupAgent {
                 report.log(
                     pb::log_chunk::Stream::System,
                     &format!(
-                        "{}: verified ({} bytes stored, SHA-256 {}; {} bytes decrypted)",
+                        "{}: Kubeify checked {} stored bytes (fingerprint: SHA-256 {}) and decrypted {} bytes.",
                         entry.name, entry.stored_size, entry.stored_sha256, entry.plaintext_size
                     ),
                 );
@@ -579,7 +584,7 @@ impl BackupAgent {
             // drops a restore between this check and the write (DS 7–8 N2).
             report.write_started();
             if cancel.is_cancelled() {
-                return Err(RuntimeError::new("cancelled", "the restore was cancelled"));
+                return Err(RuntimeError::new("cancelled", "Cancelled the restore."));
             }
             for (i, (target, entry)) in wanted.iter().enumerate() {
                 let pct = 50 + u32::try_from(i * 45 / wanted.len().max(1)).unwrap_or(0);
@@ -750,7 +755,7 @@ async fn restore_into(
     let docker = docker.ok_or_else(|| {
         RuntimeError::new(
             "docker_unavailable",
-            "Docker is not available on this agent",
+            "Docker is unavailable on this server. Check that it’s running.",
         )
     })?;
     match &target.target {
@@ -762,7 +767,7 @@ async fn restore_into(
                 return Err(RuntimeError::new(
                     "restore_failed",
                     format!(
-                        "the restore command exited with status {}: {}",
+                        "The restore failed (code {}). Details: {}",
                         r.exit_code,
                         tail(&r.output)
                     ),
@@ -826,7 +831,7 @@ async fn kube_exec_restore(
         return Err(RuntimeError::new(
             "restore_failed",
             format!(
-                "the restore command exited with status {}: {}",
+                "The restore failed (code {}). Details: {}",
                 r.exit_code,
                 tail(&r.output)
             ),
@@ -861,7 +866,10 @@ async fn kube_scratch_restore(
         if r.exit_code != 0 {
             return Err(RuntimeError::new(
                 "restore_test_failed",
-                format!("seeding the data failed: {}", tail(&r.output)),
+                format!(
+                    "Kubeify couldn’t load the starting data. Details: {}",
+                    tail(&r.output)
+                ),
             ));
         }
         bytes = r.bytes;
@@ -887,7 +895,7 @@ async fn kube_scratch_restore(
             return Err(RuntimeError::new(
                 "restore_test_failed",
                 format!(
-                    "the throwaway database did not become ready: {}",
+                    "The temporary database didn’t become ready. Details: {}",
                     tail(&last)
                 ),
             ));
@@ -902,7 +910,7 @@ async fn kube_scratch_restore(
             return Err(RuntimeError::new(
                 "restore_test_failed",
                 format!(
-                    "the restore exited with status {}: {}",
+                    "The restore failed (code {}). Details: {}",
                     r.exit_code,
                     tail(&r.output)
                 ),
@@ -969,7 +977,7 @@ async fn volume_restore(
         return Err(RuntimeError::new(
             "restore_failed",
             format!(
-                "writing the volume failed with status {}: {}",
+                "Kubeify couldn’t restore the files to storage (code {}). Details: {}",
                 r.exit_code,
                 tail(&r.output)
             ),
@@ -1026,7 +1034,10 @@ async fn scratch_restore(
             if r.exit_code != 0 {
                 return Err(RuntimeError::new(
                     "restore_test_failed",
-                    format!("seeding the data file failed: {}", tail(&r.output)),
+                    format!(
+                        "Kubeify couldn’t load the starting data file. Details: {}",
+                        tail(&r.output)
+                    ),
                 ));
             }
             bytes = r.bytes;
@@ -1054,7 +1065,7 @@ async fn scratch_restore(
                 return Err(RuntimeError::new(
                     "restore_test_failed",
                     format!(
-                        "the throwaway database did not become ready: {}",
+                        "The temporary database didn’t become ready. Details: {}",
                         tail(&last)
                     ),
                 ));
@@ -1069,7 +1080,7 @@ async fn scratch_restore(
                 return Err(RuntimeError::new(
                     "restore_test_failed",
                     format!(
-                        "the restore exited with status {}: {}",
+                        "The restore failed (code {}). Details: {}",
                         r.exit_code,
                         tail(&r.output)
                     ),
@@ -1135,7 +1146,7 @@ fn store_listen_address(cfg: &StoreConfig) -> Result<String, RuntimeError> {
     if ip.is_unspecified() {
         return Err(RuntimeError::new(
             "invalid_command",
-            "the backup store is never published on every address",
+            "Choose a specific address for backup storage. Kubeify won’t make it available on all addresses.",
         ));
     }
     Ok(std::net::SocketAddr::new(ip, cfg.port).to_string())

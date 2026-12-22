@@ -93,7 +93,7 @@ fn approved_ids(n: &db::DnsName, ids: &[String]) -> Result<Vec<String>, ApiError
 fn changed_since(host: &str) -> ApiError {
     crate::auth::with_reason(
         CoreError::Conflict(format!(
-            "the records at {host} changed since they were listed; review them again"
+            "The records for {host} changed. Review them again."
         )),
         "records_changed",
     )
@@ -191,7 +191,7 @@ pub struct OrgCloudflareDns {
 
 fn not_in_conflict(host: &str) -> ApiError {
     CoreError::Conflict(format!(
-        "{host} has no records to take over (it is not in conflict)"
+        "There are no conflicting records to take over for {host}."
     ))
     .into()
 }
@@ -515,7 +515,7 @@ pub async fn take_over_zone(
         return Err(ApiError::invalid_field(
             "names",
             "empty",
-            "list the names to take over",
+            "Choose the domains whose records you want Kubeify to manage.",
         ));
     }
     let rows: Vec<db::DnsName> = db::list_names(&state.pool)
@@ -853,7 +853,9 @@ pub async fn set_zone_strict(
     let after = client
         .set_zone_setting(&zone.id, "ssl", &json!("strict"))
         .await
-        .map_err(|e| CoreError::Conflict(format!("Cloudflare refused the change: {e}")))?;
+        .map_err(|e| {
+            CoreError::Conflict(format!("Cloudflare rejected the change. Details: {e}"))
+        })?;
     let mode = after.value.as_str().unwrap_or_default().to_owned();
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     if let Some(mut zs) = db::list_zone_states(&mut *m.conn())
@@ -929,7 +931,7 @@ pub async fn resolve_fallback_review(
             return Err(ApiError::invalid_field(
                 "decision",
                 "invalid",
-                "`ours` or `not_ours`",
+                "Confirm whether these records belong to this Kubeify.",
             ));
         }
     };
@@ -956,7 +958,7 @@ pub async fn resolve_fallback_review(
     if !db::fence_exclusive(m.conn()).await? {
         return Err(crate::auth::with_reason(
             CoreError::Conflict(
-                "Kubeify is talking to Cloudflare right now (a DNS or customer domains pass); nothing changed. Try again in a minute.".into(),
+                "Kubeify is checking DNS or customer domains with Cloudflare. Nothing changed. Try again in a minute.".into(),
             ),
             "operation_running",
         ));
@@ -964,7 +966,7 @@ pub async fn resolve_fallback_review(
     db::release_name(
         m.conn(),
         &req.fallback_origin,
-        "a fallback origin someone else set names this record (the owner said so): Kubeify left both at Cloudflare",
+        "Someone else’s fallback address uses this record. Kubeify left both at Cloudflare.",
     )
     .await?;
     kubeify_db::custom_hostnames::delete_zone(&mut *m.conn(), &z.zone_id).await?;
@@ -1037,7 +1039,7 @@ pub async fn reset_ownership(
     let Some(r) = db::reset_ownership(m.conn()).await? else {
         return Err(crate::auth::with_reason(
             CoreError::Conflict(format!(
-                "Kubeify is talking to Cloudflare right now (a DNS or customer domains pass, or a customer domain operation); nothing changed. Try again in {} minutes.",
+                "Kubeify is updating DNS or customer domains at Cloudflare. Nothing changed. Try again in {} minutes.",
                 db::OPERATION_LEASE_SECS.div_ceil(60)
             )),
             "operation_running",

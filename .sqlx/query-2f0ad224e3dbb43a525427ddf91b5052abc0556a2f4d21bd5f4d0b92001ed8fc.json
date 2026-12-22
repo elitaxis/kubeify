@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_commands\n           SET payload = ''::bytea,\n               cancel_requested_at = COALESCE(cancel_requested_at, now()),\n               cancel_reason = COALESCE(cancel_reason, 'The organization was deleted.')\n           WHERE org_id = $1 AND state = 'running'\n           RETURNING id AS \"id: AgentCommandId\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: AgentCommandId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2f0ad224e3dbb43a525427ddf91b5052abc0556a2f4d21bd5f4d0b92001ed8fc"
+}

@@ -373,7 +373,8 @@ async fn wrong_credentials_fail_clearly_and_never_leak() {
     .unwrap_err();
     assert_eq!(e.code, "push_failed", "{}", e.message);
     assert!(
-        e.message.contains("refused the build's credentials"),
+        e.message
+            .contains("rejected the sign-in details for this build"),
         "{}",
         e.message
     );

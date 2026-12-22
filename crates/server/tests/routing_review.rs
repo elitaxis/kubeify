@@ -88,7 +88,7 @@ async fn panel_domain_changes_wait_for_readiness_while_bootstrap_is_closed() {
         412,
     );
     let detail = r["detail"].as_str().unwrap();
-    assert!(detail.contains("new.panel-test.net is not ready"), "{r}");
+    assert!(detail.contains("new.panel-test.net isn’t ready"), "{r}");
     assert!(detail.contains("stays at old.panel-test.net"), "{r}");
     let v = expect(&api.get("/api/v1/instance/routing").await, 200);
     assert_eq!(v["panel_domain"], "old.panel-test.net");
@@ -587,7 +587,10 @@ async fn instance_names_are_checked_both_ways() {
     let (st, v) = add_domain(&api, &ra, "gen.t3.net").await;
     assert_eq!(st, 409, "{v}");
     assert!(
-        v["detail"].as_str().unwrap().contains("wildcard base"),
+        v["detail"]
+            .as_str()
+            .unwrap()
+            .contains("generated addresses"),
         "{v}"
     );
 
@@ -764,7 +767,7 @@ async fn http01_paths_fall_back_and_report_when_missing() {
     assert!(acme_mesh_urls(&mut conn).await.unwrap().is_empty());
     let why = http01_blocked(&mut conn, edge).await.unwrap().unwrap();
     assert!(
-        why.contains("no HTTP-01 challenge path from server edge-1"),
+        why.contains("certificate provider can’t reach Kubeify through edge-1"),
         "{why}"
     );
     assert_eq!(http01_blocked(&mut conn, cp).await.unwrap(), None);
@@ -791,7 +794,9 @@ async fn http01_paths_fall_back_and_report_when_missing() {
             .await,
             200,
         );
-        if v.to_string().contains("no HTTP-01 challenge path") {
+        if v.to_string()
+            .contains("certificate provider can’t reach Kubeify through")
+        {
             break v;
         }
         assert!(tokio::time::Instant::now() < deadline, "{v}");
@@ -880,7 +885,7 @@ async fn certificates_only_for_names_no_one_else_routes() {
         v["detail"]
             .as_str()
             .unwrap()
-            .contains("another organization"),
+            .contains("Only the organization handling traffic for"),
         "{v}"
     );
     let (st, v) = order(org_b.clone(), json!(["www.free.c5.net", "panel.c5.net"])).await;
@@ -906,7 +911,11 @@ async fn certificates_only_for_names_no_one_else_routes() {
         .await
         .err()
         .unwrap();
-    assert!(e.to_string().contains("another organization"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("Only the organization handling traffic for"),
+        "{e}"
+    );
     s.shutdown().await;
 }
 
@@ -978,7 +987,10 @@ async fn own_generated_names_get_certificates() {
     let (st, v) = order(org_a_s.clone(), json!(["free.gen.r3c5.net"])).await;
     assert_eq!(st.as_u16(), 409, "{v}");
     assert!(
-        v["detail"].as_str().unwrap().contains("generates names"),
+        v["detail"]
+            .as_str()
+            .unwrap()
+            .contains("generates addresses"),
         "{v}"
     );
     // The order passes the name check (it fails reaching the closed CA).
@@ -992,7 +1004,7 @@ async fn own_generated_names_get_certificates() {
         .unwrap();
     let e = e.to_string();
     assert!(
-        !e.contains("no certificate for") && !e.contains("generates names"),
+        !e.contains("couldn’t get a certificate for") && !e.contains("generates addresses"),
         "{e}"
     );
 

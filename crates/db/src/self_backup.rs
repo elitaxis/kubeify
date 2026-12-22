@@ -659,7 +659,7 @@ pub async fn mark_restored(conn: &mut PgConnection, id: Uuid) -> Result<(), DbEr
     sqlx::query!(
         r#"UPDATE self_backups
            SET status = 'failed', finished_at = now(),
-               error = 'interrupted: the control plane was restored from another backup'
+               error = 'The backup was interrupted because the main Kubeify server was restored from another backup.'
            WHERE id <> $1 AND status IN ('queued', 'running')"#,
         id
     )

@@ -405,7 +405,9 @@ async fn shared_references_respect_group_permissions() {
         200,
     );
     assert!(
-        w["warnings"].to_string().contains("attached"),
+        w["warnings"]
+            .to_string()
+            .contains("attach the shared group “vault”"),
         "warned: {w}"
     );
     let resolved = expect(
@@ -553,9 +555,7 @@ async fn resource_references_respect_secret_permissions() {
         201,
     );
     assert!(
-        short["warnings"]
-            .to_string()
-            .contains("too short to be masked"),
+        short["warnings"].to_string().contains("Kubeify can’t hide"),
         "{short}"
     );
     for (name, value, secret) in [("PASSWORD", "db-root-secret", true), ("USER", "app", false)] {
@@ -1601,7 +1601,7 @@ async fn rollback_to_a_retired_image_is_refused() {
         refused["detail"]
             .as_str()
             .unwrap()
-            .contains("rollback window"),
+            .contains("You can’t roll back to deploy"),
         "{refused}"
     );
     expect(
@@ -1941,7 +1941,7 @@ async fn retired_releases_stay_unavailable_after_keep_images_grows() {
         refused["detail"]
             .as_str()
             .unwrap()
-            .contains("rollback window"),
+            .contains("You can’t roll back to deploy"),
         "{refused}"
     );
     c.s.shutdown().await;
@@ -2320,7 +2320,7 @@ async fn group_secrets_need_read_secret_to_attach_or_reference() {
     assert!(
         added["warnings"]
             .to_string()
-            .contains("attached to 1 resource"),
+            .contains("shared with 1 resource"),
         "{added}"
     );
     // Detached and attached again, it now needs `env:read_secret`.
@@ -2688,7 +2688,10 @@ async fn public_databases_serve_tls_from_the_internal_ca() {
         200,
     );
     let warning = exposed["warning"].as_str().unwrap();
-    assert!(warning.contains("cannot refuse unencrypted"), "{warning}");
+    assert!(
+        warning.contains("also accepts unencrypted connections"),
+        "{warning}"
+    );
     let view = &exposed["database"];
     assert_eq!(view["public"], true);
     let tls = &view["connection"]["tls"];

@@ -209,7 +209,7 @@ test("a resource's Security tab lists counts, fixable findings and the fix actio
   const unavailable = page.getByText("The scanner needs a newer Kubeify agent on the server").or(page.getByText("Scanning isn’t available on this server right now"))
   await expect(unavailable.or(page.getByRole("button", { name: "Scan again" }).and(page.locator("[aria-busy=true]"))).first()).toBeVisible()
   await expect(unavailable.first()).toBeVisible({ timeout: 30_000 })
-  await expect(page.getByText(/The server is offline|needs a newer agent on this server/)).toBeVisible()
+  await expect(page.getByText(/The server is offline|needs a newer Kubeify agent on this server/)).toBeVisible()
   await expect(page.locator('[data-severity="critical"]')).toContainText("1 fixable")
 })
 

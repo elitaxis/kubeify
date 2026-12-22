@@ -164,7 +164,7 @@ impl ImageRef {
         }
         if !is_sha256_digest(&self.digest) {
             return Err(ManifestError::Invalid(format!(
-                "image {what}: digest must be sha256:<64 hex>, got '{}'",
+                "Check the exact version for {what}. Replace “{}” with sha256: followed by 64 hexadecimal characters.",
                 self.digest
             )));
         }

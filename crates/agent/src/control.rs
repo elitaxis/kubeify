@@ -214,7 +214,7 @@ pub async fn run(
     let mut warnings: Vec<String> = Vec::new();
     if let Some(e) = mesh_failure {
         warnings.push(format!(
-            "the mesh could not be brought up when the agent started (retrying): {e}"
+            "The private network didn’t connect when this server started. Kubeify will keep trying. Details: {e}"
         ));
     }
     // Self-update (Phase 8): arm the watchdog of a pending agent update
@@ -287,9 +287,7 @@ pub async fn run(
                     &endpoint,
                     "",
                     Some(format!(
-                        "suspended: the control plane refused this server's certificate for \
-                         good ({why}); if its identity was copied, remove the server and join it \
-                         again"
+                        "suspended: The main Kubeify server permanently rejected this server’s certificate ({why}). If someone copied this server’s identity, remove the server and join it again."
                     )),
                 );
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -315,13 +313,11 @@ pub async fn run(
                         &endpoint,
                         "",
                         Some(format!(
-                            "suspended: certificate_revoked alert during the TLS handshake with \
-                             {endpoint} at {now} (unauthenticated; identity kept, retrying)"
+                            "suspended: Kubeify couldn’t verify a certificate_revoked warning from {endpoint} at {now}. This server kept its identity and will try again."
                         )),
                     );
                     let note = format!(
-                        "a TLS handshake with {endpoint} ended in a certificate_revoked alert at \
-                         {now}; the agent ignored it (unauthenticated) and kept its identity"
+                        "Kubeify couldn’t verify a certificate_revoked warning from {endpoint} at {now}. The server ignored the warning and kept its identity."
                     );
                     if warnings.len() < 5 && !warnings.contains(&note) {
                         warnings.push(note);
@@ -479,7 +475,7 @@ async fn session(
         Ok(Err(s)) => return Ok(End::Lost(status_text(&s), Duration::ZERO)),
         Ok(Ok(_)) => {
             return Ok(End::Lost(
-                "no welcome from the control plane".into(),
+                "The main Kubeify server didn’t accept the connection.".into(),
                 Duration::ZERO,
             ));
         }
@@ -552,7 +548,7 @@ async fn session(
             }
             _ = beat.tick() => {
                 if last_heard.elapsed() > interval * 3 + Duration::from_secs(5) {
-                    break End::Lost("no heartbeat from the control plane".into(), started.elapsed());
+                    break End::Lost("The main Kubeify server stopped responding.".into(), started.elapsed());
                 }
                 seq += 1;
                 let hb = envelope("", Payload::Heartbeat(pb::Heartbeat {
@@ -612,7 +608,7 @@ async fn session(
                         _ => tracing::debug!("ignoring an unexpected frame"),
                     }
                 }
-                Ok(None) => break End::Lost("the control plane closed the stream".into(), started.elapsed()),
+                Ok(None) => break End::Lost("The main Kubeify server closed the connection.".into(), started.elapsed()),
                 Err(s) if s.code() == tonic::Code::PermissionDenied => {
                     break End::Decommissioned(s.message().to_owned());
                 }

@@ -94,7 +94,7 @@ pub async fn second_factors(
         // Only passkeys, and passkeys are unavailable: never downgrade to one factor.
         return Err(super::with_reason(
             CoreError::Unavailable(
-                "your second factor is a passkey, but passkeys are unavailable on this instance; ask an administrator to run `kubeify admin reset`".to_owned(),
+                "Your second sign-in step uses a passkey, but passkeys aren’t available here. Ask a Kubeify admin to run `kubeify admin reset`.".to_owned(),
             ),
             "passkeys_unavailable",
         ));

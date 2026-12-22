@@ -975,7 +975,7 @@ async fn rollout_sequence(w: &World) {
     assert_eq!(bad["kept_previous"], true);
     let bad_logs = logs(&api, bad["id"].as_str().unwrap()).await;
     assert!(
-        bad_logs.contains("sending all traffic back to the stable release"),
+        bad_logs.contains("Sending all traffic back to the stable version"),
         "{bad_logs}"
     );
     assert!(
@@ -1035,14 +1035,14 @@ async fn rollout_sequence(w: &World) {
     let _ = traffic.await;
     let good_logs = logs(&api, good["id"].as_str().unwrap()).await;
     assert!(
-        good_logs.contains("canary takes 50% of traffic"),
+        good_logs.contains("Sending 50% of traffic to the trial version"),
         "{good_logs}"
     );
     eprintln!(
         "canary error-rate source: {}",
         good_logs
             .lines()
-            .filter(|l| l.contains("error rate") || l.contains("metrics"))
+            .filter(|l| l.contains("Errors on") || l.contains("metrics"))
             .collect::<Vec<_>>()
             .join(" | ")
     );
@@ -1158,7 +1158,7 @@ async fn crash_looping_first_release(w: &World) {
     assert_eq!(bad["state"], "failed", "{bad}");
     let bad_logs = logs(&api, bad["id"].as_str().unwrap()).await;
     assert!(
-        bad_logs.contains("the first release failed: removed its objects"),
+        bad_logs.contains("The first deploy failed. Kubeify removed what it created"),
         "{bad_logs}"
     );
     assert!(deps.get_opt("crashy").await.unwrap().is_none());

@@ -229,7 +229,11 @@ pub async fn set_protection(
         if (1..=10).contains(&n) {
             c.required_approvals = n;
         } else {
-            fields.push("required_approvals", "out_of_range", "between 1 and 10");
+            fields.push(
+                "required_approvals",
+                "out_of_range",
+                "Enter a number from 1 to 10.",
+            );
         }
     }
     if let Some(t) = req.request_ttl_seconds {
@@ -239,7 +243,7 @@ pub async fn set_protection(
             fields.push(
                 "request_ttl_seconds",
                 "out_of_range",
-                "between 300 (5 minutes) and 2592000 (30 days)",
+                "Choose a duration from 300 seconds (5 minutes) to 2592000 seconds (30 days).",
             );
         }
     }
@@ -259,12 +263,12 @@ pub async fn set_protection(
                 Some(r) if r.org_id.is_none() || r.org_id == Some(e.org_id) => fields.push(
                     "approver_role_id",
                     "role_cannot_approve",
-                    "the role does not include deploy:approve",
+                    "Choose a role with the deploy:approve permission.",
                 ),
                 _ => fields.push(
                     "approver_role_id",
                     "not_found",
-                    "no such role in this organization",
+                    "Choose a role in this organization.",
                 ),
             },
         }
@@ -548,11 +552,11 @@ fn check_window(fields: &mut Fields, name: &str, reason: &str, schedule: &Freeze
         fields.push(
             "name",
             "invalid_length",
-            "1–100 characters, no control characters",
+            "Use 1 to 100 characters without control characters.",
         );
     }
     if reason.chars().count() > 500 || reason.chars().any(|c| c.is_control() && c != '\n') {
-        fields.push("reason", "invalid_length", "at most 500 characters");
+        fields.push("reason", "invalid_length", "Use up to 500 characters.");
     }
     for e in schedule.validate("schedule") {
         fields.push(&e.field, &e.code, e.message);
@@ -650,7 +654,7 @@ pub async fn update_freeze_window(
             ApiError::invalid_field(
                 "schedule",
                 "required",
-                "the stored schedule is invalid; send a new one",
+                "Kubeify can’t use the saved schedule. Enter a new one.",
             )
         })?,
     };
@@ -1066,7 +1070,11 @@ fn check_limits(q: &QuotaLimitsView) -> Result<(), ApiError> {
         ("max_storage_mb", neg(q.max_storage_mb)),
     ] {
         if bad {
-            fields.push(name, "out_of_range", "0 or more (null: unlimited)");
+            fields.push(
+                name,
+                "out_of_range",
+                "Enter zero or more, or leave empty for no limit.",
+            );
         }
     }
     fields.finish()
@@ -1505,7 +1513,7 @@ pub async fn list_requests(
         return Err(ApiError::invalid_field(
             "state",
             "unknown_state",
-            format!("unknown state '{bad}'"),
+            format!("Kubeify doesn’t recognize the status “{bad}”."),
         ));
     }
     let limit = q.limit.unwrap_or(50);
@@ -1513,7 +1521,7 @@ pub async fn list_requests(
         return Err(ApiError::invalid_field(
             "limit",
             "out_of_range",
-            "between 1 and 200",
+            "Enter a number from 1 to 200.",
         ));
     }
     let filter = dc::RequestFilter {

@@ -1130,7 +1130,7 @@ async fn control_endpoint_needs_a_reported_working_mesh() {
     assert!(
         st["control_route_problem"]
             .as_str()
-            .is_some_and(|p| p.contains("s old")),
+            .is_some_and(|p| p.contains("seconds ago")),
         "{st}"
     );
     assert_eq!(st["control_endpoint_public"], false, "{st}");
@@ -1427,7 +1427,7 @@ async fn the_mesh_port_follows_the_config_until_a_node_has_an_address() {
     // Now a different port is refused, with what to do.
     let err = open("52000").await.unwrap_err().to_string();
     assert!(
-        err.contains("51999") && err.contains("cannot change"),
+        err.contains("51999") && err.contains("can’t change"),
         "{err}"
     );
     assert_eq!(

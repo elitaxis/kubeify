@@ -173,8 +173,7 @@ async fn flag_endpoints(
             server,
             "mesh_endpoint_rejected",
             &format!(
-                "ignored advertised WireGuard endpoints {} (not public, not the address the \
-                 server connects from, not in agent.mesh.endpoint_networks)",
+                "Kubeify ignored these WireGuard addresses: {}. They aren’t public, in agent.mesh.endpoint_networks or the address the server connects from.",
                 rejected.join(", ")
             ),
             None,
@@ -325,8 +324,7 @@ impl WireguardMesh {
                     &mut *conn,
                     sid,
                     "mesh_key_rejected",
-                    "this server's WireGuard key is also held by another server; both are left \
-                     out of every peer list until the duplicate is removed",
+                    "Another server uses the same WireGuard key. Neither server can connect to the others until you remove the duplicate.",
                     None,
                 )
                 .await;

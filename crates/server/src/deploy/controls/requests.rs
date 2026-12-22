@@ -107,7 +107,7 @@ pub async fn pin_commit(
             ErrorCode::Conflict,
             "commit_unresolved",
             format!(
-                "cannot resolve the commit of {git_ref} for approval ({c}: {m}); try again when the build server is reachable"
+                "Kubeify couldn’t find the commit for {git_ref}. Try again when the build server is connected. Details: {c}: {m}"
             ),
         )
     };
@@ -238,7 +238,7 @@ pub async fn create(
     .await
     .map_err(|e| {
         if e.unique_violation().is_some() {
-            conflict("another deployment request of this resource was just made")
+            conflict("Someone just requested another deploy for this resource. Refresh the page.")
         } else {
             e.into()
         }
@@ -342,10 +342,12 @@ pub fn can_decide(caller: &Caller, r: &DeploymentRequest) -> Result<(), Ineligib
 
 fn ineligible(e: Ineligible) -> ApiError {
     let detail = match e {
-        Ineligible::SelfApproval => "you requested this deploy; someone else has to approve it",
-        Ineligible::NotAUser => "only users approve deploys",
-        Ineligible::NoPermission => "approving deploys here needs deploy:approve",
-        Ineligible::RoleRequired => "approving deploys here needs the environment's approver role",
+        Ineligible::SelfApproval => "Ask someone else to approve your deploy.",
+        Ineligible::NotAUser => "Sign in with a user account to approve deploys.",
+        Ineligible::NoPermission => {
+            "You need the deploy:approve permission to approve deploys here."
+        }
+        Ineligible::RoleRequired => "You need the approver role for this environment.",
     };
     refused(ErrorCode::PermissionDenied, e.reason(), detail)
 }
@@ -355,14 +357,14 @@ fn check_open(r: &DeploymentRequest) -> Result<(), ApiError> {
         return Err(refused(
             ErrorCode::Conflict,
             "request_not_pending",
-            format!("the request is {}", r.state),
+            format!("This request is {}.", r.state),
         ));
     }
     if r.expires_at <= OffsetDateTime::now_utc() {
         return Err(refused(
             ErrorCode::Conflict,
             "request_expired",
-            "the request expired; request the deploy again",
+            "This request expired. Request the deploy again.",
         ));
     }
     Ok(())
@@ -392,14 +394,14 @@ pub async fn decide(
         return Err(ApiError::invalid_field(
             "comment",
             "invalid_length",
-            "at most 1000 characters, no control characters",
+            "Use up to 1000 characters without control characters.",
         ));
     }
     if decision == Decision::Reject && comment.is_empty() {
         return Err(ApiError::invalid_field(
             "comment",
             "reason_required",
-            "say why the deploy is rejected",
+            "Explain why you’re rejecting this deploy.",
         ));
     }
     let (r, res) = load_visible(state, caller, id).await?;
@@ -427,7 +429,7 @@ pub async fn decide(
                 refused(
                     ErrorCode::Conflict,
                     "already_decided",
-                    "you already decided on this request",
+                    "You’ve already reviewed this request.",
                 )
             } else {
                 e.into()
@@ -511,7 +513,7 @@ pub async fn cancel(
         return Err(ApiError::invalid_field(
             "reason",
             "invalid_length",
-            "at most 1000 characters",
+            "Use up to 1000 characters.",
         ));
     }
     let mut m = Mutation::begin(&state.pool, caller).await?;
@@ -529,7 +531,7 @@ pub async fn cancel(
         return Err(refused(
             ErrorCode::Conflict,
             "request_not_pending",
-            format!("the request is {}", r.state),
+            format!("This request is {}.", r.state),
         ));
     }
     m.commit(
@@ -676,7 +678,7 @@ pub async fn dispatch(
                 crate::deploy::image_updates::skip_in(
                     &mut tx,
                     r.resource_id,
-                    &format!("skipped: {message}; the next check asks again"),
+                    &format!("Skipped. {message} Kubeify will ask again at the next check."),
                     key.as_deref(),
                 )
                 .await?;
@@ -706,13 +708,13 @@ async fn try_dispatch(
     let (Some(resource), Some(env)) = (resource, env) else {
         return Err(Blocked::Fail(
             "resource_deleted".into(),
-            "the resource no longer exists".into(),
+            "This resource no longer exists.".into(),
         ));
     };
     if env.deleted_at.is_some() {
         return Err(Blocked::Fail(
             "environment_deleted".into(),
-            "the environment was deleted".into(),
+            "This environment was deleted.".into(),
         ));
     }
     let locked = db::lock_resource(&mut *conn, resource.id)
@@ -720,7 +722,10 @@ async fn try_dispatch(
         .map_err(db_fail)?
         .filter(|x| x.deleted_at.is_none())
         .ok_or_else(|| {
-            Blocked::Fail("resource_deleted".into(), "the resource was deleted".into())
+            Blocked::Fail(
+                "resource_deleted".into(),
+                "This resource was deleted.".into(),
+            )
         })?;
     dc::lock_request(&mut *conn, r.id).await.map_err(db_fail)?;
     // Re-read under the lock: a cancel, reject, supersede or expiry that
@@ -735,14 +740,14 @@ async fn try_dispatch(
     if r.only_if_running && locked.desired_state == "stopped" {
         return Err(Blocked::Stale(
             "resource_stopped",
-            "skipped: the resource was stopped after this deploy was requested; it is not started again"
+            "Skipped because the resource was stopped after the request. It will stay stopped."
                 .into(),
         ));
     }
     let server_id = locked.server_id.ok_or_else(|| {
         Blocked::Fail(
             "not_placed".into(),
-            "the resource is not placed on a server".into(),
+            "Choose a server for this resource first.".into(),
         )
     })?;
     if !r.override_freeze
@@ -759,7 +764,7 @@ async fn try_dispatch(
     {
         return Err(Blocked::Wait(
             "deployment_in_progress",
-            format!("waiting for deployment #{} to finish", active.number),
+            format!("Waiting for deploy #{} to finish.", active.number),
         ));
     }
     // An image update: the check its deploy job makes (Sol R3 F1), exactly
@@ -790,7 +795,7 @@ async fn try_dispatch(
             return Err(Blocked::Stale(
                 crate::deploy::image_updates::REPLICAS_CHANGED,
                 format!(
-                    "skipped: the resource was scaled to {applied} replicas since the image update was checked (it was requested with {}); the next check asks again",
+                    "Skipped because the number of copies changed to {applied} after the image check requested {}. Kubeify will ask again at the next check.",
                     r.replicas
                 ),
             ));
@@ -809,8 +814,7 @@ async fn try_dispatch(
     {
         return Err(Blocked::Stale(
             "base_changed",
-            "the running release changed since this request was approved; request the deploy again"
-                .into(),
+            "The running version changed after approval. Request the deploy again.".into(),
         ));
     }
     let trigger = Trigger::parse(&r.trigger)
@@ -826,7 +830,7 @@ async fn try_dispatch(
     {
         return Err(Blocked::Stale(
             "image_retired",
-            "the rollback target's image was removed from the server and the registry since this request was approved (keep_images); deploy that version again instead"
+            "The rollback image was removed from the server and image registry after approval. Deploy that version again."
                 .into(),
         ));
     }
@@ -856,7 +860,7 @@ async fn try_dispatch(
     let secrets = r.secrets_ciphertext.clone().ok_or_else(|| {
         Blocked::Fail(
             "invalid_snapshot".into(),
-            "the request has no snapshot".into(),
+            "This request has no saved settings.".into(),
         )
     })?;
     let source = Source {

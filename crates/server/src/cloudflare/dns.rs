@@ -893,9 +893,9 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
             // Origin CA certificate and HTTPS (Sol #4). Picked again later,
             // its records are recognised by their stored IDs.
             let why = if conns.iter().any(|c| c.id == row.connection_id) {
-                "Kubeify no longer manages this record (its connection stopped managing DNS, or another owner's connection must manage it); the record stays at Cloudflare as it is"
+                "Kubeify stopped managing this record because the connection no longer manages DNS or another account needs to manage it. The record stays in Cloudflare."
             } else {
-                "Kubeify no longer manages this record (its connection was disconnected or stopped managing DNS); the record stays at Cloudflare as it is"
+                "Kubeify stopped managing this record because the connection was removed or no longer manages DNS. The record stays in Cloudflare."
             };
             db::release_name(&state.pool, host, why).await?;
             certs_changed = true;
@@ -943,7 +943,7 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
                     &state.pool,
                     host,
                     "error",
-                    Some("cannot remove its records now: its Cloudflare connection fails its check or no longer lists the zone; Kubeify keeps trying (or disconnect the connection and leave them at Cloudflare)"),
+                    Some("Kubeify can’t remove these records because the Cloudflare connection failed its check or no longer lists the zone. Kubeify will retry. Disconnect Cloudflare to leave the records there."),
                 )
                 .await?;
             }
@@ -962,7 +962,7 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
                     &state.pool,
                     host,
                     "error",
-                    Some(&format!("cannot remove its record: {e}")),
+                    Some(&format!("Kubeify couldn’t remove the record. Details: {e}")),
                 )
                 .await?;
             }
@@ -1229,7 +1229,7 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
                                     &c,
                                     &i.want.hostname,
                                     &format!(
-                                        "Kubeify's SSL Full (strict) rule for {} also applies to names under it that Kubeify does not manage: {}. Kubeify keeps the rule (removing it would change how the live site behaves). Approve them on the domain, or move them out from under {}.",
+                                        "Cloudflare’s SSL Full (strict) rule for {} also covers domains Kubeify doesn’t manage: {}. Removing the rule could disrupt the live site, so Kubeify kept it. Approve these domains or move them outside {}.",
                                         i.want.hostname,
                                         new.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
                                         base
@@ -1511,7 +1511,7 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
                     &c,
                     h,
                     &format!(
-                        "{h} has a per-hostname origin-pull certificate that is not Kubeify's (ID {}). Cloudflare presents it for {h}, so Kubeify's servers stop requiring a client certificate for it (requests through any Cloudflare account can reach it). Remove that association in Cloudflare (SSL/TLS → Origin Server → Authenticated Origin Pulls), or let Kubeify take it over on the domain.",
+                        "Cloudflare uses another client certificate for {h} (ID {}). Your servers no longer require a client certificate for {h}, so requests from any Cloudflare account can reach them. In Cloudflare, remove the link under SSL/TLS → Origin Server → Authenticated Origin Pulls or let Kubeify take it over in the domain settings.",
                         cert.as_deref().unwrap_or("unknown")
                     ),
                 )
@@ -1702,7 +1702,7 @@ async fn pass_fenced(state: &AppState) -> Result<PassOutcome, CoreError> {
         let mut z = zs.clone();
         let prefix = plan::ssl_rule_prefix(&marker, zs.connection_id);
         let writes = sync_rules(&client, &zone, &marker, &prefix, &[], &[], &mut z).await;
-        let gone_why = "Kubeify no longer has names in this zone through this connection";
+        let gone_why = "Kubeify no longer manages domains in this zone through this connection.";
         if let Some(c) = &c {
             audit_rules(state, c, &zone, writes, gone_why).await;
         }
@@ -2573,12 +2573,12 @@ async fn not_ready(
         if let Some(names) = ctx.wildcard_blocked {
             return Ok(Some(if names.is_empty() {
                 NotReady::Waiting(format!(
-                    "Kubeify is looking for names under {} it does not manage (its SSL rule would cover them too)",
+                    "Kubeify is checking for other domains under {} because the SSL rule would apply to them too.",
                     want.hostname.trim_start_matches("*.")
                 ))
             } else {
                 NotReady::Blocked(format!(
-                    "Kubeify's SSL Full (strict) rule for {} would also apply to names under it that Kubeify does not manage: {}. Apply it anyway on the domain (those names then need a certificate Cloudflare accepts), or move them",
+                    "Cloudflare’s SSL Full (strict) rule for {} would also cover domains Kubeify doesn’t manage: {}. Move them or apply the rule in the domain settings. All those domains will then need a certificate Cloudflare accepts.",
                     want.hostname,
                     names.join(", ")
                 ))
@@ -2599,7 +2599,7 @@ async fn not_ready(
             && zs.ssl_overrides == UNREADABLE
         {
             return Ok(Some(NotReady::Blocked(format!(
-                "Cloudflare must verifiably check the servers' certificate for it (SSL Full (strict)). The zone {} is Full (strict), but the token cannot read its Configuration Rules, so Kubeify cannot verify that no rule overrides that for this name. Add \"Zone → Config Rules → Edit\" (or at least \"→ Read\") to the token",
+                "Kubeify can’t confirm that Cloudflare checks the server certificate. The zone {} uses Full (strict), but the token cannot read its Configuration Rules to check for exceptions. Add “Zone → Config Rules → Edit” or “Zone → Config Rules → Read” to the token.",
                 ctx.zone.name
             ))));
         }
@@ -2608,47 +2608,47 @@ async fn not_ready(
             && zs.ssl_overrides == "some"
         {
             return Ok(Some(NotReady::Blocked(format!(
-                "Cloudflare must check the servers' certificate for it (SSL Full (strict)). The zone {} is Full (strict), but another Configuration Rule sets the SSL mode, and the token cannot write Kubeify's own rule after it. Add \"Zone → Config Rules → Edit\" to the token",
+                "Cloudflare must check the server certificate. The zone {} uses Full (strict), but another Configuration Rule sets the SSL mode. Add “Zone → Config Rules → Edit” to the token so Kubeify can put its rule last.",
                 ctx.zone.name
             ))));
         }
         if zs.ssl_mode.as_deref() == Some("strict") && !fresh(zs.refreshed_at) {
             return Ok(Some(NotReady::Waiting(
-                "checking the zone's SSL mode at Cloudflare again".into(),
+                "Kubeify is checking the zone’s SSL mode in Cloudflare again.".into(),
             )));
         }
         if !plan::may(ctx.zone, Capability::ConfigRules) && zs.ssl_mode.as_deref() == Some("strict")
         {
             return Ok(Some(NotReady::Waiting(
-                "checking the Configuration Rules that could override the zone's Full (strict)"
+                "Kubeify is checking whether any Cloudflare Configuration Rules override Full (strict)."
                     .into(),
             )));
         }
         if !plan::may(ctx.zone, Capability::ConfigRules) && zs.ssl_mode.as_deref() != Some("strict")
         {
             return Ok(Some(NotReady::Blocked(format!(
-                "Cloudflare must check the servers' certificate for it (SSL Full (strict)), and Kubeify cannot arrange that: the token cannot write Configuration Rules on {} and the zone's SSL mode is {mode}. Add \"Zone → Config Rules → Edit\" to the token; or set the zone's SSL mode to Full (strict) on the connection's page (it applies to every site in the zone), which counts only if the token can at least read Configuration Rules (\"Zone → Config Rules → Read\"), so Kubeify can verify no rule overrides it",
+                "Cloudflare must check the server certificate. The token can’t change Configuration Rules for {}, which uses SSL mode {mode}. Add “Zone → Config Rules → Edit” to the token. Alternatively, set the zone to Full (strict) on the connection page and grant “Zone → Config Rules → Read” so Kubeify can check for exceptions. This changes SSL for every site in the zone.",
                 ctx.zone.name
             ))));
         }
         return Ok(Some(match zs.rules_state.as_str() {
             "missing_permission" => NotReady::Blocked(format!(
-                "Cloudflare must check the servers' certificate for it (SSL Full (strict)) first: {}",
+                "Cloudflare must check the server certificate with SSL Full (strict) first. Details: {}",
                 zs.rules_detail
                     .clone()
                     .unwrap_or_else(|| plan::missing(ctx.zone, Capability::ConfigRules))
             )),
             "error" => NotReady::Waiting(format!(
-                "Cloudflare must check the servers' certificate for it (SSL Full (strict)) first; writing Kubeify's rule failed, retrying: {}",
+                "Kubeify couldn’t set SSL Full (strict) so Cloudflare can check the server certificate. Kubeify will retry. Details: {}",
                 zs.rules_detail.clone().unwrap_or_default()
             )),
             _ if zs.ssl_overrides == "some" && !ctx.ssl_covered => NotReady::Waiting(
-                "waiting for Kubeify's SSL Full (strict) rule (another configuration rule sets the SSL mode, so the zone's own mode is not enough)".into(),
+                "Kubeify is waiting for its SSL Full (strict) rule because another rule changes the zone’s SSL mode.".into(),
             ),
             _ if ctx.ssl_covered => {
                 NotReady::Waiting("checking Kubeify's SSL Full (strict) rule at Cloudflare again".into())
             }
-            _ => NotReady::Waiting("waiting for Kubeify's SSL Full (strict) rule".into()),
+            _ => NotReady::Waiting("Kubeify is waiting for its SSL Full (strict) rule.".into()),
         }));
     }
     // A public ACME certificate can arrive during a conflict, before
@@ -2665,7 +2665,7 @@ async fn not_ready(
         .await?
     {
         return Ok(Some(NotReady::Waiting(
-            "waiting for its certificate to reach the servers".into(),
+            "Kubeify is waiting for the certificate to reach the servers.".into(),
         )));
     }
     // Kubeify's own origin-pull association decided (live test
@@ -2682,7 +2682,7 @@ async fn not_ready(
         )
     {
         return Ok(Some(NotReady::Waiting(
-            "waiting for Cloudflare to deploy Kubeify's origin-pull certificate for it".into(),
+            "Kubeify is waiting for Cloudflare to start using the client certificate.".into(),
         )));
     }
     Ok(None)
@@ -2757,8 +2757,8 @@ async fn sync_name(
             &Synced {
                 state: "conflict",
                 detail: Some(&format!(
-                    "{host} already has records Kubeify did not create{} ({}); take them over to let Kubeify manage the name",
-                    if other_install { " (another Kubeify installation's among them)" } else { "" },
+                    "{host} already has DNS records Kubeify didn’t create{} ({}). Take over these records to let Kubeify manage this domain.",
+                    if other_install { " (including records from another Kubeify installation)" } else { "" },
                     list.join(", ")
                 )),
                 records: &plan::stored(&sorted.ours),
@@ -2779,7 +2779,7 @@ async fn sync_name(
                 ctx.connection,
                 host,
                 &format!(
-                    "{host} is proxied by Cloudflare with Kubeify's SSL Full (strict) rule, and records Kubeify did not create appeared there ({}). Kubeify keeps the rule (removing it from a live site could break it) and changes no record. Take the records over on the domain, or remove them in Cloudflare.",
+                    "New DNS records appeared for {host} in Cloudflare ({}). Kubeify left the records and its SSL Full (strict) rule in place because removing the rule could break this live site. Take over the records in the domain settings or remove them in Cloudflare.",
                     list.join(", ")
                 ),
             )
@@ -2797,7 +2797,7 @@ async fn sync_name(
             &Synced {
                 state: "blocked",
                 detail: Some(&format!(
-                    "zone paused: Cloudflare stopped proxying {} (its records are served DNS only, so the servers' addresses are visible). Resume Cloudflare for the zone (Overview → Advanced Actions); Kubeify continues on its own",
+                    "Cloudflare is paused for this zone. DNS now shows the servers’ addresses for {}. Resume Cloudflare under Overview → Advanced Actions. Kubeify will continue automatically.",
                     ctx.zone.name
                 )),
                 records: &plan::stored(&sorted.ours),
@@ -2821,7 +2821,7 @@ async fn sync_name(
             &Synced {
                 state: "blocked",
                 detail: Some(&format!(
-                    "no record at Cloudflare, and {NOT_CREATED_AGAIN}: the connection holding this zone's customer domains setup may no longer provision anything for it (see the customer domains setup)",
+                    "Cloudflare has no record. {NOT_CREATED_AGAIN} because this connection can no longer create records here. Check the customer domain settings.",
                 )),
                 records: &json!([]),
                 proxied_live: false,
@@ -2878,7 +2878,7 @@ async fn sync_name(
     if proxied && (!orange || first_cutover) {
         if ctx.paused {
             hold = Some(NotReady::Blocked(format!(
-                "zone paused: Cloudflare does not proxy anything in {} while it is paused. Resume Cloudflare for the zone (Overview → Advanced Actions)",
+                "Cloudflare is paused for this zone ({}). To send traffic through Cloudflare, resume it under Overview → Advanced Actions.",
                 ctx.zone.name
             )));
         } else if !ctx.zone_active
@@ -2889,7 +2889,7 @@ async fn sync_name(
                 .is_some_and(|s| s != "active")
         {
             hold = Some(NotReady::Blocked(format!(
-                "the zone {} is not active at Cloudflare yet (it becomes active once its nameservers point at Cloudflare; until then Cloudflare cannot proxy anything in it)",
+                "The zone {} is not active in Cloudflare yet. Point its nameservers to Cloudflare at your domain provider before sending traffic through Cloudflare.",
                 ctx.zone.name
             )));
         } else if !ctx.zone_active {
@@ -2920,7 +2920,7 @@ async fn sync_name(
                 &Synced {
                     state: if is_blocked { "blocked" } else { "waiting" },
                     detail: Some(&format!(
-                        "not published yet (Kubeify creates its record already proxied, so the servers' addresses never appear in DNS): {why}"
+                        "This domain is not published yet. Kubeify waits until traffic can go through Cloudflare so DNS never shows the servers’ addresses. Details: {why}"
                     )),
                     records: &json!([]),
                     proxied_live: false,
@@ -2944,7 +2944,7 @@ async fn sync_name(
                 &Synced {
                     state: if is_blocked { "blocked" } else { "waiting" },
                     detail: Some(&format!(
-                        "its current records stay as they are (proxied by Cloudflare, pointing elsewhere) until Cloudflare can be pointed at the servers: {why}"
+                        "Existing records stay in place and send traffic through Cloudflare to another address until Kubeify can point them at your servers. Details: {why}"
                     )),
                     records: &plan::stored(&sorted.ours),
                     proxied_live: false,
@@ -2973,7 +2973,7 @@ async fn sync_name(
             &Synced {
                 state: if is_blocked { "blocked" } else { "waiting" },
                 detail: Some(&format!(
-                    "its current DNS-only records stay as they are until it can be proxied (Kubeify never writes a server's address into a DNS-only record of a name meant to be proxied): {why}"
+                    "Direct (DNS only) records stay in place until traffic can go through Cloudflare. Kubeify won’t publish your servers’ addresses in these records. Details: {why}"
                 )),
                 records: &plan::stored(&sorted.ours),
                 proxied_live: false,
@@ -2992,7 +2992,7 @@ async fn sync_name(
             .await?;
         if !trusted || !client_auth_dropped(state, want).await? {
             proxied = true;
-            waiting = Some("waiting for a Let's Encrypt certificate to reach the servers before turning Cloudflare's proxy off".into());
+            waiting = Some("Kubeify is waiting for a Let’s Encrypt certificate to reach the servers before switching to direct traffic.".into());
         }
     }
     let live = orange && ctx.zone_live;
@@ -3012,7 +3012,7 @@ async fn sync_name(
             host,
             &Synced {
                 state: "ok",
-                detail: Some("kept as it is: the zone's fallback origin still names this record, and no app uses customer domains in the zone any more (review the fallback origin on the Cloudflare page)"),
+                detail: Some("Cloudflare still uses this record as its fallback origin, so Kubeify kept it. No app uses customer domains in this zone now. Review the fallback origin on the Cloudflare page."),
                 records: &plan::stored(&sorted.ours),
                 proxied_live: orange && ctx.zone_live,
                 conflicts: &json!([]),
@@ -3032,7 +3032,7 @@ async fn sync_name(
             host,
             &Synced {
                 state: "error",
-                detail: Some("no public address of a server is known for this name; set it in the server's routing settings (the current records stay)"),
+                detail: Some("Kubeify doesn’t know a public address for this domain. Set one in the server’s web traffic settings. Existing records stay in place."),
                 records: &plan::stored(&sorted.ours),
                 proxied_live: live,
                 conflicts: &json!([]),
@@ -3058,7 +3058,7 @@ async fn sync_name(
         if waiting.is_none() {
             blocked = true;
             waiting = Some(format!(
-                "some of its records are missing at Cloudflare, and {NOT_CREATED_AGAIN}: the connection holding this zone's customer domains setup may no longer provision anything for it (see the customer domains setup)"
+                "Some records are missing at Cloudflare. {NOT_CREATED_AGAIN} because this connection can no longer create records here. Check the customer domain settings."
             ));
         }
     }
@@ -3088,14 +3088,14 @@ async fn sync_name(
                 Some(s) => (
                     "blocked",
                     format!(
-                        "the zone {} is {s} at Cloudflare: Kubeify changes this name's proxied records only while the zone is active (the current records stay as they are)",
+                        "Cloudflare reports that zone {} is {s}. Kubeify only changes records that send traffic through Cloudflare when the zone is active. Existing records stay in place.",
                         ctx.zone.name
                     ),
                 ),
                 None => (
                     "waiting",
                     format!(
-                        "checking that the zone {} is active at Cloudflare before changing this name's proxied records (the current records stay as they are)",
+                        "Kubeify is checking that zone {} is active in Cloudflare before changing the records that send traffic through it. Existing records stay in place.",
                         ctx.zone.name
                     ),
                 ),
@@ -3148,7 +3148,7 @@ async fn sync_name(
                 host,
                 &Synced {
                     state: "error",
-                    detail: Some(&format!("Cloudflare refused a change: {e}")),
+                    detail: Some(&format!("Cloudflare rejected the change. Details: {e}")),
                     records: &plan::stored(&ours),
                     proxied_live: plan::effectively_proxied(&ours) && ctx.zone_live,
                     conflicts: &json!([]),
@@ -3575,11 +3575,11 @@ pub fn name_view(n: &DnsName, zones: &[ZoneState], customers: bool) -> NameView 
     };
     let warning = match kind {
         "shared" if customers => Some(format!(
-            "{} carries customer domains: its servers also accept Cloudflare's shared origin-pull certificate (Cloudflare does not document which certificate a customer domain's request presents), so anyone with a Cloudflare account can send requests to the servers' addresses through Cloudflare for it. IP allowlists and per-visitor rate limits on this domain are only as strong as that.",
+            "{} serves customer domains. Cloudflare doesn’t say which client certificate they use, so your servers also accept its shared certificate. Anyone with a Cloudflare account can send requests to these servers through Cloudflare. Allowed IP addresses and request limits per visitor depend on that shared certificate.",
             n.hostname
         )),
         "shared" => Some(format!(
-            "The servers accept Cloudflare's shared origin-pull certificate for {}: anyone with a Cloudflare account can send requests to the servers' addresses through Cloudflare, so IP allowlists and per-visitor rate limits are only as strong as that.{}",
+            "Your servers accept Cloudflare’s shared client certificate for {}. Anyone with a Cloudflare account can send requests to these servers through Cloudflare. Allowed IP addresses and request limits per visitor depend on that shared certificate.{}",
             n.hostname,
             z.and_then(|z| z.aop_detail.clone())
                 .map(|d| format!(" ({d})"))
@@ -3587,12 +3587,12 @@ pub fn name_view(n: &DnsName, zones: &[ZoneState], customers: bool) -> NameView 
         )),
         _ if z.is_some_and(|z| super::aop::unverified_hosts(z).contains(&n.hostname)) => {
             Some(format!(
-                "Origin pull unverified: Kubeify cannot read {}'s per-hostname origin-pull association at Cloudflare (the token needs Zone → SSL and Certificates → Read or Edit), so its servers require no client certificate for it: requests through any Cloudflare account can reach it until the token can read it.",
+                "Kubeify can’t check Cloudflare’s client certificate for {}. Until it can, your servers don’t require one and requests from any Cloudflare account can reach them. Give the token “Zone → SSL and Certificates → Read” or “Edit”.",
                 n.hostname
             ))
         }
         _ if z.is_some_and(|z| super::aop::unread_hosts(z).contains(&n.hostname)) => Some(format!(
-            "Origin pull not verified yet: the token can only read per-hostname origin-pull associations, and Kubeify has not read {}'s recently (it reads them in turns, a few dozen per pass), so its servers require no client certificate for it until it has.",
+            "The token can only read Cloudflare’s client certificate settings. Kubeify hasn’t checked {} recently because it checks a few dozen domains at a time. Your servers won’t require a client certificate for this domain until Kubeify checks again.",
             n.hostname
         )),
         _ => None,
@@ -3609,7 +3609,7 @@ pub fn name_view(n: &DnsName, zones: &[ZoneState], customers: bool) -> NameView 
     let foreign = z.and_then(|z| super::aop::foreign_hosts(z).remove(&n.hostname));
     let trust_conflict = foreign.as_ref().map(|cert| {
         format!(
-            "{} has a per-hostname origin-pull certificate at Cloudflare that is not Kubeify's{}. Cloudflare presents it for this name, so its servers require no client certificate for it (requests through any Cloudflare account can reach it). Remove that association in Cloudflare (SSL/TLS → Origin Server → Authenticated Origin Pulls), or let Kubeify take it over.{}",
+            "Cloudflare uses another client certificate for {}{}. Your servers don’t require a client certificate for this domain, so requests from any Cloudflare account can reach them. Remove the link in Cloudflare under SSL/TLS → Origin Server → Authenticated Origin Pulls or let Kubeify take it over.{}",
             n.hostname,
             cert.as_ref().map(|c| format!(" (ID {c})")).unwrap_or_default(),
             if n.aop_take_over.is_some() { " Take-over approved; Kubeify replaces it shortly." } else { "" }

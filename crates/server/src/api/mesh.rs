@@ -39,8 +39,7 @@ pub const MAX_ROTATION_SECS: i64 = 366 * 86_400;
 fn hub(state: &AppState) -> Result<&AgentHub, ApiError> {
     state.agents.as_ref().ok_or_else(|| {
         CoreError::Unavailable(
-            "agent endpoints are disabled on this control plane (agent.enabled, or no secrets \
-             master key)"
+            "Server connections are off. Ask a Kubeify admin to check agent.enabled and the master key for secrets."
                 .into(),
         )
         .into()
@@ -151,20 +150,16 @@ fn control_route_problem(
     }
     Some(match (reports.iter().find(working), reports.first()) {
         (Some(r), _) => format!(
-            "the control-plane server's last mesh report is {} s old: its agent may not reach \
-             the mesh-only control endpoint",
+            "The main Kubeify server last reported its private network status {} seconds ago. Its Kubeify agent may be unable to connect over the private network.",
             age(r)
         ),
         (None, Some(r)) if !r.error.trim().is_empty() => format!(
-            "the control-plane server's mesh reports an error ({}): agents may not reach the \
-             mesh-only control endpoint; re-run `kubeify install` there",
+            "Other servers may be unable to connect over the private network. Run `kubeify install` again on the main Kubeify server. Details: {}",
             r.error.trim()
         ),
-        (None, Some(_)) => "the control-plane server reports no mesh address: agents may not \
-                            reach the mesh-only control endpoint; re-run `kubeify install` there"
+        (None, Some(_)) => "The main Kubeify server hasn’t reported a private address. Other servers may be unable to connect. Run `kubeify install` again on the main Kubeify server."
             .to_owned(),
-        (None, None) => "no control-plane server has reported its mesh yet: the mesh-only \
-                         control endpoint is unverified"
+        (None, None) => "No main Kubeify server has reported its private network status yet. Kubeify can’t confirm that other servers can connect privately."
             .to_owned(),
     })
 }
@@ -209,7 +204,9 @@ async fn control_route_state(state: &AppState) -> RouteState {
             ),
             Err(e) => {
                 tracing::warn!(error = %e, "cannot read the control-plane mesh reports");
-                Some(format!("cannot read the control-plane mesh reports: {e}"))
+                Some(format!(
+                    "Kubeify couldn’t check the main server’s private network. Details: {e}"
+                ))
             }
         }
     } else {
@@ -231,7 +228,7 @@ async fn settings_view(state: &AppState, hub: &AgentHub) -> Result<MeshSettingsV
     } = control_route_state(state).await;
     let s = db::settings(&state.pool).await?.ok_or_else(|| {
         ApiError::from(CoreError::Unavailable(
-            "the mesh is not initialized yet".into(),
+            "The private network isn’t set up yet.".into(),
         ))
     })?;
     let locked = db::active_address_count(&state.pool).await? > 0;
@@ -336,7 +333,7 @@ pub async fn update_mesh_settings(
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let current = db::lock_settings(m.conn()).await?.ok_or_else(|| {
         ApiError::from(CoreError::Unavailable(
-            "the mesh is not initialized yet".into(),
+            "The private network isn’t set up yet.".into(),
         ))
     })?;
     let provider = Provider::parse(&current.provider).unwrap_or_default();
@@ -344,8 +341,7 @@ pub async fn update_mesh_settings(
         && p != &current.provider
     {
         return Err(CoreError::Conflict(format!(
-            "this installation uses the {} mesh; changing the mesh provider after installation \
-             is not supported",
+            "This private network uses {}. You can’t change providers after installation.",
             current.provider
         ))
         .into());
@@ -357,7 +353,7 @@ pub async fn update_mesh_settings(
             fields.push(
                 "overlay_cidr",
                 "not_applicable",
-                "only the WireGuard mesh has an overlay CIDR",
+                "Only WireGuard lets you set the private address range.",
             );
         } else {
             let avoid: Vec<(ipnet::Ipv4Net, &'static str)> = state
@@ -381,7 +377,9 @@ pub async fn update_mesh_settings(
         fields.push(
             "rotation_interval_secs",
             "out_of_range",
-            format!("must be 0 (never) or between {MIN_ROTATION_SECS} and {MAX_ROTATION_SECS}"),
+            format!(
+                "Enter 0 for never or a value from {MIN_ROTATION_SECS} to {MAX_ROTATION_SECS}."
+            ),
         );
     }
     let touches_tailscale = req.tailscale_login_server.is_some()
@@ -391,7 +389,7 @@ pub async fn update_mesh_settings(
         fields.push(
             "tailscale",
             "not_applicable",
-            "Tailscale settings apply only to the Tailscale mesh",
+            "Use these settings only when Tailscale provides the private network.",
         );
     }
     let login_server = match req.tailscale_login_server.as_deref().map(str::trim) {
@@ -405,7 +403,7 @@ pub async fn update_mesh_settings(
                 fields.push(
                     "tailscale_login_server",
                     "invalid",
-                    "expected an http(s) URL such as https://headscale.example.com",
+                    "Enter a web address such as https://headscale.example.com.",
                 );
                 None
             }
@@ -417,7 +415,7 @@ pub async fn update_mesh_settings(
         fields.push(
             "tailscale_tags",
             "invalid",
-            "1-16 tags of the form tag:name (letters, digits, dashes)",
+            "Enter 1 to 16 tags like tag:name using letters, numbers and hyphens.",
         );
     }
     if let Some(k) = &req.tailscale_auth_key
@@ -426,7 +424,7 @@ pub async fn update_mesh_settings(
         fields.push(
             "tailscale_auth_key",
             "invalid",
-            "an auth key is one line without spaces",
+            "Enter the key on one line without spaces.",
         );
     }
     fields.finish()?;
@@ -435,7 +433,7 @@ pub async fn update_mesh_settings(
         && db::active_address_count(&mut *m.conn()).await? > 0
     {
         return Err(CoreError::Conflict(
-            "the overlay CIDR cannot change once servers have mesh addresses".into(),
+            "You can’t change the private address range after servers receive addresses.".into(),
         )
         .into());
     }
@@ -489,7 +487,7 @@ pub async fn update_mesh_settings(
     m.commit(
         AuditEntry::new(
             "mesh.update",
-            AuditTarget::instance("mesh", None, "mesh settings"),
+            AuditTarget::instance("mesh", None, "private network settings"),
         )
         .diff(Some(&before), Some(&after))
         .metadata(serde_json::json!({
@@ -739,7 +737,9 @@ pub async fn rotate_server_mesh_key(
         .await
         .map_err(ApiError::internal)?;
     if !ok {
-        return Err(CoreError::Conflict("this server is not part of the mesh".into()).into());
+        return Err(
+            CoreError::Conflict("This server hasn’t joined the private network.".into()).into(),
+        );
     }
     m.commit(AuditEntry::new(
         "server.mesh_rotate",
@@ -841,16 +841,16 @@ mod tests {
             assert_eq!(control_route_problem(route, &[], now, stale), None);
         }
         let none = control_route_problem(Some("mesh"), &[], now, stale).unwrap();
-        assert!(none.contains("no control-plane server"), "{none}");
+        assert!(none.contains("No main Kubeify server"), "{none}");
         let err = report("10.213.128.1/17", "Cannot find device", 5, now);
         let p =
             control_route_problem(Some("mesh"), std::slice::from_ref(&err), now, stale).unwrap();
         assert!(p.contains("Cannot find device"), "{p}");
         let old = report("10.213.128.1/17", "", 900, now);
         let p = control_route_problem(Some("mesh"), &[old], now, stale).unwrap();
-        assert!(p.contains("900 s old"), "{p}");
+        assert!(p.contains("900 seconds ago"), "{p}");
         let p = control_route_problem(Some("mesh"), &[report("", "", 5, now)], now, stale).unwrap();
-        assert!(p.contains("no mesh address"), "{p}");
+        assert!(p.contains("hasn’t reported a private address"), "{p}");
         // One working, fresh control-plane host is enough.
         assert_eq!(
             control_route_problem(Some("mesh"), &[err, ok], now, stale),

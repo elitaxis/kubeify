@@ -33,16 +33,18 @@ use crate::config::CertsConfig;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DnsError {
     /// Credentials refused.
-    #[error("the DNS provider refused the credentials: {0}")]
+    #[error(
+        "The DNS provider rejected the credentials. Check them at your domain provider. Details: {0}"
+    )]
     Auth(String),
     /// No zone found for the name.
-    #[error("no DNS zone for {0} at this provider")]
+    #[error("This provider doesn’t manage DNS records for {0}. Choose the provider that does.")]
     NoZone(String),
     /// The provider answered with an error.
-    #[error("DNS provider error: {0}")]
+    #[error("The DNS provider reported an error. Details: {0}")]
     Provider(String),
     /// Network failure.
-    #[error("cannot reach the DNS provider: {0}")]
+    #[error("Kubeify can’t reach the DNS provider. Details: {0}")]
     Network(String),
     /// The record did not appear in time.
     #[error("{0}")]
@@ -136,15 +138,15 @@ impl ProviderSpec {
         let need = |v: &Value, key: &'static str, field: &'static str| {
             str_field(v, key)
                 .map(|_| ())
-                .ok_or((field, format!("{key} is required")))
+                .ok_or((field, format!("Enter a value for {key}.")))
         };
         let only = |v: &Value, allowed: &[&str], field: &'static str| match v.as_object() {
             Some(m) => match m.keys().find(|k| !allowed.contains(&k.as_str())) {
-                Some(k) => Err((field, format!("unknown field {k}"))),
+                Some(k) => Err((field, format!("Kubeify doesn’t recognize the field {k}."))),
                 None => Ok(()),
             },
             None if v.is_null() => Ok(()),
-            None => Err((field, "must be an object".to_owned())),
+            None => Err((field, "Enter a JSON object.".to_owned())),
         };
         match self.kind {
             Kind::Cloudflare => {
@@ -168,7 +170,7 @@ impl ProviderSpec {
                 if let Some(arn) = str_field(&self.config, "role_arn")
                     && !arn.starts_with("arn:")
                 {
-                    return Err(("config", "role_arn must be an IAM role ARN".into()));
+                    return Err(("config", "Enter the IAM role ARN from AWS.".into()));
                 }
                 Ok(())
             }
@@ -196,7 +198,7 @@ pub fn build(
 ) -> Result<Arc<dyn DnsProvider>, DnsError> {
     match spec.kind {
         Kind::Cloudflare => Err(DnsError::Config(
-            "Cloudflare DNS is a Cloudflare connection now (Settings → Cloudflare)".into(),
+            "Connect Cloudflare in Settings → Cloudflare to manage DNS records.".into(),
         )),
         Kind::Route53 => Ok(Arc::new(route53::Route53::new(
             route53::Settings::from_spec(spec, cfg.route53_endpoint.as_deref())?,

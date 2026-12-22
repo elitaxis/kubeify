@@ -80,7 +80,7 @@ async fn check_inner(state: &AppState, channel: Channel) -> Result<CheckOutcome,
         .await?
         .ok_or_else(|| {
             Error::Unavailable(format!(
-                "the channel names {newest} but its manifest is missing"
+                "The update channel lists {newest}, but its version file is missing."
             ))
         })?;
         let sig = fetch_release_file(
@@ -90,9 +90,12 @@ async fn check_inner(state: &AppState, channel: Channel) -> Result<CheckOutcome,
             MAX_SMALL_FILE_BYTES,
         )
         .await?
-        .ok_or_else(|| Error::Unavailable(format!("the signature of {newest} is missing")))?;
-        let sig = String::from_utf8(sig)
-            .map_err(|_| Error::Unavailable("the signature is not UTF-8".into()))?;
+        .ok_or_else(|| {
+            Error::Unavailable(format!("The signature for version {newest} is missing."))
+        })?;
+        let sig = String::from_utf8(sig).map_err(|_| {
+            Error::Unavailable("Kubeify can’t read the signature. Use UTF-8 text.".into())
+        })?;
         let m = verify(state, &bytes, &sig, Some(&base), Some(&newest))?;
         store(state, &m, &bytes, &sig, "channel", None).await?;
     }

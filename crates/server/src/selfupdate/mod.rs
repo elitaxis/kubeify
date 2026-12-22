@@ -273,8 +273,7 @@ pub async fn fetch_release_file(
             .find(|s| s.status == ServerStatus::Online)
             .ok_or_else(|| {
                 Error::Unavailable(
-                    "the release source is a file:// mirror on the control-plane host, and no \
-                     control-plane agent is online to read it"
+                    "The update files are on the main Kubeify server. Reconnect its Kubeify agent to read them."
                         .into(),
                 )
             })?;
@@ -298,7 +297,7 @@ pub async fn fetch_release_file(
             (Some(CommandOutput::ReleaseFile(f)), _) => Ok(Some(f.data)),
             (_, Some("not_found")) => Ok(None),
             _ => Err(Error::Unavailable(out.error_message.unwrap_or_else(|| {
-                format!("reading {path} failed ({})", out.state)
+                format!("Kubeify couldn’t read {path}. Details: {}", out.state)
             }))),
         };
     }

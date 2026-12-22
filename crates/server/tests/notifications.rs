@@ -698,7 +698,7 @@ async fn every_source_reaches_the_right_channels_exactly_once() {
         .map(|h| h.json()["content"].as_str().unwrap().to_owned())
         .collect();
     assert!(
-        contents.iter().any(|c| c.contains("waits for approval")),
+        contents.iter().any(|c| c.contains("needs approval")),
         "{contents:?}"
     );
     assert!(
@@ -789,7 +789,7 @@ async fn every_source_reaches_the_right_channels_exactly_once() {
         backup_hook["detail"]
             .as_str()
             .unwrap()
-            .contains("could not be reached"),
+            .contains("couldn’t reach a backup destination"),
         "{backup_hook}"
     );
     assert!(
@@ -837,7 +837,7 @@ async fn every_source_reaches_the_right_channels_exactly_once() {
     // about deploy failures in the project they can read.
     let approver_mail = to("approver@example.com");
     assert_eq!(approver_mail.len(), 1, "{approver_mail:?}");
-    assert!(approver_mail[0].contains("waits for approval"));
+    assert!(approver_mail[0].contains("needs approval"));
     let va_mail = to("viewer-a@example.com");
     assert_eq!(va_mail.len(), 1, "{va_mail:?}");
     assert!(va_mail[0].contains("shop-api"));
@@ -1466,7 +1466,7 @@ async fn delivery_paging_rate_limits_and_email_bursts() {
         .find(|d| d.contains("node-late"))
         .unwrap();
     assert!(
-        last.contains("8 other notification emails were held back"),
+        last.contains("held back 8 other notification emails"),
         "{last}"
     );
 

@@ -314,7 +314,7 @@ fn header_names(p: &mut Problems, field: &str, names: &mut Vec<String>) {
         p.push(
             field,
             "too_many",
-            format!("at most {MAX_AUTH_HEADERS} headers"),
+            format!("Add up to {MAX_AUTH_HEADERS} headers."),
         );
     }
     for (i, n) in names.iter().enumerate() {
@@ -322,7 +322,7 @@ fn header_names(p: &mut Problems, field: &str, names: &mut Vec<String>) {
             p.push(
                 &format!("{field}/{i}"),
                 "header_name_invalid",
-                "letters, digits and '-' only",
+                "Use only letters, numbers and hyphens.",
             );
         }
     }
@@ -370,7 +370,7 @@ impl MiddlewareConfig {
                     p.push(
                         "address",
                         "forward_auth_address_invalid",
-                        "an https:// URL with a public host name or address (no query, credentials or internal names), e.g. https://auth.example.com/api/auth/traefik",
+                        "Enter a public HTTPS address without sign-in details, a query or internal names, such as https://auth.example.com/api/auth/traefik.",
                     );
                 }
                 header_names(&mut p, "auth_response_headers", auth_response_headers);
@@ -381,7 +381,7 @@ impl MiddlewareConfig {
                     p.push(
                         "users",
                         "too_many",
-                        format!("at most {MAX_BASIC_AUTH_USERS} users"),
+                        format!("Add up to {MAX_BASIC_AUTH_USERS} users."),
                     );
                 }
                 for (i, u) in users.iter().enumerate() {
@@ -389,20 +389,24 @@ impl MiddlewareConfig {
                         p.push(
                             &format!("users/{i}"),
                             "username_invalid",
-                            "letters, digits and . _ @ - only, at most 64",
+                            "Use up to 64 letters, numbers, dots, underscores, @ signs or hyphens.",
                         );
                     }
                 }
             }
             Self::IpAllowList { source_range } => {
                 if source_range.is_empty() {
-                    p.push("source_range", "required", "list at least one IP or CIDR");
+                    p.push(
+                        "source_range",
+                        "required",
+                        "Enter at least one IP address or address range.",
+                    );
                 }
                 if source_range.len() > MAX_ALLOWLIST {
                     p.push(
                         "source_range",
                         "too_many",
-                        format!("at most {MAX_ALLOWLIST} entries"),
+                        format!("Add up to {MAX_ALLOWLIST} entries."),
                     );
                 }
                 let mut out = Vec::new();
@@ -416,7 +420,7 @@ impl MiddlewareConfig {
                         None => p.push(
                             &format!("source_range/{i}"),
                             "cidr_invalid",
-                            "an IP address or CIDR (203.0.113.0/24)",
+                            "Enter an IP address or range like 203.0.113.0/24.",
                         ),
                     }
                 }
@@ -427,32 +431,36 @@ impl MiddlewareConfig {
                     p.push(
                         "",
                         "required",
-                        "set at least one request or response header",
+                        "Set at least one request or response header.",
                     );
                 }
                 for (field, headers) in [("request", &*request), ("response", &*response)] {
                     if headers.len() > MAX_HEADERS {
-                        p.push(field, "too_many", format!("at most {MAX_HEADERS} headers"));
+                        p.push(
+                            field,
+                            "too_many",
+                            format!("Add up to {MAX_HEADERS} headers."),
+                        );
                     }
                     for (k, v) in headers {
                         if !valid_header_name(k) {
                             p.push(
                                 &format!("{field}/{k}"),
                                 "header_name_invalid",
-                                "letters, digits and '-' only",
+                                "Use only letters, numbers and hyphens.",
                             );
                         } else if super::model::forbidden_header(k) {
                             p.push(
                                 &format!("{field}/{k}"),
                                 "header_forbidden",
-                                "this header is managed by the proxy",
+                                "Kubeify’s web router manages this header. Choose another one.",
                             );
                         }
                         if !valid_header_value(v) {
                             p.push(
                                 &format!("{field}/{k}"),
                                 "header_value_invalid",
-                                "printable ASCII without { } or backticks, at most 1024 characters",
+                                "Use up to 1024 printable ASCII characters without braces or backticks.",
                             );
                         }
                     }
@@ -463,7 +471,7 @@ impl MiddlewareConfig {
                     p.push(
                         "",
                         "rate_limit_invalid",
-                        format!("average and burst between 1 and {MAX_RATE}"),
+                        format!("Set the average request limit and the limit for short bursts to values from 1 to {MAX_RATE}."),
                     );
                 }
             }
@@ -475,7 +483,7 @@ impl MiddlewareConfig {
                         "regex",
                         "regex_invalid",
                         format!(
-                            "printable ASCII without {{{{, }}}} or backticks, at most {MAX_REGEX_LEN} characters"
+                            "Use up to {MAX_REGEX_LEN} printable ASCII characters without {{{{, }}}} or backticks."
                         ),
                     );
                 }
@@ -483,7 +491,7 @@ impl MiddlewareConfig {
                     p.push(
                         "replacement",
                         "replacement_invalid",
-                        "an http:// or https:// URL (capture groups as ${1}), printable ASCII, no backticks",
+                        "Use an http:// or https:// address with printable ASCII characters and no backticks. Refer to matching groups as ${1}.",
                     );
                 }
             }
@@ -538,7 +546,10 @@ impl MiddlewareConfig {
         if ok {
             Ok(())
         } else {
-            Err(format!("invalid {} middleware", self.kind().as_str()))
+            Err(format!(
+                "Check the settings for this access rule ({}).",
+                self.kind().as_str()
+            ))
         }
     }
 }

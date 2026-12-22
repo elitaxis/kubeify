@@ -57,33 +57,36 @@ pub fn upgrade(
     allow_not_ready: bool,
 ) -> Result<Vec<UpgradeStep>, String> {
     if nodes.is_empty() {
-        return Err("the cluster has no nodes".to_owned());
+        return Err("Add servers to the cluster first.".to_owned());
     }
     if !nodes.iter().any(|n| n.role == NodeRole::Server) {
-        return Err("the cluster has no control-plane node".to_owned());
+        return Err("Add a manager to the cluster first.".to_owned());
     }
     if !allow_not_ready && let Some(n) = nodes.iter().find(|n| !n.ready) {
         return Err(format!(
-            "node {} is not Ready; fix it (or remove it) before upgrading",
+            "Server {} isn’t ready. Fix or remove it before upgrading.",
             n.name
         ));
     }
     let mut oldest: Option<Version> = None;
     for n in nodes {
-        let v = n
-            .version
-            .ok_or_else(|| format!("the version of node {} is unknown", n.name))?;
+        let v = n.version.ok_or_else(|| {
+            format!(
+                "Kubeify couldn’t determine the version on server {}.",
+                n.name
+            )
+        })?;
         if v > *target {
             return Err(format!(
-                "node {} already runs {v}, newer than {target}",
+                "Server {} already runs {v}, which is newer than {target}.",
                 n.name
             ));
         }
         oldest = Some(oldest.map_or(v, |o| o.min(v)));
     }
-    let oldest = oldest.ok_or("the cluster has no nodes")?;
+    let oldest = oldest.ok_or("Add servers to the cluster first.")?;
     if oldest == *target {
-        return Err(format!("every node already runs {target}"));
+        return Err(format!("All servers already run {target}."));
     }
     check_upgrade(&oldest, target)?;
     let mut todo: Vec<&PlanNode> = nodes
@@ -158,32 +161,31 @@ pub fn drain(pods: &[PodInfo], force: bool) -> DrainPlan {
         };
         if p.mirror {
             plan.skipped
-                .push(note("static pod (managed by the node itself)"));
+                .push(note("The server manages this copy directly."));
             continue;
         }
         if matches!(p.phase.as_str(), "Succeeded" | "Failed") {
-            plan.skipped.push(note("already finished"));
+            plan.skipped.push(note("This copy has already finished."));
             continue;
         }
         if p.controller_kind.as_deref() == Some("DaemonSet") {
-            plan.skipped
-                .push(note("DaemonSet pod (runs on every node)"));
+            plan.skipped.push(note("One copy runs on every server."));
             continue;
         }
         if p.controller_kind.is_none() {
             if force {
                 plan.warnings.push(note(
-                    "no controller recreates it: it is gone after the drain",
+                    "Moving apps off this server permanently deletes this copy. Nothing will recreate it.",
                 ));
             } else {
                 plan.blockers.push(note(
-                    "no controller recreates it; force the drain to delete it",
+                    "Nothing will recreate this copy. Force the move to delete it permanently.",
                 ));
                 continue;
             }
         } else if p.local_storage {
             plan.warnings
-                .push(note("uses emptyDir: its local data is deleted"));
+                .push(note("Moving this copy deletes its local data (emptyDir)."));
         }
         plan.evict.push(id);
     }
@@ -199,10 +201,9 @@ pub fn drain(pods: &[PodInfo], force: bool) -> DrainPlan {
 /// A sentence explaining the refusal.
 pub fn check_control_plane_size(servers: usize) -> Result<(), String> {
     match servers {
-        0 => Err("a cluster needs at least one control-plane (server) node".to_owned()),
+        0 => Err("Keep at least one manager in the cluster.".to_owned()),
         2 => Err(
-            "two control-plane nodes cannot keep etcd quorum when one fails; use one, or three \
-             or more (add two at once to go from one to three)"
+            "With two managers, the cluster can’t make decisions if one fails. Use one or at least three. To go from one to three, add two together."
                 .to_owned(),
         ),
         _ => Ok(()),
@@ -258,7 +259,7 @@ mod tests {
         assert!(
             upgrade(&nodes, &target, false)
                 .unwrap_err()
-                .contains("not Ready")
+                .contains("isn’t ready")
         );
         assert_eq!(upgrade(&nodes, &target, true).unwrap().len(), 2);
         // Skipping a minor, done already, newer node, no server, unknown.
@@ -269,7 +270,7 @@ mod tests {
         assert!(
             upgrade(&nodes, &target, false)
                 .unwrap_err()
-                .contains("already runs")
+                .contains("All servers already run")
         );
         let nodes = [
             n("cp1", NodeRole::Server, "v1.35.10+k3s1", true),
@@ -284,13 +285,13 @@ mod tests {
         assert!(
             upgrade(&nodes, &target, false)
                 .unwrap_err()
-                .contains("control-plane")
+                .contains("manager")
         );
         let nodes = [n("cp1", NodeRole::Server, "garbage", true)];
         assert!(
             upgrade(&nodes, &target, false)
                 .unwrap_err()
-                .contains("unknown")
+                .contains("couldn’t determine")
         );
         assert!(upgrade(&[], &target, false).is_err());
     }
@@ -339,7 +340,11 @@ mod tests {
     fn control_plane_sizes() {
         assert!(check_control_plane_size(0).is_err());
         assert!(check_control_plane_size(1).is_ok());
-        assert!(check_control_plane_size(2).unwrap_err().contains("quorum"));
+        assert!(
+            check_control_plane_size(2)
+                .unwrap_err()
+                .contains("can’t make decisions")
+        );
         assert!(check_control_plane_size(3).is_ok());
         assert!(check_control_plane_size(4).is_ok());
     }

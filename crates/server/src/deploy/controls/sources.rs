@@ -193,7 +193,7 @@ pub fn validate(repositories: &[RepositoryRule], images: &[String]) -> Vec<Field
         if bad(&r.repository) || r.repository.contains("://") || r.repository.contains('@') {
             push(
                 format!("repositories/{i}/repository"),
-                "a repository pattern such as github.com/acme/* or acme/api (no scheme or user)",
+                "Use a repository pattern like github.com/acme/* or acme/api. Leave out the protocol and username.",
             );
         }
         if r.branches.len() > MAX_RULES {
@@ -206,7 +206,7 @@ pub fn validate(repositories: &[RepositoryRule], images: &[String]) -> Vec<Field
             if bad(b) || b.starts_with("refs/") {
                 push(
                     format!("repositories/{i}/branches/{j}"),
-                    "a branch pattern such as main or release/* (no refs/heads/ prefix)",
+                    "Use a branch pattern like main or release/* without refs/heads/.",
                 );
             }
         }
@@ -215,7 +215,7 @@ pub fn validate(repositories: &[RepositoryRule], images: &[String]) -> Vec<Field
         if bad(p) || p.contains('@') || p.contains("://") {
             push(
                 format!("images/{i}"),
-                "an image repository pattern such as ghcr.io/acme/* or nginx, or 'managed' (no tag or digest)",
+                "Use an image repository like ghcr.io/acme/* or nginx, or enter “managed”. Leave out the version.",
             );
         }
     }
@@ -258,7 +258,7 @@ pub fn evaluate(
         return Err(NotAllowed {
             kind: "fork",
             value: candidate.repository.clone().unwrap_or_default(),
-            message: "pull requests from forks may not deploy into this environment".into(),
+            message: "This environment blocks deploys from pull requests made from forks.".into(),
         });
     }
     if c.restrict_repositories
@@ -274,7 +274,7 @@ pub fn evaluate(
             return Err(NotAllowed {
                 kind: "repository",
                 value: repo.clone(),
-                message: format!("repository {repo} may not deploy into this environment"),
+                message: format!("This environment blocks deploys from {repo}."),
             });
         }
         let branch = candidate.branch.clone().unwrap_or_default();
@@ -286,7 +286,7 @@ pub fn evaluate(
                 kind: "branch",
                 value: branch.clone(),
                 message: format!(
-                    "branch '{branch}' of {repo} may not deploy into this environment"
+                    "This environment blocks deploys from branch “{branch}” of {repo}."
                 ),
             });
         }
@@ -307,7 +307,7 @@ pub fn evaluate(
             return Err(NotAllowed {
                 kind: "image",
                 value: image.clone(),
-                message: format!("image {image} may not deploy into this environment"),
+                message: format!("This environment blocks image {image}."),
             });
         }
     }

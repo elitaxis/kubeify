@@ -48,10 +48,9 @@ async fn run(
     timeout: Duration,
     who: &Caller,
 ) -> Result<CommandOutcome, ApiError> {
-    let hub = state
-        .agents
-        .as_ref()
-        .ok_or_else(|| unavailable("agents are disabled"))?;
+    let hub = state.agents.as_ref().ok_or_else(|| {
+        unavailable("Server connections are off. Ask a Kubeify admin to turn them on.")
+    })?;
     let out = hub
         .run(
             server,
@@ -66,16 +65,22 @@ async fn run(
             },
         )
         .await
-        .map_err(|e| unavailable(format!("the server did not answer: {e}")))?;
+        .map_err(|e| {
+            unavailable(format!(
+                "The server didn’t respond. Check its connection. Details: {e}"
+            ))
+        })?;
     Ok(out)
 }
 
 fn failed(o: &CommandOutcome) -> ApiError {
     let code = o.error_code.as_deref().unwrap_or("");
-    let msg = o
-        .error_message
-        .clone()
-        .unwrap_or_else(|| format!("the agent command ended {}", o.state.as_str()));
+    let msg = o.error_message.clone().unwrap_or_else(|| {
+        format!(
+            "The server finished the command with this result: {}",
+            o.state.as_str()
+        )
+    });
     match code {
         "container_not_found" | "volume_not_found" => ApiError::from(CoreError::NotFound {
             kind: if code.starts_with("volume") {
@@ -280,7 +285,7 @@ pub async fn container_action(
         return Err(ApiError::invalid_field(
             "action",
             "invalid_action",
-            "start, stop, restart or remove",
+            "Choose start, stop, restart or remove.",
         ));
     }
     if req.action == "remove" {
@@ -291,7 +296,7 @@ pub async fn container_action(
     }
     let server = r.server_id.ok_or_else(|| {
         ApiError::from(CoreError::Conflict(
-            "the resource is not placed on a server".into(),
+            "Choose a server for this resource first.".into(),
         ))
     })?;
     let grace = serde_json::from_value::<ResourceSpec>(r.spec.clone())
@@ -342,7 +347,7 @@ async fn guard_container_start(state: &AppState, r: &Resource) -> Result<(), Api
     };
     let Some(release) = release else {
         return Err(conflict(
-            "the resource has no release to run; deploy it first",
+            "Deploy this resource before starting it.",
             "not_deployed",
         ));
     };
@@ -372,7 +377,7 @@ async fn guard_container_start(state: &AppState, r: &Resource) -> Result<(), Api
         })?;
     if locked.desired_state == "stopped" {
         return Err(conflict(
-            "the resource is stopped; use Start on the resource (starting one container would run it without the checks a start makes)",
+            "Select Start on the stopped resource. Starting just one copy would skip safety checks.",
             "resource_stopped",
         ));
     }
@@ -554,13 +559,12 @@ async fn volume_op(
         })?;
     let server = r.server_id.ok_or_else(|| {
         ApiError::from(CoreError::Conflict(
-            "the resource is not placed on a server".into(),
+            "Choose a server for this resource first.".into(),
         ))
     })?;
-    let hub = state
-        .agents
-        .as_ref()
-        .ok_or_else(|| unavailable("agents are disabled"))?;
+    let hub = state.agents.as_ref().ok_or_else(|| {
+        unavailable("Server connections are off. Ask a Kubeify admin to turn them on.")
+    })?;
     let timeout = Duration::from_secs(120);
     let opts = DispatchOptions {
         deliver_within: Duration::from_secs(15),
@@ -586,7 +590,11 @@ async fn volume_op(
             &opts,
         )
         .await
-        .map_err(|e| unavailable(format!("the server did not answer: {e}")))?;
+        .map_err(|e| {
+            unavailable(format!(
+                "The server didn’t respond. Check its connection. Details: {e}"
+            ))
+        })?;
     // File contents never stay in the command history: cleared below, or
     // by the guard when this request is dropped first (the client went
     // away), or by housekeeping after a crash.
@@ -601,7 +609,11 @@ async fn volume_op(
             timeout + opts.deliver_within + Duration::from_secs(10),
         )
         .await
-        .map_err(|e| unavailable(format!("the server did not answer: {e}")))?;
+        .map_err(|e| {
+            unavailable(format!(
+                "The server didn’t respond. Check its connection. Details: {e}"
+            ))
+        })?;
     guard.armed = false;
     if let Err(e) = kubeify_db::ops::forget_command_data(&state.pool, out.id.as_uuid()).await {
         tracing::warn!(error = %e, "cannot clear a file command's data");
@@ -702,7 +714,7 @@ pub async fn read_file(
         return Err(ApiError::invalid_field(
             "path",
             "not_a_file",
-            "the root is a directory",
+            "Choose a file inside the top folder.",
         ));
     }
     let limit = if q.download {
@@ -731,7 +743,7 @@ pub async fn read_file(
         return Err(ApiError::http(
             StatusCode::PAYLOAD_TOO_LARGE,
             Some(format!(
-                "{path} is {} bytes; downloads through the API are limited to 4 MiB",
+                "{path} contains {} bytes. The download limit is 4 MiB.",
                 f.size
             )),
         ));
@@ -827,13 +839,13 @@ pub async fn write_file(
         return Err(ApiError::invalid_field(
             "path",
             "path_invalid",
-            "name the file to write",
+            "Enter a file name.",
         ));
     }
     if body.len() > MAX_UPLOAD {
         return Err(ApiError::http(
             StatusCode::PAYLOAD_TOO_LARGE,
-            Some("at most 1 MiB per upload".into()),
+            Some("Upload up to 1 MiB at a time.".into()),
         ));
     }
     let sha = hex::encode(Sha256::digest(&body));
@@ -890,7 +902,7 @@ pub async fn delete_file(
         return Err(ApiError::invalid_field(
             "path",
             "path_invalid",
-            "the volume root cannot be deleted",
+            "You can’t delete the top folder of a storage volume.",
         ));
     }
     volume_op(&state, &caller, &r, &volume, "delete", &path, 0, Vec::new()).await?;
@@ -936,7 +948,7 @@ pub async fn make_directory(
         return Err(ApiError::invalid_field(
             "path",
             "path_invalid",
-            "name the directory",
+            "Enter a folder name.",
         ));
     }
     volume_op(&state, &caller, &r, &volume, "mkdir", &path, 0, Vec::new()).await?;

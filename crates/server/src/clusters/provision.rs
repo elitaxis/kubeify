@@ -75,10 +75,9 @@ pub fn new_token() -> Result<SecretString, String> {
 }
 
 fn hub(run: &Run) -> Result<&AgentHub, OpError> {
-    run.state
-        .agents
-        .as_ref()
-        .ok_or_else(|| OpError("agent endpoints are disabled on this control plane".into()))
+    run.state.agents.as_ref().ok_or_else(|| {
+        OpError("Server connections are turned off. Ask a Kubeify admin to enable them.".into())
+    })
 }
 
 /// The server's mesh interface and address (asked from its agent).
@@ -101,7 +100,7 @@ async fn mesh_of(
         .await?;
     let Some(CommandOutput::MeshStatus(m)) = out.output else {
         return Err(OpError(format!(
-            "{name} did not report its mesh: {}",
+            "{name} didn’t report its private network status. Details: {}",
             out.error_message.unwrap_or_default()
         )));
     };
@@ -113,8 +112,7 @@ async fn mesh_of(
     match ip {
         Some(ip) if !m.interface.is_empty() => Ok((m.interface.clone(), ip)),
         _ => Err(OpError(format!(
-            "{name} has no mesh address{}; the cluster's API server and kubelet bind to the mesh \
-             only (D7), so the mesh must be up first",
+            "{name} has no private address{}. Connect the private network first. The cluster only communicates over that network.",
             if m.error.is_empty() {
                 String::new()
             } else {
@@ -286,7 +284,11 @@ async fn install_node(
     // cluster's node credential; the HTTP-01 relay's upstreams.
     let node_registry = crate::clusters::registry::node_registry(&run.state, run.cluster)
         .await
-        .map_err(|e| OpError(format!("the nodes' registry settings: {e}")))?;
+        .map_err(|e| {
+            OpError(format!(
+                "Kubeify couldn’t read the servers’ image registry settings. Details: {e}"
+            ))
+        })?;
     let (secret, public) = crate::clusters::addons::result_keypair()?;
     let want_kubeconfig = (matches!(join, Join::Init) && mode == Mode::Install)
         || (mode == Mode::ReconfigureWithAdmin && role == NodeRole::Server);
@@ -826,11 +828,7 @@ async fn node_record(run: &Run, server: uuid::Uuid) -> Result<ClusterNode, OpErr
     db::node_of_server(&run.state.pool, ServerId::from_uuid(server))
         .await?
         .filter(|n| n.cluster_id == run.cluster)
-        .ok_or_else(|| {
-            OpError(format!(
-                "server {server} has no node record in this cluster"
-            ))
-        })
+        .ok_or_else(|| OpError(format!("Server {server} isn’t listed in this cluster.")))
 }
 
 /// Installs one joining node and waits for it in the API.
@@ -910,7 +908,7 @@ pub async fn provision(run: &Run, specs: &[NodeSpec]) -> Result<(), OpError> {
     let first_spec = specs
         .iter()
         .find(|s| s.role == NodeRole::Server)
-        .ok_or_else(|| OpError("no control-plane node".into()))?;
+        .ok_or_else(|| OpError("Add a manager to the cluster first.".into()))?;
     let first = node_record(run, first_spec.server_id).await?;
     let total = specs.len().max(1);
     if cluster.ca_hash.is_none() || !cluster.has_credentials {
@@ -919,7 +917,7 @@ pub async fn provision(run: &Run, specs: &[NodeSpec]) -> Result<(), OpError> {
             Some(5),
             Some(&first.name),
             &format!(
-                "Installing k3s {version} on {} (first control-plane node)",
+                "Installing k3s {version} on {} (first cluster manager)",
                 first.name
             ),
         )
@@ -1073,7 +1071,7 @@ async fn uninstall_on(run: &Run, rec: &ClusterNode) -> Result<(), OpError> {
 pub async fn remove_node(run: &Run, name: &str, force: bool) -> Result<(), OpError> {
     let rec = db::get_node(&run.state.pool, run.cluster, name)
         .await?
-        .ok_or_else(|| OpError(format!("no node {name}")))?;
+        .ok_or_else(|| OpError(format!("Kubeify couldn’t find server {name}.")))?;
     let all = db::list_nodes(&run.state.pool, run.cluster).await?;
     if rec.role == "server" {
         let servers = all.iter().filter(|n| n.role == "server").count();
@@ -1083,17 +1081,19 @@ pub async fn remove_node(run: &Run, name: &str, force: bool) -> Result<(), OpErr
     db::set_node_state(&run.state.pool, rec.id, "removing", "").await?;
     if let Ok(client) = kube_access::client(&run.state, run.cluster).await {
         if rec.state == "active" || rec.state == "failed" {
-            run.step(Some(10), Some(name), &format!("Draining {name}"))
+            run.step(Some(10), Some(name), &format!("Moving apps off {name}"))
                 .await;
             let cancel = run.cancel_token();
             if let Err(e) =
                 nodes::drain(&client, name, force, DRAIN_TIMEOUT, &cancel, &|_| {}).await
             {
                 db::set_node_state(&run.state.pool, rec.id, "active", &e).await?;
-                return Err(OpError(format!("draining {name} failed: {e}")));
+                return Err(OpError(format!(
+                    "Kubeify couldn’t move apps off {name}. Details: {e}"
+                )));
             }
         }
-        run.step(Some(40), Some(name), &format!("Deleting node {name}"))
+        run.step(Some(40), Some(name), &format!("Removing server {name}"))
             .await;
         nodes::delete_node(&client, name).await?;
     }

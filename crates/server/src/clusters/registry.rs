@@ -383,12 +383,10 @@ pub(crate) async fn maintain_clusters(
                     "warning",
                     match why {
                         super::provision::AdminRecovery::Rejected => {
-                            "The cluster rejects Kubeify's access token; reconfiguring the \
-                             nodes to reissue it with a server's admin credentials"
+                            "The cluster rejected Kubeify’s access token. Kubeify will use a server’s administrator access to replace it."
                         }
                         _ => {
-                            "Kubeify's access token expired; reconfiguring the nodes to \
-                             reissue it with a server's admin credentials"
+                            "Kubeify’s access token expired. Kubeify will use a server’s administrator access to replace it."
                         }
                     },
                 )
@@ -408,7 +406,7 @@ pub(crate) async fn maintain_clusters(
                 c.id,
                 None,
                 "info",
-                "Rotating the nodes' registry credential",
+                "Replacing the servers’ image registry sign-in details",
             )
             .await;
         }

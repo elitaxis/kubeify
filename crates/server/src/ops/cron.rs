@@ -225,7 +225,7 @@ pub async fn tick(state: &AppState) -> Result<usize, kubeify_db::DbError> {
         );
         if plan.missed > 0 {
             let message = format!(
-                "{} scheduled run(s) missed (the control plane was unavailable or the slot was more than {} s late)",
+                "Missed runs: {}. The main Kubeify server was unavailable or the scheduled time was more than {} seconds ago.",
                 plan.missed, job.starting_deadline_seconds
             );
             db::insert_cron_run(
@@ -269,7 +269,14 @@ pub async fn tick(state: &AppState) -> Result<usize, kubeify_db::DbError> {
 /// Fails runs whose durable job ended without finishing them (crashes).
 pub async fn fail_stuck_runs(state: &AppState) -> Result<(), kubeify_db::DbError> {
     for id in db::stuck_cron_runs(&state.pool).await? {
-        db::finish_cron_run(&state.pool, id, "failed", None, "the run was interrupted").await?;
+        db::finish_cron_run(
+            &state.pool,
+            id,
+            "failed",
+            None,
+            "The scheduled job was interrupted.",
+        )
+        .await?;
     }
     Ok(())
 }
@@ -385,12 +392,15 @@ impl JobHandler for CronRunHandler {
             return Ok(());
         };
         let Some(hub) = state.agents.clone() else {
-            return fail("agents are disabled on this control plane".into()).await;
+            return fail(
+                "Server connections are turned off. Ask a Kubeify admin to enable them.".into(),
+            )
+            .await;
         };
         let Some(resource) =
             ddb::get_resource(&state.pool, ResourceId::from_uuid(cron.resource_id)).await?
         else {
-            return fail("the app no longer exists".into()).await;
+            return fail("The app no longer exists.".into()).await;
         };
         if resource.deleted_at.is_some() {
             db::finish_cron_run(
@@ -398,7 +408,7 @@ impl JobHandler for CronRunHandler {
                 run.id,
                 "cancelled",
                 None,
-                "the app was deleted",
+                "The app was deleted.",
             )
             .await?;
             return Ok(());
@@ -423,7 +433,7 @@ impl JobHandler for CronRunHandler {
                             run.id,
                             "skipped",
                             None,
-                            "skipped: the previous run is still running (concurrency: forbid)",
+                            "Kubeify skipped this run because the previous run is still going and only one can run at a time.",
                         )
                         .await?;
                         return Ok(());
@@ -432,7 +442,10 @@ impl JobHandler for CronRunHandler {
                         for a in active {
                             if let Some(c) = a.agent_command_id {
                                 let _ = hub
-                                    .cancel(AgentCommandId::from_uuid(c), "replaced by a newer run")
+                                    .cancel(
+                                        AgentCommandId::from_uuid(c),
+                                        "A newer run replaced this one.",
+                                    )
                                     .await;
                             }
                             db::finish_cron_run(
@@ -440,20 +453,20 @@ impl JobHandler for CronRunHandler {
                                 a.id,
                                 "cancelled",
                                 None,
-                                "replaced by a newer run (concurrency: replace)",
+                                "A newer run replaced this one.",
                             )
                             .await?;
                         }
                     }
                 }
                 let Some(current) = resource.current_deployment_id else {
-                    return fail("the app has no successful deployment yet".into()).await;
+                    return fail("Deploy the app before running this job.".into()).await;
                 };
                 let Some(d) = ddb::get_deployment(&state.pool, current).await? else {
-                    return fail("the app's current release is missing".into()).await;
+                    return fail("Kubeify can’t find the current version of the app.".into()).await;
                 };
                 let Some(server) = resource.server_id else {
-                    return fail("the app is not placed on a server".into()).await;
+                    return fail("Choose a server for the app first.".into()).await;
                 };
                 // Never on a server dedicated to another org (final
                 // council round 2, Sol #1).
@@ -476,16 +489,16 @@ impl JobHandler for CronRunHandler {
                 if let Err(e) =
                     crate::deploy::policy::enforce_resource(&state.pool, &resource, &spec).await
                 {
-                    return fail(format!("blocked by the runtime policy: {e}")).await;
+                    return fail(format!("Safety rules blocked this job. Details: {e}")).await;
                 }
                 let Some(ct) = d.secrets_ciphertext.as_ref() else {
-                    return fail("the app's release has no snapshot".into()).await;
+                    return fail("The current version has no saved settings.".into()).await;
                 };
                 let bundle = snapshot::open_bundle(&state.keyring, d.org_id, d.resource_id, ct)
                     .await
                     .map_err(|e| JobError::permanent(e.to_string()))?;
                 let Some(image) = d.image_digest.clone().or_else(|| d.image.clone()) else {
-                    return fail("the app's release has no image".into()).await;
+                    return fail("The current version has no app image.".into()).await;
                 };
                 let registry_auth = match run_pull_auth(state, &resource, &image)
                     .await
@@ -543,7 +556,7 @@ impl JobHandler for CronRunHandler {
         let outcome = tokio::select! {
             o = hub.wait(command_id, wait_for) => o,
             () = ctx.cancelled() => {
-                let _ = hub.cancel(command_id, "the run was cancelled").await;
+                let _ = hub.cancel(command_id, "The scheduled job was cancelled.").await;
                 db::finish_cron_run(&state.pool, run.id, "cancelled", None, "cancelled").await?;
                 return Err(JobError::Cancelled);
             }
@@ -555,7 +568,7 @@ impl JobHandler for CronRunHandler {
                         (
                             "timed_out",
                             Some(j.exit_code),
-                            format!("stopped after {} s (timeout)", cron.timeout_seconds),
+                            format!("The job timed out after {} seconds.", cron.timeout_seconds),
                         )
                     } else if j.exit_code == 0 {
                         ("succeeded", Some(0), String::new())
@@ -563,7 +576,7 @@ impl JobHandler for CronRunHandler {
                         (
                             "failed",
                             Some(j.exit_code),
-                            format!("exited with status {}", j.exit_code),
+                            format!("Finished with an error (code {}).", j.exit_code),
                         )
                     }
                 }
@@ -571,13 +584,17 @@ impl JobHandler for CronRunHandler {
                 (CommandState::TimedOut, _) => (
                     "timed_out",
                     None,
-                    "the run did not finish in time".to_owned(),
+                    "The job didn’t finish in time.".to_owned(),
                 ),
                 _ => (
                     "failed",
                     None,
-                    o.error_message
-                        .unwrap_or_else(|| format!("the agent command ended {}", o.state.as_str())),
+                    o.error_message.unwrap_or_else(|| {
+                        format!(
+                            "The server finished the command with this result: {}",
+                            o.state.as_str()
+                        )
+                    }),
                 ),
             },
             Err(e) => ("failed", None, e.to_string()),

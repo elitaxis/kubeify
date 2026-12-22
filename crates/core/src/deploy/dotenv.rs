@@ -18,7 +18,7 @@ use crate::validate::EnvVarName;
 
 /// A parse failure (1-based line).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("line {line}: {message}")]
+#[error("Line {line}: {message}")]
 pub struct DotenvError {
     /// Line number.
     pub line: usize,
@@ -47,7 +47,7 @@ pub fn parse(input: &str) -> Result<Vec<(String, String)>, DotenvError> {
         let line = line.strip_prefix("export ").map_or(line, str::trim_start);
         let (name, rest) = line
             .split_once('=')
-            .ok_or_else(|| err("expected NAME=value"))?;
+            .ok_or_else(|| err("Enter the variable as NAME=value."))?;
         let name = name.trim();
         EnvVarName::parse_user(name).map_err(|e| err(&e.to_string()))?;
         let rest = rest.trim_start();
@@ -57,7 +57,7 @@ pub fn parse(input: &str) -> Result<Vec<(String, String)>, DotenvError> {
                 if let Some((v, tail)) = take_double_quoted(&buf) {
                     let tail = tail.trim();
                     if !(tail.is_empty() || tail.starts_with('#')) {
-                        return Err(err("unexpected text after the closing quote"));
+                        return Err(err("Remove the extra text after the closing quote."));
                     }
                     break v;
                 }
@@ -66,16 +66,16 @@ pub fn parse(input: &str) -> Result<Vec<(String, String)>, DotenvError> {
                         buf.push('\n');
                         buf.push_str(more);
                     }
-                    None => return Err(err("unterminated double-quoted value")),
+                    None => return Err(err("Add the closing double quote.")),
                 }
             }
         } else if let Some(body) = rest.strip_prefix('\'') {
             let end = body
                 .find('\'')
-                .ok_or_else(|| err("unterminated single-quoted value"))?;
+                .ok_or_else(|| err("Add the closing single quote."))?;
             let tail = body[end + 1..].trim();
             if !(tail.is_empty() || tail.starts_with('#')) {
-                return Err(err("unexpected text after the closing quote"));
+                return Err(err("Remove the extra text after the closing quote."));
             }
             body[..end].to_owned()
         } else {
@@ -87,7 +87,9 @@ pub fn parse(input: &str) -> Result<Vec<(String, String)>, DotenvError> {
         };
         out.push((name.to_owned(), value));
         if out.len() > MAX_ENTRIES {
-            return Err(err(&format!("at most {MAX_ENTRIES} variables per import")));
+            return Err(err(&format!(
+                "Import up to {MAX_ENTRIES} variables at a time."
+            )));
         }
     }
     Ok(out)

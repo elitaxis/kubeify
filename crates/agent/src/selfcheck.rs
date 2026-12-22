@@ -29,7 +29,7 @@ fn check(name: &str, ok: bool, detail: impl Into<String>) -> Check {
 }
 
 fn private(path: &Path, want: u32) -> Check {
-    let name = format!("permissions {}", path.display());
+    let name = format!("File permissions for {}", path.display());
     match std::fs::metadata(path) {
         Ok(m) => {
             let mode = m.permissions().mode() & 0o777;
@@ -37,7 +37,10 @@ fn private(path: &Path, want: u32) -> Check {
             check(
                 &name,
                 mode == want && owner_ok,
-                format!("mode {mode:o} (want {want:o}), owner uid {}", m.uid()),
+                format!(
+                    "Permissions are {mode:o}. Expected {want:o}. Owner ID is {}.",
+                    m.uid()
+                ),
             )
         }
         Err(e) => check(&name, false, e.to_string()),
@@ -50,24 +53,25 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
     let cfg = match AgentConfig::load(paths) {
         Ok(c) => {
             out.push(check(
-                "configuration",
+                "Server settings",
                 true,
-                format!("server {} ({})", c.server_name, c.server_id),
+                format!("Server {} (ID {})", c.server_name, c.server_id),
             ));
             Some(c)
         }
         Err(e) => {
-            out.push(check("configuration", false, e.to_string()));
+            out.push(check("Server settings", false, e.to_string()));
             None
         }
     };
     if let Ok(st) = crate::status::Status::load(paths) {
         let suspended = st.state == crate::status::State::Suspended;
         out.push(check(
-            "agent state",
+            "Kubeify agent",
             !suspended,
             if suspended {
-                st.last_error.unwrap_or_else(|| "suspended".to_owned())
+                st.last_error
+                    .unwrap_or_else(|| "Connection paused.".to_owned())
             } else {
                 format!("{:?}", st.state).to_ascii_lowercase()
             },
@@ -82,14 +86,14 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
             let now = time::OffsetDateTime::now_utc();
             let left = i.not_after - now;
             out.push(check(
-                "certificate",
+                "Server certificate",
                 left > time::Duration::ZERO,
                 format!(
-                    "valid until {} ({} h left{})",
+                    "Valid until {} (hours left: {}{}).",
                     i.not_after,
                     left.whole_hours(),
                     if i.renewal_due(now) {
-                        ", renewal due"
+                        ", due for renewal"
                     } else {
                         ""
                     }
@@ -98,7 +102,7 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
             Some(i)
         }
         Err(e) => {
-            out.push(check("certificate", false, e.to_string()));
+            out.push(check("Server certificate", false, e.to_string()));
             None
         }
     };
@@ -107,7 +111,7 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
         let running =
             docker.state == i32::from(kubeify_proto::agent::v1::docker_facts::State::Running);
         out.push(check(
-            "docker",
+            "Docker",
             running,
             if running {
                 format!("Docker Engine {} on {}", docker.version, c.docker_socket)
@@ -122,16 +126,16 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
         let st = mesh.status().await.unwrap_or_default();
         let ok = st.error.is_empty() && !st.overlay_address.is_empty();
         out.push(check(
-            "mesh",
+            "Private network",
             ok,
             if ok {
                 format!(
-                    "{} {} (revision {})",
+                    "{} at {} (settings version {})",
                     a.provider, st.overlay_address, st.applied_revision
                 )
             } else {
                 let e = if st.error.is_empty() {
-                    "not up yet".to_owned()
+                    "The private network isn’t ready yet.".to_owned()
                 } else {
                     st.error.clone()
                 };
@@ -157,11 +161,15 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
             .await;
             out.push(match r {
                 Ok(_) => check(
-                    &format!("control plane {endpoint}"),
+                    &format!("Main Kubeify server at {endpoint}"),
                     true,
-                    "mTLS connection established",
+                    "Both servers verified each other’s identity and connected.",
                 ),
-                Err(e) => check(&format!("control plane {endpoint}"), false, e.to_string()),
+                Err(e) => check(
+                    &format!("Main Kubeify server at {endpoint}"),
+                    false,
+                    e.to_string(),
+                ),
             });
         }
     }

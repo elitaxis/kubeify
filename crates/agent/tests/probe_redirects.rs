@@ -165,7 +165,7 @@ async fn http_probe_never_follows_redirects() {
     };
     assert_eq!(
         failed,
-        Err("GET /healthz on port 8080: HTTP 500".to_owned()),
+        Err("The app failed its health check. GET /healthz on port 8080: HTTP 500".to_owned()),
         "only the status code is reported"
     );
 

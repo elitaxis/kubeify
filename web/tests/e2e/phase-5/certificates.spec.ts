@@ -45,7 +45,7 @@ test("org certificates: upload, DNS provider, wildcard order and the certificate
   await upload.getByLabel("Certificate chain").fill(shop.chain)
   await upload.getByLabel("Private key").fill(other.key)
   await upload.getByRole("button", { name: "Upload certificate" }).click()
-  await expect(upload.getByText("the private key does not match the certificate")).toBeVisible()
+  await expect(upload.getByText("The private key doesn’t match the HTTPS certificate. Choose the matching key.")).toBeVisible()
   await upload.getByLabel("Private key").fill(shop.key)
   await upload.getByRole("button", { name: "Upload certificate" }).click()
   await expect(upload).toBeHidden()

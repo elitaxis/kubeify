@@ -98,7 +98,7 @@ pub async fn adopt_host(
         })?;
     if !new_row.is_control_plane {
         return Err(Error::PreconditionFailed(format!(
-            "server {new} is not a control-plane host"
+            "Server {new} isn’t a main Kubeify server."
         )));
     }
     let Some(old_row) = sdb::lock_server(&mut tx, old).await? else {

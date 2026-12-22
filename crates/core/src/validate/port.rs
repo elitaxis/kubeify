@@ -28,21 +28,19 @@ pub const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
 #[non_exhaustive]
 pub enum PortError {
     /// Empty input.
-    #[error("port is empty")]
+    #[error("Enter a port number.")]
     Empty,
     /// Not a decimal number.
-    #[error("'{0}' is not a port number")]
+    #[error("Enter a port number instead of “{0}”.")]
     NotANumber(String),
     /// Port 0.
-    #[error("port 0 is not allowed; use a port between 1 and 65535")]
+    #[error("You can’t use port 0. Choose a port from 1 to 65535.")]
     Zero,
     /// Above 65535.
-    #[error("port {0} is out of range; use a port between 1 and 65535")]
+    #[error("Port {0} is out of range. Choose a port from 1 to 65535.")]
     OutOfRange(u64),
     /// Range start greater than end.
-    #[error(
-        "port range {start}-{end} is reversed; the first port must not be greater than the second"
-    )]
+    #[error("Put the smaller port first in {start}–{end}.")]
     ReversedRange {
         /// Start.
         start: u16,
@@ -50,7 +48,7 @@ pub enum PortError {
         end: u16,
     },
     /// Unknown protocol suffix.
-    #[error("unknown protocol '{0}'; use 'tcp' or 'udp'")]
+    #[error("Kubeify doesn’t recognize “{0}”. Choose tcp or udp.")]
     UnknownProtocol(String),
 }
 

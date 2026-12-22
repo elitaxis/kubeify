@@ -435,7 +435,10 @@ async fn backup_wipe_restore_round_trip() {
     let done = wait_finished(&api, &unsigned_id).await;
     assert_eq!(done["status"], "failed", "{done}");
     assert!(
-        done["error"].as_str().unwrap().contains("not signed"),
+        done["error"]
+            .as_str()
+            .unwrap()
+            .contains("file list is unsigned"),
         "{done}"
     );
     let v = expect(&api.get("/api/v1/instance/self-backup").await, 200);
@@ -767,8 +770,9 @@ async fn stuck_runs_are_failed_and_slots_never_overlap() {
     );
     let rows = sdb::list(&db.pool, 10, None).await.unwrap();
     assert!(
-        rows.iter()
-            .any(|r| r.status == "missed" && r.error.contains("still running")),
+        rows.iter().any(|r| r.status == "missed"
+            && r.error
+                .contains("The previous backup of Kubeify was still running.")),
         "{rows:?}"
     );
     assert_eq!(

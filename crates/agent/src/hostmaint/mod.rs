@@ -87,7 +87,7 @@ fn missing_apt_target(targets: &[Target], snap: &Snapshot) -> Option<RuntimeErro
             RuntimeError::new(
                 "package_verification_failed",
                 format!(
-                    "apt did not install {} at the requested version {expected}",
+                    "The package manager (apt) didn’t install {} at version {expected}.",
                     t.name
                 ),
             )
@@ -313,13 +313,13 @@ impl HostMaint {
         };
         let Some(m) = Manager::detect(self.host.as_ref()) else {
             out.warnings
-                .push("no supported package manager (apt or dnf) on this server".into());
+                .push("This server needs apt or dnf to install updates.".into());
             return self.with_edge(docker, out).await;
         };
         out.package_manager = m.as_str().into();
         if refresh && let Err(e) = m.refresh(self.host.as_ref()).await {
             out.warnings.push(format!(
-                "refreshing the package lists failed (results may be stale): {e}"
+                "Kubeify couldn’t refresh the package lists. Results may be out of date. Details: {e}"
             ));
         }
         match m.upgradable(self.host.as_ref(), &mut out.warnings).await {
@@ -411,7 +411,7 @@ impl HostMaint {
         let Some(m) = Manager::detect(self.host.as_ref()) else {
             return failed(
                 "no_package_manager",
-                "no supported package manager (apt or dnf) on this server".into(),
+                "This server needs apt or dnf to install updates.".into(),
                 result,
             );
         };
@@ -433,18 +433,20 @@ impl HostMaint {
             Ok(Some(l)) => Ok(l),
             Ok(None) if deadline.is_some() => Err(RuntimeError::new(
                 "window_closed",
-                "another program held the package manager's lock until the maintenance window closed; nothing was changed",
+                "Another program used the package manager until the maintenance window closed. Nothing changed.",
             )),
             Ok(None) => Err(RuntimeError::new(
                 "package_manager_busy",
                 format!(
-                    "another program held the package manager's lock for {} minutes; nothing was changed",
+                    "Another program used the package manager for {} minutes. Nothing changed.",
                     LOCK_WAIT.as_secs() / 60
                 ),
             )),
             Err(e) => Err(RuntimeError::new(
                 "package_lock_failed",
-                format!("cannot take the package manager's lock ({e}); nothing was changed"),
+                format!(
+                    "Kubeify couldn’t get exclusive access to the package manager. Nothing changed. Details: {e}"
+                ),
             )),
         }
     }
@@ -465,13 +467,13 @@ impl HostMaint {
         if drain && docker.is_none() {
             return Err(RuntimeError::new(
                 "docker_unavailable",
-                "the drain needs Docker, which is not reachable; nothing was changed",
+                "Kubeify couldn’t reach Docker to stop apps and databases. Nothing changed.",
             ));
         }
         if cancel.is_cancelled() {
             return Err(RuntimeError::new(
                 "cancelled",
-                "cancelled before any change",
+                "Cancelled before making changes.",
             ));
         }
         if let Some(e) = past_deadline(deadline) {
@@ -498,7 +500,7 @@ impl HostMaint {
             report,
             15,
             "draining",
-            "stopping workloads (apps first, databases last)",
+            "Stopping apps first, then databases",
         );
         match docker::stop_resources(d, drain_ids, log).await {
             Ok(stopped) => {
@@ -543,7 +545,7 @@ impl HostMaint {
         let host = self.host.as_ref();
         let files = saved.files_for(want);
         let err = match m.interrupted(host, false).await {
-            Ok(Some(why)) => Some(format!("not attempted: {why}")),
+            Ok(Some(why)) => Some(format!("Skipped. {why}")),
             _ => m.restore(host, lock, dir, want, &files, log).await.err(),
         };
         let missing = match m.snapshot(host).await {
@@ -557,7 +559,7 @@ impl HostMaint {
         if missing.is_empty() {
             if let Some(e) = err {
                 log(format!(
-                    "restoring reported a problem, but every package is back: {e}"
+                    "All packages are back at their previous versions, but the restore reported a problem. Details: {e}"
                 ));
             }
             log(format!(
@@ -577,7 +579,7 @@ impl HostMaint {
             ));
         } else {
             result.rollback_error = format!(
-                "the rollback is incomplete: {}{}",
+                "Kubeify couldn’t finish rolling back. Details: {}{}",
                 missing.join("; "),
                 err.map(|e| format!(" ({e})")).unwrap_or_default()
             );
@@ -605,7 +607,7 @@ impl HostMaint {
             RuntimeError::new(
                 "transaction_unresolved",
                 format!(
-                    "cannot tell which packages this update changes ({e}); nothing was changed"
+                    "Kubeify couldn’t check which packages would change. Nothing changed. Details: {e}"
                 ),
             )
         })?;
@@ -618,7 +620,7 @@ impl HostMaint {
             return Err(RuntimeError::new(
                 "transaction_unexpected",
                 format!(
-                    "this update would downgrade {}; nothing was changed",
+                    "This update would install an older version of {}. Nothing changed.",
                     down.join(", ")
                 ),
             ));
@@ -640,7 +642,7 @@ impl HostMaint {
             return Err(RuntimeError::new(
                 "transaction_unexpected",
                 format!(
-                    "this update would also configure {}, which it does not install (left unpacked or half-configured earlier; run `dpkg --configure -a` on the server); nothing was changed",
+                    "This update would also finish an earlier installation of {}. Nothing changed. Run `dpkg --configure -a` on the server first.",
                     configures.join(", ")
                 ),
             ));
@@ -656,7 +658,7 @@ impl HostMaint {
                 return Err(RuntimeError::new(
                     "runtime_change_refused",
                     format!(
-                        "this update would also change {} (the Docker Engine or container runtime), which restarts workloads; automatic updates leave that to a person unless the policy includes Docker. Nothing was changed.",
+                        "This update would also change {} and restart apps and databases. Run it manually to confirm the interruption.",
                         runtime.join(", ")
                     ),
                 ));
@@ -666,7 +668,7 @@ impl HostMaint {
             let pulled = runtime.iter().any(|n| !names.contains(n));
             if drain_ids.is_empty() && pulled {
                 log(format!(
-                    "the update also changes {}: workloads on this server stop and start again around it",
+                    "This update also changes {}. Apps and databases on this server will stop and start again.",
                     runtime.join(", ")
                 ));
                 drain_ids.clone_from(&cmd.runtime_drain_resource_ids);
@@ -687,7 +689,7 @@ impl HostMaint {
             return Err(RuntimeError::new(
                 "removal_refused",
                 format!(
-                    "this update would remove {}; automatic updates never remove packages, so a person decides. Nothing was changed.",
+                    "This update would remove {}. Automatic updates never remove packages. Nothing changed. Run the update manually if you want to remove them.",
                     show_versions(&refused)
                 ),
             ));
@@ -767,13 +769,13 @@ impl HostMaint {
             return Err(RuntimeError::new(
                 "removal_unrestorable",
                 format!(
-                    "this update would remove {}, whose installed version could not be saved for a rollback; nothing was changed. Update it by hand if the removal is intended.",
+                    "This update would remove {} without saving a copy for rollback. Nothing changed. Update manually if you want to remove it.",
                     show_versions(&unrestorable)
                 ),
             ));
         }
         log(format!(
-            "the update removes {} (saved for a rollback)",
+            "This update removes {}. Kubeify saved the current version for rollback.",
             show_versions(&plan.removals)
         ));
         Ok(())
@@ -808,7 +810,11 @@ impl HostMaint {
             })
             .collect();
         if targets.is_empty() {
-            return failed("invalid_command", "no packages named".into(), result);
+            return failed(
+                "invalid_command",
+                "Choose packages to update.".into(),
+                result,
+            );
         }
         if let Some(bad) = targets.iter().find(|t| {
             !pkg::valid_name(&t.name)
@@ -816,7 +822,7 @@ impl HostMaint {
         }) {
             return failed(
                 "invalid_command",
-                format!("invalid package or version: {}", bad.name),
+                format!("Check the package name and version: {}", bad.name),
                 result,
             );
         }
@@ -835,7 +841,7 @@ impl HostMaint {
             return failed(
                 "package_not_installed",
                 format!(
-                    "not installed (Kubeify only updates installed packages): {}",
+                    "Kubeify can only update installed packages. These aren’t installed: {}",
                     missing.join(", ")
                 ),
                 result,
@@ -865,7 +871,9 @@ impl HostMaint {
                 Err(e) => {
                     return failed(
                         "packages_unreadable",
-                        format!("cannot list the installed packages ({e}); nothing was changed"),
+                        format!(
+                            "Kubeify couldn’t list the installed packages. Nothing changed. Details: {e}"
+                        ),
                         result,
                     );
                 }
@@ -875,14 +883,18 @@ impl HostMaint {
                 Err(e) => return failed(e.code, e.message, result),
             };
             if cancel.is_cancelled() {
-                return failed("cancelled", "cancelled before any change".into(), result);
+                return failed(
+                    "cancelled",
+                    "Cancelled before making changes.".into(),
+                    result,
+                );
             }
             // 1. Package files of the versions it replaces or removes.
             stage(
                 report,
                 5,
                 "saving",
-                "saving the installed versions for a rollback",
+                "Saving installed versions for rollback",
             );
             let base = resumed
                 .as_ref()
@@ -900,7 +912,7 @@ impl HostMaint {
                 {
                     return failed(e.code, e.message, result);
                 }
-                log("nothing to install: the packages are at the requested versions".into());
+                log("These package versions are already installed.".into());
                 let mut watched = plan.watched.clone();
                 if let Some(sc) = &resumed {
                     watched.extend(sc.watched.iter().cloned());
@@ -923,7 +935,9 @@ impl HostMaint {
             if let Err(e) = m.download(host, &plan.touched, &log).await {
                 return failed(
                     "download_failed",
-                    format!("downloading the packages failed ({e}); nothing was changed"),
+                    format!(
+                        "Kubeify couldn’t download the packages. Nothing changed. Details: {e}"
+                    ),
                     result,
                 );
             }
@@ -939,14 +953,16 @@ impl HostMaint {
                 Ok(Some(why)) => {
                     return failed(
                         "dpkg_interrupted",
-                        format!("{why}; nothing was changed"),
+                        format!("Nothing changed. Details: {why}"),
                         result,
                     );
                 }
                 Err(e) => {
                     return failed(
                         "packages_unreadable",
-                        format!("cannot check dpkg's state ({e}); nothing was changed"),
+                        format!(
+                            "Kubeify couldn’t check the package manager (dpkg). Nothing changed. Details: {e}"
+                        ),
                         result,
                     );
                 }
@@ -956,7 +972,9 @@ impl HostMaint {
                 Err(e) => {
                     return failed(
                         "packages_unreadable",
-                        format!("cannot list the installed packages ({e}); nothing was changed"),
+                        format!(
+                            "Kubeify couldn’t list the installed packages. Nothing changed. Details: {e}"
+                        ),
                         result,
                     );
                 }
@@ -974,14 +992,14 @@ impl HostMaint {
                 return failed(
                     "state_changed",
                     format!(
-                        "the installed packages kept changing while this update was prepared ({}; another program installs packages); nothing was changed",
+                        "Another installation kept changing packages during the check. Kubeify made no changes. Details: {}",
                         moved.join(", ")
                     ),
                     result,
                 );
             }
             log(format!(
-                "the installed packages changed while this update was prepared ({}); resolving it again",
+                "Installed packages changed during the check ({}). Checking again.",
                 moved.join(", ")
             ));
         };
@@ -1035,7 +1053,9 @@ impl HostMaint {
         let after = match m.snapshot(host).await {
             Ok(a) => Some(a),
             Err(e) => {
-                let msg = format!("cannot list the installed packages after the update: {e}");
+                let msg = format!(
+                    "Kubeify couldn’t list installed packages after updating. Details: {e}"
+                );
                 log(msg.clone());
                 failure.get_or_insert(RuntimeError::new("packages_unreadable", msg));
                 None
@@ -1087,15 +1107,10 @@ impl HostMaint {
             && (!changed.is_empty() || after.is_none())
         {
             log(format!("{}: restoring the previous versions", err.message));
-            stage(
-                report,
-                85,
-                "rolling_back",
-                "restoring the previous versions",
-            );
+            stage(report, 85, "rolling_back", "Restoring previous versions");
             if after.is_none() {
                 result.rollback_error =
-                    "the installed packages cannot be listed, so nothing could be restored".into();
+                    "Kubeify couldn’t list the installed packages, so nothing was restored.".into();
             } else {
                 let want = pkg::wants_of(&changed);
                 self.put_back(m, &lock, &dir, &want, &saved, &log, &mut result)
@@ -1117,7 +1132,7 @@ impl HostMaint {
             }
         } else if failure.is_some() && drain && result.workloads.is_empty() {
             // The verification never started them (no Docker client).
-            log("workloads were not restarted; start them from the dashboard".into());
+            log("Apps and databases didn’t restart. Start them from the dashboard.".into());
         }
         drop(lock);
         self.finish(docker, m, report, failure, result).await
@@ -1154,7 +1169,11 @@ impl HostMaint {
             }
         }
         if want.is_empty() {
-            return failed("invalid_command", "no packages named".into(), result);
+            return failed(
+                "invalid_command",
+                "Choose packages to update.".into(),
+                result,
+            );
         }
         if let Some((bad, _)) = want.iter().find(|(k, ws)| {
             !pkg::valid_name(&k.name)
@@ -1178,13 +1197,15 @@ impl HostMaint {
             Err(e) => {
                 return failed(
                     "packages_unreadable",
-                    format!("cannot list the installed packages ({e}); nothing was changed"),
+                    format!(
+                        "Kubeify couldn’t list the installed packages. Nothing changed. Details: {e}"
+                    ),
                     result,
                 );
             }
         };
         if pkg::mismatches(&want, &current).is_empty() {
-            log("the packages are in their previous state already".into());
+            log("The previous package versions are already in place.".into());
             result.rolled_back = true;
             return self.finish(docker, m, report, None, result).await;
         }
@@ -1197,7 +1218,7 @@ impl HostMaint {
         if drain_ids.is_empty() && !cmd.runtime_drain_resource_ids.is_empty() && !runtime.is_empty()
         {
             log(format!(
-                "restoring {}: workloads on this server stop and start again around it",
+                "Restoring {} will stop and restart apps and databases on this server.",
                 runtime.join(", ")
             ));
             drain_ids.clone_from(&cmd.runtime_drain_resource_ids);
@@ -1210,7 +1231,7 @@ impl HostMaint {
         if let Ok(Some(why)) = m.interrupted(host, false).await {
             return failed(
                 "dpkg_interrupted",
-                format!("{why}; nothing was changed"),
+                format!("Nothing changed. Details: {why}"),
                 result,
             );
         }
@@ -1222,12 +1243,7 @@ impl HostMaint {
             Ok(o) => o,
             Err(e) => return failed(e.code, e.message, result),
         };
-        stage(
-            report,
-            30,
-            "rolling_back",
-            "restoring the previous versions",
-        );
+        stage(report, 30, "rolling_back", "Restoring previous versions");
         let saved = self.load_saved(&cmd.run_id);
         let dir = self.run_dir(&cmd.run_id);
         self.put_back(m, &lock, &dir, &want, &saved, &log, &mut result)
@@ -1294,7 +1310,7 @@ impl HostMaint {
     ) -> Option<RuntimeError> {
         let mut problem = None;
         if engine {
-            stage(report, 70, "verifying", "waiting for the Docker Engine");
+            stage(report, 70, "verifying", "Waiting for Docker");
             let up = match docker {
                 Some(d) => self.engine_up(d, log).await,
                 None => None,
@@ -1302,7 +1318,7 @@ impl HostMaint {
             if up.is_none() {
                 problem = Some(RuntimeError::new(
                     "docker_not_running",
-                    "the Docker Engine does not answer after the change",
+                    "Docker isn’t responding after the change.",
                 ));
             }
         }
@@ -1313,7 +1329,7 @@ impl HostMaint {
                 report,
                 80,
                 "starting",
-                "starting workloads (databases first)",
+                "Starting databases first, then apps",
             );
             result.workloads = docker::start_resources(d, start_order, START_WAIT, log).await;
             let bad: Vec<String> = result
@@ -1325,7 +1341,7 @@ impl HostMaint {
             if problem.is_none() && !bad.is_empty() {
                 problem = Some(RuntimeError::new(
                     "workloads_unhealthy",
-                    format!("not healthy after the update: {}", bad.join(", ")),
+                    format!("Still unhealthy after the update: {}", bad.join(", ")),
                 ));
             }
         }
@@ -1340,7 +1356,7 @@ impl HostMaint {
         if let Some(v) = docker::wait_engine(d, ENGINE_WAIT).await {
             return Some(v);
         }
-        log("the Docker Engine does not answer; restarting it".into());
+        log("Docker isn’t responding. Restarting it.".into());
         let _ = self
             .host
             .run(
@@ -1375,7 +1391,7 @@ impl HostMaint {
         }
         let Some(d) = docker else {
             out.problems
-                .push("Docker is not available to the agent".into());
+                .push("The Kubeify agent can’t reach Docker on this server.".into());
             return out;
         };
         match docker::wait_engine(d, Duration::from_secs(5)).await {
@@ -1384,8 +1400,7 @@ impl HostMaint {
                 out.docker_version = v;
             }
             None => {
-                out.problems
-                    .push("the Docker Engine does not answer".into());
+                out.problems.push("Docker isn’t responding.".into());
                 return out;
             }
         }
@@ -1414,9 +1429,9 @@ impl HostMaint {
         out.edge_serving = serving;
         if present && !serving {
             out.problems.push(if running {
-                "the edge router does not accept connections".into()
+                "The web router isn’t accepting connections.".into()
             } else {
-                "the edge router is not running".into()
+                "The web router isn’t running.".into()
             });
         }
         out
@@ -1433,7 +1448,7 @@ impl HostMaint {
         let Some(d) = docker else {
             return Err(RuntimeError::new(
                 "docker_unavailable",
-                "Docker is not available on this agent",
+                "The Kubeify agent can’t reach Docker on this server.",
             ));
         };
         let wait = cmd.wait.as_ref().map_or(START_WAIT, |w| {
@@ -1452,7 +1467,7 @@ impl HostMaint {
             _ => {
                 return Err(RuntimeError::new(
                     "invalid_command",
-                    "unknown workload action",
+                    "Kubeify doesn’t recognize this app action.",
                 ));
             }
         }
@@ -1474,7 +1489,7 @@ impl HostMaint {
         report.log(
             pb::log_chunk::Stream::System,
             &format!(
-                "rebooting in {} s (run {})",
+                "Restarting in {} seconds (run {}).",
                 delay.as_secs(),
                 safe_id(&cmd.run_id)
             ),
@@ -1530,7 +1545,7 @@ pub async fn execute(
     let need_docker = || {
         RuntimeError::new(
             "docker_unavailable",
-            "Docker is not available on this agent",
+            "The Kubeify agent can’t reach Docker on this server.",
         )
     };
     match kind {
@@ -1602,7 +1617,7 @@ fn past_deadline(deadline: Option<i64>) -> Option<RuntimeError> {
     (time::OffsetDateTime::now_utc().unix_timestamp() >= d).then(|| {
         RuntimeError::new(
             "window_closed",
-            "the maintenance window closed before the update could begin; nothing was changed",
+            "The maintenance window closed before the update started. Nothing changed.",
         )
     })
 }
@@ -1690,12 +1705,12 @@ fn unexpected(
         return Some((
             "runtime_changed",
             format!(
-                "the package manager also changed {} (the Docker Engine or container runtime), which {}",
+                "The package manager also changed {} (part of Docker or the software that runs apps), which {}.",
                 list(&rt),
                 if refuse_runtime {
-                    "this update may not change"
+                    "this update wasn’t allowed to change"
                 } else {
-                    "the checked transaction did not include"
+                    "wasn’t in the update plan"
                 }
             ),
         ));
@@ -1720,7 +1735,7 @@ fn unexpected(
         return Some((
             "removal_unexpected",
             format!(
-                "the package manager also removed {}, which the checked transaction did not include",
+                "The package manager also removed {} outside the update plan.",
                 list(&gone)
             ),
         ));
@@ -1730,7 +1745,7 @@ fn unexpected(
         return Some((
             "transaction_changed",
             format!(
-                "the package manager also changed {}, which the checked transaction did not include",
+                "The package manager also changed {} outside the update plan.",
                 list(&names)
             ),
         ));

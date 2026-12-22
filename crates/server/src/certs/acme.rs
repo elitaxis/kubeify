@@ -117,7 +117,7 @@ fn acme_err(e: instant_acme::Error) -> IssueError {
             message: problem_text(&p),
         },
         instant_acme::Error::Timeout(_) => IssueError::Acme {
-            message: "the CA did not finish in time".into(),
+            message: "The certificate provider didn’t finish in time.".into(),
             rate_limited: false,
         },
         other => IssueError::Acme {
@@ -167,12 +167,15 @@ fn http_client(state: &AppState) -> Result<Box<dyn HttpClient>, IssueError> {
     if let Some(path) = &state.config.certs.acme_ca_file {
         let pem = std::fs::read(path).map_err(|e| {
             IssueError::Config(format!(
-                "cannot read certs.acme_ca_file {}: {e}",
+                "Kubeify couldn’t read the certificate provider’s file {} (certs.acme_ca_file). Details: {e}",
                 path.display()
             ))
         })?;
-        let certs = reqwest::Certificate::from_pem_bundle(&pem)
-            .map_err(|_| IssueError::Config("certs.acme_ca_file is not a PEM bundle".into()))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| {
+            IssueError::Config(
+                "Use a PEM file for the certificate provider (certs.acme_ca_file).".into(),
+            )
+        })?;
         b = b.tls_certs_merge(certs);
     }
     let c = b
@@ -310,7 +313,8 @@ pub async fn account(state: &AppState, eff: &Effective) -> Result<(Account, Uuid
     }
     let Some(mut tx) = tx else {
         return Err(IssueError::Internal(
-            "another control-plane instance is still registering the ACME account".into(),
+            "Another main Kubeify server is still setting up the certificate provider account."
+                .into(),
         ));
     };
     if let Some(a) = db::get_acme_account(&mut *tx, &eff.directory_url).await? {
@@ -363,8 +367,9 @@ async fn restore(state: &AppState, a: &db::AcmeAccount) -> Result<(Account, Uuid
         .keyring
         .decrypt(&account_context(a.id), &a.credentials)
         .await?;
-    let creds: AccountCredentials = serde_json::from_slice(plain.expose())
-        .map_err(|_| IssueError::Internal("stored ACME account is unreadable".into()))?;
+    let creds: AccountCredentials = serde_json::from_slice(plain.expose()).map_err(|_| {
+        IssueError::Internal("Kubeify can’t read the saved certificate provider account.".into())
+    })?;
     let acct = Account::builder_with_http(http_client(state)?)
         .from_credentials(creds)
         .await
@@ -510,7 +515,7 @@ pub async fn provider_row_for(
         }
         if !(cert.org_id.is_some() && instance_connection(&s)) {
             return Err(IssueError::Config(
-                "the certificate's DNS provider may not validate this name".into(),
+                "This DNS provider can’t verify this domain. Choose one that manages its DNS records.".into(),
             ));
         }
     }
@@ -534,7 +539,7 @@ pub async fn provider_row_for(
     };
     picked.ok_or_else(|| {
         IssueError::Config(format!(
-            "no DNS provider for {identifier}: connect Cloudflare (Settings, Cloudflare) or add a DNS provider (Settings, Domains and certificates) holding its zone"
+            "Kubeify has no DNS provider for {identifier}. Connect Cloudflare in Settings → Cloudflare or add the provider that manages this domain in Settings → Domains and certificates."
         ))
     })
 }
@@ -588,10 +593,15 @@ pub async fn build_provider(
         .keyring
         .decrypt(&provider_context(row.org_id, row.id), &row.credentials)
         .await?;
-    let credentials: serde_json::Value = serde_json::from_slice(plain.expose())
-        .map_err(|_| IssueError::Internal("stored DNS credentials are unreadable".into()))?;
-    let kind = dns::Kind::parse(&row.kind)
-        .ok_or_else(|| IssueError::Config(format!("unknown DNS provider kind {}", row.kind)))?;
+    let credentials: serde_json::Value = serde_json::from_slice(plain.expose()).map_err(|_| {
+        IssueError::Internal("Kubeify can’t read the saved DNS provider credentials.".into())
+    })?;
+    let kind = dns::Kind::parse(&row.kind).ok_or_else(|| {
+        IssueError::Config(format!(
+            "Kubeify doesn’t recognize the DNS provider type {}.",
+            row.kind
+        ))
+    })?;
     let spec = ProviderSpec {
         kind,
         config: row.config.clone(),
@@ -714,7 +724,7 @@ pub async fn sweep_dns_records_within(
         let result = match provider {
             Ok(p) => match tokio::time::timeout(left, p.cleanup(&rec)).await {
                 Ok(r) => r.map_err(|e| e.to_string()),
-                Err(_) => Err("the DNS provider did not answer in time".to_owned()),
+                Err(_) => Err("The DNS provider didn’t answer in time.".to_owned()),
             },
             Err(e) => Err(e.to_string()),
         };
@@ -764,7 +774,9 @@ async fn run_order(
     cleanup: &mut Cleanup<'_>,
 ) -> Result<Issued, IssueError> {
     if cert.domains.is_empty() {
-        return Err(IssueError::Config("the certificate has no names".into()));
+        return Err(IssueError::Config(
+            "Add at least one domain to the certificate.".into(),
+        ));
     }
     // An org's own certificate: its names are checked again at every order
     // (another org may route one by now; DS 5 #1). Automatic certificates
@@ -792,7 +804,7 @@ async fn run_order(
         }
         tx.commit().await.map_err(kubeify_db::DbError::from)?;
     }
-    progress(ctx, 5, "contacting the CA").await;
+    progress(ctx, 5, "Contacting the certificate provider").await;
     let (acct, account_id) = account(state, eff).await?;
     let ids: Vec<Identifier> = cert
         .domains
@@ -805,7 +817,7 @@ async fn run_order(
         .map_err(acme_err)?;
     let order_url = order.url().to_owned();
     let prefer_dns = cert.challenge.as_deref() == Some("dns-01");
-    progress(ctx, 15, "preparing challenges").await;
+    progress(ctx, 15, "Preparing to verify the domains").await;
     let mut dns_waits: Vec<(String, String)> = Vec::new();
     {
         let mut authz = order.authorizations();
@@ -816,7 +828,9 @@ async fn run_order(
                 AuthorizationStatus::Pending => {}
                 other => {
                     return Err(IssueError::Acme {
-                        message: format!("authorization is {other:?}"),
+                        message: format!(
+                            "The certificate provider couldn’t verify the domain. Details: {other:?}"
+                        ),
                         rate_limited: false,
                     });
                 }
@@ -826,7 +840,9 @@ async fn run_order(
             let name = match ident.identifier {
                 Identifier::Dns(d) => d.clone(),
                 _ => {
-                    return Err(IssueError::Config("only DNS names are supported".into()));
+                    return Err(IssueError::Config(
+                        "Use a domain name for the certificate.".into(),
+                    ));
                 }
             };
             let display = if wildcard {
@@ -841,7 +857,9 @@ async fn run_order(
             };
             let Some(mut ch) = a.challenge(kind.clone()) else {
                 return Err(IssueError::Acme {
-                    message: format!("the CA offers no {kind:?} challenge for {display}"),
+                    message: format!(
+                        "The certificate provider doesn’t offer this verification method for {display}. Method: {kind:?}"
+                    ),
                     rate_limited: false,
                 });
             };
@@ -880,7 +898,7 @@ async fn run_order(
         }
     }
     if !dns_waits.is_empty() {
-        progress(ctx, 30, "waiting for DNS propagation").await;
+        progress(ctx, 30, "Waiting for the DNS record to appear").await;
         let resolvers = resolvers(state);
         for (fqdn, value) in &dns_waits {
             if cancelled(ctx) {
@@ -911,7 +929,12 @@ async fn run_order(
     if cancelled(ctx) {
         return Err(IssueError::Cancelled);
     }
-    progress(ctx, 50, "waiting for validation").await;
+    progress(
+        ctx,
+        50,
+        "Waiting for the certificate provider to verify the domains",
+    )
+    .await;
     let status = order
         .poll_ready(
             &RetryPolicy::new()
@@ -943,16 +966,18 @@ async fn run_order(
         .await
         .map_err(acme_err)?;
     let chain = pem::parse_chain(&chain_pem).map_err(|e| IssueError::Acme {
-        message: format!("the CA returned an unusable chain: {e}"),
+        message: format!(
+            "The certificate provider returned certificates Kubeify can’t use. Details: {e}"
+        ),
         rate_limited: false,
     })?;
     if !pem::key_matches(&chain, &key) {
         return Err(IssueError::Acme {
-            message: "the CA returned a certificate for another key".into(),
+            message: "The certificate provider returned a certificate for a different key.".into(),
             rate_limited: false,
         });
     }
-    progress(ctx, 90, "storing the certificate").await;
+    progress(ctx, 90, "Saving the certificate").await;
     Ok(Issued {
         chain,
         key_pem: key.pkcs8_pem,
@@ -975,7 +1000,7 @@ async fn invalid_reason(order: &mut instant_acme::Order) -> String {
             }
         }
     }
-    "the CA marked the order invalid".to_owned()
+    "The certificate provider rejected the request.".to_owned()
 }
 
 #[cfg(test)]

@@ -134,10 +134,11 @@ impl Target {
 
 /// The CA bundle clients use for the managed registry.
 fn ca_pem(state: &AppState) -> Result<String, CoreError> {
-    let hub = state
-        .agents
-        .as_ref()
-        .ok_or_else(|| CoreError::Conflict("agents are disabled on this control plane".into()))?;
+    let hub = state.agents.as_ref().ok_or_else(|| {
+        CoreError::Conflict(
+            "Server connections are turned off. Ask a Kubeify admin to enable them.".into(),
+        )
+    })?;
     Ok(hub.ca().trust_bundle_pem())
 }
 
@@ -154,7 +155,7 @@ pub async fn push_target(state: &AppState, org: OrgId) -> Result<Target, CoreErr
             (Some(u), Some(n), Some(c)) => (u.clone(), n.clone(), c.clone()),
             _ => {
                 return Err(CoreError::Conflict(
-                    "the external registry is incomplete".into(),
+                    "Finish setting up the external image registry.".into(),
                 ));
             }
         };
@@ -204,7 +205,7 @@ async fn registry_server(
         .map(|s| s.id)
         .ok_or_else(|| {
             CoreError::Conflict(
-                "the managed registry runs on the control-plane host, which has no enrolled agent; choose a server for it".into(),
+                "Choose a server for the image registry. The main Kubeify server has no connected Kubeify agent.".into(),
             )
         })
 }
@@ -225,7 +226,7 @@ async fn bind_address(state: &AppState, server: ServerId) -> Result<String, Core
     .map_err(kubeify_db::DbError::from)?;
     addr.ok_or_else(|| {
         CoreError::Conflict(
-            "the registry server has no mesh address yet; the managed registry is only published on the private mesh".into(),
+            "The image registry is only available on the private network. Wait for its server to get a private address.".into(),
         )
     })
 }
@@ -246,14 +247,16 @@ fn new_signer(now: OffsetDateTime) -> Result<(String, Zeroizing<Vec<u8>>), CoreE
 /// Ensures the managed registry runs (certificates current, container
 /// up on its server) and returns its `host:port`.
 pub async fn ensure(state: &AppState) -> Result<String, CoreError> {
-    let hub = state
-        .agents
-        .as_ref()
-        .ok_or_else(|| CoreError::Conflict("agents are disabled on this control plane".into()))?;
+    let hub = state.agents.as_ref().ok_or_else(|| {
+        CoreError::Conflict(
+            "Server connections are turned off. Ask a Kubeify admin to enable them.".into(),
+        )
+    })?;
     let reg = db::managed_registry(&state.pool).await?;
     if !reg.enabled {
         return Err(CoreError::Conflict(
-            "the managed registry is disabled and the org has no external registry".into(),
+            "Turn on Kubeify’s image registry or set up an external one for this organization."
+                .into(),
         ));
     }
     // Never on the mesh backup store's port (both listen on the mesh
@@ -263,8 +266,7 @@ pub async fn ensure(state: &AppState) -> Result<String, CoreError> {
         .mesh_store_port;
     if store_port == reg.port {
         return Err(CoreError::Conflict(format!(
-            "the managed registry and the mesh backup store would both use port {store_port} on \
-             the mesh address; change one of them"
+            "Backup storage and the image registry both use port {store_port} on the private network. Change one port in backup or image registry settings."
         )));
     }
     let server = registry_server(state, reg.server_id).await?;
@@ -402,18 +404,19 @@ pub async fn ensure(state: &AppState) -> Result<String, CoreError> {
         )),
         requested_by: "registry".to_owned(),
     };
-    let out = hub
-        .run(server, &cmd, &opts)
-        .await
-        .map_err(|e| CoreError::Conflict(format!("cannot reach the registry server: {e}")))?;
+    let out = hub.run(server, &cmd, &opts).await.map_err(|e| {
+        CoreError::Conflict(format!(
+            "Kubeify couldn’t reach the image registry server. Details: {e}"
+        ))
+    })?;
     if out.state != CommandState::Succeeded {
         let msg = out
             .error_message
             .clone()
-            .unwrap_or_else(|| "the registry did not start".to_owned());
+            .unwrap_or_else(|| "The image registry didn’t start.".to_owned());
         db::set_registry_state(&state.pool, None, None, None, Some(&msg)).await?;
         return Err(CoreError::Conflict(format!(
-            "the managed registry is not available: {msg}"
+            "Kubeify’s image registry isn’t available. Details: {msg}"
         )));
     }
     // A move to another server: the old container stays until removed by
@@ -520,7 +523,7 @@ pub async fn token_for(
     let reg = db::managed_registry(&state.pool).await?;
     let (Some(cert_pem), Some(key_ct)) = (reg.signer_cert_pem, reg.signer_key_ciphertext) else {
         return Err(CoreError::Conflict(
-            "the managed registry is not set up yet".into(),
+            "Set up Kubeify’s image registry first.".into(),
         ));
     };
     let key_der = state
@@ -577,7 +580,7 @@ pub fn foreign_repository_error(field: &str, image: &str) -> CoreError {
         field: field.to_owned(),
         code: "registry_repository_not_owned".to_owned(),
         message: format!(
-            "{image} is in the managed registry but not one of this resource's own repositories; a resource may only pull images built for it"
+            "Kubeify’s image registry only lets this resource download images built for it. Choose one of those images instead of {image}."
         ),
     }])
 }
@@ -881,7 +884,7 @@ impl JobHandler for RegistryGcHandler {
                 .await
                 .map_err(|e| JobError::retryable(e.to_string()))?;
             let _ = ctx
-                .progress(Some(10), &format!("deleting {} image(s)", plan.len()))
+                .progress(Some(10), &format!("Removing old images ({})", plan.len()))
                 .await;
             let cmd = AgentCommand::RegistryGc(Box::new(pb::RegistryGc {
                 tags: plan
@@ -941,10 +944,9 @@ impl JobHandler for RegistryGcHandler {
                         "output": r.output,
                     }))
                 }
-                _ => Err(JobError::retryable(
-                    out.error_message
-                        .unwrap_or_else(|| "registry garbage collection failed".into()),
-                )),
+                _ => Err(JobError::retryable(out.error_message.unwrap_or_else(
+                    || "Kubeify couldn’t clean up old images.".into(),
+                ))),
             }
         }
         .await;

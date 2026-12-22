@@ -332,13 +332,13 @@ async fn security_updates_install_themselves_in_the_window() {
     .unwrap();
     let log = done["log"].as_str().unwrap();
     let begins = format!(
-        "begins no change after {}",
+        "No changes will start after the maintenance window ends at {}.",
         window_end
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap()
     );
     assert!(log.contains(&begins), "{begins}: {log}");
-    assert!(log.contains("container runtime is refused"), "{log}");
+    assert!(log.contains("Automatic updates exclude Docker"), "{log}");
     let steps = done["steps"].as_array().unwrap();
     assert!(
         steps
@@ -486,11 +486,10 @@ async fn security_updates_install_themselves_in_the_window() {
         200,
     );
     assert!(
-        plan["plan"]["notes"]
-            .as_array()
+        plan["plan"]["notes"].as_array().unwrap().iter().any(|n| n
+            .as_str()
             .unwrap()
-            .iter()
-            .any(|n| n.as_str().unwrap().contains("Update the agent first")),
+            .contains("Update the Kubeify agent first")),
         "{plan}"
     );
 

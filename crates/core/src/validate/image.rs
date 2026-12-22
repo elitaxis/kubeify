@@ -42,37 +42,37 @@ pub const MAX_TAG_LEN: usize = 128;
 #[non_exhaustive]
 pub enum ImageRefError {
     /// Empty input.
-    #[error("image reference is empty")]
+    #[error("Enter an image name.")]
     Empty,
     /// Name too long.
-    #[error("image name is {0} characters long; the maximum is 255")]
+    #[error("This image name has {0} characters. Shorten it to 255 or fewer.")]
     NameTooLong(usize),
     /// Bad registry host/port.
-    #[error("'{0}' is not a valid registry host[:port]")]
+    #[error("Check the image registry address and optional port in “{0}”.")]
     InvalidRegistry(String),
     /// Repository path contains uppercase letters.
-    #[error("repository '{0}' must be lowercase")]
+    #[error("Use lowercase letters in the repository name “{0}”.")]
     UppercaseRepository(String),
     /// Bad repository path component.
     #[error(
-        "repository path component '{0}' is invalid; use lowercase letters, digits and single separators (., _, __, -)"
+        "Change “{0}” in the repository path. Use lowercase letters and numbers with single separators (., _, __ or -)."
     )]
     InvalidRepository(String),
     /// Bad tag.
     #[error(
-        "tag '{0}' is invalid; tags are up to 128 letters, digits, '_', '.', '-' and must not start with '.' or '-'"
+        "Check version tag “{0}”. Use up to 128 letters, numbers, underscores, dots or hyphens. Don’t start with a dot or hyphen."
     )]
     InvalidTag(String),
     /// Unsupported digest algorithm.
-    #[error("digest algorithm '{0}' is not supported; use sha256 or sha512")]
+    #[error("Kubeify doesn’t support “{0}” for exact versions. Use sha256 or sha512.")]
     UnsupportedDigestAlgorithm(String),
     /// Malformed digest.
     #[error(
-        "digest '{0}' is malformed; expected e.g. sha256: followed by 64 lowercase hex characters"
+        "Check the exact version “{0}”. For example, use sha256: followed by 64 lowercase hexadecimal characters."
     )]
     InvalidDigest(String),
     /// Policy requires a digest.
-    #[error("image '{0}' is not pinned by digest; append @sha256:<digest>")]
+    #[error("Choose an exact version of “{0}” by adding @sha256:<digest>.")]
     NotPinned(String),
 }
 

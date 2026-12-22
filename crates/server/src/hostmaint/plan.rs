@@ -178,7 +178,7 @@ pub async fn update(
             return Err(invalid(
                 "items",
                 "unknown_item",
-                format!("{c} is not an update item of this server"),
+                format!("This server can’t update “{c}”. Choose an item from its list of updates."),
             ));
         };
         match item.action {
@@ -187,10 +187,7 @@ pub async fn update(
                 return Err(invalid(
                     "items",
                     "self_update_item",
-                    format!(
-                        "{} updates with Kubeify itself (Settings → Updates), not per server",
-                        item.label
-                    ),
+                    format!("Update {} with Kubeify in Settings → Updates.", item.label),
                 ));
             }
             ItemAction::None => {
@@ -198,11 +195,11 @@ pub async fn update(
                     "items",
                     "nothing_to_update",
                     format!(
-                        "{} has no update to apply{}",
+                        "No update is available for {}.{}",
                         item.label,
                         item.note
                             .as_deref()
-                            .map(|n| format!(": {n}"))
+                            .map(|n| format!(" {n}"))
                             .unwrap_or_default()
                     ),
                 ));
@@ -213,7 +210,7 @@ pub async fn update(
         return Err(invalid(
             "items",
             "nothing_to_update",
-            "no updates to apply".into(),
+            "There are no updates to install.".into(),
         ));
     }
     wanted.sort_by_key(|i| Component::parse(&i.component).map_or(99, Component::order));
@@ -228,7 +225,7 @@ pub async fn update(
         return Err(invalid(
             "os_packages",
             "unknown_package",
-            format!("{bad} has no update among this server's OS packages"),
+            format!("No update is available for {bad} on this server."),
         ));
     }
     let picks: Vec<Pick<'_>> = wanted
@@ -310,28 +307,28 @@ pub async fn build(
     if plan.restarts_docker {
         plan.stop_order = affected(state, server.id.as_uuid()).await?;
         plan.notes.push(if plan.stop_order.is_empty() {
-            "The Docker Engine restarts; no Kubeify workloads run on this server.".into()
+            "Docker restarts. No Kubeify apps or databases run on this server.".into()
         } else {
             format!(
-                "Planned outage: {} resource(s) on this server stop while the Docker Engine is updated, then start again (databases first) and are checked for health. Docker mode has no other server to move them to.",
+                "Planned outage during the Docker update. Resources that will stop: {}. There’s nowhere to move them in Docker mode. Kubeify restarts databases first and checks that everything works.",
                 plan.stop_order.len()
             )
         });
         if server.is_control_plane {
             plan.notes.push(
-                "This server runs the control plane: the dashboard and API are unavailable while Docker restarts."
+                "This server runs Kubeify. The dashboard and API will be unavailable while Docker restarts."
                     .into(),
             );
         }
     }
     if let Some(c) = &plan.cluster_upgrade {
         plan.notes.push(format!(
-            "Upgrades {c}: control-plane nodes first, one node at a time; each node is drained (pods move to other nodes, PodDisruptionBudgets hold), upgraded, checked and uncordoned. A failing node gets its previous k3s back."
+            "Kubeify upgrades {c} one server at a time, managers first. It moves apps within their availability limits, checks each server after upgrading and allows new apps again. If a server fails, Kubeify restores its previous k3s version."
         ));
     }
     if plan.reboot_after {
         plan.notes.push(
-            "The new kernel is only installed. It runs after a reboot, which you start and confirm separately."
+            "The new kernel takes effect after you restart the server. You start and confirm the restart separately."
                 .into(),
         );
     }
@@ -347,7 +344,7 @@ pub async fn build(
             .contains(&server.id.as_uuid())
     {
         plan.notes.push(
-            "This server's agent is older than the control plane: it does not check what the update pulls in (a Docker Engine or container runtime update would not stop workloads first) and does not stop at the end of a maintenance window. Update the agent first."
+            "Update the Kubeify agent first. This older version doesn’t check what else an update installs. It can update Docker or the software that runs apps without stopping them first, and can start changes after the maintenance window ends."
                 .into(),
         );
     }
@@ -373,19 +370,19 @@ pub async fn reboot(
     };
     if !plan.stop_order.is_empty() {
         plan.notes.push(format!(
-            "Planned outage: {} resource(s) stop before the reboot (apps first, databases last) and start after it (databases first).",
+            "Planned outage during the restart. Resources that will stop: {}. Apps stop first and databases last. Databases start again before apps.",
             plan.stop_order.len()
         ));
     }
     if let Some(node) = &m.node_name {
         plan.notes.push(format!(
-            "Node {node} of cluster {} is drained first (pods move to other nodes) and uncordoned after the reboot.",
+            "Kubeify moves apps off {node} in cluster {} before the restart. The server can take new apps again afterwards.",
             m.cluster_name.as_deref().unwrap_or("?")
         ));
     }
     if server.is_control_plane {
         plan.notes.push(
-            "This server runs the control plane: the dashboard and API are down until it is back."
+            "This server runs Kubeify. The dashboard and API will be unavailable until it starts again."
                 .into(),
         );
     }

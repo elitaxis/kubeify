@@ -743,7 +743,7 @@ async fn an_unverified_self_backup_does_not_satisfy_the_preflight() {
             v["detail"]
                 .as_str()
                 .unwrap()
-                .contains("no successful Kubeify self-backup"),
+                .contains("Kubeify hasn’t completed a backup"),
             "{v}"
         );
     };

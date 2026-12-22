@@ -73,7 +73,7 @@ test("Domains tab: list, add with options, field errors, edit and remove", async
   await dialog.getByLabel("Allowed IP addresses").fill("not-an-address")
   await review(page, "domains-add-dialog", shots)
   await dialog.getByRole("button", { name: "Add domain" }).click()
-  await expect(dialog.getByText(/an IP address or CIDR/)).toBeVisible()
+  await expect(dialog.getByText(/Enter an IP address or range/)).toBeVisible()
   await dialog.getByLabel("Allowed IP addresses").fill("")
   await dialog.getByRole("button", { name: "Add domain" }).click()
   await expect(dialog).toBeHidden()
@@ -125,7 +125,7 @@ test("Kubeify settings: dashboard address, installer’s address guard and gener
   // An app's domain cannot become the panel domain.
   await page.getByLabel("Address", { exact: true }).fill("shop.larchwood.dev")
   await page.getByRole("button", { name: "Save dashboard address" }).click()
-  await expect(page.getByRole("region", { name: "Dashboard address" }).getByText(/already routed to an app/)).toBeVisible()
+  await expect(page.getByRole("region", { name: "Dashboard address" }).getByText(/An app uses “shop\.larchwood\.dev”/)).toBeVisible()
   // Clean up: no panel domain for later suites.
   await page.getByLabel("Address", { exact: true }).fill("")
   await page.getByRole("button", { name: "Save dashboard address" }).click()

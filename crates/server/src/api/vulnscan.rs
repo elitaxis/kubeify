@@ -81,7 +81,7 @@ pub async fn set_policy(
         return Err(ApiError::invalid_field(
             "interval_hours",
             "out_of_range",
-            "6 hours to 30 days",
+            "Choose a duration from 6 hours to 30 days.",
         ));
     }
     let before = db::policy(&state.pool).await?;

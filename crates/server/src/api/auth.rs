@@ -143,7 +143,7 @@ fn parse_email_field(fields: &mut Fields, field: &str, email: &str) -> String {
     match parse_email(email) {
         Ok(e) => e,
         Err(_) => {
-            fields.push(field, "invalid_email", "expected an email address");
+            fields.push(field, "invalid_email", "Enter an email address.");
             String::new()
         }
     }
@@ -156,7 +156,7 @@ async fn password_enabled(state: &AppState) -> Result<(), ApiError> {
         Err(auth::with_reason(
             ApiError::new(
                 ErrorCode::PermissionDenied,
-                "Password sign-in is disabled on this instance.",
+                "Password sign-in is off. Use another way to sign in.",
             ),
             "password_sign_in_disabled",
         ))
@@ -230,14 +230,14 @@ pub async fn complete_setup(
     match setup::status(&state).await? {
         setup::Status::Completed => {
             return Err(auth::with_reason(
-                CoreError::Conflict("setup has already been completed".to_owned()),
+                CoreError::Conflict("Setup is complete. Sign in to continue.".to_owned()),
                 "setup_completed",
             ));
         }
         setup::Status::NoToken => {
             return Err(auth::with_reason(
                 CoreError::PreconditionFailed(
-                    "no setup token is configured; run `kubeify install --new-setup-token` on the server".to_owned(),
+                    "The setup token is missing. Run `kubeify install --new-setup-token` on the main Kubeify server.".to_owned(),
                 ),
                 "setup_token_missing",
             ));
@@ -246,7 +246,7 @@ pub async fn complete_setup(
     }
     let expected = setup::expected_hash(&state).ok_or_else(|| {
         ApiError::from(CoreError::PreconditionFailed(
-            "no setup token is configured".to_owned(),
+            "No setup token is set.".to_owned(),
         ))
     })?;
     let attempt = state
@@ -269,7 +269,7 @@ pub async fn complete_setup(
         fields.push(
             "org_name",
             "invalid_name",
-            "1-100 characters, no control characters",
+            "Use 1 to 100 characters without control characters.",
         );
     }
     check_password_policy(&mut fields, &req.password, &email);
@@ -534,7 +534,7 @@ pub async fn login(
     if user.email_verified_at.is_none() && db::must_verify_email(&state.pool, user.id).await? {
         return Err(auth::with_reason(
             CoreError::PreconditionFailed(
-                "confirm your email address first; we sent you a link".to_owned(),
+                "Open the link we emailed you to confirm your address first.".to_owned(),
             ),
             "email_not_verified",
         ));
@@ -572,7 +572,10 @@ pub struct MfaRequest {
 
 fn invalid_code() -> ApiError {
     auth::with_reason(
-        ApiError::new(ErrorCode::Unauthenticated, "The code is incorrect."),
+        ApiError::new(
+            ErrorCode::Unauthenticated,
+            "That code didn’t work. Check the code and try again.",
+        ),
         "invalid_code",
     )
 }
@@ -759,7 +762,7 @@ async fn passkeys_usable(state: &AppState) -> Result<&auth::passkey::RelyingPart
         return Err(auth::with_reason(
             ApiError::new(
                 ErrorCode::PermissionDenied,
-                "Passkeys are disabled on this instance.",
+                "Passkeys are turned off in this Kubeify.",
             ),
             "passkeys_disabled",
         ));
@@ -1031,7 +1034,7 @@ pub async fn signup(
     if !has_invite && !mail_ready {
         return Err(auth::with_reason(
             CoreError::PreconditionFailed(
-                "sign-up needs email verification, but mail is not configured on this instance"
+                "Sign-up requires a verified email address. Ask a Kubeify admin to set up email first."
                     .to_owned(),
             ),
             "mail_not_configured",

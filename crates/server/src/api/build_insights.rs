@@ -519,7 +519,7 @@ pub async fn list_org_builds(
         return Err(ApiError::invalid_field(
             "state",
             "invalid_state",
-            "one of running, succeeded, failed, cancelled",
+            "Choose running, succeeded, failed or cancelled.",
         ));
     }
     let since = match q.days {
@@ -531,23 +531,26 @@ pub async fn list_org_builds(
             return Err(ApiError::invalid_field(
                 "days",
                 "out_of_range",
-                "between 1 and 90",
+                "Enter a number from 1 to 90.",
             ));
         }
     };
-    let before =
-        match &q.before {
-            None => None,
-            Some(b) => Some(OffsetDateTime::parse(b, &Rfc3339).map_err(|_| {
-                ApiError::invalid_field("before", "invalid_time", "an RFC 3339 time")
-            })?),
-        };
+    let before = match &q.before {
+        None => None,
+        Some(b) => Some(OffsetDateTime::parse(b, &Rfc3339).map_err(|_| {
+            ApiError::invalid_field(
+                "before",
+                "invalid_time",
+                "Enter a date and time with a time zone, such as 2026-01-01T12:00:00Z.",
+            )
+        })?),
+    };
     let limit = q.limit.unwrap_or(50);
     if !(1..=200).contains(&limit) {
         return Err(ApiError::invalid_field(
             "limit",
             "out_of_range",
-            "between 1 and 200",
+            "Enter a number from 1 to 200.",
         ));
     }
     let resources = readable_resources(&state, &caller, org.id, since).await?;

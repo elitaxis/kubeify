@@ -400,7 +400,7 @@ fn timing(when: Option<&str>) -> Result<&'static str, ApiError> {
         _ => Err(ApiError::invalid_field(
             "when",
             "invalid_choice",
-            "`now` or `window`",
+            "Choose now or the maintenance window.",
         )),
     }
 }
@@ -414,18 +414,18 @@ async fn plan_update(
         return Err(ApiError::invalid_field(
             "items",
             "invalid_items",
-            "name one to 16 items, or `all`",
+            "Choose 1 to 16 items or select all.",
         ));
     }
     let Some((row, report)) = scan::stored(state, s.id).await? else {
         return Err(CoreError::PreconditionFailed(
-            "no update detection yet for this server; detect updates first".into(),
+            "Check for updates on this server first.".into(),
         )
         .into());
     };
     if row.report.as_object().is_none_or(serde_json::Map::is_empty) {
         return Err(CoreError::PreconditionFailed(
-            "the last detection failed; detect updates again".into(),
+            "The last check failed. Check for updates again.".into(),
         )
         .into());
     }
@@ -470,7 +470,7 @@ pub async fn plan_updates(
 fn conflict_active() -> ApiError {
     ApiError::new(
         kubeify_core::ErrorCode::Conflict,
-        "this server already has an update or reboot running or scheduled; wait for it or cancel it",
+        "An update or restart is already running or scheduled. Wait for it to finish or cancel it.",
     )
     .with_extension("reason", serde_json::Value::String("run_active".into()))
 }
@@ -486,7 +486,7 @@ async fn window_bounds(
         return Err(ApiError::invalid_field(
             "when",
             "no_maintenance_window",
-            "this server has no maintenance window (add one to the server or its cluster)",
+            "Add a maintenance window to this server or its cluster first.",
         ));
     }
     let slot = window::current_or_next(&ws, OffsetDateTime::now_utc());
@@ -686,7 +686,7 @@ pub async fn cancel_run(
     load_run(&state, server_id, run_id).await?;
     let mut mu = Mutation::begin(&state.pool, &caller).await?;
     let Some(new_state) = db::request_cancel(mu.conn(), run_id).await? else {
-        return Err(CoreError::Conflict("the run already finished".into()).into());
+        return Err(CoreError::Conflict("This update has already finished.".into()).into());
     };
     mu.commit(
         AuditEntry::new("host_update.cancel", target(&s))
@@ -807,28 +807,28 @@ fn check_window(req: &WindowRequest) -> Result<Vec<i16>, ApiError> {
         return Err(ApiError::invalid_field(
             "weekdays",
             "invalid_weekdays",
-            "one or more ISO weekdays, 1 (Monday) to 7 (Sunday)",
+            "Choose at least one day, from 1 (Monday) to 7 (Sunday).",
         ));
     }
     if window::parse_start(&req.start_time).is_none() {
         return Err(ApiError::invalid_field(
             "start_time",
             "invalid_time",
-            "a local time as HH:MM",
+            "Enter a local time in hours and minutes, like 03:00.",
         ));
     }
     if !(30..=1440).contains(&req.duration_minutes) {
         return Err(ApiError::invalid_field(
             "duration_minutes",
             "out_of_range",
-            "between 30 minutes and 24 hours",
+            "Choose a duration between 30 minutes and 24 hours.",
         ));
     }
     if crate::ops::cron::time_zone(&req.timezone).is_none() {
         return Err(ApiError::invalid_field(
             "timezone",
             "invalid_timezone",
-            "an IANA time zone such as Europe/Berlin",
+            "Enter a time zone such as Europe/Berlin.",
         ));
     }
     Ok(days)
@@ -1161,21 +1161,21 @@ pub async fn set_policy(
         return Err(ApiError::invalid_field(
             "concurrency",
             "out_of_range",
-            "1 to 50",
+            "Enter a number from 1 to 50.",
         ));
     }
     if !(15..=10080).contains(&detect) {
         return Err(ApiError::invalid_field(
             "detect_interval_minutes",
             "out_of_range",
-            "15 minutes to 7 days",
+            "Choose a duration between 15 minutes and 7 days.",
         ));
     }
     if !(1..=50).contains(&disk) {
         return Err(ApiError::invalid_field(
             "disk_low_percent",
             "out_of_range",
-            "1 to 50",
+            "Enter a number from 1 to 50.",
         ));
     }
     let mut mu = Mutation::begin(&state.pool, &caller).await?;
@@ -1200,7 +1200,7 @@ pub async fn set_policy(
     mu.commit(
         AuditEntry::new(
             "host_maintenance.policy.update",
-            AuditTarget::instance("host_maintenance_policy", None, "Host maintenance"),
+            AuditTarget::instance("host_maintenance_policy", None, "Server maintenance"),
         )
         .diff(
             Some(&json!(policy_view(&before))),
@@ -1443,11 +1443,15 @@ pub async fn get_disk(
             &opts,
         )
         .await
-        .map_err(|e| CoreError::Unavailable(format!("cannot reach the agent: {e}")))?;
+        .map_err(|e| {
+            CoreError::Unavailable(format!(
+                "Kubeify couldn’t reach the server. Check its connection. Details: {e}"
+            ))
+        })?;
     let Some(CommandOutput::Metrics(m)) = o.output else {
         return Err(CoreError::Unavailable(
             o.error_message
-                .unwrap_or_else(|| "the agent did not report disk usage".into()),
+                .unwrap_or_else(|| "The server didn’t report how much disk space it uses.".into()),
         )
         .into());
     };
@@ -1557,7 +1561,7 @@ pub async fn execute_prune(
             return Err(ApiError::invalid_field(
                 "confirm_volumes",
                 "confirmation_mismatch",
-                format!("type '{want}' to confirm removing volumes and their data"),
+                format!("Type “{want}” to delete the selected storage volumes and their data."),
             ));
         }
     }
@@ -1575,7 +1579,7 @@ pub async fn execute_prune(
     let mut mu = Mutation::begin(&state.pool, &caller).await?;
     if !db::claim_prune_plan(mu.conn(), plan.id).await? {
         return Err(CoreError::Conflict(
-            "this plan expired or was already executed; plan the prune again".into(),
+            "This plan expired or has already run. Check what you can remove again.".into(),
         )
         .into());
     }

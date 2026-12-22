@@ -46,8 +46,8 @@ pub struct NodeStatus {
 
 fn pressure_label(kind: &str) -> Option<&'static str> {
     match kind {
-        "MemoryPressure" => Some("Memory pressure"),
-        "DiskPressure" => Some("Disk pressure"),
+        "MemoryPressure" => Some("low on memory"),
+        "DiskPressure" => Some("low on disk space"),
         "PIDPressure" => Some("Too many processes"),
         "NetworkUnavailable" => Some("Network unavailable"),
         _ => None,
@@ -61,7 +61,7 @@ pub fn summarize(conditions: &[Condition], unschedulable: bool) -> NodeStatus {
     let (mut health, mut parts): (Health, Vec<&str>) = match ready.map(|c| c.status.as_str()) {
         Some("True") => (Health::Healthy, vec!["Ready"]),
         Some("False") => (Health::Failing, vec!["Not ready"]),
-        _ => (Health::Failing, vec!["Not reporting"]),
+        _ => (Health::Failing, vec!["No recent reports"]),
     };
     for c in conditions {
         if c.status == "True"
@@ -75,7 +75,7 @@ pub fn summarize(conditions: &[Condition], unschedulable: bool) -> NodeStatus {
     }
     let mut label = parts.join(", ");
     if unschedulable {
-        label.push_str(", cordoned");
+        label.push_str(", new apps paused");
         if health == Health::Healthy {
             health = Health::Warning;
         }
@@ -113,19 +113,19 @@ mod tests {
         ];
         let s = summarize(&mem, false);
         assert_eq!(s.health, Health::Warning);
-        assert_eq!(s.label, "Ready, Memory pressure, Disk pressure");
+        assert_eq!(s.label, "Ready, low on memory, low on disk space");
         let s = summarize(&[c("Ready", "False")], true);
         assert_eq!(s.health, Health::Failing);
-        assert_eq!(s.label, "Not ready, cordoned");
+        assert_eq!(s.label, "Not ready, new apps paused");
         assert_eq!(
             summarize(&[c("Ready", "Unknown")], false).label,
-            "Not reporting"
+            "No recent reports"
         );
-        assert_eq!(summarize(&[], false).label, "Not reporting");
+        assert_eq!(summarize(&[], false).label, "No recent reports");
         let s = summarize(&ok, true);
         assert_eq!(
             (s.health, s.label.as_str()),
-            (Health::Warning, "Ready, cordoned")
+            (Health::Warning, "Ready, new apps paused")
         );
     }
 }

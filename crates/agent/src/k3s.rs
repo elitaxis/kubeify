@@ -406,11 +406,15 @@ impl K3sHost {
         if !cmd.sha256.eq_ignore_ascii_case(expected) {
             return Err(err(
                 "k3s_checksum_mismatch",
-                "the control plane's checksum differs from the agent's catalogue",
+                "The main Kubeify server and this server disagree on the file’s fingerprint.",
             ));
         }
-        let config: NodeConfig = serde_json::from_slice(&cmd.node_config)
-            .map_err(|e| err("invalid_command", format!("node configuration: {e}")))?;
+        let config: NodeConfig = serde_json::from_slice(&cmd.node_config).map_err(|e| {
+            err(
+                "invalid_command",
+                format!("Kubeify couldn’t read the server settings. Details: {e}"),
+            )
+        })?;
         if let Some(p) = k3s::config_problem(&config) {
             return Err(err("invalid_command", p));
         }
@@ -452,7 +456,10 @@ impl K3sHost {
             match config.role {
                 NodeRole::Server => {
                     if server_token.is_empty() || agent_token.is_empty() {
-                        return Err(err("invalid_command", "a server node needs both tokens"));
+                        return Err(err(
+                            "invalid_command",
+                            "A cluster manager needs both tokens.",
+                        ));
                     }
                     changed |= self.write(k3s::TOKEN_FILE, server_token.as_bytes(), 0o600)?;
                     changed |= self.write(k3s::AGENT_TOKEN_FILE, agent_token.as_bytes(), 0o600)?;
@@ -461,7 +468,7 @@ impl K3sHost {
                     if agent_token.is_empty() {
                         return Err(err(
                             "invalid_command",
-                            "an agent node needs the agent token",
+                            "A worker server needs the agent token.",
                         ));
                     }
                     changed |= self.write(k3s::TOKEN_FILE, agent_token.as_bytes(), 0o600)?;
@@ -589,7 +596,7 @@ impl K3sHost {
             .map_err(|e| err("k3s_start_failed", e))?;
 
         // 5. Wait for local readiness.
-        progress.step(65, "Waiting for the node");
+        progress.step(65, "Waiting for the server");
         let timeout = cmd
             .ready_timeout
             .as_ref()

@@ -58,28 +58,25 @@ pub enum MeshError {
     #[error("mesh: {0}")]
     Db(#[from] kubeify_db::DbError),
     /// A stored node or assignment could not be (de)serialized.
-    #[error("mesh: unreadable node state: {0}")]
+    #[error("Kubeify couldn’t read the server’s private network settings. Details: {0}")]
     State(#[from] serde_json::Error),
     /// Stored or configured settings are invalid or inconsistent.
     #[error("mesh: {0}")]
     Settings(String),
     /// The overlay network has no address left.
-    #[error("mesh: the overlay network {0} has no free address left; remove unused servers")]
+    #[error("The private network {0} has no free addresses. Remove unused servers.")]
     Exhausted(ipnet::Ipv4Net),
     /// WireGuard mesh, but the agent offered no key.
-    #[error(
-        "mesh: this installation uses the WireGuard mesh, but the agent offered no WireGuard \
-         key; update kubeify-agent on the new server"
-    )]
+    #[error("The new server didn’t send a WireGuard key. Update kubeify-agent on that server.")]
     MissingKey,
     /// The advertised WireGuard key is already used by another server.
-    #[error("mesh: this WireGuard key is already used by server {owner}")]
+    #[error("Server {owner} already uses this WireGuard key.")]
     DuplicateKey {
         /// The server holding the key.
         owner: ServerId,
     },
     /// The Tailscale auth key could not be encrypted or decrypted.
-    #[error("mesh: Tailscale auth key: {0}")]
+    #[error("Check the Tailscale key. Details: {0}")]
     AuthKey(#[from] crate::secrets::CryptoError),
     /// A rotation step failed on the node.
     #[error("mesh: {0}")]

@@ -145,13 +145,13 @@ async fn step(hub: &AgentHub) -> Result<(), super::MeshError> {
         .map_err(|e| super::MeshError::Node(e.to_string()))?;
     let Some(CommandOutput::MeshStatus(status)) = out.output else {
         return Err(super::MeshError::Node(format!(
-            "the node did not prepare a key: {}",
+            "The server couldn’t prepare a new key. Details: {}",
             out.error_message.unwrap_or_default()
         )));
     };
     let Some(next) = PublicKey::from_slice(&status.pending_public_key) else {
         return Err(super::MeshError::Node(
-            "the node returned no pending key".to_owned(),
+            "The server didn’t return a new key.".to_owned(),
         ));
     };
     let mut tx = pool.begin().await.map_err(kubeify_db::DbError::from)?;
@@ -211,8 +211,7 @@ async fn refuse_rotation(hub: &AgentHub, server: ServerId, owner: ServerId, now:
             server,
             "mesh_key_rejected",
             &format!(
-                "key rotation refused: the new WireGuard key the node prepared is already held by \
-                 server {owner}"
+                "Kubeify refused the new WireGuard key because server {owner} already uses it."
             ),
             Some(hub.instance_id()),
         )

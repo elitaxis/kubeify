@@ -91,7 +91,7 @@ pub async fn my_permissions(
                 return Err(ApiError::invalid_field(
                     "org_id",
                     "required",
-                    "org_id is required with project_id",
+                    "Choose an organization when selecting a project.",
                 ));
             }
             (None, Vec::new(), None)

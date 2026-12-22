@@ -291,7 +291,7 @@ pub async fn change_password(
         return Err(ApiError::invalid_field(
             "current_password",
             "required",
-            "enter your current password",
+            "Enter your current password.",
         ));
     }
     login::reauthenticate(
@@ -383,7 +383,7 @@ pub async fn start_totp(
     if !db::put_pending_totp(m.conn(), user.id, &sealed).await? {
         return Err(conflict(
             "totp_already_enabled",
-            "an authenticator app is already set up; remove it first",
+            "Remove the existing authenticator app before adding another.",
         ));
     }
     m.commit(AuditEntry::new(
@@ -416,7 +416,11 @@ pub struct RecoveryCodes {
 }
 
 fn invalid_code() -> ApiError {
-    ApiError::invalid_field("code", "invalid_code", "the code is incorrect")
+    ApiError::invalid_field(
+        "code",
+        "invalid_code",
+        "That code didn’t work. Check the code and try again.",
+    )
 }
 
 /// Confirms TOTP enrollment with a code; returns recovery codes.
@@ -436,12 +440,15 @@ pub async fn confirm_totp(
     let user = me(&state, &caller).await?;
     let pending = db::get_totp(&state.pool, user.id).await?;
     if pending.as_ref().is_some_and(|t| t.confirmed_at.is_some()) {
-        return Err(conflict("totp_already_enabled", "TOTP is already enabled"));
+        return Err(conflict(
+            "totp_already_enabled",
+            "You already have an authenticator app set up.",
+        ));
     }
     if pending.is_none() {
         return Err(ApiError::new(
             ErrorCode::PreconditionFailed,
-            "Start enrollment first (POST /api/v1/me/totp).",
+            "Start setting up an authenticator app first.",
         ));
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
@@ -450,13 +457,7 @@ pub async fn confirm_totp(
     }
     let (codes, hashes) = totp::generate_recovery_codes()?;
     db::replace_recovery_codes(m.conn(), user.id, &hashes).await?;
-    notify_factor_added(
-        &state,
-        m.conn(),
-        &user,
-        "an authenticator app (two-factor authentication)",
-    )
-    .await?;
+    notify_factor_added(&state, m.conn(), &user, "an authenticator app").await?;
     let cookies = session::rotate(&state, m.conn(), &session).await?;
     m.commit(AuditEntry::new("auth.totp_enable", user_target(&user)))
         .await?;
@@ -484,7 +485,7 @@ async fn two_factor_removal_allowed(
     if !still && db::get_settings(&state.pool).await?.require_two_factor {
         return Err(conflict(
             "two_factor_required",
-            "this instance requires two-factor authentication; add another factor first",
+            "This Kubeify requires a second sign-in step. Add another one first.",
         ));
     }
     Ok(still)
@@ -502,7 +503,7 @@ async fn notify_factor_added(
             "security.factor_added",
             user.id.as_uuid(),
             &user.email,
-            "Sign-in factor added",
+            "New way to sign in",
             &format!("Added: {factor}."),
             json!({"factor": factor}),
         ),
@@ -534,8 +535,8 @@ async fn notify_two_factor_disabled(
             "security.two_factor_disabled",
             user.id.as_uuid(),
             &user.email,
-            "Two-factor turned off",
-            "The account no longer has a second sign-in factor.",
+            "Second sign-in step removed",
+            "This account no longer requires a second sign-in step.",
             json!({}),
         ),
     )
@@ -735,7 +736,7 @@ pub async fn passkey_registration_options(
         return Err(auth::with_reason(
             ApiError::new(
                 ErrorCode::PermissionDenied,
-                "Passkeys are disabled on this instance.",
+                "Passkeys are turned off in this Kubeify.",
             ),
             "passkeys_disabled",
         ));
@@ -806,7 +807,7 @@ fn check_name(name: &str) -> Result<String, ApiError> {
         return Err(ApiError::invalid_field(
             "name",
             "invalid_name",
-            "1-100 characters, no control characters",
+            "Use 1 to 100 characters without control characters.",
         ));
     }
     Ok(n.to_owned())
@@ -849,7 +850,7 @@ pub async fn register_passkey(
             ApiError::invalid_field(
                 "credential",
                 "passkey_rejected",
-                format!("the passkey was rejected: {e}"),
+                format!("Kubeify couldn’t verify the passkey. Try again. Details: {e}"),
             )
         })?;
     let credential = serde_json::to_value(&key).map_err(CoreError::internal)?;
@@ -866,7 +867,7 @@ pub async fn register_passkey(
         Err(e) if e.unique_violation().is_some() => {
             return Err(conflict(
                 "passkey_exists",
-                "this passkey is already registered",
+                "This passkey is already registered.",
             ));
         }
         Err(e) => return Err(e.into()),
@@ -875,7 +876,7 @@ pub async fn register_passkey(
         &state,
         m.conn(),
         &user,
-        &format!("a passkey named \"{name}\""),
+        &format!("a passkey named “{name}”"),
     )
     .await?;
     let cookies = session::rotate(&state, m.conn(), &session).await?;
@@ -982,7 +983,7 @@ pub async fn delete_passkey(
     if !f.password && f.identities == 0 && f.passkeys <= 1 {
         return Err(conflict(
             "last_sign_in_method",
-            "this is your only way to sign in; set a password or link an account first",
+            "This is your only way to sign in. Set a password or link an account first.",
         ));
     }
     let still = two_factor_removal_allowed(&state, &user, false, true).await?;
@@ -995,7 +996,7 @@ pub async fn delete_passkey(
     if !f.password && f.identities == 0 && f.passkeys <= 1 {
         return Err(conflict(
             "last_sign_in_method",
-            "this is your only way to sign in; set a password or link an account first",
+            "This is your only way to sign in. Set a password or link an account first.",
         ));
     }
     let Some(name) = db::delete_passkey(m.conn(), id, user.id).await? else {
@@ -1096,7 +1097,7 @@ pub async fn unlink_identity(
     if !f.password && f.passkeys == 0 && f.identities <= 1 {
         return Err(conflict(
             "last_sign_in_method",
-            "this is your only way to sign in; set a password or add a passkey first",
+            "This is your only way to sign in. Set a password or add a passkey first.",
         ));
     }
     let id = IdentityId::from_uuid(id);
@@ -1122,7 +1123,7 @@ pub async fn unlink_identity(
     if !f.password && f.passkeys == 0 && f.identities <= 1 {
         return Err(conflict(
             "last_sign_in_method",
-            "this is your only way to sign in; set a password or add a passkey first",
+            "This is your only way to sign in. Set a password or add a passkey first.",
         ));
     }
     let Some(slug) = db::unlink_identity(m.conn(), id, user.id).await? else {
@@ -1470,7 +1471,7 @@ pub async fn create_token(
         fields.push(
             "name",
             "invalid_name",
-            "1-100 characters, no control characters",
+            "Use 1 to 100 characters without control characters.",
         );
     }
     let mut perms: Vec<String> = Vec::new();
@@ -1480,7 +1481,7 @@ pub async fn create_token(
                 &format!("permissions/{i}"),
                 "permission_not_held",
                 format!(
-                    "you do not hold '{}' in any organization, project or environment",
+                    "You don’t have “{}” in any organization, project or environment.",
                     p.as_str()
                 ),
             ),
@@ -1489,7 +1490,7 @@ pub async fn create_token(
             Err(_) => fields.push(
                 &format!("permissions/{i}"),
                 "unknown_permission",
-                format!("unknown permission '{p}'"),
+                format!("Kubeify doesn’t recognize the permission “{p}”."),
             ),
         }
     }
@@ -1503,7 +1504,7 @@ pub async fn create_token(
             Err(_) => fields.push(
                 &format!("instance_permissions/{i}"),
                 "unknown_permission",
-                format!("unknown instance permission '{p}'"),
+                format!("Kubeify doesn’t recognize the admin permission “{p}”."),
             ),
         }
     }
@@ -1511,11 +1512,11 @@ pub async fn create_token(
         fields.push(
             "instance_permissions",
             "not_instance_admin",
-            "only instance admins can create tokens with instance permissions",
+            "Only Kubeify admins can create tokens with Kubeify-wide permissions.",
         );
     }
     if perms.is_empty() && instance.is_empty() {
-        fields.push("permissions", "required", "grant at least one permission");
+        fields.push("permissions", "required", "Choose at least one permission.");
     }
     let resource = match req.resource_id {
         None => None,
@@ -1535,7 +1536,7 @@ pub async fn create_token(
                                 &format!("permissions/{i}"),
                                 "not_a_resource_permission",
                                 format!(
-                                    "'{}' does not act on a resource; a token limited to one resource takes resource permissions only",
+                                    "Remove “{}”. A token for one resource can only have resource permissions.",
                                     p.as_str()
                                 ),
                             );
@@ -1543,7 +1544,7 @@ pub async fn create_token(
                             fields.push(
                                 &format!("permissions/{i}"),
                                 "permission_not_held",
-                                format!("you do not hold '{}' on this resource", p.as_str()),
+                                format!("You don’t have “{}” on this resource.", p.as_str()),
                             );
                         }
                     }
@@ -1551,20 +1552,24 @@ pub async fn create_token(
                         fields.push(
                             "instance_permissions",
                             "not_allowed",
-                            "a token limited to one resource takes no instance permissions",
+                            "Remove Kubeify-wide permissions from a token limited to one resource.",
                         );
                     }
                     Some(id)
                 }
                 Err(_) => {
-                    fields.push("resource_id", "not_found", "no such resource");
+                    fields.push("resource_id", "not_found", "Choose an existing resource.");
                     None
                 }
             }
         }
     };
     if !(1..=365).contains(&req.expires_in_days) {
-        fields.push("expires_in_days", "out_of_range", "between 1 and 365 days");
+        fields.push(
+            "expires_in_days",
+            "out_of_range",
+            "Choose a duration of 1 to 365 days.",
+        );
     }
     fields.finish()?;
     let (token, hash) = tokens::generate(tokens::API_TOKEN)?;
@@ -1592,7 +1597,7 @@ pub async fn create_token(
             user.id.as_uuid(),
             &user.email,
             "API token created",
-            &format!("Token “{name}”, expires {}.", expires_at.date()),
+            &format!("Token “{name}” expires {}.", expires_at.date()),
             json!({"token_id": row.id, "token_name": name}),
         ),
     )
@@ -1783,7 +1788,7 @@ fn no_token(caller: &Caller) -> Result<(), ApiError> {
         return Err(auth::with_reason(
             ApiError::new(
                 ErrorCode::PermissionDenied,
-                "Accepting or declining an invite needs a signed-in browser session, not an API token.",
+                "Sign in through your browser to accept or decline this invitation. An API token can’t do that.",
             ),
             "session_required",
         ));

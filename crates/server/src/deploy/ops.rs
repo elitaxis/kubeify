@@ -186,14 +186,14 @@ pub(crate) fn conflict(msg: impl Into<String>) -> ApiError {
 /// A restart of a stopped resource would run it without the checks a
 /// start makes (quotas count only running workloads).
 fn stopped_restart() -> ApiError {
-    conflict("the resource is stopped; start it instead (restart only restarts running replicas)")
+    conflict("This resource is stopped. Start it first. Restart only affects running copies.")
         .with_extension("reason", json!("resource_stopped"))
 }
 
 /// A deploy that must not start a stopped resource
 /// ([`Request::only_if_running`]) found it stopped.
 pub(crate) fn stopped_since() -> ApiError {
-    conflict("the resource was stopped; it is not started again")
+    conflict("This resource was stopped and will stay stopped.")
         .with_extension("reason", json!("resource_stopped"))
 }
 
@@ -242,7 +242,7 @@ fn from_release(d: &Deployment, replicas: i32, own_release: bool) -> Result<Sour
     let secrets = d
         .secrets_ciphertext
         .clone()
-        .ok_or_else(|| conflict("the release has no snapshot to reuse"))?;
+        .ok_or_else(|| conflict("This version has no saved settings to reuse."))?;
     Ok(Source {
         config: d.config.clone(),
         config_hash: d.config_hash.clone(),
@@ -308,7 +308,7 @@ fn check_request(caller: &Caller, resource: &Resource, req: &Request) -> Result<
         return Err(ApiError::invalid_field(
             "reason",
             "invalid_length",
-            format!("at most {MAX_REASON_LEN} characters, no control characters"),
+            format!("Use up to {MAX_REASON_LEN} characters without control characters."),
         ));
     }
     let target = crate::api::resources::resource_target(resource);
@@ -325,7 +325,7 @@ fn check_request(caller: &Caller, resource: &Resource, req: &Request) -> Result<
             return Err(ApiError::invalid_field(
                 "reason",
                 "reason_required",
-                "say why the freeze window is overridden (recorded in the audit log)",
+                "Explain why you need to deploy during the freeze. Kubeify records the reason in the audit log.",
             ));
         }
     }
@@ -334,7 +334,7 @@ fn check_request(caller: &Caller, resource: &Resource, req: &Request) -> Result<
             return Err(ApiError::invalid_field(
                 "emergency",
                 "not_a_rollback",
-                "only rollbacks can be emergency rollbacks",
+                "Only rollbacks can use the emergency option.",
             ));
         }
         caller.authorize(Permission::DeployEmergencyRollback, &target)?;
@@ -342,7 +342,7 @@ fn check_request(caller: &Caller, resource: &Resource, req: &Request) -> Result<
             return Err(ApiError::invalid_field(
                 "reason",
                 "reason_required",
-                "say why this rollback cannot wait for approval (recorded in the audit log)",
+                "Explain why this rollback can’t wait for approval. Kubeify records the reason in the audit log.",
             ));
         }
     }
@@ -437,7 +437,7 @@ async fn start_fresh(
     check_request(caller, resource, &req)?;
     if env.deleted_at.is_some() || resource.deleted_at.is_some() {
         return Err(conflict(
-            "the environment (or the resource) was deleted; nothing deploys there",
+            "The environment or resource was deleted. You can’t deploy here.",
         ));
     }
     let kind = resource.kind()?;
@@ -446,7 +446,7 @@ async fn start_fresh(
     }
     if !kind.runs_containers() {
         return Err(conflict(format!(
-            "{} resources do not deploy",
+            "You can’t deploy resources of this type ({}).",
             kind.as_str()
         )));
     }
@@ -455,7 +455,7 @@ async fn start_fresh(
         && req.trigger == Trigger::Scale
         && req.replicas.is_some_and(|n| n > 1)
     {
-        return Err(conflict("databases run a single replica"));
+        return Err(conflict("Databases run one copy."));
     }
     // Freeze windows: new releases only (restart, stop, start and scale
     // operate the release that already runs, e.g. during an incident).
@@ -485,8 +485,7 @@ async fn start_fresh(
         {
             return Err(crate::auth::with_reason(
                 CoreError::Conflict(
-                    "a restore in this environment is recreating a volume claim from its \
-                     snapshot; deploy once it finished (or abandon its recovery)"
+                    "A restore is recreating storage from a snapshot. Wait for it to finish or abandon recovery before deploying."
                         .to_owned(),
                 ),
                 "restore_recovering",
@@ -524,9 +523,9 @@ async fn start_fresh(
         None => None,
     };
     let need_release = || {
-        current.clone().ok_or_else(|| {
-            conflict("the resource has no successful deployment yet; deploy it first")
-        })
+        current
+            .clone()
+            .ok_or_else(|| conflict("Deploy this resource once before continuing."))
     };
     let desired_replicas = i32::try_from(spec.replicas).unwrap_or(1);
     let image_update = req.trigger == Trigger::Deploy && !req.image_pins.is_empty();
@@ -624,7 +623,7 @@ async fn start_fresh(
                 && target.trigger()?.creates_release();
             if !ok {
                 return Err(conflict(format!(
-                    "deployment #{} is not a successful release",
+                    "Deploy #{} didn’t produce a working version. Choose another deploy.",
                     target.number
                 )));
             }
@@ -634,7 +633,7 @@ async fn start_fresh(
                 .contains(&target.id)
             {
                 return Err(conflict(format!(
-                    "deployment #{} is outside the rollback window: its image was removed from the server and the registry (keep_images); deploy that version again instead",
+                    "You can’t roll back to deploy #{} because its image was removed from the server and image registry. Deploy that version again.",
                     target.number
                 )));
             }
@@ -651,7 +650,7 @@ async fn start_fresh(
         }
         Trigger::Scale if matches!(spec.source, Some(kubeify_core::deploy::Source::Compose(_))) => {
             return Err(conflict(
-                "a compose stack scales per service: set deploy.replicas in the compose file and deploy",
+                "Change deploy.replicas for each service in the Compose file, then deploy again.",
             ));
         }
         Trigger::Scale => {
@@ -703,7 +702,7 @@ async fn start_fresh(
     if needs_approval && req.upload.is_some() {
         return Err(crate::auth::with_reason(
             CoreError::Conflict(format!(
-                "{} is a protected environment: its deploys wait for approval, which a build context uploaded with `kubeify build` cannot; build without --deploy, or deploy from the repository",
+                "{} requires approval. Files uploaded with `kubeify build` can’t wait for approval. Build without --deploy or deploy from the repository.",
                 env.name
             )),
             "approval_required",
@@ -794,7 +793,7 @@ async fn start_fresh(
                 old,
                 "superseded",
                 Some((caller.user_id(), &caller.label)),
-                Some("superseded by an emergency rollback"),
+                Some("An emergency rollback took priority."),
                 None,
             )
             .await?
@@ -913,7 +912,7 @@ pub(crate) async fn insert_and_enqueue(
 ) -> Result<Deployment, ApiError> {
     if let Some(active) = db::active_deployment(&mut *conn, e.resource.id).await? {
         return Err(conflict(format!(
-            "deployment #{} is still {}; wait for it or cancel it",
+            "Deploy #{} is still {}. Wait for it to finish or cancel it.",
             active.number, active.state
         )));
     }
@@ -948,7 +947,7 @@ pub(crate) async fn insert_and_enqueue(
     .await
     .map_err(|err| {
         if err.unique_violation().is_some() {
-            conflict("another deployment of this resource just started")
+            conflict("Another deploy just started for this resource.")
         } else {
             err.into()
         }

@@ -485,7 +485,10 @@ async fn builds_use_a_context_once_and_say_where_it_came_from() {
         200,
     );
     let text = logs.to_string();
-    assert!(text.contains("uploaded with `kubeify build` by"), "{text}");
+    assert!(
+        text.contains("uploaded build files with `kubeify build`"),
+        "{text}"
+    );
     assert!(!text.contains(secret));
     // Build only: never the current release.
     let r = expect(

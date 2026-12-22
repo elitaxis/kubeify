@@ -388,7 +388,7 @@ impl pb::enrollment_server::Enrollment for EnrollService {
             &mut *tx,
             server_id,
             "enrolled",
-            &format!("enrolled from {} as {name}", info.remote.ip()),
+            &format!("Joined from {} as {name}.", info.remote.ip()),
             Some(hub.instance_id()),
         )
         .await

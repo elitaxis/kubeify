@@ -1191,7 +1191,7 @@ pub async fn previews_with_withdrawn_secrets<'e>(
 pub async fn mark_secrets_withdrawn(conn: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
     Ok(sqlx::query!(
         r#"UPDATE github_previews SET secrets_included = FALSE, updated_at = now(),
-                  note = 'secret values withdrawn: the template no longer copies secrets'
+                  note = 'Kubeify removed the secret values because the template no longer copies secrets.'
            WHERE id = $1 AND state = 'active' AND secrets_included"#,
         id,
     )

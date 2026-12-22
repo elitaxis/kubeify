@@ -396,7 +396,11 @@ async fn customer_domains_end_to_end() {
     let r = api.post(&coll, json!({"hostname": "*.alice.net"})).await;
     assert!(expect(&r, 422).to_string().contains("wildcard"));
     let r = api.post(&coll, json!({"hostname": "taken.net"})).await;
-    assert!(expect(&r, 409).to_string().contains("routed as a domain"));
+    assert!(
+        expect(&r, 409)
+            .to_string()
+            .contains("already a regular domain")
+    );
     let other = app(&api, &org, "other", node).await;
     let r = api
         .post(
@@ -433,7 +437,9 @@ async fn customer_domains_end_to_end() {
         )
         .await;
     assert!(
-        expect(&r, 409).to_string().contains("customer domains"),
+        expect(&r, 409)
+            .to_string()
+            .contains("Customer domains point to"),
         "{}",
         r.1
     );
@@ -496,7 +502,7 @@ async fn customer_domains_end_to_end() {
         201,
     );
     let r = api.post(&coll, json!({"hostname": "d.dave.net"})).await;
-    assert!(expect(&r, 409).to_string().contains("most allowed"));
+    assert!(expect(&r, 409).to_string().contains("reached its limit"));
 
     // Polling: Cloudflare validates, the certificate is issued.
     m.set_hostname_status("store.alice.net", "active", "active");
@@ -984,7 +990,7 @@ async fn only_custom_hostnames_kubeify_created_are_adopted() {
         .post(&coll, json!({"hostname": "taken.carol.net"}))
         .await;
     assert!(
-        expect(&r, 409).to_string().contains("did not create"),
+        expect(&r, 409).to_string().contains("Someone else set up"),
         "{}",
         r.1
     );
@@ -1369,7 +1375,7 @@ async fn cleanup_records_outlive_connection_and_org_deletion_attempts() {
     assert_eq!(r.1["reason"], "customer_domains_remain", "{}", r.1);
     assert!(
         r.1.to_string()
-            .contains("1 customer domain(s) being removed"),
+            .contains("customer domains still being removed (1)"),
         "{}",
         r.1
     );
@@ -2060,7 +2066,7 @@ async fn ownership_by_pre_check_window_and_owner_choice() {
         .post(&coll, json!({"hostname": "early.olga.net"}))
         .await;
     assert!(
-        expect(&r, 409).to_string().contains("did not create"),
+        expect(&r, 409).to_string().contains("Someone else set up"),
         "{}",
         r.1
     );
@@ -2425,7 +2431,7 @@ async fn stuck_cleanup_can_be_left_explicitly() {
         r.1["detail"]
             .as_str()
             .unwrap()
-            .contains("store.tara.net (the token is refused)"),
+            .contains("store.tara.net (Cloudflare rejected the token)"),
         "{}",
         r.1
     );

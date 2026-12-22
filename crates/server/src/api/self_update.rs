@@ -336,7 +336,7 @@ async fn overview(state: &AppState) -> Result<UpdatesOverview, ApiError> {
             target_version: Some(v),
             reason: active_run
                 .as_ref()
-                .map(|_| "an update run is in progress".to_owned()),
+                .map(|_| "An update is already running. Wait for it to finish.".to_owned()),
         },
         Err(why) => RollbackView {
             available: false,
@@ -460,7 +460,7 @@ pub async fn put_settings(
     caller.authorize_instance(InstancePermission::Update)?;
     let mut f = Fields::default();
     if Channel::parse(&req.channel).is_none() {
-        f.push("channel", "invalid", "stable or beta");
+        f.push("channel", "invalid", "Choose stable or beta updates.");
     }
     let mut weekdays = req.window.weekdays.clone();
     weekdays.sort_unstable();
@@ -469,7 +469,7 @@ pub async fn put_settings(
         f.push(
             "window/weekdays",
             "out_of_range",
-            "ISO weekdays 1 (Monday) to 7 (Sunday)",
+            "Choose days from 1 (Monday) to 7 (Sunday).",
         );
     }
     let start = req.window.start.trim();
@@ -478,20 +478,20 @@ pub async fn put_settings(
             h.parse::<u8>().is_ok_and(|h| h < 24) && m.parse::<u8>().is_ok_and(|m| m < 60)
         });
     if !start_ok {
-        f.push("window/start", "invalid", "a local time HH:MM, e.g. 03:00");
+        f.push("window/start", "invalid", "Enter a local time, like 03:00.");
     }
     if !(15..=1440).contains(&req.window.minutes) {
         f.push(
             "window/minutes",
             "out_of_range",
-            "between 15 and 1440 minutes",
+            "Choose a duration between 15 and 1440 minutes.",
         );
     }
     if crate::ops::cron::time_zone(req.window.timezone.trim()).is_none() {
         f.push(
             "window/timezone",
             "timezone_unknown",
-            "an IANA time zone such as UTC or Europe/Berlin",
+            "Enter a time zone such as UTC or Europe/Berlin.",
         );
     }
     for (field, v, lo, hi) in [
@@ -511,7 +511,11 @@ pub async fn put_settings(
         ),
     ] {
         if !(lo..=hi).contains(&v) {
-            f.push(field, "out_of_range", format!("between {lo} and {hi}"));
+            f.push(
+                field,
+                "out_of_range",
+                format!("Enter a number from {lo} to {hi}."),
+            );
         }
     }
     f.finish()?;
@@ -580,7 +584,7 @@ pub async fn upload_release(
         return Err(CoreError::InvalidInput(vec![kubeify_core::FieldError {
             field: "manifest".into(),
             code: "too_large".into(),
-            message: "a release manifest is at most 1 MiB".into(),
+            message: "Choose a version file no larger than 1 MiB.".into(),
         }])
         .into());
     }

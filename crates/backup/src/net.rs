@@ -31,7 +31,7 @@ pub fn refused(ip: IpAddr, allow_private: bool) -> Option<&'static str> {
             None
         } else {
             Some(
-                "a loopback or private address (allow private backup endpoints in the instance settings to use it)",
+                "a local or private address (allow private backup addresses in Kubeify settings to use it)",
             )
         };
     }
@@ -132,7 +132,7 @@ fn refused_here(
             .iter()
             .any(|c| kubeify_core::validate::net::in_cidr(ip, c));
         (own_hit || net_hit).then_some(
-            "this server's own address or one of Kubeify's private networks (allow private backup endpoints in the instance settings to use it)",
+            "this server’s address or a Kubeify private network (allow private backup addresses in Kubeify settings to use it)",
         )
     })
 }

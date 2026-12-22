@@ -116,14 +116,14 @@ export function operationTone(op: ClusterOperation): Tone {
 // What each operation is called in the cluster's event messages ("Provisioning finished", "Upgrade failed: …"),
 // as the event reads in words. Other messages come from the cluster itself and are shown as they are.
 const eventOperations: { names: string[]; noun: string; done: string; failed: string }[] = [
-  { names: ["Provisioning", "provision"], noun: "Setup", done: "Setup finished", failed: "Setup failed" },
-  { names: ["Adding nodes", "add_nodes"], noun: "Adding servers", done: "Servers added", failed: "Adding servers failed" },
-  { names: ["Removing a node", "remove_node"], noun: "Removing a server", done: "Server removed", failed: "Removing the server failed" },
-  { names: ["Draining a node", "drain"], noun: "Moving apps off a server", done: "Apps moved off the server", failed: "Moving apps off the server failed" },
+  { names: ["Setup", "Provisioning", "provision"], noun: "Setup", done: "Setup finished", failed: "Setup failed" },
+  { names: ["Adding servers", "Adding nodes", "add_nodes"], noun: "Adding servers", done: "Servers added", failed: "Adding servers failed" },
+  { names: ["Removing a server", "Removing a node", "remove_node"], noun: "Removing a server", done: "Server removed", failed: "Removing the server failed" },
+  { names: ["Moving apps off a server", "Draining a node", "drain"], noun: "Moving apps off a server", done: "Apps moved off the server", failed: "Moving apps off the server failed" },
   { names: ["Upgrade", "upgrade"], noun: "Upgrade", done: "Upgrade finished", failed: "Upgrade failed" },
-  { names: ["Installing Kubeify's components", "addons"], noun: "Installing Kubeify’s components", done: "Kubeify’s components installed", failed: "Installing Kubeify’s components failed" },
-  { names: ["Reconfiguring the nodes", "reconfigure"], noun: "Updating server settings", done: "Server settings updated", failed: "Updating server settings failed" },
-  { names: ["Uninstall", "uninstall"], noun: "Removal", done: "Removal finished", failed: "Removal failed" },
+  { names: ["Installing Kubeify’s components", "Installing Kubeify's components", "addons"], noun: "Installing Kubeify’s components", done: "Kubeify’s components installed", failed: "Installing Kubeify’s components failed" },
+  { names: ["Updating server settings", "Reconfiguring the nodes", "reconfigure"], noun: "Updating server settings", done: "Server settings updated", failed: "Updating server settings failed" },
+  { names: ["Removal", "Uninstall", "uninstall"], noun: "Removal", done: "Removal finished", failed: "Removal failed" },
 ]
 
 export function eventText(message: string): string {

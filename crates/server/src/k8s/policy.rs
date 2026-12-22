@@ -255,7 +255,7 @@ pub fn check_rendered(
                     ));
                 } else if require_digest && !image.contains("@sha256:") {
                     out.push(format!(
-                        "{}: image {image} is not pinned by digest (require_pinned_digest)",
+                        "{}: Safety rules require an exact version of image {image} (require_pinned_digest).",
                         o.key()
                     ));
                 }
@@ -293,7 +293,7 @@ pub fn scheduling_refusals(pod: &Value) -> Vec<String> {
         .flat_map(|m| m.keys())
     {
         if let Some(why) = kubeify_core::deploy::kubernetes::refused_node_key(k, true) {
-            out.push(format!("node selector: {why}"));
+            out.push(format!("Check the server selection. Details: {why}"));
         }
     }
     if let Some(why) = super::overrides::check_affinity(pod.get("affinity")) {
@@ -791,7 +791,7 @@ mod tests {
         let v = check_rendered(&bad, &["r/a@sha256:aa", "r/a:latest"], true);
         for want in [
             "\"evil/miner\" is not the release's image",
-            "r/a:latest is not pinned by digest",
+            "require an exact version of image r/a:latest",
             "Secret \"web-tls-instance\"",
             "Secret \"other-pull\"",
             "Secret \"db-secret-env\"",
@@ -808,7 +808,7 @@ mod tests {
         assert!(
             !check_rendered(&bad, &["r/a:latest"], false)
                 .iter()
-                .any(|m| m.contains("pinned"))
+                .any(|m| m.contains("require_pinned_digest"))
         );
     }
 
@@ -853,20 +853,20 @@ mod tests {
             ),
             (
                 json!({"nodeSelector": {"node-role.kubernetes.io/control-plane": "true"}}),
-                "control-plane placement",
+                "can’t select cluster managers",
             ),
             (
                 json!({"tolerations": [{"operator": "Exists"}]}),
-                "every taint",
+                "You can’t ignore all restrictions.",
             ),
             (
                 json!({"tolerations": [{"key": "node-role.kubernetes.io/control-plane",
                                         "operator": "Exists", "effect": "NoSchedule"}]}),
-                "tolerating node-role.kubernetes.io/control-plane",
+                "can’t override node-role.kubernetes.io/control-plane",
             ),
             (
                 json!({"tolerations": [{"key": "CriticalAddonsOnly", "operator": "Exists"}]}),
-                "tolerating CriticalAddonsOnly",
+                "can’t override CriticalAddonsOnly",
             ),
             (
                 json!({"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution":

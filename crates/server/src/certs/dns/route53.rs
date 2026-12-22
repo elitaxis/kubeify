@@ -72,10 +72,10 @@ impl Settings {
             ),
             region: cfg("region").unwrap_or_else(|| "us-east-1".to_owned()),
             access_key_id: cred("access_key_id")
-                .ok_or_else(|| DnsError::Config("access_key_id is required".into()))?,
+                .ok_or_else(|| DnsError::Config("Enter your AWS access key ID.".into()))?,
             secret_access_key: Zeroizing::new(
                 cred("secret_access_key")
-                    .ok_or_else(|| DnsError::Config("secret_access_key is required".into()))?,
+                    .ok_or_else(|| DnsError::Config("Enter your AWS secret access key.".into()))?,
             ),
             session_token: cred("session_token").map(Zeroizing::new),
             hosted_zone_id: cfg("hosted_zone_id")
@@ -314,10 +314,10 @@ impl Route53 {
         let get = |t| xml_text(&xml, t).map(xml_unescape);
         Ok(Creds {
             key: get("AccessKeyId")
-                .ok_or_else(|| DnsError::Auth("STS returned no credentials".into()))?,
+                .ok_or_else(|| DnsError::Auth("AWS didn’t return credentials.".into()))?,
             secret: Zeroizing::new(
                 get("SecretAccessKey")
-                    .ok_or_else(|| DnsError::Auth("STS returned no credentials".into()))?,
+                    .ok_or_else(|| DnsError::Auth("AWS didn’t return credentials.".into()))?,
             ),
             token: get("SessionToken").map(Zeroizing::new),
         })
@@ -335,11 +335,11 @@ impl Route53 {
         body: &[u8],
     ) -> Result<String, DnsError> {
         let url = reqwest::Url::parse(endpoint)
-            .map_err(|_| DnsError::Config("invalid Route 53 endpoint".into()))?;
+            .map_err(|_| DnsError::Config("Check the Route 53 address.".into()))?;
         let host = match (url.host_str(), url.port()) {
             (Some(h), Some(p)) => format!("{h}:{p}"),
             (Some(h), None) => h.to_owned(),
-            _ => return Err(DnsError::Config("invalid Route 53 endpoint".into())),
+            _ => return Err(DnsError::Config("Check the Route 53 address.".into())),
         };
         let region = if service == "sts" {
             "us-east-1"
@@ -583,7 +583,7 @@ impl DnsProvider for Route53 {
                 )
                 .await?;
             return Ok(format!(
-                "credentials valid; hosted zone {}",
+                "The credentials work for the hosted zone {}.",
                 xml_text(&xml, "Name").unwrap_or(id)
             ));
         }
@@ -600,9 +600,9 @@ impl DnsProvider for Route53 {
             .await?;
         let names = xml_all(&xml, "Name");
         Ok(if names.is_empty() {
-            "credentials valid; no hosted zones visible".to_owned()
+            "The credentials work, but Kubeify can’t see any hosted zones.".to_owned()
         } else {
-            format!("credentials valid; hosted zones: {}", names.join(", "))
+            format!("The credentials work. Hosted zones: {}.", names.join(", "))
         })
     }
 }

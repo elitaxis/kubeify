@@ -662,7 +662,7 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
             i["state"] == "pending"
                 && i["reason"]
                     .as_str()
-                    .is_some_and(|r| r.contains("waiting for server"))
+                    .is_some_and(|r| r.contains("Waiting for server"))
         },
     )
     .await;

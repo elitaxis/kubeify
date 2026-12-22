@@ -245,7 +245,7 @@ pub async fn ensure(
     }
     report.log(
         pb::log_chunk::Stream::System,
-        &format!("[registry] serving on {address} (mesh only)"),
+        &format!("[registry] Available at {address} on the private network only."),
     );
     Ok(pb::RegistryStatus {
         address,

@@ -139,14 +139,14 @@ pub fn check(policy: &RuntimePolicy, spec: &ResourceSpec) -> Vec<Violation> {
         out.push(Violation::new(
             "block_privileged",
             "spec/privileged",
-            "privileged containers are blocked by the runtime policy",
+            "Safety rules block apps from taking full control of the server (privileged container).",
         ));
     }
     if policy.block_host_network && spec.host_network {
         out.push(Violation::new(
             "block_host_network",
             "spec/host_network",
-            "the host network is blocked by the runtime policy",
+            "Safety rules block apps from using the server’s network directly (host network).",
         ));
     }
     for (i, m) in spec.host_mounts.iter().enumerate() {
@@ -156,7 +156,7 @@ pub fn check(policy: &RuntimePolicy, spec: &ResourceSpec) -> Vec<Violation> {
                 "host_path_forbidden",
                 &field,
                 &format!(
-                    "{} cannot be mounted: /proc, /sys and /dev expose the host itself, whatever the runtime policy",
+                    "Kubeify can’t use {}. Folders under /proc, /sys and /dev expose the server regardless of safety rules.",
                     m.host_path
                 ),
             ));
@@ -165,7 +165,7 @@ pub fn check(policy: &RuntimePolicy, spec: &ResourceSpec) -> Vec<Violation> {
                 "block_docker_socket_mounts",
                 &field,
                 &format!(
-                    "mounting {} would expose the container runtime socket, which is blocked by the runtime policy",
+                    "Using {} could let the app control Docker or other apps on this server. Safety rules block this access.",
                     m.host_path
                 ),
             ));
@@ -174,7 +174,7 @@ pub fn check(policy: &RuntimePolicy, spec: &ResourceSpec) -> Vec<Violation> {
                 "block_host_path_mounts",
                 &field,
                 &format!(
-                    "host path mounts ({}) are blocked by the runtime policy",
+                    "Safety rules block access to folders on the server (host path {}).",
                     m.host_path
                 ),
             ));
@@ -185,7 +185,7 @@ pub fn check(policy: &RuntimePolicy, spec: &ResourceSpec) -> Vec<Violation> {
             Some(u) if is_root_user(u) => out.push(Violation::new(
                 "block_root_user",
                 "spec/user",
-                "running as root is blocked by the runtime policy",
+                "Safety rules block running with administrator access.",
             )),
             Some(_) => {}
             // The image's own USER is not known before the container
@@ -193,7 +193,7 @@ pub fn check(policy: &RuntimePolicy, spec: &ResourceSpec) -> Vec<Violation> {
             None => out.push(Violation::new(
                 "block_root_user",
                 "spec/user",
-                "the runtime policy blocks running as root: set user to a non-root uid[:gid] (the image's default user is not checked)",
+                "Safety rules require a user without administrator access. Set user to a non-root uid[:gid]. Kubeify doesn’t check the image’s default user.",
             )),
         }
     }
@@ -204,7 +204,7 @@ pub fn check(policy: &RuntimePolicy, spec: &ResourceSpec) -> Vec<Violation> {
         out.push(Violation::new(
             "require_pinned_digest",
             "spec/source/image",
-            "the runtime policy requires images pinned by digest (image@sha256:...)",
+            "Safety rules require an exact image version. Use image@sha256:...",
         ));
     }
     out

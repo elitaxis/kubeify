@@ -156,9 +156,7 @@ pub async fn build(state: &AppState, m: &Manifest) -> Result<UpdatePlan, Error> 
     }
     if kubeify_release::trust::embedded().kind == kubeify_release::trust::BuildKind::Development {
         warnings.push(
-            "this control plane is a development build: releases verify only with the \
-             configured development key"
-                .into(),
+            "This development build only accepts versions signed with its development key.".into(),
         );
     }
     let mirror = super::registry_mirror(state).await;
@@ -189,7 +187,7 @@ pub async fn build(state: &AppState, m: &Manifest) -> Result<UpdatePlan, Error> 
     let contract_migrations = applied_set(&applied, m, MigrationPhase::Contract);
     if m.migrations.is_empty() {
         warnings.push(
-            "this release's manifest does not list its migrations (built before Phase 8)".into(),
+            "This version’s file doesn’t list the database changes, so Kubeify can’t show them here.".into(),
         );
     }
 
@@ -209,14 +207,13 @@ pub async fn build(state: &AppState, m: &Manifest) -> Result<UpdatePlan, Error> 
     };
     if control_plane.is_empty() {
         blockers.push(
-            "no control-plane host is enrolled (its agent runs the update); use `kubeify \
-             update` on the host instead"
+            "No main Kubeify server is connected to run the update. Run `kubeify update` on the main Kubeify server."
                 .into(),
         );
     }
     for h in control_plane.iter().filter(|h| !h.online) {
         blockers.push(format!(
-            "the agent of control-plane host {} is offline",
+            "The main Kubeify server {} isn’t connected. Check its Kubeify agent.",
             h.name
         ));
     }
@@ -228,8 +225,7 @@ pub async fn build(state: &AppState, m: &Manifest) -> Result<UpdatePlan, Error> 
         .await?;
         if live.len() < 2 {
             warnings.push(
-                "several control-plane hosts but fewer than two live instances: the dashboard \
-                 is unavailable while a host is replaced"
+                "Fewer than two main Kubeify servers are running. The dashboard will be unavailable while a server is replaced."
                     .into(),
             );
         }
@@ -275,7 +271,7 @@ pub async fn build(state: &AppState, m: &Manifest) -> Result<UpdatePlan, Error> 
     };
     if !agents.offline.is_empty() {
         warnings.push(format!(
-            "{} agent(s) are offline and will not be updated by this run",
+            "Servers that won’t be updated because they’re offline: {}.",
             agents.offline.len()
         ));
     }
@@ -292,7 +288,7 @@ pub async fn build(state: &AppState, m: &Manifest) -> Result<UpdatePlan, Error> 
         fresh,
     };
     if !fresh && !settings.require_backup {
-        warnings.push("no recent Kubeify self-backup (recommended before updating)".into());
+        warnings.push("There’s no recent backup of Kubeify. Take one before updating.".into());
     }
 
     Ok(UpdatePlan {

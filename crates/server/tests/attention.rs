@@ -1086,7 +1086,7 @@ async fn agents_without_verified_scans_show_unavailable() {
         view["images"][0]["error"]
             .as_str()
             .unwrap()
-            .contains("needs a newer agent"),
+            .contains("needs a newer Kubeify agent"),
         "{view}"
     );
 }

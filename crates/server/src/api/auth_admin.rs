@@ -122,7 +122,7 @@ pub async fn update_auth_settings(
     if !next.password_enabled && !usable_passkeys && f.identities == 0 {
         return Err(auth::with_reason(
             CoreError::Conflict(
-                "you would not be able to sign in: add a passkey or link a sign-in provider first"
+                "You’d lose access to your account. Add a passkey or link a sign-in provider first."
                     .to_owned(),
             ),
             "would_lock_out",
@@ -429,7 +429,11 @@ pub async fn create_provider(
         &req.settings,
     );
     if req.client_secret.is_empty() || req.client_secret.len() > 2048 {
-        fields.push("client_secret", "required", "the client secret is required");
+        fields.push(
+            "client_secret",
+            "required",
+            "Enter the client secret from the sign-in provider.",
+        );
     }
     fields.finish()?;
     let id = AuthProviderId::generate();
@@ -495,8 +499,7 @@ pub async fn update_provider(
     if !readable(&current) {
         return Err(auth::with_reason(
             CoreError::Conflict(
-                "this provider's stored settings cannot be read by this release; delete it and \
-                 configure it again"
+                "This version of Kubeify can’t read the saved settings. Delete the provider and set it up again."
                     .into(),
             ),
             "settings_unreadable",

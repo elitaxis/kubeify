@@ -328,7 +328,7 @@ pub async fn install_into_container(
         Err(e) => {
             return Err(RuntimeError::docker(
                 "edge_failed",
-                "inspecting the edge router",
+                "Checking the web router",
                 &e,
             ));
         }
@@ -464,7 +464,7 @@ pub fn apply_control_plane(
     if !dynamic.is_dir() {
         return Err(err(
             "control_plane_traefik_missing",
-            "the control-plane Traefik configuration directory was not found on this server",
+            "The main Kubeify web router’s settings folder is missing from this server.",
         ));
     }
     let dir = config_dir.join("certs").join("managed");
@@ -514,7 +514,7 @@ pub async fn apply(
             let Some(dir) = control_plane_config_dir(docker).await else {
                 return Err(err(
                     "control_plane_traefik_missing",
-                    "no control-plane Traefik on this server",
+                    "This server doesn’t have the main Kubeify web router.",
                 ));
             };
             apply_control_plane(&dir, cmd, Some(CP_TRAEFIK_UID))

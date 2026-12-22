@@ -583,7 +583,7 @@ pub fn resolve_target(
     if !is_digest(&m.id) {
         return Err((
             "failed",
-            "the Engine reported no platform manifest digest".to_owned(),
+            "Docker didn’t report the exact image version for this platform.".to_owned(),
         ));
     }
     let export = serde_json::to_string(&d.platform)
@@ -609,7 +609,7 @@ fn local_mismatch(image: &str, inspect: &bollard::models::ImageInspect) -> Optio
             .any(|x| x.ends_with(&format!("@{d}")))
     {
         return Some(format!(
-            "the image on this server is not {d} (its repository digests differ)"
+            "The image on this server doesn’t match the exact version {d}."
         ));
     }
     None
@@ -636,7 +636,7 @@ pub async fn scan(
     if !kubeify_core::validate::ImageRef::parse(&cmd.scanner_image).is_ok_and(|r| r.is_pinned()) {
         return Err(RuntimeError::new(
             "invalid_command",
-            "the scanner image is not pinned by digest",
+            "Choose an exact version of the scanner image.",
         ));
     }
     let docker = rt.client()?;

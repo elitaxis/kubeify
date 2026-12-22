@@ -449,7 +449,7 @@ pub fn explain_capped(e: &Effective, mut v: Vec<Violation>) -> Vec<Violation> {
     for x in &mut v {
         if e.capped.iter().any(|r| *r == x.rule) {
             x.message = format!(
-                "{}: your org's policy allows it only on a {t} dedicated to the org, and this {t} is shared with other orgs (an instance admin can dedicate it)",
+                "{} This {t} is shared. Your organization allows this only on a {t} reserved for it. Ask a Kubeify admin to reserve one.",
                 x.message,
                 t = e.target
             );
@@ -462,9 +462,9 @@ pub fn explain_capped(e: &Effective, mut v: Vec<Violation>) -> Vec<Violation> {
 #[must_use]
 pub fn summarize(v: &[Violation]) -> String {
     v.iter()
-        .map(|x| format!("{} ({}: {})", x.message, x.rule, x.field))
+        .map(|x| format!("{} (Rule: {}. Setting: {})", x.message, x.rule, x.field))
         .collect::<Vec<_>>()
-        .join("; ")
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -663,10 +663,6 @@ mod tests {
         .unwrap();
         let v = explain_capped(&e, policy::check(&p, &spec));
         assert_eq!(v[0].rule, "block_privileged");
-        assert!(
-            v[0].message.contains("dedicated to the org"),
-            "{}",
-            v[0].message
-        );
+        assert!(v[0].message.contains("reserved for it"), "{}", v[0].message);
     }
 }

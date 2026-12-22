@@ -665,7 +665,9 @@ impl JobHandler for DistributeHandler {
             .await
             .map_err(|e| retry(&e))?;
         let Some(hub) = state.agents.clone() else {
-            return Err(JobError::permanent("agents are disabled on this instance"));
+            return Err(JobError::permanent(
+                "Server connections are turned off. Ask a Kubeify admin to enable them.",
+            ));
         };
         let cmd = build_command(state, target, d.desired_revision, &d.certificate_ids)
             .await

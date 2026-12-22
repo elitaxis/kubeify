@@ -796,7 +796,7 @@ async fn builds_end_to_end() {
     let ds = wait_deployment(&api, &ds_id).await;
     let logs_s = logs(&api, &ds_id).await;
     assert_eq!(ds["deployment"]["state"], "succeeded", "{ds}\n{logs_s}");
-    assert!(logs_s.contains("read compose.yaml"), "{logs_s}");
+    assert!(logs_s.contains("Read compose.yaml at "), "{logs_s}");
     let services: Vec<String> = ds["config"]["compose"]["services"]
         .as_array()
         .unwrap()

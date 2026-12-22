@@ -92,8 +92,7 @@ pub fn dropped_notice(chunks: u64, bytes: u64) -> pb::LogChunk {
     pb::LogChunk {
         stream: pb::log_chunk::Stream::System.into(),
         data: format!(
-            "[kubeify: {chunks} chunk(s), {bytes} byte(s) of output dropped: the control plane \
-             could not store it as fast as it arrived]\n"
+            "[kubeify: The main Kubeify server couldn’t save output fast enough. Chunks lost: {chunks}. Bytes lost: {bytes}.]\n"
         )
         .into_bytes(),
         offset: 0,
@@ -953,17 +952,16 @@ async fn superseded_event(
             .unwrap_or_default();
         let mut tx = hub.pool().begin().await?;
         let used = match what {
-            CertUse::Stream => "open a stream",
+            CertUse::Stream => "connect",
             CertUse::Renew => "renew",
-            CertUse::Locate => "locate the control plane",
+            CertUse::Locate => "find the main Kubeify server",
         };
         db::insert_event(
             &mut *tx,
             server,
             "cert_superseded",
             &format!(
-                "refused an attempt from {} to {used} with a superseded certificate; if this \
-                 server's identity was copied, remove the server and join it again",
+                "Kubeify refused an attempt from {} to {used} using an outdated certificate. If someone copied this server’s identity, remove it and join it again.",
                 info.remote.ip()
             ),
             Some(hub.instance_id()),
@@ -1037,9 +1035,7 @@ async fn on_certificate_ack(hub: &AgentHub, server: ServerId, fp: &[u8]) {
                 hub.pool(),
                 server,
                 "cert_superseded",
-                "the agent confirmed a certificate that is no longer current: another renewal \
-                 happened in between (if this server's identity was copied, remove the server \
-                 and join it again)",
+                "The server confirmed an outdated certificate after another renewal. If someone copied this server’s identity, remove it and join it again.",
                 Some(hub.instance_id()),
             )
             .await?;
@@ -1070,7 +1066,7 @@ async fn refuse_renewal(
             server,
             "cert_renew_refused",
             &format!(
-                "refused a certificate renewal from {}: {why}",
+                "Kubeify refused to renew the certificate for {}. Details: {why}",
                 info.remote.ip()
             ),
             Some(hub.instance_id()),
@@ -1188,9 +1184,9 @@ async fn open(
     }
     if previous != ServerStatus::Online {
         let message = if previous == ServerStatus::Pending {
-            "connected for the first time"
+            "The server connected for the first time."
         } else {
-            "connected"
+            "The server reconnected."
         };
         db::insert_event(
             &mut *tx,
@@ -1260,20 +1256,20 @@ async fn run(
     let mut last_touch = tokio::time::Instant::now();
     let reason: String = loop {
         tokio::select! {
-            () = handle.closed.cancelled() => break "closed by the control plane".into(),
+            () = handle.closed.cancelled() => break "The main Kubeify server closed the connection.".into(),
             () = hub.stop.cancelled() => {
-                handle.close("the control-plane instance is shutting down");
+                handle.close("The main Kubeify server is shutting down.");
                 break "shutting down".into();
             }
             _ = beat.tick() => {
                 if last_heard.elapsed() > silence_limit {
-                    handle.close("no heartbeat from the agent");
-                    break "heartbeat timeout".into();
+                    handle.close("The server stopped checking in.");
+                    break "The server didn’t check in on time.".into();
                 }
                 seq += 1;
                 let env = envelope("", Payload::Heartbeat(pb::Heartbeat { sequence: seq, running_commands: 0 }));
                 if handle.outbound.send(Ok(env)).await.is_err() {
-                    break "stream closed".into();
+                    break "The connection closed.".into();
                 }
             }
             msg = inbound.message() => match msg {
@@ -1289,7 +1285,7 @@ async fn run(
                                 match db::touch_session(hub.pool(), handle.server_id, handle.session_id).await {
                                     Ok(true) => {}
                                     Ok(false) => {
-                                        handle.close("superseded by a newer stream");
+                                        handle.close("A newer connection replaced this one.");
                                         break "superseded".into();
                                     }
                                     Err(e) => tracing::warn!(error = %e, "cannot record heartbeat"),
@@ -1318,8 +1314,8 @@ async fn run(
                         _ => tracing::debug!("ignoring an unexpected frame from the agent"),
                     }
                 }
-                Ok(None) => break "the agent closed the stream".into(),
-                Err(status) => break format!("stream error: {}", status.message()),
+                Ok(None) => break "The server closed the connection.".into(),
+                Err(status) => break format!("The connection failed. Details: {}", status.message()),
             },
         }
     };
@@ -1630,7 +1626,7 @@ mod decommission_tests {
         let (stream, notice) = text(frames.try_recv());
         assert_eq!(stream, i32::from(pb::log_chunk::Stream::System));
         assert!(
-            notice.contains("2 chunk(s), 30 byte(s) of output dropped"),
+            notice.contains("Chunks lost: 2. Bytes lost: 30."),
             "{notice}"
         );
         assert_eq!(text(frames.try_recv()).1, "xxxxx");
@@ -1642,7 +1638,10 @@ mod decommission_tests {
         assert!(h.route("r", Frame::Result(Box::default())));
         assert_eq!(text(frames.try_recv()).1.len(), MAX_QUEUED_OUTPUT);
         let (_, notice) = text(frames.try_recv());
-        assert!(notice.contains("1 chunk(s), 7 byte(s)"), "{notice}");
+        assert!(
+            notice.contains("Chunks lost: 1. Bytes lost: 7."),
+            "{notice}"
+        );
         assert!(matches!(frames.try_recv(), Some(Frame::Result(_))));
     }
 

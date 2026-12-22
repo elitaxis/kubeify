@@ -203,8 +203,8 @@ impl Body<'_> {
     }
 }
 
-const IGNORE: &str = "If you did not expect this email, you can ignore it.";
-const SECURITY: &str = "This is an automated security notice from Kubeify. If this was not you, review your account now and contact your administrator.";
+const IGNORE: &str = "If you weren’t expecting this email, you can ignore it.";
+const SECURITY: &str = "If this wasn’t you, review your account now and contact a Kubeify admin.";
 
 impl Template {
     /// Stable template name (for logs and job metadata).
@@ -236,12 +236,12 @@ impl Template {
             } => (
                 format!("{inviter} invited you to {org_name} on Kubeify"),
                 Body {
-                    heading: "You have been invited to Kubeify",
+                    heading: "You’re invited to Kubeify",
                     paragraphs: vec![
                         format!("{inviter} invited you to join {org_name} as {role_description}."),
-                        format!("This invitation can be used once and expires in {expires_in}."),
+                        format!("You can use this invitation once. It expires in {expires_in}."),
                     ],
-                    action: Some(("Accept the invitation", accept_url)),
+                    action: Some(("Accept invitation", accept_url)),
                     footer: IGNORE,
                 },
             ),
@@ -254,7 +254,7 @@ impl Template {
                 Body {
                     heading: "Confirm your email address",
                     paragraphs: vec![
-                        format!("Hi {name}, please confirm this is your email address."),
+                        format!("Hi {name}, confirm that this is your email address."),
                         format!("The link expires in {expires_in}."),
                     ],
                     action: Some(("Confirm email address", verify_url)),
@@ -271,14 +271,14 @@ impl Template {
                     heading: "Reset your password",
                     paragraphs: vec![
                         format!(
-                            "Hi {name}, someone asked to reset the password of your Kubeify account."
+                            "Hi {name}, someone asked to reset your Kubeify password."
                         ),
                         format!(
-                            "The link can be used once and expires in {expires_in}. Your password does not change until you choose a new one."
+                            "You can use this link once. It expires in {expires_in}."
                         ),
                     ],
                     action: Some(("Choose a new password", reset_url)),
-                    footer: "If you did not ask for this, ignore this email; your password stays the same.",
+                    footer: "If you didn’t ask for this, ignore this email. Your password won’t change.",
                 },
             ),
             Self::NewSignIn {
@@ -292,7 +292,7 @@ impl Template {
                 Body {
                     heading: "New sign-in",
                     paragraphs: vec![
-                        format!("Hi {name}, your account was used to sign in."),
+                        format!("Hi {name}, someone signed in to your Kubeify account."),
                         format!("When: {when}"),
                         format!("IP address: {ip}"),
                         format!("Device: {user_agent}"),
@@ -306,14 +306,14 @@ impl Template {
                 when,
                 security_url,
             } => (
-                "Two-factor authentication was disabled".to_owned(),
+                "Your second sign-in step was turned off".to_owned(),
                 Body {
-                    heading: "Two-factor authentication disabled",
+                    heading: "Second sign-in step removed",
                     paragraphs: vec![
                         format!(
-                            "Hi {name}, two-factor authentication was turned off for your account at {when}."
+                            "Hi {name}, your account stopped requiring a second sign-in step at {when}."
                         ),
-                        "Your account is now protected by your password alone.".to_owned(),
+                        "Your password alone now protects your account.".to_owned(),
                     ],
                     action: Some(("Review security settings", security_url)),
                     footer: SECURITY,
@@ -325,12 +325,12 @@ impl Template {
                 when,
                 security_url,
             } => (
-                "A new sign-in method was added to your account".to_owned(),
+                "Your Kubeify account has a new way to sign in".to_owned(),
                 Body {
-                    heading: "New sign-in method added",
+                    heading: "New way to sign in",
                     paragraphs: vec![
                         format!("Hi {name}, {factor} was added to your account at {when}."),
-                        "It can now be used to sign in. If this was not you, remove it and change your password right away.".to_owned(),
+                        "You can now use it to sign in. If you didn’t add it, remove it and change your password right away.".to_owned(),
                     ],
                     action: Some(("Review security settings", security_url)),
                     footer: SECURITY,
@@ -342,7 +342,7 @@ impl Template {
                 when,
                 tokens_url,
             } => (
-                "A new API token was created".to_owned(),
+                "New API token for your Kubeify account".to_owned(),
                 Body {
                     heading: "New API token",
                     paragraphs: vec![format!(
@@ -365,10 +365,10 @@ impl Template {
                     heading: "Repeated failed sign-in attempts",
                     paragraphs: vec![
                         format!(
-                            "Hi {name}, there were {attempts} failed sign-in attempts for {account}. Further attempts are temporarily blocked."
+                            "Hi {name}, Kubeify temporarily blocked sign-ins for {account} after {attempts} failed attempts."
                         ),
                         format!("Last attempt: {when} from {ip}"),
-                        "If this was not you, make sure the password is strong and two-factor authentication is on.".to_owned(),
+                        "If this wasn’t you, check that you have a strong password and a second sign-in step.".to_owned(),
                     ],
                     action: Some(("Review security", security_url)),
                     footer: SECURITY,
@@ -377,12 +377,12 @@ impl Template {
             Self::Test { instance } => (
                 "Kubeify test email".to_owned(),
                 Body {
-                    heading: "Mail delivery works",
+                    heading: "Email is working",
                     paragraphs: vec![format!(
-                        "This test message was sent from {instance} to confirm the mail settings."
+                        "Kubeify sent this test message from {instance} to check your email settings."
                     )],
                     action: None,
-                    footer: "You received this because an administrator sent a test email.",
+                    footer: "You received this because a Kubeify admin sent a test email.",
                 },
             ),
         };

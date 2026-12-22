@@ -322,7 +322,7 @@ async fn imported_cluster_body() {
     )
     .await
     .unwrap_err();
-    assert!(e.contains("not managed by a controller"), "{e}");
+    assert!(e.contains("Nothing will recreate them"), "{e}");
     let node_api: Api<Node> = Api::all(client.clone());
     let n = node_api.get("test-node").await.unwrap();
     assert_eq!(n.spec.unwrap().unschedulable, Some(true), "cordoned first");
@@ -342,9 +342,10 @@ async fn imported_cluster_body() {
     .unwrap();
     let reports = reports.into_inner().unwrap();
     assert!(
-        reports
-            .iter()
-            .any(|m| m.starts_with("Warning: default/web-") && m.contains("PodDisruptionBudget")),
+        reports.iter().any(
+            |m| m.starts_with("Warning: No other server can run default/web-")
+                && m.contains("despite its availability protection")
+        ),
         "{reports:?}"
     );
     pdbs.delete("web", &DeleteParams::default()).await.unwrap();
@@ -391,7 +392,7 @@ async fn imported_cluster_body() {
         200,
     );
     assert_eq!(v["unschedulable"], true, "{v}");
-    assert_eq!(v["status"]["label"], "Ready, cordoned");
+    assert_eq!(v["status"]["label"], "Ready, new apps paused");
     let v = expect(
         &o.post(
             &format!("/api/v1/clusters/{id}/nodes/test-node/uncordon"),

@@ -654,7 +654,7 @@ pub async fn put_settings(
     caller.authorize(Permission::DomainManage, &resource_target(&r))?;
     if !matches!(r.kind.as_str(), "app" | "service") {
         return Err(CoreError::Conflict(format!(
-            "customer domains are for apps and services, not a {}",
+            "Choose an app or background service for customer domains. This type doesn’t support them ({}).",
             r.kind
         ))
         .into());
@@ -664,7 +664,7 @@ pub async fn put_settings(
         .is_some()
     {
         return Err(CoreError::Conflict(
-            "customer domains are not available for Kubernetes environments yet".into(),
+            "Kubernetes environments don’t support customer domains yet.".into(),
         )
         .into());
     }
@@ -680,7 +680,7 @@ pub async fn put_settings(
         fields.push(
             "connection_id",
             "not_found",
-            "no such Cloudflare connection for this resource's organization",
+            "Choose a Cloudflare connection from this organization.",
         );
     }
     let doms = kubeify_db::routing::list_for_resource(&state.pool, r.id).await?;
@@ -691,7 +691,7 @@ pub async fn put_settings(
         fields.push(
             "origin_hostname",
             "not_a_domain",
-            "not one of this resource's domains (an exact name routed at /)",
+            "Choose one of this resource’s domains with an exact name and the path /.",
         );
     }
     let admin = caller
@@ -704,14 +704,14 @@ pub async fn put_settings(
         fields.push(
             "origin_hostname",
             "not_in_zone",
-            "the connection's token does not see a zone holding this name",
+            "The token can’t access a Cloudflare zone for this address. Check its permissions.",
         );
     }
     if zone.as_ref().is_some_and(|z| z.name == origin) {
         fields.push(
             "origin_hostname",
             "zone_apex",
-            "the zone's apex cannot be the custom origin; use a name under it",
+            "Choose a subdomain for the server address instead of the main domain.",
         );
     }
     fields.finish()?;
@@ -726,7 +726,7 @@ pub async fn put_settings(
         && kubeify_db::cloudflare_dns::domain_proxied(&state.pool, d.id).await? == Some(false)
     {
         return Err(CoreError::Conflict(format!(
-            "{origin}'s Cloudflare proxy is switched off; set it to Automatic or On first (Cloudflare only sends customer domains to a proxied origin)"
+            "Turn on Cloudflare for {origin} first (Automatic or On). Cloudflare only forwards customer domains to addresses that use its network."
         ))
         .into());
     }
@@ -737,7 +737,7 @@ pub async fn put_settings(
         && db::counts(&mut *m.conn(), r.id, r.org_id).await?.0 > 0
     {
         return Err(CoreError::Conflict(format!(
-            "this resource's customer domains live in {}; remove them before moving to another zone",
+            "Remove the customer domains from {} before moving to another zone.",
             b.zone_name
         ))
         .into());
@@ -747,7 +747,7 @@ pub async fn put_settings(
         && db::counts(&mut *m.conn(), r.id, r.org_id).await?.0 > 0
     {
         return Err(CoreError::Conflict(format!(
-            "this resource's customer domains use {} as their origin; remove them before choosing another",
+            "Remove the customer domains that use {} before choosing another address.",
             b.origin_hostname
         ))
         .into());
@@ -924,15 +924,15 @@ pub struct CreateCustomHostname {
 fn cf_error(e: CfError) -> ApiError {
     match e {
         CfError::Conflict(errs) => CoreError::Conflict(format!(
-            "Cloudflare already has this custom hostname: {errs}"
+            "Cloudflare already has this customer domain. Details: {errs}"
         ))
         .into(),
         CfError::Invalid { errors, .. } => CoreError::Conflict(format!(
-            "Cloudflare refused the custom hostname: {errors}"
+            "Cloudflare rejected this customer domain. Details: {errors}"
         ))
         .into(),
         CfError::Forbidden(errs) | CfError::Auth(errs) => CoreError::Conflict(format!(
-            "Cloudflare refused the request (is Cloudflare for SaaS enabled, and may the token manage custom hostnames?): {errs}"
+            "Cloudflare refused the request. Check that Cloudflare for SaaS is on and that the token can manage custom hostnames. Details: {errs}"
         ))
         .into(),
         other => CoreError::Unavailable(format!("Cloudflare: {other}")).into(),
@@ -967,14 +967,18 @@ pub async fn create(
     let r = load_for(&state, &caller, ResourceId::from_uuid(resource_id), true).await?;
     let Some(s) = db::get_settings(&state.pool, r.id).await? else {
         return Err(CoreError::Conflict(
-            "customer domains are not switched on for this resource".into(),
+            "Turn on customer domains for this resource first.".into(),
         )
         .into());
     };
     let mut fields = Fields::default();
     let method = req.certificate_validation.as_deref().unwrap_or("http");
     if !matches!(method, "http" | "txt") {
-        fields.push("certificate_validation", "invalid", "`http` or `txt`");
+        fields.push(
+            "certificate_validation",
+            "invalid",
+            "Choose verification by web request or by TXT record at your domain provider.",
+        );
     }
     let name = match parse_hostname(&req.hostname) {
         Ok(d) => {
@@ -983,7 +987,7 @@ pub async fn create(
                 fields.push(
                     "hostname",
                     "wildcard",
-                    "wildcard customer domains need Cloudflare Enterprise; add each name",
+                    "Wildcards require Cloudflare Enterprise. Add each domain separately.",
                 );
             }
             if n == s.zone_name || n.ends_with(&format!(".{}", s.zone_name)) {
@@ -991,13 +995,13 @@ pub async fn create(
                     "hostname",
                     "own_zone",
                     format!(
-                        "this name is in your own zone {}; add it as a domain instead",
+                        "You already own this zone ({}). Add the address as a regular domain instead.",
                         s.zone_name
                     ),
                 );
             }
             if n.ends_with(".sslip.io") || n.ends_with(".nip.io") {
-                fields.push("hostname", "invalid", "not a customer's own domain");
+                fields.push("hostname", "invalid", "Enter a domain your customer owns.");
             }
             n
         }
@@ -1011,7 +1015,9 @@ pub async fn create(
     // domains (decision N of review round 2; existing ones keep working).
     if let Err(why) = saas::eligible(&state, &s).await? {
         return Err(crate::auth::with_reason(
-            CoreError::Conflict(format!("new customer domains are refused: {why}")),
+            CoreError::Conflict(format!(
+                "Kubeify can’t add customer domains right now. Details: {why}"
+            )),
             "connection_not_eligible",
         ));
     }
@@ -1033,21 +1039,21 @@ pub async fn create(
     let (count, org_count) = db::counts(&mut *m.conn(), r.id, r.org_id).await?;
     if count >= i64::from(cfg.custom_hostnames_per_resource) {
         return Err(CoreError::Conflict(format!(
-            "this resource has {count} customer domains, the most allowed (cloudflare.custom_hostnames_per_resource)"
+            "This resource has reached its limit of {count} customer domains."
         ))
         .into());
     }
     if org_count >= i64::from(cfg.custom_hostnames_per_org) {
         return Err(CoreError::Conflict(format!(
-            "this organization has {org_count} customer domains, the most allowed (cloudflare.custom_hostnames_per_org)"
+            "This organization has reached its limit of {org_count} customer domains."
         ))
         .into());
     }
     if let Some(other) = db::by_hostname(&mut *m.conn(), &name).await? {
         return Err(CoreError::Conflict(if other.org_id == r.org_id {
-            format!("'{name}' is already a customer domain")
+            format!("“{name}” is already a customer domain.")
         } else {
-            format!("'{name}' is already in use")
+            format!("“{name}” is already in use.")
         })
         .into());
     }
@@ -1059,7 +1065,7 @@ pub async fn create(
             .is_empty()
     {
         return Err(CoreError::Conflict(format!(
-            "'{name}' is already routed as a domain; a name is either a domain or a customer domain"
+            "“{name}” is already a regular domain. Remove it first to use it as a customer domain."
         ))
         .into());
     }
@@ -1084,7 +1090,7 @@ pub async fn create(
     .await
     .map_err(|e| {
         if e.unique_violation().is_some() {
-            ApiError::from(CoreError::Conflict(format!("'{name}' is already in use")))
+            ApiError::from(CoreError::Conflict(format!("“{name}” is already in use.")))
         } else {
             e.into()
         }
@@ -1104,7 +1110,7 @@ pub async fn create(
     .await
     .unwrap_or_else(|_| {
         Ok(Err(RegisterError::Cf(CfError::Network(
-            "Cloudflare did not answer in time".into(),
+            "Cloudflare didn’t respond in time. Try again.".into(),
         ))))
     })
     .unwrap_or_else(|e| Err(RegisterError::Core(e)));
@@ -1118,7 +1124,7 @@ pub async fn create(
             // Kubeify asked: left alone, and nothing of Kubeify's there.
             db::delete_refused(&state.pool, row.id, token).await?;
             return Err(CoreError::Conflict(format!(
-                "Cloudflare already has a custom hostname '{name}' that Kubeify did not create (another Kubeify instance's or the zone owner's); remove it in Cloudflare first"
+                "Someone else set up “{name}” in Cloudflare. Remove that custom hostname there before adding it here."
             ))
             .into());
         }
@@ -1319,7 +1325,9 @@ pub async fn resolve_conflict(
         return resolve_unproven_removal(&state, &caller, &h, &r, &req).await;
     }
     if h.state != "conflict" {
-        return Err(CoreError::Conflict("this customer domain has no conflict".into()).into());
+        return Err(
+            CoreError::Conflict("This customer domain has no conflict to resolve.".into()).into(),
+        );
     }
     match req.decision.as_str() {
         "ours" => {
@@ -1328,18 +1336,18 @@ pub async fn resolve_conflict(
                 return Err(ApiError::invalid_field(
                     "cloudflare_id",
                     "required",
-                    "send the Cloudflare ID of the custom hostname shown",
+                    "Enter the Cloudflare ID shown for this customer domain.",
                 ));
             };
             if h.conflict_cf_id.as_deref() != Some(cf_id) {
                 return Err(CoreError::Conflict(
-                    "Cloudflare's custom hostname changed since it was shown; check again and review it".into(),
+                    "The customer domain changed in Cloudflare. Check and review it again.".into(),
                 )
                 .into());
             }
             let Some(s) = db::get_settings(&state.pool, r.id).await? else {
                 return Err(CoreError::Conflict(
-                    "customer domains are not switched on for this resource".into(),
+                    "Turn on customer domains for this resource first.".into(),
                 )
                 .into());
             };
@@ -1364,7 +1372,7 @@ pub async fn resolve_conflict(
             let mut m = Mutation::begin(&state.pool, &caller).await?;
             if !db::forget_conflict(m.conn(), h.id).await? {
                 return Err(CoreError::Conflict(
-                    "this customer domain has no conflict any more".into(),
+                    "This customer domain has no conflict to resolve.".into(),
                 )
                 .into());
             }
@@ -1380,7 +1388,7 @@ pub async fn resolve_conflict(
         _ => Err(ApiError::invalid_field(
             "decision",
             "invalid",
-            "`ours` or `not_ours`",
+            "Confirm whether these records belong to this Kubeify.",
         )),
     }
 }
@@ -1404,7 +1412,7 @@ async fn resolve_unproven_removal(
                 return Err(ApiError::invalid_field(
                     "cloudflare_id",
                     "required",
-                    "send the Cloudflare ID of the custom hostname shown",
+                    "Enter the Cloudflare ID shown for this customer domain.",
                 ));
             };
             let mut m = Mutation::begin(&state.pool, caller).await?;
@@ -1438,14 +1446,13 @@ async fn resolve_unproven_removal(
             return Err(ApiError::invalid_field(
                 "decision",
                 "invalid",
-                "`ours` or `not_ours`",
+                "Confirm whether these records belong to this Kubeify.",
             ));
         }
     };
     if !ok {
         return Err(CoreError::Conflict(
-            "Cloudflare's custom hostname changed since it was shown; check again and review it"
-                .into(),
+            "The customer domain changed in Cloudflare. Check and review it again.".into(),
         )
         .into());
     }

@@ -596,7 +596,7 @@ pub async fn send_message(
     if !thread.chat.mine {
         return Err(ApiError::new(
             ErrorCode::PermissionDenied,
-            "Other people's chats are read-only.",
+            "You can only read other people’s chats.",
         ));
     }
     let previous = thread.messages.len();

@@ -102,10 +102,9 @@ pub enum MailError {
 impl From<MailError> for kubeify_core::Error {
     fn from(e: MailError) -> Self {
         match e {
-            MailError::NotConfigured => Self::PreconditionFailed(
-                "mail is not configured; an instance admin must set up a mail provider first"
-                    .to_owned(),
-            ),
+            MailError::NotConfigured => {
+                Self::PreconditionFailed("Ask a Kubeify admin to set up email first.".to_owned())
+            }
             MailError::Invalid(m) => Self::InvalidInput(vec![kubeify_core::FieldError {
                 field: "to".to_owned(),
                 code: "invalid_email".to_owned(),

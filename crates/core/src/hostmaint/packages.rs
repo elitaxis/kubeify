@@ -294,12 +294,12 @@ impl Component {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Os => "OS packages",
+            Self::Os => "Operating system packages",
             Self::Kernel => "Kernel",
-            Self::Docker => "Docker Engine",
+            Self::Docker => "Docker",
             Self::Containerd => "containerd",
             Self::K3s => "k3s",
-            Self::Traefik => "Traefik",
+            Self::Traefik => "Web router",
             Self::Wireguard => "WireGuard tools",
             Self::Tailscale => "Tailscale",
             Self::Agent => "Kubeify agent",

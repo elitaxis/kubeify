@@ -895,7 +895,7 @@ async fn single_org_names_through_the_instance_connection() {
         notices[0]["message"]
             .as_str()
             .unwrap()
-            .contains("own Cloudflare token")
+            .contains("own token")
     );
     let own = expect(
         &api.get(&format!("/api/v1/orgs/{org}/cloudflare-connections"))
@@ -1320,7 +1320,10 @@ async fn names_use_their_own_connection_and_deletion_says_what_stays() {
     })
     .await;
     assert!(
-        na["warning"].as_str().unwrap().contains("IP allowlists"),
+        na["warning"]
+            .as_str()
+            .unwrap()
+            .contains("Allowed IP addresses"),
         "{na}"
     );
     let doc = document(&s, node).await;
@@ -2611,7 +2614,13 @@ async fn round3_paused_zones_and_unverifiable_strict() {
         (n["state"] == "blocked").then_some(n)
     })
     .await;
-    assert!(n["detail"].as_str().unwrap().contains("zone paused"), "{n}");
+    assert!(
+        n["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Cloudflare is paused for this zone"),
+        "{n}"
+    );
     // Sol H8: a strict zone whose rules the token cannot read: blocked.
     let n = wait_for("the unverifiable strict zone", || async {
         let n = name_state(&api, &d_strict, "app.strict.net").await?;
@@ -2710,7 +2719,13 @@ async fn round3_paused_zones_and_unverifiable_strict() {
         (n["state"] == "blocked").then_some(n)
     })
     .await;
-    assert!(n["detail"].as_str().unwrap().contains("zone paused"), "{n}");
+    assert!(
+        n["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Cloudflare is paused for this zone"),
+        "{n}"
+    );
     assert_eq!(n["proxied_live"], false, "{n}");
     assert!(!protected(&db).await, "a paused zone protects nothing");
     assert_eq!(
@@ -3139,7 +3154,7 @@ async fn round4_orange_rewrites_need_a_fresh_active_zone() {
         n["detail"]
             .as_str()
             .unwrap()
-            .contains("before changing this name's proxied records"),
+            .contains("before changing the records that send traffic through it"),
         "{n}"
     );
     assert_eq!(n["proxied_live"], true, "the live name stays live: {n}");
@@ -3305,7 +3320,8 @@ async fn round4_associations_are_read_with_a_read_only_token() {
     let n = name_state(&fx.api, &did, "app.kbtest.net").await.unwrap();
     let w = n["warning"].as_str().unwrap_or_default();
     assert!(
-        w.contains("Origin pull unverified") && w.contains("SSL and Certificates → Read"),
+        w.contains("Kubeify can’t check Cloudflare’s client certificate")
+            && w.contains("SSL and Certificates → Read"),
         "{n}"
     );
     fx.s.shutdown().await;
@@ -4025,7 +4041,7 @@ async fn taken_over_grey_record_is_not_rewritten_with_the_origin_while_held() {
     );
     assert_eq!(recs[0]["proxied"], false);
     assert!(
-        n["detail"].as_str().unwrap().contains("stay as they are"),
+        n["detail"].as_str().unwrap().contains("stay in place"),
         "{n}"
     );
     let ids: Value = sqlx::query_scalar(
@@ -4389,7 +4405,7 @@ async fn taken_over_proxied_record_waits_for_the_cutover_ordering() {
     assert_eq!(recs[0]["proxied"], true);
     assert_ne!(n["state"], "ok", "{n}");
     assert!(
-        n["detail"].as_str().unwrap().contains("stay as they are"),
+        n["detail"].as_str().unwrap().contains("stay in place"),
         "{n}"
     );
     // An automatic DNS-01 order can finish during the conflict. Its

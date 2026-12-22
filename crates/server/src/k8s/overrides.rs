@@ -100,7 +100,7 @@ fn unpatchable_kind(kind: &str) -> Option<&'static str> {
             Some("ConfigMaps are managed by Kubeify (variables, files) and cannot be patched")
         }
         "Namespace" => Some("the namespace belongs to the environment and cannot be patched"),
-        "ServiceAccount" => Some("the workload ServiceAccount cannot be patched"),
+        "ServiceAccount" => Some("You can’t change the account this app runs under."),
         "ResourceQuota" | "LimitRange" => {
             Some("quotas and limit ranges belong to the environment and cannot be patched")
         }
@@ -502,9 +502,7 @@ fn check_node_affinity(na: &Value) -> Option<String> {
         if t.get("matchFields")
             .is_some_and(|m| m.as_array().is_none_or(|a| !a.is_empty()))
         {
-            return Some(
-                "node affinity by matchFields (pinning a node by name) is not allowed".into(),
-            );
+            return Some("You can’t require a specific server by name (matchFields).".into());
         }
         for e in t
             .get("matchExpressions")
@@ -514,7 +512,9 @@ fn check_node_affinity(na: &Value) -> Option<String> {
         {
             let key = str_at(e, "key");
             if let Some(why) = kubeify_core::deploy::kubernetes::refused_node_key(key, required) {
-                return Some(format!("node affinity: {why}"));
+                return Some(format!(
+                    "Check which servers can run this app. Details: {why}"
+                ));
             }
         }
     }
@@ -620,7 +620,7 @@ fn refusals(kind: Kind, before: &Value, after: &Value) -> Vec<(String, &'static 
                 ptr.clone(),
                 "field_not_patchable",
                 format!(
-                    "{ptr} cannot be patched on a {} (only documented fields are patchable: annotations, labels, resources, probe timing, scheduling and rollout settings)",
+                    "You can’t change {ptr} on a {}. You can change annotations, labels, resources, health check timing, scheduling and update settings.",
                     kind.as_str()
                 ),
             ));

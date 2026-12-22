@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_commands c SET state = 'cancelled', finished_at = now(),\n            error_code = 'cancelled', error_message = 'The GitHub runner settings changed.'\n         WHERE c.server_id = $1 AND c.kind = 'github_runner' AND c.state = 'pending'\n           AND NOT EXISTS (SELECT 1 FROM github_runner_deliverable d WHERE d.command_id = c.id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bbbdb62dc0bf63f373ee6da390254e1995686e105a4b0b8ac09c5cc6db972932"
+}

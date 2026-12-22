@@ -35,13 +35,15 @@ pub struct Candidate {
 #[non_exhaustive]
 pub enum PlacementError {
     /// Nothing is online with Docker running.
-    #[error("no online server with a running Docker Engine")]
+    #[error("Connect a server with Docker running.")]
     NoServers,
     /// Nothing carries the labels.
-    #[error("no online server carries the labels {0}")]
+    #[error(
+        "No connected server has the labels {0}. Check the labels or connect a matching server."
+    )]
     NoMatch(String),
     /// Not enough memory anywhere.
-    #[error("no server has {0} MiB of memory left")]
+    #[error("No server has {0} MiB of memory available. Free up memory or add a server.")]
     NoCapacity(u64),
 }
 

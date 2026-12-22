@@ -717,7 +717,7 @@ pub async fn workload_progress(
     }
     if deadline {
         return Ok(Progress::Failed(
-            "the rollout made no progress within its deadline".into(),
+            "The update timed out without making progress.".into(),
         ));
     }
     if observed < generation {
@@ -751,7 +751,9 @@ pub async fn wait_workload(
     loop {
         let p = match workload_progress(client, ns, kind, name, resource).await {
             Ok(p) => p,
-            Err(e) => Progress::Waiting(format!("cannot read the workload: {e}")),
+            Err(e) => Progress::Waiting(format!(
+                "Kubeify couldn’t read the app settings. Details: {e}"
+            )),
         };
         match &p {
             Progress::Ready | Progress::Failed(_) => return p,

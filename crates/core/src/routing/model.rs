@@ -251,7 +251,7 @@ pub fn parse_hostname(input: &str) -> Result<DomainName, (String, String)> {
     if is_reserved_hostname(d.as_str()) {
         return Err((
             "domain_reserved".into(),
-            "this name is reserved (internal or special-use) and cannot be routed".into(),
+            "This name is reserved. Choose another domain for web traffic.".into(),
         ));
     }
     Ok(d)
@@ -406,19 +406,23 @@ impl DomainConfig {
             p.push(
                 "path_prefix",
                 "path_prefix_invalid",
-                "start with '/', no trailing '/'; letters, digits and . _ ~ - only",
+                "Start with / and leave off the final slash. Use letters, numbers, dots, underscores, tildes or hyphens.",
             );
         }
         if self.strip_prefix && self.path_prefix == "/" {
             self.strip_prefix = false;
         }
         match self.target_port {
-            Some(0) => p.push("target_port", "port_invalid", "between 1 and 65535"),
+            Some(0) => p.push(
+                "target_port",
+                "port_invalid",
+                "Enter a port from 1 to 65535.",
+            ),
             Some(port) if !ports.is_empty() && !ports.contains(&port) => p.push(
                 "target_port",
                 "port_not_exposed",
                 format!(
-                    "port {port} is not one of the resource's ports ({})",
+                    "Replace port {port} with one the app uses ({}).",
                     ports
                         .iter()
                         .map(u16::to_string)
@@ -426,11 +430,9 @@ impl DomainConfig {
                         .join(", ")
                 ),
             ),
-            None if ports.is_empty() => p.push(
-                "target_port",
-                "required",
-                "the resource declares no port; set the container port",
-            ),
+            None if ports.is_empty() => {
+                p.push("target_port", "required", "Set the app’s port first.")
+            }
             _ => {}
         }
         if self.target_port.is_none() {
@@ -440,12 +442,12 @@ impl DomainConfig {
             (None, true) => p.push(
                 "component",
                 "required",
-                "choose the compose service that receives the traffic",
+                "Choose which Compose service should receive traffic.",
             ),
             (Some(_), false) => p.push(
                 "component",
                 "not_allowed",
-                "only compose resources have services",
+                "Only Compose resources have services to choose from.",
             ),
             (Some(c), true)
                 if c.is_empty()
@@ -454,7 +456,11 @@ impl DomainConfig {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
             {
-                p.push("component", "invalid", "not a compose service name");
+                p.push(
+                    "component",
+                    "invalid",
+                    "Enter a service name from the Compose file.",
+                );
             }
             _ => {}
         }
@@ -463,12 +469,12 @@ impl DomainConfig {
             WwwRedirect::WwwToApex if wildcard || self.hostname.starts_with("www.") => p.push(
                 "www_redirect",
                 "www_redirect_invalid",
-                "www → apex needs the apex name here (example.com)",
+                "To redirect www to the main domain, enter the main domain here (example.com).",
             ),
             WwwRedirect::ApexToWww if !self.hostname.starts_with("www.") => p.push(
                 "www_redirect",
                 "www_redirect_invalid",
-                "apex → www needs the www name here (www.example.com)",
+                "To redirect to www, enter the address with www here (www.example.com).",
             ),
             _ => {}
         }
@@ -477,7 +483,11 @@ impl DomainConfig {
             ("response_headers", &mut self.response_headers),
         ] {
             if headers.len() > MAX_HEADERS {
-                p.push(field, "too_many", format!("at most {MAX_HEADERS} headers"));
+                p.push(
+                    field,
+                    "too_many",
+                    format!("Add up to {MAX_HEADERS} headers."),
+                );
             }
             let mut normalized = BTreeMap::new();
             for (k, v) in headers.iter() {
@@ -485,20 +495,20 @@ impl DomainConfig {
                     p.push(
                         &format!("{field}/{k}"),
                         "header_name_invalid",
-                        "letters, digits and '-' only",
+                        "Use only letters, numbers and hyphens.",
                     );
                 } else if forbidden_header(k) {
                     p.push(
                         &format!("{field}/{k}"),
                         "header_forbidden",
-                        "this header is managed by the proxy",
+                        "Kubeify’s web router manages this header. Choose another one.",
                     );
                 }
                 if !valid_header_value(v) {
                     p.push(
                         &format!("{field}/{k}"),
                         "header_value_invalid",
-                        "printable ASCII without { } or backticks, at most 1024 characters",
+                        "Use up to 1024 printable ASCII characters without braces or backticks.",
                     );
                 }
                 normalized.insert(k.clone(), v.clone());
@@ -509,7 +519,7 @@ impl DomainConfig {
             p.push(
                 "ip_allowlist",
                 "too_many",
-                format!("at most {MAX_ALLOWLIST} entries"),
+                format!("Add up to {MAX_ALLOWLIST} entries."),
             );
         }
         let mut cidrs = Vec::new();
@@ -523,7 +533,7 @@ impl DomainConfig {
                 None => p.push(
                     &format!("ip_allowlist/{i}"),
                     "cidr_invalid",
-                    "an IP address or CIDR (203.0.113.0/24)",
+                    "Enter an IP address or range like 203.0.113.0/24.",
                 ),
             }
         }
@@ -534,14 +544,14 @@ impl DomainConfig {
             p.push(
                 "rate_limit",
                 "rate_limit_invalid",
-                format!("average and burst between 1 and {MAX_RATE}"),
+                format!("Set the average request limit and the limit for short bursts to values from 1 to {MAX_RATE}."),
             );
         }
         if self.upstream_insecure_skip_verify && self.upstream_scheme != UpstreamScheme::Https {
             p.push(
                 "upstream_insecure_skip_verify",
                 "requires_https",
-                "skipping certificate verification needs the https backend protocol",
+                "Choose HTTPS for the connection to the app before skipping certificate checks.",
             );
         }
         p.into_errors()
@@ -654,7 +664,7 @@ impl HttpRoute {
         if self.basic_auth.len() > MAX_BASIC_AUTH_USERS
             || !self.basic_auth.iter().all(|l| valid_basic_auth_line(l))
         {
-            return bad("basic-auth line");
+            return bad("password entry");
         }
         if self.ip_allowlist.len() > MAX_ALLOWLIST
             || !self
@@ -662,12 +672,12 @@ impl HttpRoute {
                 .iter()
                 .all(|c| parse_cidr(c).as_deref() == Some(c.as_str()))
         {
-            return bad("IP allowlist");
+            return bad("allowed IP addresses");
         }
         if let Some(r) = self.rate_limit
             && (!(1..=MAX_RATE).contains(&r.average) || !(1..=MAX_RATE).contains(&r.burst))
         {
-            return bad("rate limit");
+            return bad("request limit");
         }
         if self.middlewares.len() > super::middleware::MAX_PER_DOMAIN
             || !self
@@ -675,7 +685,7 @@ impl HttpRoute {
                 .iter()
                 .all(|m| valid_object_name(m) && m.len() <= 64)
         {
-            return bad("middleware list");
+            return bad("access rules");
         }
         if !self.upstream.valid() {
             return bad("upstream");
@@ -882,7 +892,7 @@ impl Forwarding {
                 .any(|n| !valid_stored_hostname(n) || n.starts_with("*."))
                 || !p.peers.iter().all(|k| peer(k)))
         {
-            return Err("invalid control-plane forward".into());
+            return Err("Check where traffic goes on the main Kubeify server.".into());
         }
         Ok(())
     }
@@ -947,10 +957,10 @@ impl ServerRouting {
                 .iter()
                 .all(|c| parse_cidr(c).as_deref() == Some(c.as_str()))
         {
-            return Err("invalid mesh trusted range".into());
+            return Err("Check the trusted address range for the private network.".into());
         }
         if self.mesh.is_none() && !self.forwarding.is_empty() {
-            return Err("forwarding without a mesh address".into());
+            return Err("This server needs a private network address to forward traffic.".into());
         }
         self.forwarding.validate()?;
         if let Some(cf) = &self.cloudflare {
@@ -969,7 +979,7 @@ impl ServerRouting {
                 .chain(cp.keep_sni.iter());
             for n in names {
                 if !valid_stored_hostname(n) || n.starts_with("*.") {
-                    return Err(format!("invalid control-plane name {n:?}"));
+                    return Err(format!("Check the main Kubeify server’s address ({n:?})."));
                 }
             }
         }

@@ -162,7 +162,7 @@ pub fn summarize(
     let (draining, starting) = (others(false), others(true));
     let mut extra = String::new();
     if draining > 0 {
-        extra.push_str(&format!(", {draining} draining"));
+        extra.push_str(&format!(", {draining} finishing requests"));
     }
     if starting > 0 {
         extra.push_str(&format!(", {starting} starting"));
@@ -184,10 +184,10 @@ pub fn summarize(
         "draining": draining,
         "starting": starting,
         "summary": match state {
-            "running" => format!("Running, {healthy} of {desired} healthy{extra}"),
-            "stopped" => format!("Stopped{extra}"),
-            "failed" => format!("Not running (0 of {desired}){extra}"),
-            _ => format!("Degraded, {healthy} of {desired} healthy{extra}"),
+            "running" => format!("Running, {healthy} of {desired} healthy{extra}."),
+            "stopped" => format!("Stopped{extra}."),
+            "failed" => format!("No copies running (0 of {desired}){extra}."),
+            _ => format!("Needs attention, {healthy} of {desired} healthy{extra}."),
         },
         "containers": containers.iter().map(container_json).collect::<Vec<_>>(),
     })
@@ -393,7 +393,10 @@ mod tests {
         assert_eq!(s["healthy"], 1);
         assert_eq!(s["running"], 1);
         assert_eq!(s["draining"], 1);
-        assert_eq!(s["summary"], "Running, 1 of 1 healthy, 1 draining");
+        assert_eq!(
+            s["summary"],
+            "Running, 1 of 1 healthy, 1 finishing requests."
+        );
         // The same after the deployment finished and became current.
         let s = summarize(
             1,
@@ -401,7 +404,10 @@ mod tests {
             Some(new),
             &[r(old, "running", "none"), r(new, "running", "healthy")],
         );
-        assert_eq!(s["summary"], "Running, 1 of 1 healthy, 1 draining");
+        assert_eq!(
+            s["summary"],
+            "Running, 1 of 1 healthy, 1 finishing requests."
+        );
         // The new replica is still starting: the current one serves.
         let s = summarize(
             1,
@@ -411,7 +417,7 @@ mod tests {
         );
         assert_eq!(s["state"], "running");
         assert_eq!(s["starting"], 1);
-        assert_eq!(s["summary"], "Running, 1 of 1 healthy, 1 starting");
+        assert_eq!(s["summary"], "Running, 1 of 1 healthy, 1 starting.");
         // A stopped old container is not draining; one release only.
         let s = summarize(
             2,
@@ -423,7 +429,7 @@ mod tests {
                 r(new, "running", "none"),
             ],
         );
-        assert_eq!(s["summary"], "Running, 2 of 2 healthy");
+        assert_eq!(s["summary"], "Running, 2 of 2 healthy.");
         assert_eq!(s["draining"], 0);
     }
 
@@ -436,7 +442,7 @@ mod tests {
             &[c("running", "none"), c("running", "healthy")],
         );
         assert_eq!(s["state"], "running");
-        assert_eq!(s["summary"], "Running, 2 of 2 healthy");
+        assert_eq!(s["summary"], "Running, 2 of 2 healthy.");
         let s = summarize(
             2,
             "running",

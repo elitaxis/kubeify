@@ -389,8 +389,8 @@ pub async fn reap(pool: &PgPool) -> Result<(), DbError> {
              UPDATE agent_commands c SET finished_at = now(),
                     state = CASE WHEN b.disconnected THEN 'failed' ELSE 'cancelled' END,
                     error_code = CASE WHEN b.disconnected THEN 'agent_unavailable' ELSE 'cancelled' END,
-                    error_message = CASE WHEN b.disconnected THEN 'Agent disconnected before runner delivery'
-                                        ELSE 'GitHub runner no longer needed or eligible' END
+                    error_message = CASE WHEN b.disconnected THEN 'The server disconnected before it received the GitHub runner.'
+                                        ELSE 'This GitHub runner is no longer needed or doesn’t meet the job requirements.' END
              FROM blocked b WHERE c.id=b.id AND c.state='pending'
          ), done AS (
              DELETE FROM github_runner_leases l USING agent_commands c
@@ -422,7 +422,7 @@ pub async fn reap(pool: &PgPool) -> Result<(), DbError> {
                AND j.repository_id = f.repository_id AND j.job_id = f.job_id
          ), report AS (
              UPDATE github_runner_servers SET startup_failed_until = now() + interval '10 minutes',
-                last_error = 'Runner startup failed. Check Docker, disk space, the firewall, GitHub connectivity and rootless BuildKit support for Docker jobs.'
+                last_error = 'The runner couldn’t start. Check Docker, disk space, the firewall and the GitHub connection. For Docker jobs, check that BuildKit can run without administrator access.'
              WHERE enabled AND server_id IN (SELECT server_id FROM failed
                     WHERE coalesce(error_code,'') NOT IN ('runner_idle','agent_unavailable','agent_lost_command','busy','slot_busy'))
          )

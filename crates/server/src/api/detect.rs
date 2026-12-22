@@ -218,8 +218,8 @@ fn agent_problem(
         "git_auth_failed" => (
             "Kubeify could not read the repository: the Git host refused access.".to_owned(),
             match transport {
-                Some(GitTransport::Ssh) => "Create the resource, add its deploy key to the repository (read access is enough), then detect again with its resource_id.".to_owned(),
-                _ => "Make the repository public, connect it through the GitHub App, or save an HTTPS token on the resource and detect again with its resource_id.".to_owned(),
+                Some(GitTransport::Ssh) => "Create the resource, give its deploy key read access to the repository, then check again using that resource.".to_owned(),
+                _ => "Connect the GitHub App, save an HTTPS token on the resource or make the repository public. Then check again using that resource.".to_owned(),
             },
         ),
         "git_ref_not_found" => (
@@ -228,7 +228,7 @@ fn agent_problem(
         ),
         "git_repository_not_found" => (
             "The repository was not found at that URL.".to_owned(),
-            "Check the URL; a private repository also answers \"not found\" without credentials.".to_owned(),
+            "Check the address and sign-in details. Private repositories can appear missing if you don’t have access.".to_owned(),
         ),
         "git_unreachable" | "host_unreachable" => (
             format!("The Git host could not be reached from the build server ({message})."),
@@ -236,18 +236,18 @@ fn agent_problem(
         ),
         "host_not_allowed" => (
             message.to_owned(),
-            "Use a public Git host, or ask an instance admin to allow private Git hosts.".to_owned(),
+            "Use a public Git server or ask a Kubeify admin to allow private Git servers.".to_owned(),
         ),
         "git_host_key_changed" => (
             message.to_owned(),
             "If the host's key really changed, forget the recorded keys (Git host keys) and try again.".to_owned(),
         ),
         "build_context_missing" | "build_context_outside" => (
-            format!("The root directory '{context}' cannot be used: {message}."),
-            "Point the root directory at a folder that exists in the repository (\".\" is the top).".to_owned(),
+            format!("Kubeify can’t use “{context}” as the folder to build from. Details: {message}"),
+            "Choose a folder in the repository or enter “.” for the top folder.".to_owned(),
         ),
         "railpack_unavailable" | "railpack_checksum_mismatch" => (
-            format!("Railpack could not be prepared on the build server: {message}"),
+            format!("Kubeify couldn’t prepare automatic builds (Railpack) on the build server. Details: {message}"),
             "Check that the build server can download from github.com, then try again.".to_owned(),
         ),
         "railpack_config_invalid" => (
@@ -255,11 +255,11 @@ fn agent_problem(
             "Make the Railpack config file a regular file inside the repository (at most 512 KiB), or remove it.".to_owned(),
         ),
         "workspace_full" => (
-            "The repository is too large to check: its checkout does not fit in the detection's 512 MiB workspace.".to_owned(),
-            "Create the resource and deploy it to build anyway (builds have no such limit), or point the root directory at a smaller repository.".to_owned(),
+            "The repository exceeds the 512 MiB limit for this check.".to_owned(),
+            "Choose a smaller repository or create the resource and deploy it. Builds don’t have this limit.".to_owned(),
         ),
         "agent_unavailable" => (
-            "The build server's agent did not take the detection (it is not connected).".to_owned(),
+            "The build server isn’t connected and couldn’t check the repository.".to_owned(),
             "Check the server's status (Servers), or choose another build server.".to_owned(),
         ),
         "build_server_busy" => (
@@ -267,16 +267,16 @@ fn agent_problem(
             "Wait for the running detections to finish and try again.".to_owned(),
         ),
         "unsupported" | "agent_outdated" => (
-            "The build server's agent is too old to detect sources.".to_owned(),
+            "The Kubeify agent on the build server is too old to check the repository.".to_owned(),
             "Update the agent on the build server (Servers, Update agent), then try again.".to_owned(),
         ),
         "cancelled" | "timed_out" => (
             "Detection took too long and was stopped.".to_owned(),
-            "Try again; a very large repository or a slow Git host can cause this.".to_owned(),
+            "A large repository or a slow Git server can delay this check. Try again.".to_owned(),
         ),
         _ => (
             message.to_owned(),
-            "Try again; if it keeps failing, check the build server.".to_owned(),
+            "Try again. If the check keeps failing, check the build server.".to_owned(),
         ),
     }
 }
@@ -466,8 +466,7 @@ pub async fn detect_source(
         return Err(CoreError::InvalidInput(vec![kubeify_core::FieldError {
             field: "source/type".into(),
             code: "source_not_detectable".into(),
-            message: "detection takes a git or dockerfile source (a Git or GitHub repository)"
-                .into(),
+            message: "Choose a Git or GitHub repository to check the source.".into(),
         }])
         .into());
     }
@@ -486,7 +485,7 @@ pub async fn detect_source(
         image: String::new(),
     });
     let Some(b) = source.dockerfile_build() else {
-        return Err(CoreError::Conflict("the source has no repository to fetch".into()).into());
+        return Err(CoreError::Conflict("Choose a source with a repository.".into()).into());
     };
     let (url, git_ref) = (b.url.to_owned(), b.git_ref.to_owned());
     let out = DetectSourceResponse::new(requested);
@@ -524,8 +523,9 @@ pub async fn detect_source(
             return Err(CoreError::InvalidInput(vec![kubeify_core::FieldError {
                 field: "resource_id".into(),
                 code: "resource_mismatch".into(),
-                message: "the resource must be in this environment and use the same repository URL"
-                    .into(),
+                message:
+                    "Choose a resource in this environment that uses the same repository address."
+                        .into(),
             }])
             .into());
         }
@@ -538,8 +538,8 @@ pub async fn detect_source(
     if state.agents.is_none() {
         return Ok(respond(out.problem(
             "build_server_unavailable",
-            "Agents are disabled on this control plane, so no server can check the repository.",
-            "Enable agents and add a server.",
+            "Server connections are off, so Kubeify can’t check the repository.",
+            "Ask a Kubeify admin to enable server connections and add a server.",
         )));
     }
     // A resource's stored deploy key or token is about to leave the vault.
@@ -609,18 +609,20 @@ async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
         out.warnings.push(DetectProblem {
             code: "build_variables_not_applied".to_owned(),
             message: format!(
-                "Detection runs without the build variables ({}); a build applies them.",
+                "This check skips build variables ({}). The build will use them.",
                 d.build_variables.join(", ")
             ),
-            hint: "Railpack settings made through RAILPACK_* variables (versions, commands, packages) show only in the build log.".to_owned(),
+            hint:
+                "Automatic build settings from RAILPACK_* variables appear only in the build log."
+                    .to_owned(),
         });
     }
 
     let Some(hub) = state.agents.as_ref() else {
         return Ok(out.problem(
             "build_server_unavailable",
-            "Agents are disabled on this control plane, so no server can check the repository.",
-            "Enable agents and add a server.",
+            "Server connections are off, so Kubeify can’t check the repository.",
+            "Ask a Kubeify admin to enable server connections and add a server.",
         ));
     };
     let server = match detect_server(
@@ -678,7 +680,7 @@ async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
         Err(e) => {
             return Ok(out.problem(
                 "build_server_unavailable",
-                format!("The build server did not take the detection: {e}"),
+                format!("The build server couldn’t start the check. Details: {e}"),
                 "Try again, or choose another build server.",
             ));
         }
@@ -776,11 +778,10 @@ async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
         out.problems.push(DetectProblem {
             code: "railpack_plan_too_large".to_owned(),
             message: format!(
-                "Railpack's plan is too large (over {} KiB), so this code cannot be built with it.",
+                "The automatic build plan exceeds {} KiB, so Railpack can’t build this code.",
                 rp::MAX_OUTPUT_BYTES / 1024
             ),
-            hint: "Simplify the Railpack configuration (railpack.json), or add a Dockerfile."
-                .to_owned(),
+            hint: "Simplify railpack.json or add a Dockerfile.".to_owned(),
         });
         None
     } else {
@@ -810,7 +811,7 @@ async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
             .find(|p| p.code == "railpack_failed")
         {
             p.message = format!(
-                "Railpack failed (exit {}): {tail}",
+                "The automatic build failed (Railpack error code {}). Details: {tail}",
                 detected.railpack_exit_code
             );
         }
@@ -840,7 +841,7 @@ fn commands_ignored(
             set.join(" and "),
             if set.len() == 1 { "is" } else { "are" }
         ),
-        hint: "Remove the commands (the Dockerfile sets its own), or set the builder to railpack to build without the Dockerfile.".to_owned(),
+        hint: "Remove the commands to use the ones in the Dockerfile, or choose Automatic (Railpack) to build without it.".to_owned(),
     })
 }
 

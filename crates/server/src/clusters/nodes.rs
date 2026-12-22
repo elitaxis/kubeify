@@ -146,21 +146,20 @@ pub async fn drain(
 ) -> Result<DrainPlan, String> {
     set_unschedulable(client, node, true)
         .await
-        .map_err(|e| format!("cannot cordon {node}: {e}"))?;
+        .map_err(|e| format!("Kubeify couldn’t pause new apps on {node}. Details: {e}"))?;
     let plan = drain_plan(client, node, force)
         .await
-        .map_err(|e| format!("cannot list the pods of {node}: {e}"))?;
+        .map_err(|e| format!("Kubeify couldn’t list the copies on {node}. Details: {e}"))?;
     if !plan.blockers.is_empty() {
         let pods: Vec<&str> = plan.blockers.iter().map(|b| b.pod.as_str()).collect();
         return Err(format!(
-            "{} pod(s) on {node} are not managed by a controller and would be lost ({}); force the \
-             drain to delete them",
+            "Moving apps off {node} would permanently delete {} copies ({}). Nothing will recreate them. Force the move only if you can lose these copies.",
             pods.len(),
             pods.join(", ")
         ));
     }
     report(format!(
-        "Evicting {} pod(s) from {node} ({} skipped)",
+        "Moving apps off {node}. Copies to move: {}. Skipped: {}.",
         plan.evict.len(),
         plan.skipped.len()
     ));
@@ -186,8 +185,7 @@ pub async fn drain(
                 Err(kube::Error::Api(s)) if s.code == 404 => {}
                 Err(kube::Error::Api(s)) if s.code == 429 && !elsewhere => {
                     report(format!(
-                        "Warning: {id} is protected by a PodDisruptionBudget but no other node can \
-                         run it; deleting it (its workload is briefly unavailable)"
+                        "Warning: No other server can run {id}. Removing this copy briefly interrupts the app despite its availability protection."
                     ));
                     match api.delete(name, &DeleteParams::default()).await {
                         Ok(_) => {}
@@ -204,12 +202,12 @@ pub async fn drain(
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
-                "a PodDisruptionBudget kept refusing evictions until the timeout: {}",
+                "Timed out waiting for enough copies to stay available before moving these apps: {}",
                 refused.join(", ")
             ));
         }
         report(format!(
-            "Waiting for PodDisruptionBudgets: {}",
+            "Waiting for enough copies to stay available before moving apps: {}",
             refused.join(", ")
         ));
         tokio::select! {
@@ -222,7 +220,7 @@ pub async fn drain(
     loop {
         let left: Vec<String> = pods_on(client, node)
             .await
-            .map_err(|e| format!("cannot list the pods of {node}: {e}"))?
+            .map_err(|e| format!("Kubeify couldn’t list the copies on {node}. Details: {e}"))?
             .into_iter()
             .map(|p| format!("{}/{}", p.namespace, p.name))
             .filter(|id| plan.evict.contains(id))
@@ -232,7 +230,7 @@ pub async fn drain(
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
-                "pods did not stop before the timeout: {}",
+                "These copies didn’t stop in time: {}",
                 left.join(", ")
             ));
         }
@@ -376,7 +374,7 @@ pub async fn wait_ready(
 ) -> Result<(), String> {
     let api: Api<Node> = Api::all(client.clone());
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut last = "not registered yet".to_owned();
+    let mut last = "The server hasn’t joined yet.".to_owned();
     loop {
         match api.get_opt(node).await {
             Ok(Some(n)) => {
@@ -396,7 +394,7 @@ pub async fn wait_ready(
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
-                "node {node} was not Ready{} within {} s: {last}",
+                "Server {node} wasn’t ready{} within {} seconds. Details: {last}",
                 version.map(|v| format!(" on {v}")).unwrap_or_default(),
                 timeout.as_secs()
             ));
@@ -420,7 +418,7 @@ pub async fn drain_op(
     timeout: Duration,
 ) -> Result<(), OpError> {
     let client = crate::kube_access::client(&run.state, run.cluster).await?;
-    run.step(Some(10), Some(node), &format!("Draining {node}"))
+    run.step(Some(10), Some(node), &format!("Moving apps off {node}"))
         .await;
     let cancel = run.cancel_token();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -447,7 +445,7 @@ pub async fn drain_op(
         Some(95),
         Some(node),
         &format!(
-            "{node} drained ({} pod(s) evicted); it stays cordoned",
+            "Moved apps off {node}. Copies removed: {}. New apps are still paused.",
             plan.evict.len()
         ),
     )

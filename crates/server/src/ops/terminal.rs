@@ -283,7 +283,7 @@ pub async fn run(mut socket: WebSocket, mut b: Bridge) {
                 tokio::select! {
                     () = state.shutdown.cancelled() => {
                         let _ = ch.input.send(Input { close: true, ..Default::default() }).await;
-                        break "the control plane is shutting down".into();
+                        break "The main Kubeify server is shutting down.".into();
                     }
                     () = tokio::time::sleep_until(deadline) => {
                         let _ = ch.input.send(Input { close: true, ..Default::default() }).await;

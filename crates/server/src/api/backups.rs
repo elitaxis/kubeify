@@ -98,7 +98,7 @@ pub async fn put_backup_settings(
         return Err(ApiError::invalid_field(
             "mesh_store_port",
             "out_of_range",
-            "between 1 and 65535",
+            "Enter a port from 1 to 65535.",
         ));
     }
     // Not the managed registry's port: both listen on the mesh address.
@@ -110,7 +110,7 @@ pub async fn put_backup_settings(
         return Err(ApiError::invalid_field(
             "mesh_store_port",
             "port_in_use",
-            "the managed registry uses this port on the mesh address",
+            "The image registry already uses this port on the private network. Choose another port.",
         ));
     }
     let before = db::get_settings(&state.pool).await?;
@@ -466,20 +466,20 @@ async fn check_server(
         ("local" | "mesh", None) => fields.push(
             "server_id",
             "required",
-            "local and mesh destinations name a server",
+            "Select a server for local and private network destinations.",
         ),
         ("local" | "mesh", Some(s)) => {
             if kubeify_db::servers::get_server(&state.pool, ServerId::from_uuid(s))
                 .await?
                 .is_none_or(|sv| sv.removed_at.is_some())
             {
-                fields.push("server_id", "not_found", "no such server");
+                fields.push("server_id", "not_found", "Choose an existing server.");
             }
         }
         (_, Some(_)) => fields.push(
             "server_id",
             "not_allowed",
-            "only local and mesh destinations name a server",
+            "Only local and private network destinations can specify a server.",
         ),
         _ => {}
     }
@@ -525,7 +525,7 @@ async fn create_destination(
     let mut fields = Fields::default();
     let cfg = build_config(state, &mut fields, id, req.config, req.server_id, None).await?;
     fields.finish()?;
-    let cfg = cfg.ok_or_else(|| conflict("invalid configuration"))?;
+    let cfg = cfg.ok_or_else(|| conflict("Check the destination settings."))?;
     let row = db::Destination {
         id,
         org_id: org,
@@ -703,7 +703,11 @@ pub async fn update_destination(
     let cfg = match req.config {
         Some(input) => {
             if input.kind() != d.kind {
-                fields.push("config/kind", "kind_change", "a destination keeps its kind");
+                fields.push(
+                    "config/kind",
+                    "kind_change",
+                    "Create a new destination to use a different type.",
+                );
                 None
             } else {
                 build_config(&state, &mut fields, id, input, d.server_id, Some(&previous)).await?
@@ -712,7 +716,7 @@ pub async fn update_destination(
         None => Some(previous.clone()),
     };
     fields.finish()?;
-    let cfg = cfg.ok_or_else(|| conflict("invalid configuration"))?;
+    let cfg = cfg.ok_or_else(|| conflict("Check the destination settings."))?;
     let ct = destinations::seal(&state, d.org_id, id, &cfg).await?;
     let public = cfg.redacted();
     let mut m = Mutation::begin(&state.pool, &caller).await?;
@@ -886,7 +890,7 @@ async fn check_method(
         fields.push(
             "method",
             "unsupported",
-            "snapshots are of volumes; databases use dumps",
+            "Cluster snapshots copy storage volumes. Use a database export for a database.",
         );
         return Ok(());
     }
@@ -894,7 +898,7 @@ async fn check_method(
         fields.push(
             "destination_ids",
             "not_allowed",
-            "snapshots stay in the cluster and have no destinations",
+            "Snapshots stay in the cluster. Remove the backup destinations.",
         );
     }
     let site = crate::backup::kube::site(state, r.environment_id)
@@ -904,7 +908,7 @@ async fn check_method(
         fields.push(
             "method",
             "unsupported",
-            "snapshots need an environment bound to a Kubernetes cluster",
+            "Choose an environment connected to a Kubernetes cluster to take snapshots.",
         );
         return Ok(());
     };
@@ -1093,7 +1097,7 @@ fn check_source(
                 fields.push(
                     "source",
                     "not_a_database",
-                    "only databases have dumps; back up a volume",
+                    "Only databases can be exported. Back up a storage volume instead.",
                 );
             }
             ("database".into(), None)
@@ -1121,12 +1125,19 @@ fn check_source(
                     fields.push(
                         "volume",
                         "volume_unknown",
-                        format!("one of the resource's own volumes: {}", names.join(", ")),
+                        format!(
+                            "Choose one of this resource’s storage volumes: {}",
+                            names.join(", ")
+                        ),
                     );
                     ("volume".into(), None)
                 }
                 None => {
-                    fields.push("volume", "required", "the volume (mount name) to archive");
+                    fields.push(
+                        "volume",
+                        "required",
+                        "Choose the storage volume to copy by name.",
+                    );
                     ("volume".into(), None)
                 }
             }
@@ -1141,10 +1152,18 @@ async fn check_destinations(
     ids: &[Uuid],
 ) -> Result<(), ApiError> {
     if ids.is_empty() {
-        fields.push("destination_ids", "required", "at least one destination");
+        fields.push(
+            "destination_ids",
+            "required",
+            "Choose at least one destination.",
+        );
     }
     if ids.len() > 10 {
-        fields.push("destination_ids", "too_many", "at most 10 destinations");
+        fields.push(
+            "destination_ids",
+            "too_many",
+            "Choose up to 10 destinations.",
+        );
     }
     for id in ids {
         match db::get_destination(&state.pool, *id).await? {
@@ -1158,7 +1177,7 @@ async fn check_destinations(
             _ => fields.push(
                 "destination_ids",
                 "destination_unknown",
-                format!("{id} is not a destination of this org"),
+                format!("Choose a destination in this organization. It doesn’t include {id}."),
             ),
         }
     }
@@ -1174,7 +1193,7 @@ async fn load_backupable(
     let r = load_authorized(state, caller, ResourceId::from_uuid(id), permission).await?;
     if !matches!(r.kind.as_str(), "database" | "app" | "service" | "volume") {
         return Err(conflict(
-            "only databases, apps, services and volumes have backups",
+            "Only databases, apps, background services and storage volumes support backups.",
         ));
     }
     Ok(r)
@@ -1214,7 +1233,7 @@ fn validate_policy(fields: &mut Fields, p: &Policy) {
         fields.push(
             "timezone",
             "timezone_unknown",
-            "an IANA time zone such as UTC or Europe/Berlin",
+            "Enter a time zone such as Europe/Berlin or UTC.",
         );
     }
     for (f, m) in schedule::retention_of(p).validate() {
@@ -1224,7 +1243,7 @@ fn validate_policy(fields: &mut Fields, p: &Policy) {
         fields.push(
             "missed_after_seconds",
             "out_of_range",
-            "between 60 and 86400",
+            "Enter a number from 60 to 86400.",
         );
     }
 }
@@ -2003,7 +2022,7 @@ async fn start_backup(
         return Err(ApiError::invalid_field(
             "destination_ids",
             "required",
-            "at least one destination",
+            "Choose at least one destination.",
         ));
     }
     let mut m = Mutation::begin(&state.pool, caller).await?;
@@ -2014,14 +2033,16 @@ async fn start_backup(
         .await?
         .is_empty()
     {
-        return Err(conflict("a backup of this resource is already running"));
+        return Err(conflict(
+            "Wait for the current backup of this resource to finish.",
+        ));
     }
     if !db::active_restores(m.conn(), r.id.as_uuid())
         .await?
         .is_empty()
     {
         return Err(conflict(
-            "a restore into this resource is queued or running; back it up after it finished",
+            "A restore is waiting or running. Wait for it to finish before backing up this resource.",
         ));
     }
     let b = run::queue_backup(state, m.conn(), r, nb).await?;
@@ -2120,18 +2141,17 @@ pub async fn delete_backup(
     let b = load_backup(&state, &caller, id, Permission::BackupManage).await?;
     super::common::check_confirm(q.confirm.as_deref().unwrap_or(""), &b.resource_name)?;
     if matches!(b.status.as_str(), "queued" | "running") {
-        return Err(conflict("the backup is still running"));
+        return Err(conflict("Wait for the backup to finish."));
     }
     let complete = match schedule::prune_backup(&state, id, None).await? {
         schedule::Pruned::InUse => {
             return Err(conflict(
-                "a restore or restore test of this backup is queued or running; delete it \
-                 after that finished",
+                "A restore or restore test is waiting or running. Wait for it to finish before deleting this backup.",
             ));
         }
         schedule::Pruned::InProgress => {
             return Err(conflict(
-                "this backup is being deleted by retention; try again when that finished",
+                "Kubeify is deleting this backup on schedule. Try again after it finishes.",
             ));
         }
         p => p == schedule::Pruned::Complete,
@@ -2166,18 +2186,18 @@ pub async fn restore_test(
 ) -> Result<(StatusCode, Json<BackupView>), ApiError> {
     let b = load_backup(&state, &caller, id, Permission::BackupCreate).await?;
     if !matches!(b.status.as_str(), "succeeded" | "partial") || b.pruned_at.is_some() {
-        return Err(conflict(
-            "only stored, successful backups can be restore-tested",
-        ));
+        return Err(conflict("Choose a completed, saved backup to test."));
     }
     if b.method == "snapshot" {
         return Err(conflict(
-            "snapshots stay in the cluster and are not restore-tested; restore-test an archive",
+            "Snapshots stay in the cluster. To test a restore, choose a copy of the files instead.",
         ));
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     if !db::lock_for_restore(m.conn(), id).await? {
-        return Err(conflict("the backup is being removed by retention"));
+        return Err(conflict(
+            "Kubeify is deleting this backup because its storage period ended.",
+        ));
     }
     db::set_restore_test(m.conn(), id, "pending", None, None).await?;
     let q = state
@@ -2287,7 +2307,7 @@ fn restore_volume(
             return Err(ApiError::invalid_field(
                 "target_volume",
                 "not_a_volume_backup",
-                "only volume backups restore into a chosen volume",
+                "Only backups of storage volumes let you choose where to restore the files.",
             ));
         }
         return Ok(None);
@@ -2298,7 +2318,7 @@ fn restore_volume(
                 "target_volume",
                 "volume_unknown",
                 format!(
-                    "{} is a volume resource; it has only its own volume",
+                    "{} has only one storage volume. Restore the files there.",
                     target.slug
                 ),
             )),
@@ -2329,10 +2349,13 @@ fn restore_volume(
             "target_volume",
             "volume_unknown",
             if names.is_empty() {
-                format!("{} has no volume of its own to restore into", target.slug)
+                format!(
+                    "{} has no storage volume of its own. Choose another resource.",
+                    target.slug
+                )
             } else {
                 format!(
-                    "{v} is not a volume of {}; choose one of: {}",
+                    "Storage volume {v} doesn’t belong to {}. Choose one of these: {}",
                     target.slug,
                     names.join(", ")
                 )
@@ -2469,13 +2492,13 @@ pub fn restore_steps(r: &Restore) -> Vec<RestoreStepView> {
             title: if r.mode == "new" {
                 "Create and start the new resource".into()
             } else {
-                "Prepare the target".into()
+                "Prepare the destination".into()
             },
             state: prepare,
         },
         RestoreStepView {
             key: "safety_backup".into(),
-            title: "Safety backup of the target".into(),
+            title: "Back up existing data".into(),
             state: safety,
         },
         RestoreStepView {
@@ -2546,13 +2569,13 @@ pub async fn restore_backup(
         caller.authorize(Permission::BackupRestore, &backup_authz_target(&b))?;
     }
     if !matches!(b.status.as_str(), "succeeded" | "partial") || b.pruned_at.is_some() {
-        return Err(conflict("only stored, successful backups can be restored"));
+        return Err(conflict("Choose a completed, saved backup to restore."));
     }
     let target: Resource = match req.mode {
         RestoreMode::Same => {
             let rid = b.resource_id.ok_or_else(|| {
                 conflict(
-                    "the backed-up resource was deleted; restore into a new or another resource",
+                    "The original resource was deleted. Restore to a new or different resource.",
                 )
             })?;
             load_authorized(
@@ -2600,7 +2623,7 @@ pub async fn restore_backup(
         return Err(ApiError::invalid_field(
             "target_resource_id",
             "snapshot_other_namespace",
-            "a snapshot restores only within its own environment; restore an archive elsewhere",
+            "Restore this snapshot in its original environment. To restore elsewhere, use a copy of the files.",
         ));
     }
     let volume = restore_volume(&b, &target, req.target_volume.as_deref())?;
@@ -2614,10 +2637,10 @@ pub async fn restore_backup(
                 "confirmation_mismatch",
                 match &volume {
                     Some(v) => format!(
-                        "type {} to back up and overwrite its volume {v}",
+                        "Type “{}” to back up and overwrite storage volume {v}.",
                         target.slug
                     ),
-                    None => format!("type {} to confirm", target.slug),
+                    None => format!("Type “{}” to confirm.", target.slug),
                 },
             ));
         }
@@ -2634,8 +2657,7 @@ pub async fn restore_backup(
                 "confirm_no_safety_backup",
                 "required",
                 format!(
-                    "without a safety backup the current data of {} cannot be recovered; type \
-                     '{NO_SAFETY_BACKUP_PHRASE}' to confirm",
+                    "Without a safety backup, you can’t recover the current data in {}. Type “{NO_SAFETY_BACKUP_PHRASE}” to confirm.",
                     target.slug
                 ),
             ));
@@ -2680,12 +2702,16 @@ pub async fn restore_backup(
             .await?
             .is_empty()
     {
-        return Err(conflict("a backup or restore of the target is running"));
+        return Err(conflict(
+            "Wait for the current backup or restore to finish.",
+        ));
     }
     // Under the backup row's lock (retention takes it too): never queue a
     // restore of a backup that is being pruned.
     if !db::lock_for_restore(m.conn(), b.id).await? {
-        return Err(conflict("the backup is being removed by retention"));
+        return Err(conflict(
+            "Kubeify is deleting this backup because its storage period ended.",
+        ));
     }
     db::insert_restore(m.conn(), &r).await?;
     db::set_restore_target_volume(m.conn(), r.id, volume.as_deref()).await?;
@@ -2723,14 +2749,14 @@ async fn create_target_volume(
         return Err(ApiError::invalid_field(
             "mode",
             "unsupported",
-            "volume backups restore into a new volume only in Kubernetes environments; restore into an existing resource (mode `other`)",
+            "Only Kubernetes can restore files to new storage. Choose an existing resource instead.",
         ));
     }
     if b.method == "snapshot" && nt.environment_id != b.environment_id {
         return Err(ApiError::invalid_field(
             "new.environment_id",
             "snapshot_other_namespace",
-            "a snapshot restores only within its own environment",
+            "Restore this snapshot in its original environment.",
         ));
     }
     let env_row = kubeify_db::tenancy::get_environment(&state.pool, env)
@@ -2772,12 +2798,12 @@ async fn create_target_database(
 ) -> Result<Resource, ApiError> {
     let source = b
         .resource_id
-        .ok_or_else(|| conflict("the source database's settings are gone"))?;
+        .ok_or_else(|| conflict("The original database settings are missing."))?;
     let settings = kubeify_db::ops::get_database(&state.pool, source)
         .await?
-        .ok_or_else(|| conflict("the source database's settings are gone"))?;
+        .ok_or_else(|| conflict("The original database settings are missing."))?;
     let engine = kubeify_core::ops::database::Engine::parse(&settings.engine)
-        .ok_or_else(|| conflict("unknown engine"))?;
+        .ok_or_else(|| conflict("Choose a supported database type."))?;
     let env = kubeify_db::tenancy::get_environment(
         &state.pool,
         EnvironmentId::from_uuid(nt.environment_id),
@@ -2898,7 +2924,7 @@ pub async fn cancel_backup(
 ) -> Result<(StatusCode, Json<BackupView>), ApiError> {
     let b = load_backup(&state, &caller, id, Permission::BackupCreate).await?;
     if !matches!(b.status.as_str(), "queued" | "running") {
-        return Err(conflict("the backup already finished"));
+        return Err(conflict("The backup has already finished."));
     }
     let outcome = match b.job_id {
         Some(job) => Some(
@@ -2906,7 +2932,7 @@ pub async fn cancel_backup(
                 .queue
                 .cancel(
                     kubeify_core::JobId::from_uuid(job),
-                    Some("cancelled via API"),
+                    Some("Cancelled through the API."),
                 )
                 .await?,
         ),
@@ -2975,7 +3001,7 @@ pub async fn cancel_restore(
         None => caller.authorize(Permission::BackupRestore, &backup_authz_target(&b))?,
     }
     if !matches!(r.status.as_str(), "queued" | "running") {
-        return Err(conflict("the restore already finished"));
+        return Err(conflict("The restore has already finished."));
     }
     let audit_target = match &target {
         Some(t) => resource_audit(t),
@@ -2989,9 +3015,7 @@ pub async fn cancel_restore(
             return Err(ApiError::new(
                 kubeify_core::ErrorCode::Conflict,
                 format!(
-                    "the restore deleted the original claim and is recreating it from the \
-                     snapshot ({}); it cannot be cancelled. To give up and unlock the target \
-                     without the restored claim, cancel with abandon_recovery=true",
+                    "The original storage was deleted. You can’t cancel while Kubeify recreates it from the snapshot ({}). To unlock the resource without restoring its storage, cancel with abandon_recovery=true.",
                     p.reason
                 ),
             )
@@ -3025,7 +3049,7 @@ pub async fn cancel_restore(
                 .queue
                 .cancel(
                     kubeify_core::JobId::from_uuid(job),
-                    Some("cancelled via API"),
+                    Some("Cancelled through the API."),
                 )
                 .await?,
         ),
@@ -3041,7 +3065,7 @@ pub async fn cancel_restore(
             &state.pool,
             id,
             "cancelled",
-            Some("cancelled before it started"),
+            Some("Cancelled before starting."),
         )
         .await?;
     }

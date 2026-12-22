@@ -233,7 +233,7 @@ pub async fn plan(
         && (spec.build.cache_backend == CacheBackend::Registry
             || (managed && spec.build.cache_backend == CacheBackend::Auto))
     {
-        notes.push("[cache] untrusted code: the shared build cache is neither read nor written; the build uses its own local cache".to_owned());
+        notes.push("[cache] This build runs untrusted code. It uses its own saved files and can’t read or change shared build files.".to_owned());
     }
     if backend == Some(Resolved::Registry)
         && !servers_db::with_capability(&state.pool, bc::CAPABILITY)
@@ -241,7 +241,7 @@ pub async fn plan(
             .contains(&builder.id)
     {
         notes.push(format!(
-            "[cache] the agent on {} is too old for the shared build cache; using its local cache (update the agent to share it)",
+            "[cache] Using local files. Update the Kubeify agent on {} to share files between builds.",
             builder.name
         ));
         backend = Some(Resolved::Local);

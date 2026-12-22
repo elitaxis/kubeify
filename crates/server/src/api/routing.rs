@@ -41,7 +41,8 @@ fn not_found(kind: &'static str, id: impl ToString) -> ApiError {
 
 fn unique_conflict(e: kubeify_db::DbError) -> ApiError {
     if e.unique_violation().is_some() {
-        CoreError::Conflict("this name and path are already in use".into()).into()
+        CoreError::Conflict("This domain and path are in use. Choose another combination.".into())
+            .into()
     } else {
         e.into()
     }
@@ -168,13 +169,16 @@ async fn generated_blocker(
     if !matches!(kind, ResourceKind::App | ResourceKind::Service) {
         return Ok(Err((
             "kind_not_routed",
-            format!("{}s get no generated name", kind.as_str()),
+            format!(
+                "Kubeify can’t generate an address for this resource type ({}).",
+                kind.as_str()
+            ),
         )));
     }
     let Some(server) = r.server_id else {
         return Ok(Err((
             "not_placed",
-            format!("{} is not placed on a server yet; deploy it first", r.name),
+            format!("Deploy {} first so Kubeify can choose a server.", r.name),
         )));
     };
     let spec: kubeify_core::deploy::ResourceSpec =
@@ -182,14 +186,14 @@ async fn generated_blocker(
     if matches!(spec.source, Some(kubeify_core::deploy::Source::Compose(_))) {
         return Ok(Err((
             "compose",
-            "compose stacks get no generated name; add a domain that names the service".to_owned(),
+            "For Compose, add a domain and choose the service it should reach.".to_owned(),
         )));
     }
     let Some(port) = crate::routing::generated_port(&spec) else {
         return Ok(Err((
             "no_port",
             format!(
-                "{} has no TCP port to route to; add one in its settings first",
+                "Add a TCP port in the settings for {} before sending traffic to it.",
                 r.name
             ),
         )));
@@ -201,17 +205,13 @@ async fn generated_blocker(
         None if db::settings(&state.pool).await?.sslip_enabled => Ok(Err((
             "no_public_address",
             format!(
-                "sslip.io names are made from the server's public IP address, and the server {} \
-                 runs on has none that can be used: an instance admin sets it in the server's \
-                 Settings (Public address), or a wildcard base can be set instead",
+                "Instant addresses (sslip.io) need a public IP address. Ask a Kubeify admin to set the public address on the server running {} or choose a domain for generated addresses.",
                 r.name
             ),
         ))),
         None => Ok(Err((
             "no_generated_base",
-            "generated names are not set up: an org admin can set the org's own wildcard base \
-             (Settings → Domains and certificates), or an instance admin a wildcard base or \
-             sslip.io names (Settings → Instance → Panel and generated domains)"
+            "Generated addresses aren’t set up. Ask an organization admin to choose a domain in Settings → Domains and certificates, or a Kubeify admin to set up a shared domain or instant addresses (sslip.io)."
                 .to_owned(),
         ))),
     }
@@ -327,7 +327,7 @@ pub async fn generate_domain(
         return Err(generate_refused(
             "name_taken",
             format!(
-                "the generated names for {} are already in use; add a custom domain",
+                "The generated addresses for {} are taken. Add a custom domain.",
                 r.name
             ),
         ));
@@ -447,7 +447,7 @@ fn check_proxy_choice(
         return Err(CoreError::InvalidInput(vec![kubeify_core::FieldError {
             field: "cloudflare_proxy".into(),
             code: "database_domain".into(),
-            message: "a database's domain is always DNS only: Cloudflare's proxy does not carry database connections".into(),
+            message: "Use Direct (DNS only) for a database. Cloudflare can’t forward database connections.".into(),
         }])
         .into());
     }
@@ -536,7 +536,7 @@ pub async fn update_domain(
             field: "hostname".into(),
             code: "generated_hostname".into(),
             message: format!(
-                "the name of a {} domain cannot change; add a custom domain instead",
+                "You can’t rename a {} domain. Add a custom domain instead.",
                 before.kind
             ),
         }])
@@ -998,7 +998,7 @@ fn name_field(field: &str, input: &str) -> Result<Option<String>, ApiError> {
     if is_reserved_hostname(d.as_str()) {
         return Err(fail(
             "domain_reserved",
-            "this name is reserved (internal or special-use)".into(),
+            "Choose another name. This one is reserved for internal or special use.".into(),
         ));
     }
     Ok(Some(d.as_str().to_owned()))
@@ -1040,7 +1040,7 @@ pub async fn update_routing_settings(
                     next.panel_domain_pending = None;
                 } else {
                     not_ready = Some(format!(
-                        "{w} is not ready yet: {} The dashboard stays at {}; {w} is served next to it (its certificate is ordered) — save it again once the check passes.",
+                        "{w} isn’t ready. {} The dashboard stays at {} while Kubeify requests a certificate and serves {w} alongside it. Save again after the check passes.",
                         check.message,
                         before.panel_domain.as_deref().unwrap_or_default()
                     ));
@@ -1077,21 +1077,21 @@ pub async fn update_routing_settings(
                 return Err(CoreError::InvalidInput(vec![kubeify_core::FieldError {
                     field: "bootstrap_disabled".into(),
                     code: "panel_domain_required".into(),
-                    message: "set a panel domain first".into(),
+                    message: "Set a dashboard domain first.".into(),
                 }])
                 .into());
             };
             super::common::check_confirm(req.confirm.as_deref().unwrap_or(""), &panel)?;
             if next.panel_domain != before.panel_domain {
                 return Err(CoreError::PreconditionFailed(
-                    "save the panel domain and check it before disabling the bootstrap port".into(),
+                    "Save and check the dashboard domain before turning off the setup port.".into(),
                 )
                 .into());
             }
             let check = panel_check_for(&state, &panel).await;
             if !check.ready {
                 return Err(CoreError::PreconditionFailed(format!(
-                    "the panel domain is not ready: {}",
+                    "The dashboard domain isn’t ready. Details: {}",
                     check.message
                 ))
                 .into());
@@ -1106,7 +1106,7 @@ pub async fn update_routing_settings(
         return Err(CoreError::InvalidInput(vec![kubeify_core::FieldError {
             field: "preview_base_domain".into(),
             code: "same_as_panel".into(),
-            message: "the wildcard base cannot be the panel domain".into(),
+            message: "Use a different domain for generated addresses and the dashboard.".into(),
         }])
         .into());
     }
@@ -1323,21 +1323,21 @@ async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
     let cert_ok = matches!(certificate.as_str(), "valid" | "expiring") && delivered;
     let ready = cert_ok && https && instance;
     let message = if ready {
-        "The panel domain answers over HTTPS with a trusted certificate.".to_owned()
+        "The dashboard domain works over HTTPS with a trusted certificate.".to_owned()
     } else if cert_ok && https {
         format!(
-            "{base} answers, but not from this Kubeify installation: the name (or a cached DNS record) points elsewhere. {}",
+            "{base} responds, but the address points elsewhere. Check the DNS record at your domain provider or wait for an old record to expire. {}",
             dns.message
         )
     } else if !cert_ok {
         format!(
-            "No valid certificate for {panel} in place on the control plane yet (state: {certificate}{}). {}",
+            "The main Kubeify server doesn’t have a valid HTTPS certificate for {panel} yet ({certificate}{}). {}",
             if delivered { "" } else { ", not delivered" },
             dns.message
         )
     } else {
         format!(
-            "{base}/api/v1/ready did not answer from the control plane. {}",
+            "The main Kubeify server couldn’t reach {base}/api/v1/ready. {}",
             dns.message
         )
     };
@@ -1366,7 +1366,7 @@ pub async fn check_panel_domain(
 ) -> Result<Json<PanelCheck>, ApiError> {
     caller.authorize_instance(InstancePermission::Settings)?;
     let Some(panel) = db::settings(&state.pool).await?.panel_domain else {
-        return Err(CoreError::Conflict("no panel domain is set".into()).into());
+        return Err(CoreError::Conflict("Set a dashboard domain first.".into()).into());
     };
     Ok(Json(panel_check_for(&state, &panel).await))
 }
@@ -1475,7 +1475,7 @@ pub async fn update_org_routing(
         let public_host = crate::routing::public_base_host(&state);
         let taken = |e: CoreError| match e {
             CoreError::Conflict(msg) => CoreError::Conflict(format!(
-                "names under '{b}' are already used by another organization or this Kubeify instance ({msg})"
+                "Another organization or this Kubeify already uses addresses under “{b}”. Details: {msg}"
             )),
             other => other,
         };
@@ -1497,7 +1497,7 @@ pub async fn update_org_routing(
             .any(|d| d.org_id != org.id)
         {
             return Err(taken(CoreError::Conflict(format!(
-                "another organization has the wildcard domain '{wildcard}'"
+                "Another organization uses the wildcard domain “{wildcard}”."
             )))
             .into());
         }
@@ -1685,7 +1685,7 @@ pub async fn update_server_routing(
                     ApiError::from(CoreError::InvalidInput(vec![kubeify_core::FieldError {
                         field: "public_address".into(),
                         code: "ip_invalid".into(),
-                        message: "an IPv4 or IPv6 address".into(),
+                        message: "Enter an IPv4 or IPv6 address.".into(),
                     }]))
                 })?
                 .to_string(),

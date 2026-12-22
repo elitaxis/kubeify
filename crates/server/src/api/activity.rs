@@ -283,6 +283,7 @@ pub(crate) fn error_category(raw: &str) -> &'static str {
         "mysqldump",
         "mongodump",
         "dump",
+        "database export",
         "backup source",
         "snapshot",
     ]) {
@@ -348,13 +349,17 @@ pub async fn project_activity(
     let mut fields = Fields::default();
     let limit = q.limit.unwrap_or(40);
     if !(1..=100).contains(&limit) {
-        fields.push("limit", "out_of_range", "between 1 and 100");
+        fields.push("limit", "out_of_range", "Enter a number from 1 to 100.");
     }
     let cursor = match q.cursor.as_deref().filter(|c| !c.trim().is_empty()) {
         Some(c) => {
             let parsed = decode_cursor(c);
             if parsed.is_none() {
-                fields.push("cursor", "invalid_cursor", "malformed cursor");
+                fields.push(
+                    "cursor",
+                    "invalid_cursor",
+                    "This page link isn’t valid. Reload the list.",
+                );
             }
             parsed
         }

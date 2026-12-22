@@ -133,7 +133,7 @@ impl Step {
 /// The steps of an update run.
 #[must_use]
 pub fn update_steps(items: &[RunItem]) -> Vec<Step> {
-    let mut v = vec![Step::new("baseline", "Record the current health")];
+    let mut v = vec![Step::new("baseline", "Check current health")];
     for i in items {
         v.push(Step::new(&i.component, &format!("Update {}", i.label)));
     }
@@ -143,20 +143,20 @@ pub fn update_steps(items: &[RunItem]) -> Vec<Step> {
 /// The steps of a reboot run.
 #[must_use]
 pub fn reboot_steps(m: &Membership) -> Vec<Step> {
-    let mut v = vec![Step::new("baseline", "Record the current health")];
+    let mut v = vec![Step::new("baseline", "Check current health")];
     if m.provisioned && m.node_name.is_some() {
-        v.push(Step::new("cordon", "Drain the cluster node"));
+        v.push(Step::new("cordon", "Move apps off this server"));
     }
     v.extend([
-        Step::new("drain", "Stop workloads (apps first, databases last)"),
+        Step::new("drain", "Stop apps, then databases"),
         Step::new("reboot", "Reboot"),
         Step::new("back", "Wait for the server to come back"),
-        Step::new("start", "Start workloads (databases first)"),
+        Step::new("start", "Start databases, then apps"),
     ]);
     if m.provisioned && m.node_name.is_some() {
-        v.push(Step::new("uncordon", "Uncordon the cluster node"));
+        v.push(Step::new("uncordon", "Allow new apps again"));
     }
-    v.push(Step::new("verify", "Verify health"));
+    v.push(Step::new("verify", "Check health"));
     v
 }
 
@@ -275,10 +275,10 @@ impl Baseline {
     fn regressions(&self, h: &pb::HostHealth) -> Vec<String> {
         let mut out = Vec::new();
         if self.docker && !h.docker_running {
-            out.push("the Docker Engine does not answer".into());
+            out.push("Docker isn’t responding".into());
         }
         if self.edge_serving && !h.edge_serving {
-            out.push("the edge router stopped serving".into());
+            out.push("The web router stopped responding".into());
         }
         for w in &h.workloads {
             if self.healthy.contains(&w.resource_id)
@@ -349,7 +349,7 @@ impl HostUpdateHandler {
                 &Finish {
                     state: "failed",
                     code: Some("server_removed".into()),
-                    message: Some("the server was removed".into()),
+                    message: Some("This server was removed.".into()),
                 },
                 false,
             )
@@ -370,7 +370,7 @@ impl HostUpdateHandler {
             m,
         };
         if exec.run.started_at.is_some() && ctx.attempt() > 1 {
-            exec.log("resuming after an interruption of the control plane")
+            exec.log("Resuming after the main Kubeify server was interrupted.")
                 .await;
         }
         let result = if exec.run.kind == "reboot" {
@@ -608,9 +608,9 @@ impl Exec<'_> {
             .await?;
         match (o.state, o.output) {
             (CommandState::Succeeded, Some(CommandOutput::HostHealth(h))) => Ok(*h),
-            (s, _) => Err(o
-                .error_message
-                .unwrap_or_else(|| format!("the health check ended {}", s.as_str()))),
+            (s, _) => Err(o.error_message.unwrap_or_else(|| {
+                format!("The health check ended with this result: {}", s.as_str())
+            })),
         }
     }
 
@@ -647,8 +647,7 @@ impl Exec<'_> {
                 // Verifying against an empty baseline would detect no
                 // regression at all: refuse to change anything instead.
                 let msg = format!(
-                    "cannot verify: the agent did not answer the health check ({e}); nothing \
-                     was changed"
+                    "The server didn’t answer the health check. Nothing changed. Details: {e}"
                 );
                 self.log(&msg).await;
                 for s in &mut self.steps {
@@ -658,7 +657,9 @@ impl Exec<'_> {
                         s.finished_at = Some(now());
                     } else if s.state == "pending" {
                         s.state = "skipped".into();
-                        s.detail = "not run: no baseline to verify against".into();
+                        s.detail =
+                            "Skipped because there’s no earlier health check to compare with."
+                                .into();
                     }
                 }
                 self.save_steps().await?;
@@ -672,12 +673,12 @@ impl Exec<'_> {
         if let Some(i) = i {
             self.steps[i].data = serde_json::to_value(&b).unwrap_or(Value::Null);
             let detail = format!(
-                "Docker {}, edge {}, {} healthy workload(s)",
+                "Docker: {}. Web router: {}. Healthy apps and databases: {}.",
                 if b.docker { "running" } else { "not running" },
                 if b.edge_serving {
                     "serving"
                 } else {
-                    "not serving / none"
+                    "unavailable or missing"
                 },
                 b.healthy.len()
             );
@@ -689,7 +690,7 @@ impl Exec<'_> {
     /// Server-side verification after a change.
     async fn verify(&self, key: &str, b: &Baseline) -> Result<(), String> {
         if !self.wait_online(Duration::from_secs(600)).await {
-            return Err("the agent did not reconnect within 10 minutes".into());
+            return Err("The server didn’t reconnect within 10 minutes.".into());
         }
         let resources: Vec<String> = b.healthy.iter().cloned().collect();
         let h = self
@@ -845,7 +846,7 @@ impl Exec<'_> {
         }
         let rec = kubeify_db::servers::get_command(pool, id)
             .await?
-            .ok_or_else(|| JobError::retryable("the earlier command disappeared"))?;
+            .ok_or_else(|| JobError::retryable("Kubeify couldn’t find the previous command."))?;
         if rec.state.is_terminal() && rec.cancel_requested_at.is_none() {
             return Ok(Settled::Ended);
         }
@@ -855,7 +856,7 @@ impl Exec<'_> {
             let hub = hub(self.state).map_err(JobError::retryable)?;
             hub.cancel(
                 id,
-                "checked again after an interruption of the control plane",
+                "Checked again after the main Kubeify server was interrupted.",
             )
             .await
             .map_err(JobError::retryable)?;
@@ -868,10 +869,12 @@ impl Exec<'_> {
             }
             let rec = kubeify_db::servers::get_command(pool, id)
                 .await?
-                .ok_or_else(|| JobError::retryable("the earlier command disappeared"))?;
+                .ok_or_else(|| {
+                    JobError::retryable("Kubeify couldn’t find the previous command.")
+                })?;
             if !rec.state.is_terminal() {
                 return Err(JobError::retryable(
-                    "the agent has not answered whether the interrupted update started",
+                    "The server hasn’t confirmed whether the interrupted update started.",
                 ));
             }
         }
@@ -883,8 +886,10 @@ impl Exec<'_> {
             .unwrap_or(0);
         self.set_data(i, GENERATION, Value::from(g + 1));
         self.save_steps().await?;
-        self.log("the interrupted update had not started changing the server; checking it again before starting it")
-            .await;
+        self.log(
+            "The interrupted update hadn’t made changes. Kubeify will check again before starting.",
+        )
+        .await;
         Ok(Settled::None)
     }
 
@@ -944,7 +949,7 @@ impl Exec<'_> {
                     self.set_step(i, "skipped", &d).await?;
                 }
                 Outcome::RolledBack(d) => {
-                    self.log(&format!("{}: rolled back: {d}", item.label)).await;
+                    self.log(&format!("{} rolled back. {d}", item.label)).await;
                     self.set_step(i, "rolled_back", &d).await?;
                     final_state = "rolled_back";
                     error = Some(("update_rolled_back".into(), format!("{}: {d}", item.label)));
@@ -968,7 +973,7 @@ impl Exec<'_> {
             for s in &mut self.steps {
                 if s.state == "pending" {
                     s.state = "skipped".into();
-                    s.detail = "not run after an earlier failure".into();
+                    s.detail = "Skipped because an earlier step failed.".into();
                 }
             }
             self.save_steps().await?;
@@ -991,7 +996,7 @@ impl Exec<'_> {
         Finish {
             state: "cancelled",
             code: Some("cancelled".into()),
-            message: Some("cancelled before the remaining items".into()),
+            message: Some("Cancelled before the remaining updates.".into()),
         }
     }
 
@@ -1049,7 +1054,7 @@ impl Exec<'_> {
         decision: super::auto::Decision,
     ) -> Outcome {
         if item.packages.is_empty() {
-            return Outcome::Skipped("no packages selected".into());
+            return Outcome::Skipped("No packages selected.".into());
         }
         let docker = matches!(item.component.as_str(), "docker" | "containerd");
         let drain: Vec<String> = if docker {
@@ -1069,7 +1074,7 @@ impl Exec<'_> {
                 Err(e) => {
                     return Outcome::Failed(
                         format!(
-                            "cannot list the workloads on this server ({e}); nothing was changed"
+                            "Kubeify couldn’t list the apps and databases on this server. Nothing changed. Details: {e}"
                         ),
                         "plan_failed",
                     );
@@ -1104,7 +1109,7 @@ impl Exec<'_> {
         }));
         if let Some(t) = decision.write_deadline {
             self.log(&format!(
-                "{}: the agent begins no change after {} (the maintenance window's end)",
+                "{}: No changes will start after the maintenance window ends at {}.",
                 item.label,
                 t.format(&time::format_description::well_known::Rfc3339)
                     .unwrap_or_default()
@@ -1113,7 +1118,7 @@ impl Exec<'_> {
         }
         if decision.refuse_runtime {
             self.log(&format!(
-                "{}: a change of the Docker Engine or container runtime is refused (automatic updates without Docker)",
+                "{}: Automatic updates exclude Docker and the software that runs apps.",
                 item.label
             ))
             .await;
@@ -1156,12 +1161,11 @@ impl Exec<'_> {
         if o.error_code.as_deref() == Some("window_closed") && !wrote && changes.is_empty() {
             return Outcome::Invalidated(
                 "window_closed",
-                "the maintenance window closed before the update could begin; nothing was changed"
-                    .into(),
+                "The maintenance window ended before the update started. Nothing changed.".into(),
             );
         }
         let summary = if changes.is_empty() {
-            "nothing changed".to_owned()
+            "Nothing changed.".to_owned()
         } else {
             changes
                 .iter()
@@ -1178,25 +1182,24 @@ impl Exec<'_> {
                 .join(", ")
         };
         if o.state != CommandState::Succeeded {
-            let msg = o
-                .error_message
-                .clone()
-                .unwrap_or_else(|| format!("the update ended {}", o.state.as_str()));
+            let msg = o.error_message.clone().unwrap_or_else(|| {
+                format!("The update ended with this result: {}", o.state.as_str())
+            });
             return match &applied {
-                Some(a) if a.rolled_back => {
-                    Outcome::RolledBack(format!("{msg}; the previous versions were restored"))
-                }
+                Some(a) if a.rolled_back => Outcome::RolledBack(format!(
+                    "The update failed. Kubeify restored the previous versions. Details: {msg}"
+                )),
                 // Not every package is back (verified by the agent).
                 Some(a) if !a.rollback_incomplete.is_empty() => Outcome::Failed(
                     format!(
-                        "{msg}; the rollback is incomplete: {}",
+                        "The update failed and Kubeify couldn’t finish rolling back. Changes still in place: {}. Update details: {msg}",
                         a.rollback_incomplete.join("; ")
                     ),
                     "rollback_incomplete",
                 ),
                 Some(a) if !a.rollback_error.is_empty() => Outcome::Failed(
                     format!(
-                        "{msg}; restoring the previous versions failed too: {}",
+                        "The update and rollback both failed. Update details: {msg}\nRollback details: {}",
                         a.rollback_error
                     ),
                     "rollback_failed",
@@ -1208,12 +1211,12 @@ impl Exec<'_> {
         match self.verify(&item.component, b).await {
             Ok(()) => Outcome::Done(summary),
             Err(problem) if changes.is_empty() => Outcome::Failed(
-                format!("{problem} (nothing was changed)"),
+                format!("The health check failed. Nothing changed. Details: {problem}"),
                 "verification_failed",
             ),
             Err(problem) => {
                 self.log(&format!(
-                    "{}: verification failed ({problem}); restoring the previous versions",
+                    "{}: The health check failed. Kubeify is restoring the previous versions. Details: {problem}",
                     item.label
                 ))
                 .await;
@@ -1260,23 +1263,28 @@ impl Exec<'_> {
                     .await
                 {
                     Ok(o) if o.state == CommandState::Succeeded => Outcome::RolledBack(format!(
-                        "{problem}; the previous versions were restored"
+                        "The health check failed. Kubeify restored the previous versions. Details: {problem}"
                     )),
                     Ok(o) if o.error_code.as_deref() == Some("rollback_incomplete") => {
                         Outcome::Failed(
-                            format!("{problem}; {}", o.error_message.unwrap_or_default()),
+                            format!(
+                                "Kubeify couldn’t finish rolling back. Health check: {problem}\nRollback details: {}",
+                                o.error_message.unwrap_or_default()
+                            ),
                             "rollback_incomplete",
                         )
                     }
                     Ok(o) => Outcome::Failed(
                         format!(
-                            "{problem}; restoring the previous versions failed: {}",
+                            "Kubeify couldn’t restore the previous versions. Health check: {problem}\nRollback details: {}",
                             o.error_message.unwrap_or_default()
                         ),
                         "rollback_failed",
                     ),
                     Err(e) => Outcome::Failed(
-                        format!("{problem}; restoring the previous versions failed: {e}"),
+                        format!(
+                            "Kubeify couldn’t restore the previous versions. Health check: {problem}\nRollback details: {e}"
+                        ),
                         "rollback_failed",
                     ),
                 }
@@ -1288,11 +1296,11 @@ impl Exec<'_> {
     async fn k3s(&mut self, item: &RunItem, ctx: &JobContext) -> Outcome {
         let (Some(cluster), true) = (self.m.cluster_id, self.m.provisioned) else {
             return Outcome::Skipped(
-                "the server is not a node of a cluster Kubeify provisioned".into(),
+                "This server doesn’t belong to a cluster set up by Kubeify.".into(),
             );
         };
         let Some(target) = item.to.clone() else {
-            return Outcome::Skipped("no target version".into());
+            return Outcome::Skipped("Choose a version to install.".into());
         };
         let op = match self.run.cluster_operation_id {
             Some(op) => op,
@@ -1311,7 +1319,7 @@ impl Exec<'_> {
                         let _ = db::set_cluster_operation(&self.state.pool, self.run.id, op).await;
                         self.run.cluster_operation_id = Some(op);
                         self.log(&format!(
-                            "cluster upgrade to {target} started ({} node step(s))",
+                            "Started the cluster upgrade to {target}. Server updates planned: {}.",
                             steps.len()
                         ))
                         .await;
@@ -1330,12 +1338,12 @@ impl Exec<'_> {
             {
                 Ok(Some(o)) => match o.state.as_str() {
                     "succeeded" => {
-                        return Outcome::Done(format!("cluster upgraded to {target}"));
+                        return Outcome::Done(format!("Upgraded the cluster to {target}."));
                     }
                     "failed" | "cancelled" => {
                         return Outcome::Failed(
                             format!(
-                                "the cluster upgrade {}: {} (a failing node gets its previous k3s back; see the cluster's operations)",
+                                "Cluster upgrade {}. Kubeify restores the previous k3s version on any server that fails. See cluster operations for details. {}",
                                 o.state,
                                 o.error.unwrap_or_default()
                             ),
@@ -1346,7 +1354,7 @@ impl Exec<'_> {
                 },
                 Ok(None) => {
                     return Outcome::Failed(
-                        "the cluster operation disappeared".into(),
+                        "Kubeify couldn’t find this cluster upgrade.".into(),
                         "cluster_upgrade_failed",
                     );
                 }
@@ -1365,7 +1373,7 @@ impl Exec<'_> {
         let target = &self.state.config.deploy.edge_image;
         if item.to.as_ref() != Some(target) {
             return Outcome::Failed(
-                "The configured edge image changed after this update was planned. Check for updates again.".into(),
+                "The selected web router version changed. Check for updates again.".into(),
                 "edge_target_changed",
             );
         }
@@ -1386,10 +1394,10 @@ impl Exec<'_> {
                             target,
                         ) =>
                     {
-                        Outcome::Done("the edge runs the pinned image".into())
+                        Outcome::Done("The web router is running the selected version.".into())
                     }
                     Ok(_) => Outcome::Failed(
-                        "The edge did not switch to the planned image.".into(),
+                        "The web router didn’t switch to the selected version.".into(),
                         "edge_update_failed",
                     ),
                     Err(e) => Outcome::Failed(e.to_string(), "edge_update_failed"),
@@ -1397,7 +1405,7 @@ impl Exec<'_> {
             }
             Err(problem) => Outcome::Failed(
                 format!(
-                    "{problem}. The image is pinned by this Kubeify release, so there is nothing to roll back to; check the server's routing state"
+                    "The health check failed. This version of Kubeify requires this web router, so you can’t roll it back. Check the server’s web traffic settings. Details: {problem}"
                 ),
                 "edge_update_failed",
             ),
@@ -1494,7 +1502,7 @@ impl Exec<'_> {
             .iter()
             .any(|s| s.key == "cordon" && s.state != "pending")
         {
-            self.log("uncordoning the node again").await;
+            self.log("Allowing new apps on this server again.").await;
             let token = tokio_util::sync::CancellationToken::new();
             let _ = self.cordon_with(false, &token).await;
         }
@@ -1510,7 +1518,7 @@ impl Exec<'_> {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<String, String> {
         let (Some(cluster), Some(node)) = (self.m.cluster_id, self.m.node_name.clone()) else {
-            return Ok("not a cluster node".into());
+            return Ok("This server isn’t in a cluster.".into());
         };
         let client = crate::kube_access::client(self.state, ClusterId::from_uuid(cluster))
             .await
@@ -1533,18 +1541,18 @@ impl Exec<'_> {
                 &report,
             )
             .await
-            .map(|p| format!("{node} drained ({} pod(s) evicted)", p.evict.len()))
+            .map(|p| format!("Moved apps off {node}. Copies removed: {}.", p.evict.len()))
         } else {
             crate::clusters::nodes::set_unschedulable(&client, &node, false)
                 .await
-                .map_err(|e| format!("cannot uncordon {node}: {e}"))?;
+                .map_err(|e| format!("Kubeify couldn’t allow new apps on {node}. Details: {e}"))?;
             Ok(format!("{node} uncordoned"))
         }
     }
 
     async fn stop_workloads(&self, stop: &[String]) -> Result<String, String> {
         if stop.is_empty() {
-            return Ok("no workloads to stop".into());
+            return Ok("No apps or databases to stop.".into());
         }
         let cmd = AgentCommand::HostWorkloads(Box::new(pb::HostWorkloads {
             action: pb::host_workloads::Action::Stop.into(),
@@ -1564,13 +1572,13 @@ impl Exec<'_> {
         } else {
             Err(o
                 .error_message
-                .unwrap_or_else(|| "stopping workloads failed".into()))
+                .unwrap_or_else(|| "Kubeify couldn’t stop all apps and databases.".into()))
         }
     }
 
     async fn start_workloads(&self, start: &[String]) -> Result<String, String> {
         if start.is_empty() {
-            return Ok("no workloads to start".into());
+            return Ok("No apps or databases to start.".into());
         }
         let cmd = AgentCommand::HostWorkloads(Box::new(pb::HostWorkloads {
             action: pb::host_workloads::Action::Start.into(),
@@ -1596,12 +1604,18 @@ impl Exec<'_> {
                 if bad.is_empty() {
                     Ok(format!("{} resource(s) started", start.len()))
                 } else {
-                    Err(format!("not healthy after starting: {}", bad.join(", ")))
+                    Err(format!(
+                        "Still unhealthy after starting: {}",
+                        bad.join(", ")
+                    ))
                 }
             }
-            (s, _) => Err(o
-                .error_message
-                .unwrap_or_else(|| format!("starting workloads ended {}", s.as_str()))),
+            (s, _) => Err(o.error_message.unwrap_or_else(|| {
+                format!(
+                    "Starting apps and databases ended with this result: {}",
+                    s.as_str()
+                )
+            })),
         }
     }
 
@@ -1621,11 +1635,11 @@ impl Exec<'_> {
         match (o.state, o.output) {
             (CommandState::Succeeded, Some(CommandOutput::HostReboot(r))) => {
                 self.steps[i].data = json!({ "boot_id": r.boot_id });
-                Ok("reboot scheduled".into())
+                Ok("Restart scheduled.".into())
             }
-            (s, _) => Err(o
-                .error_message
-                .unwrap_or_else(|| format!("the reboot command ended {}", s.as_str()))),
+            (s, _) => Err(o.error_message.unwrap_or_else(|| {
+                format!("The restart command ended with this result: {}", s.as_str())
+            })),
         }
     }
 
@@ -1655,10 +1669,13 @@ impl Exec<'_> {
                 && !h.boot_id.is_empty()
                 && h.boot_id != before
             {
-                return Ok(format!("back with kernel {}", h.running_kernel));
+                return Ok(format!(
+                    "Server restarted with kernel {}.",
+                    h.running_kernel
+                ));
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err("the server did not come back within 25 minutes".into());
+                return Err("The server didn’t reconnect within 25 minutes.".into());
             }
             tokio::time::sleep(Duration::from_secs(15)).await;
         }

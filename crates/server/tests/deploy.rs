@@ -630,7 +630,7 @@ async fn docker_deployments_end_to_end() {
         refused["detail"]
             .as_str()
             .unwrap()
-            .contains("another program"),
+            .contains("Another program"),
         "{refused}"
     );
     drop(squatter);
@@ -1276,7 +1276,7 @@ async fn variables_groups_import_export_history() {
         w["warnings"][0]
             .as_str()
             .unwrap()
-            .contains("needs the shared group 'db' attached"),
+            .contains("attach the shared group “db”"),
         "{w}"
     );
     expect(

@@ -323,7 +323,9 @@ impl Cleanup {
                     {
                         tracing::warn!(error = %e, "cannot scale back after a restore");
                         if must_converge {
-                            pending = Some(format!("scaling the workloads back: {e}"));
+                            pending = Some(format!(
+                                "Kubeify couldn’t restore the previous number of copies. Details: {e}"
+                            ));
                         }
                     }
                 }
@@ -373,9 +375,7 @@ impl Cleanup {
                 // one; nothing identifies it (final council round 3,
                 // Sol #3).
                 return Err(format!(
-                    "the restore's plan predates claim UIDs and the claim {0} cannot be \
-                     identified as the original or the restored one; check it, then remove it \
-                     so the restore can recreate {0} from the snapshot (or abandon the recovery)",
+                    "This older restore plan can’t tell whether storage volume {0} is the original or the restored copy. Check it before removing it. Kubeify can then recreate {0} from the snapshot. You can also stop recovery.",
                     plan.name
                 ));
             }
@@ -383,8 +383,7 @@ impl Cleanup {
                 .map(|()| ClaimState::Restored)
                 .map_err(|e| {
                     format!(
-                        "{e}: remove that claim so the restore can recreate {} from the snapshot \
-                         (or abandon the recovery)",
+                        "Check the storage volume before removing it so Kubeify can recreate {} from the snapshot, or stop recovery. Details: {e}",
                         plan.name
                     )
                 });
@@ -396,11 +395,15 @@ impl Cleanup {
         kube::create_claim(&p.client, &p.ns, &wanted).await?;
         let created = kube::current_claim(&p.client, &p.ns, &plan.name)
             .await?
-            .ok_or_else(|| format!("the claim {} disappeared after its creation", plan.name))?;
+            .ok_or_else(|| {
+                format!(
+                    "Storage volume {} disappeared after Kubeify created it.",
+                    plan.name
+                )
+            })?;
         kube::check_replacement(&created, &wanted, original).map_err(|e| {
             format!(
-                "{e}: another claim took the name while the restore recreated it; remove it so \
-                 the restore can recreate {} from the snapshot (or abandon the recovery)",
+                "Another storage volume took this name during the restore. Check it before removing it so Kubeify can recreate {} from the snapshot, or stop recovery. Details: {e}",
                 plan.name
             )
         })?;
@@ -503,7 +506,7 @@ pub async fn archive(
                 ],
             )
         }
-        _ => return Err("unknown backup source".into()),
+        _ => return Err("Kubeify doesn’t recognize this backup source.".into()),
     };
     if let Some(size) = claim_size(site, rec["claim"].as_str()).await {
         rec["claim_size"] = json!(size);
@@ -592,15 +595,15 @@ pub struct SnapshotOutcome {
 pub async fn snapshot(state: &AppState, b: &Backup) -> Result<SnapshotOutcome, String> {
     let rid = b
         .resource_id
-        .ok_or_else(|| "the resource no longer exists".to_owned())?;
+        .ok_or_else(|| "The resource no longer exists.".to_owned())?;
     let r = ddb::get_resource(&state.pool, ResourceId::from_uuid(rid))
         .await
         .map_err(s)?
         .filter(|r| r.deleted_at.is_none())
-        .ok_or_else(|| "the resource no longer exists".to_owned())?;
-    let site = kube::site(state, r.environment_id)
-        .await?
-        .ok_or_else(|| "snapshots need an environment bound to a Kubernetes cluster".to_owned())?;
+        .ok_or_else(|| "The resource no longer exists.".to_owned())?;
+    let site = kube::site(state, r.environment_id).await?.ok_or_else(|| {
+        "To take a snapshot, connect this environment to a Kubernetes cluster.".to_owned()
+    })?;
     let claim = kube::claim_of(&r, b.volume.as_deref().unwrap_or("data"));
     let mut rec = details(&site);
     rec["claim"] = json!(claim);
@@ -633,7 +636,7 @@ pub async fn snapshot(state: &AppState, b: &Backup) -> Result<SnapshotOutcome, S
     if after.as_ref().map(|c| &c.metadata.uid) != Ok(&uid) {
         let _ = kube::delete_snapshot(&site.client, site.ns(), &name).await;
         return Err(format!(
-            "the claim {claim} was replaced while it was snapshotted; the snapshot was discarded"
+            "Kubeify discarded the snapshot because storage volume {claim} was replaced while the snapshot was being taken."
         ));
     }
     Ok(SnapshotOutcome { name, class, size })
@@ -807,14 +810,14 @@ pub async fn prepare_restore(
                     .engine
                     .as_deref()
                     .and_then(Engine::parse)
-                    .ok_or_else(|| "the backup has no engine".to_owned())?;
+                    .ok_or_else(|| "The backup doesn’t say which database software it used.".to_owned())?;
                 let t = kubeify_db::ops::get_database(&state.pool, target.id.as_uuid())
                     .await
                     .map_err(s)?
-                    .ok_or_else(|| "the target is not a database".to_owned())?;
+                    .ok_or_else(|| "Choose a database to restore to.".to_owned())?;
                 if Engine::parse(&t.engine) != Some(engine) {
                     return Err(format!(
-                        "the backup is a {} dump; the target runs {}",
+                        "This database export is for {}. The destination runs {}. Choose a matching database.",
                         engine.label(),
                         t.engine
                     ));
@@ -885,7 +888,7 @@ pub async fn prepare_restore(
                     vec!["sh".into(), "-c".into(), TAR_RESTORE.into()],
                 )
             }
-            other => return Err(format!("unknown backup source {other}")),
+            other => return Err(format!("Kubeify doesn’t recognize the backup source {other}.")),
         };
         if cleanup.grant.is_none() {
             cleanup.grant = Some(Grant {
@@ -938,19 +941,21 @@ pub async fn restore_snapshot(
     let k = b
         .kubernetes
         .clone()
-        .ok_or_else(|| "the snapshot's details are missing".to_owned())?;
+        .ok_or_else(|| "The snapshot details are missing.".to_owned())?;
     let snap = k["snapshot"]
         .as_str()
-        .ok_or_else(|| "the snapshot's name is missing".to_owned())?
+        .ok_or_else(|| "The snapshot name is missing.".to_owned())?
         .to_owned();
     let site = kube::site(state, target.environment_id)
         .await?
-        .ok_or_else(|| "snapshots restore into Kubernetes-mode resources only".to_owned())?;
+        .ok_or_else(|| {
+            "You can only restore snapshots to resources running in Kubernetes.".to_owned()
+        })?;
     if k["cluster_id"].as_str() != Some(site.cluster().to_string().as_str())
         || k["namespace"].as_str() != Some(site.ns())
     {
         return Err(
-            "a snapshot restores only within its own namespace (restore an archive into other environments)"
+            "Restore the snapshot in its original part of the cluster. To restore to another environment, use a copy of the files."
                 .into(),
         );
     }
@@ -971,8 +976,7 @@ pub async fn restore_snapshot(
     .map_err(s)?
     .ok_or_else(|| {
         format!(
-            "a deploy of a resource mounting the claim {claim} kept applying it; nothing was \
-             changed, try the restore again once it finished"
+            "A deploy kept updating storage volume {claim}. Nothing changed. Try the restore again after the deploy finishes."
         )
     })?;
     let planned = plan_claim(state, target, &site, &k, &snap, claim, journal).await;
@@ -1000,12 +1004,12 @@ async fn plan_claim(
         None => {
             // A new volume resource: its claim from the snapshot, shaped
             // like the source claim, labelled as the new resource's.
-            let source = k["claim"]
-                .as_str()
-                .ok_or_else(|| "the snapshot's claim is unknown".to_owned())?;
+            let source = k["claim"].as_str().ok_or_else(|| {
+                "Kubeify can’t tell which storage volume the snapshot came from.".to_owned()
+            })?;
             let mut template = claims.get_opt(source).await.map_err(s)?.ok_or_else(|| {
                 format!(
-                    "the snapshot's source claim {source} is gone; restore over an existing claim"
+                    "The original storage volume {source} is gone. Restore the snapshot over an existing storage volume."
                 )
             })?;
             template.metadata.labels = Some(crate::k8s::labels::resource(
@@ -1027,7 +1031,7 @@ async fn plan_claim(
         Some(current) => {
             if !kube::claim_owned_by(&current, target.id.as_uuid()) {
                 return Err(format!(
-                    "the claim {claim} belongs to another resource, not {}; nothing was changed",
+                    "Storage volume {claim} belongs to another resource, not {}. Nothing changed.",
                     target.slug
                 ));
             }
@@ -1055,7 +1059,7 @@ async fn plan_claim(
 /// replacement is there and the workloads run again ([`Recovery`]).
 async fn run_claim_plan(mut c: Cleanup, journal: &Journal<'_>) -> Result<Recovery, String> {
     let (Some(p), Some(plan)) = (c.place.clone(), c.claim.clone()) else {
-        return Err("the restore has no recorded claim plan".into());
+        return Err("Kubeify has no record of which storage volume to restore.".into());
     };
     let q = c.quiesced.clone().unwrap_or_default();
     let res = async {
@@ -1075,7 +1079,7 @@ async fn run_claim_plan(mut c: Cleanup, journal: &Journal<'_>) -> Result<Recover
                 None if c.done(step::SCALED) => {}
                 None => {
                     return Err(format!(
-                        "the restore's plan predates claim UIDs; nothing was changed on {}",
+                        "This older restore plan can’t identify the original storage volume. Nothing changed on {}.",
                         plan.name
                     ));
                 }
@@ -1085,13 +1089,13 @@ async fn run_claim_plan(mut c: Cleanup, journal: &Journal<'_>) -> Result<Recover
             match c.complete_claim(&p).await? {
                 ClaimState::Restored => c.mark(step::CLAIM_CREATED, Some(journal)).await?,
                 ClaimState::Original | ClaimState::NoPlan => {
-                    return Err(format!("the claim {} was not replaced", plan.name));
+                    return Err(format!("Kubeify didn’t replace storage volume {}.", plan.name));
                 }
             }
         }
         kube::try_resume(&p.client, &p.ns, &c.awake(&p, &q).await)
             .await
-            .map_err(|e| format!("scaling the workloads back: {e}"))
+            .map_err(|e| format!("Kubeify couldn’t restore the previous number of copies. Details: {e}"))
     }
     .await;
     match res {
@@ -1123,7 +1127,7 @@ pub async fn resume_snapshot(
     match Cleanup::from_record(state, record).await {
         Some(c) => run_claim_plan(c, journal).await,
         None => Ok(Recovery::Pending {
-            reason: "cannot reach the cluster to finish the restore".into(),
+            reason: "Kubeify can’t reach the cluster to finish the restore.".into(),
             error: None,
         }),
     }

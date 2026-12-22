@@ -740,7 +740,7 @@ async fn ensure_buildkitd(
             if !same {
                 report.log(
                     pb::log_chunk::Stream::System,
-                    "[build] the BuildKit daemon's settings changed; it is restarted once no build runs",
+                    "[build] BuildKit settings changed. Kubeify will restart BuildKit when all builds finish.",
                 );
             }
             if !running {
@@ -754,10 +754,7 @@ async fn ensure_buildkitd(
             }
             return wait_buildkitd(docker, b).await;
         }
-        report.log(
-            pb::log_chunk::Stream::System,
-            "[build] updating the BuildKit daemon",
-        );
+        report.log(pb::log_chunk::Stream::System, "[build] Updating BuildKit.");
         force_remove(docker, &b.container).await;
     }
     super::pull(docker, image, None, &super::ops::Quiet).await?;
@@ -1731,7 +1728,7 @@ fn git_error(stderr: &str) -> RuntimeError {
         return RuntimeError::new(
             code,
             format!(
-                "the build server ran out of disk space while fetching (git: {msg}); free space on it and try again"
+                "The build server ran out of disk space. Free up space and try again. Details from Git: {msg}"
             ),
         );
     }
@@ -1810,7 +1807,7 @@ fn guard_addresses(
             return Err(RuntimeError::new(
                 "host_not_allowed",
                 format!(
-                    "the {what} {bare} resolves to {r}, so it is not used; ask an instance admin to allow private hosts"
+                    "Kubeify blocked {what} {bare} because it points to {r}. Ask a Kubeify admin to allow private addresses."
                 ),
             ));
         }
@@ -2226,7 +2223,7 @@ pub async fn detect(
         return Err(RuntimeError::new(
             "build_server_busy",
             format!(
-                "the build server is already running {} source detections",
+                "The build server is already checking {} repositories. Try again shortly.",
                 kubeify_core::deploy::build::MAX_DETECTIONS_PER_SERVER
             ),
         ));
@@ -2806,7 +2803,7 @@ ok:%s
     parse_build_paths(out).ok_or_else(|| {
         RuntimeError::new(
             "build_context_outside",
-            "the build context or Dockerfile path cannot be used",
+            "Check the folder to build from and the Dockerfile path.",
         )
     })
 }
@@ -2850,7 +2847,7 @@ fn check_builder(
         {
             return Err(RuntimeError::new(
                 "invalid_command",
-                "a build or start command is too long or has control characters",
+                "Shorten the build or start command and remove any control characters.",
             ));
         }
     }
@@ -2897,7 +2894,7 @@ printf 'ok:%s\n' "$ctx""#;
     if !inside {
         return Err(RuntimeError::new(
             "build_context_outside",
-            "the build context cannot be used",
+            "Check the folder to build from.",
         ));
     }
     Ok(ctx.to_owned())
@@ -2937,7 +2934,7 @@ fn commands_ignored(dockerfile: &str, build_command: &str, start_command: &str) 
     .collect();
     (!set.is_empty()).then(|| {
         format!(
-            "[build] warning: building with the Dockerfile at {dockerfile}, so {} {} ignored (they apply to Railpack builds only; the Dockerfile sets its own commands)",
+            "[build] Warning: Using the commands in {dockerfile}. The {} {} ignored because they only apply to automatic builds (Railpack).",
             set.join(" and "),
             if set.len() == 1 { "is" } else { "are" }
         )
@@ -3021,7 +3018,7 @@ async fn build_in(
             (keys, scanned, commit)
         }
         Fetch::Upload(c, clients) => {
-            stage(report, 10, "build", "unpacking the uploaded build context");
+            stage(report, 10, "build", "Unpacking the uploaded build files");
             write_secrets(docker, ws, &extra, cancel).await?;
             // The deployment's grant (one `BuildImage` per platform
             // group, each with its own build ID, shares it, n86).
@@ -3045,7 +3042,7 @@ async fn build_in(
             return Err(RuntimeError::new(
                 "platform_unsupported",
                 format!(
-                    "the build server builds for {}; {} need QEMU emulation on it (e.g. `docker run --privileged --rm tonistiigi/binfmt --install all`)",
+                    "The build server supports {}. To build for {}, set up QEMU on that server (for example, `docker run --privileged --rm tonistiigi/binfmt --install all`).",
                     have.join(", "),
                     missing
                         .iter()
@@ -3094,7 +3091,7 @@ async fn build_in(
                     report.log(
                         pb::log_chunk::Stream::System,
                         &format!(
-                            "[build] no {} in the repository: building with Railpack",
+                            "[build] No {} in the repository. Building automatically with Railpack.",
                             img.dockerfile
                         ),
                     );
@@ -3142,7 +3139,7 @@ async fn build_in(
             let tools = cmd.railpack.as_ref().ok_or_else(|| {
                 RuntimeError::new(
                     "invalid_command",
-                    "a Railpack build without the pinned Railpack tools",
+                    "Automatic builds need the selected version of the Railpack tools.",
                 )
             })?;
             if !kubeify_core::validate::ImageRef::parse(&tools.frontend_image)
@@ -3150,21 +3147,26 @@ async fn build_in(
             {
                 return Err(RuntimeError::new(
                     "invalid_command",
-                    "the Railpack frontend image is not pinned by digest",
+                    "Automatic builds (Railpack) need an exact version of the frontend image.",
                 ));
             }
             if cmd.platforms.len() > 1 {
                 return Err(RuntimeError::new(
                     "railpack_single_platform",
                     format!(
-                        "Railpack builds for one platform at a time, and this build lists {}: list one platform, or add a Dockerfile at {}",
+                        "Automatic builds (Railpack) need one platform at a time here. You selected {}. Choose one platform or add a Dockerfile at {}.",
                         cmd.platforms.join(", "),
                         img.dockerfile
                     ),
                 ));
             }
             let context = resolve_context(docker, ws, &img.context, cancel, scrub).await?;
-            stage(report, pct, "build", &format!("preparing Railpack{label}"));
+            stage(
+                report,
+                pct,
+                "build",
+                &format!("Preparing the automatic build (Railpack){label}"),
+            );
             if !railpack_ready {
                 railpack::install(docker, ws, state_dir, tools, cancel, report).await?;
                 railpack_ready = true;
@@ -3214,7 +3216,7 @@ async fn build_in(
                 report.log(
                     pb::log_chunk::Stream::System,
                     &scrub.scrub(&format!(
-                        "[railpack] detected {}{}{}; start: {}",
+                        "[railpack] Detected {}{}{}. Start command: {}",
                         d.providers.join(" + "),
                         d.framework
                             .as_ref()
@@ -3231,7 +3233,7 @@ async fn build_in(
             if kubeify_core::deploy::railpack::uses_partial_secrets(&plan) {
                 report.log(
                     pb::log_chunk::Stream::System,
-                    "[railpack] a step of the plan uses only some build variables: Railpack's frontend hashes them in an alpine:latest container, an image Kubeify cannot pin",
+                    "[railpack] Railpack checks some build variables using alpine:latest. Kubeify can’t lock that image to an exact version.",
                 );
             }
             for img_ref in
@@ -3239,7 +3241,7 @@ async fn build_in(
             {
                 report.log(
                     pb::log_chunk::Stream::System,
-                    &format!("[railpack] the plan uses {img_ref} as named (not pinned by Kubeify)"),
+                    &format!("[railpack] This build uses {img_ref} as given. Kubeify hasn’t locked it to an exact version."),
                 );
             }
             let resource: String = cmd
@@ -3294,7 +3296,7 @@ async fn build_in(
             if i == 0 {
                 report.log(
                     pb::log_chunk::Stream::System,
-                    "[build] rebuilding against updated base images: no cached layers",
+                    "[build] Rebuilding from updated base images without reusing earlier build steps.",
                 );
             }
         }
@@ -3325,8 +3327,8 @@ async fn build_in(
             pct,
             "build",
             &match used {
-                Resolved::Dockerfile => format!("building {}{label}", img.dockerfile),
-                Resolved::Railpack => format!("building with Railpack{label}"),
+                Resolved::Dockerfile => format!("Building {}{label}", img.dockerfile),
+                Resolved::Railpack => format!("Building automatically with Railpack{label}"),
             },
         );
         let mut progress = Progress::default();
@@ -3377,7 +3379,7 @@ async fn build_in(
                     if code == "push_failed" {
                         "pushing the image failed"
                     } else {
-                        "the build failed"
+                        "The build failed."
                     },
                     tail.into_iter()
                         .rev()
@@ -3402,7 +3404,10 @@ async fn build_in(
             .and_then(|v| v["containerimage.digest"].as_str().map(str::to_owned))
             .filter(|d| d.starts_with("sha256:"))
             .ok_or_else(|| {
-                RuntimeError::new("push_failed", "BuildKit did not report the pushed digest")
+                RuntimeError::new(
+                    "push_failed",
+                    "BuildKit didn’t report the exact version it uploaded.",
+                )
             })?;
         let parsed = kubeify_core::validate::ImageRef::parse(&img.push_ref)
             .map_err(|e| RuntimeError::new("invalid_command", e.to_string()))?;
@@ -3513,7 +3518,7 @@ pub async fn clear_cache(
             Err(e) if docker_status(&e) == Some(404) => Ok(pb::DockerRemoved::default()),
             Err(e) => Err(RuntimeError::docker(
                 "build_cache_busy",
-                "removing the build cache (a build may be using it)",
+                "Clearing saved build files. A build may still be using them",
                 &e,
             )),
         };

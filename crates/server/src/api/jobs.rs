@@ -400,7 +400,9 @@ pub async fn cancel_job(
         }
         CancelOutcome::Requested => (StatusCode::ACCEPTED, CancelResult::Requested),
         CancelOutcome::AlreadyFinished(s) => {
-            return Err(CoreError::Conflict(format!("job already finished ({s})")).into());
+            return Err(
+                CoreError::Conflict(format!("This job has already finished ({s}).")).into(),
+            );
         }
         CancelOutcome::NotFound => return Err(not_found(id)),
     };
@@ -452,7 +454,7 @@ pub async fn job_events(
     if !allowed {
         return Err(ApiError::new(
             kubeify_core::ErrorCode::PermissionDenied,
-            "WebSocket connections are only accepted from the Kubeify dashboard's own origin.",
+            "Open the connection from the Kubeify dashboard.",
         ));
     }
     let ws = ws.map_err(|r| ApiError::http(r.status(), Some(r.body_text())))?;
@@ -477,7 +479,7 @@ async fn stream_job(mut socket: WebSocket, state: AppState, id: JobId) {
     loop {
         tokio::select! {
             () = state.shutdown.cancelled() => {
-                close(&mut socket, 1001, "server shutting down").await;
+                close(&mut socket, 1001, "The server is shutting down.").await;
                 return;
             }
             incoming = socket.recv() => match incoming {
@@ -507,7 +509,7 @@ async fn stream_job(mut socket: WebSocket, state: AppState, id: JobId) {
                     }
                 }
                 Err(RecvError::Closed) => {
-                    close(&mut socket, 1001, "server shutting down").await;
+                    close(&mut socket, 1001, "The server is shutting down.").await;
                     return;
                 }
             },
@@ -525,7 +527,7 @@ async fn stream_job(mut socket: WebSocket, state: AppState, id: JobId) {
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => {
-                        close(&mut socket, 1000, "job no longer exists").await;
+                        close(&mut socket, 1000, "This job no longer exists.").await;
                         return;
                     }
                     Err(e) => tracing::warn!(job.id = %id, error = %e, "event stream: re-reading job failed"),
@@ -545,7 +547,7 @@ async fn send_snapshot(socket: &mut WebSocket, state: &AppState, id: JobId) -> O
                 .then_some(s)
         }
         Ok(None) => {
-            close(socket, 1000, "job no longer exists").await;
+            close(socket, 1000, "This job no longer exists.").await;
             None
         }
         Err(e) => {
@@ -577,9 +579,9 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
 
 #[derive(Debug, thiserror::Error)]
 enum InputError {
-    #[error("must be between {min} and {max}")]
+    #[error("Enter a number from {min} to {max}.")]
     OutOfRange { min: u64, max: u64 },
-    #[error("must be between 1 and 256 characters")]
+    #[error("Use 1 to 256 characters.")]
     Length,
 }
 

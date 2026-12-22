@@ -674,7 +674,7 @@ fn check_slug(fields: &mut Fields, slug: Option<&kubeify_core::validate::Slug>) 
         fields.push(
             "slug",
             "name_reserved",
-            format!("'{s}' is reserved for variable references"),
+            format!("Kubeify reserves “{s}” for variable references. Choose another name."),
         );
     }
 }
@@ -698,14 +698,14 @@ fn check_files(
             fields.push(
                 &format!("files/{i}/path"),
                 "file_not_in_spec",
-                "list the file in spec.files",
+                "Add this file to the resource’s file list.",
             );
         }
         if f.content.len() > MAX_FILE_BYTES {
             fields.push(
                 &format!("files/{i}/content"),
                 "file_too_large",
-                "at most 512 KiB",
+                "Choose a file no larger than 512 KiB.",
             );
         }
     }
@@ -716,7 +716,7 @@ fn check_files(
             fields.push(
                 &format!("spec/files/{i}/path"),
                 "file_content_required",
-                "provide the file's content in `files`",
+                "Enter the file contents.",
             );
         }
         // A secret file made non-secret needs new content: re-sealing the
@@ -727,7 +727,7 @@ fn check_files(
             fields.push(
                 &format!("spec/files/{i}/secret"),
                 "file_content_required",
-                "give the file's content when making a secret file non-secret",
+                "Enter the file contents again to stop treating this file as secret.",
             );
         }
     }
@@ -784,7 +784,7 @@ async fn store_files(
                 fields.push(
                     "spec/files",
                     "file_content_required",
-                    "give the file's content when making a secret file non-secret",
+                    "Enter the file contents again to stop treating this file as secret.",
                 );
                 fields.finish()?;
             }
@@ -925,7 +925,7 @@ async fn seal_registry(
         fields.push(
             "registry/server",
             "registry_invalid",
-            "a registry host[:port]",
+            "Enter the image registry address and optional port.",
         );
     }
     let auth = snapshot::RegistryAuth {
@@ -1000,7 +1000,7 @@ pub async fn create_resource(
             "kind",
             "kind_not_supported",
             format!(
-                "'{}' resources arrive in a later release",
+                "This version of Kubeify doesn’t support “{}” resources yet.",
                 req.kind.as_str()
             ),
         );
@@ -1012,7 +1012,11 @@ pub async fn create_resource(
     check_placement(&mut fields, &req.placement);
     check_files(&mut fields, &spec, &req.files, &[]);
     if req.kind == ResourceKind::Volume && req.registry.is_some() {
-        fields.push("registry", "not_allowed", "volumes have no image");
+        fields.push(
+            "registry",
+            "not_allowed",
+            "Storage volumes don’t use images.",
+        );
     }
     if let Some(t) = crate::k8s::deploy::target(&state, env.id).await? {
         check_kubernetes(&mut fields, slug.as_ref().map(|s| s.as_str()), &spec, &t);
@@ -1146,7 +1150,7 @@ pub(crate) fn check_database_spec(
         fields.push(
             "spec",
             "database_managed",
-            "a database's configuration is managed by Kubeify",
+            "Kubeify manages the database settings.",
         );
         return;
     };
@@ -1156,10 +1160,10 @@ pub(crate) fn check_database_spec(
             continue;
         }
         let message = if k == "ports" {
-            "a database's ports are managed by Kubeify; change public access with PUT /databases/{id}/exposure".to_owned()
+            "Kubeify manages database ports. Change public access in the database settings or use PUT /databases/{id}/exposure.".to_owned()
         } else {
             format!(
-                "managed by Kubeify for databases (only {} can change)",
+                "Kubeify manages these database settings. You can only change {}.",
                 DATABASE_EDITABLE_SPEC.join(", ")
             )
         };
@@ -1244,7 +1248,7 @@ pub async fn update_resource(
             fields.push(
                 "files",
                 "database_managed",
-                "a database's files are managed by Kubeify",
+                "Kubeify manages the database files.",
             );
         }
     }
@@ -1314,7 +1318,7 @@ pub async fn update_resource(
         && locked.desired_state == "running"
     {
         return Err(CoreError::Conflict(
-            "stop the resource before moving it to another server (volume data is not moved)"
+            "Stop the resource before changing servers. Data in storage volumes stays on the old server."
                 .into(),
         )
         .into());
@@ -1394,7 +1398,7 @@ pub async fn delete_resource(
     check_confirm(&req.confirm, &r.slug)?;
     if let Some(active) = db::active_deployment(&state.pool, r.id).await? {
         return Err(CoreError::Conflict(format!(
-            "deployment #{} is in progress; cancel it first",
+            "Cancel deploy #{} before continuing.",
             active.number
         ))
         .into());
@@ -1457,7 +1461,7 @@ pub async fn restore_resource(
     .await?
     {
         return Err(crate::deploy::dedication::dedicated_elsewhere(format!(
-            "the resource cannot be restored: {msg}"
+            "Kubeify couldn’t restore this resource. Details: {msg}"
         )));
     }
     let restored = db::restore_resource(m.conn(), r.id)
@@ -1789,7 +1793,7 @@ pub async fn set_port_range(
         ApiError::invalid_field(
             "start",
             "port_range_invalid",
-            format!("{e}: start ≥ 1024, start ≤ end, at most 50000 ports"),
+            format!("Choose up to 50000 ports starting at 1024 or higher. Put the smaller port first. Details: {e}"),
         )
     })?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;

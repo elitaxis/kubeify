@@ -872,7 +872,7 @@ async fn new_orders_wait_for_the_org_budget() {
     .unwrap();
     let waiting = rows
         .iter()
-        .filter(|(f, e)| *f == 0 && e.contains("order budget"))
+        .filter(|(f, e)| *f == 0 && e.contains("new certificate requests per hour"))
         .count();
     let ordered = rows.iter().filter(|(f, _)| *f == 1).count();
     assert_eq!((ordered, waiting), (2, 3), "{rows:?}");

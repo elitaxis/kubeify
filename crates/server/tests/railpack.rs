@@ -608,10 +608,16 @@ async fn railpack_detect_build_and_port() {
     for s in ["build", "push"] {
         assert_eq!(stage(d1, s)["state"], "succeeded", "{d1}");
     }
-    assert!(log.contains("building with Railpack"), "{log}");
-    assert!(log.contains("[railpack] detected node"), "{log}");
-    assert!(log.contains("checked against its pinned SHA-256"), "{log}");
-    assert!(log.contains("the app listens on PORT=8080"), "{log}");
+    assert!(
+        log.contains("Building automatically with Railpack"),
+        "{log}"
+    );
+    assert!(log.contains("[railpack] Detected node"), "{log}");
+    assert!(
+        log.contains("verified using its SHA-256 fingerprint"),
+        "{log}"
+    );
+    assert!(log.contains("the app uses PORT=8080"), "{log}");
     assert!(
         !log.contains("railpack-builder:mise"),
         "the plan's base image was not pinned: {log}"
@@ -712,12 +718,10 @@ async fn railpack_detect_build_and_port() {
     assert_eq!(dep["deployment"]["state"], "succeeded", "{dep}\n{log}");
     assert_eq!(dep["deployment"]["builder"], "dockerfile", "{dep}");
     assert!(
-        log.contains(
-            "this build listens on 9090 (the Dockerfile's EXPOSE) but the app's port is 8080"
-        ),
+        log.contains("The Dockerfile specifies port 9090 but the app uses 8080"),
         "{log}"
     );
-    assert!(!log.contains("container port 9090"), "{log}");
+    assert!(!log.contains("App port changed to 9090"), "{log}");
     assert_eq!(
         dep["config"]["spec"]["ports"][0]["container_port"], 8080,
         "{dep}"
@@ -790,7 +794,10 @@ async fn railpack_detect_build_and_port() {
     let dep = wait_deployment(&api, &dep_id).await;
     let log = logs(&api, &dep_id).await;
     assert_eq!(dep["deployment"]["state"], "succeeded", "{dep}\n{log}");
-    assert!(log.contains("container port 9090 (was 8080)"), "{log}");
+    assert!(
+        log.contains("App port changed to 9090 (previously 8080)"),
+        "{log}"
+    );
     assert_eq!(
         dep["config"]["spec"]["ports"][0]["container_port"], 9090,
         "{dep}"

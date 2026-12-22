@@ -803,7 +803,7 @@ async fn final_council_restores(
         d["error_message"]
             .as_str()
             .unwrap_or_default()
-            .contains("replacing the volume claim files-data"),
+            .contains("replacing storage volume files-data"),
         "{d}"
     );
     assert!(
@@ -816,7 +816,7 @@ async fn final_council_restores(
         d["error_message"]
             .as_str()
             .unwrap_or_default()
-            .contains("replacing the volume claim files-data"),
+            .contains("replacing storage volume files-data"),
         "{d}"
     );
     let d = ended(op("stop").await).await;
@@ -986,7 +986,7 @@ async fn final_council_restores(
         || async {
             recovery(id)
                 .await
-                .is_some_and(|r| r.contains("cannot be identified"))
+                .is_some_and(|r| r.contains("can’t tell whether storage volume"))
         },
     )
     .await;
@@ -1452,7 +1452,7 @@ async fn end_to_end() {
         t["restore_test_message"]
             .as_str()
             .unwrap()
-            .contains("pod (own namespace)"),
+            .contains("copy in an isolated part of the cluster"),
         "{t}"
     );
     assert_no_leftovers(&kube, &ns_prod).await;

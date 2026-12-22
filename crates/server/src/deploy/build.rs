@@ -254,7 +254,7 @@ pub fn untrusted_outdated_failure(name: &str, version: &str) -> (String, String)
     (
         "agent_outdated".to_owned(),
         format!(
-            "the agent on build server {name}{} is too old to build untrusted code (a pull request from a fork) on a separate BuildKit daemon, so Kubeify will not build it there; update that agent (Servers, {name}, Update agent), or choose another build server",
+            "Build server {name}{} can’t safely separate code from a pull request made from a fork. Go to Servers → {name} → Update agent or choose another build server.",
             if version.is_empty() {
                 String::new()
             } else {
@@ -271,7 +271,7 @@ pub fn outdated_failure(spec: &ResourceSpec, name: &str, version: &str) -> (Stri
     (
         "agent_outdated".to_owned(),
         format!(
-            "the agent on build server {name}{} is too old for Railpack builds (builder {}); update that agent (Servers, {name}, Update agent), or set the builder to dockerfile",
+            "Build server {name}{} needs a newer Kubeify agent for automatic builds (Railpack, builder {}). Go to Servers → {name} → Update agent or choose Dockerfile.",
             if version.is_empty() {
                 String::new()
             } else {
@@ -308,9 +308,12 @@ fn failure(o: &crate::agents::commands::CommandOutcome) -> (String, String) {
         o.error_code
             .clone()
             .unwrap_or_else(|| o.state.as_str().to_owned()),
-        o.error_message
-            .clone()
-            .unwrap_or_else(|| format!("the agent command ended {}", o.state.as_str())),
+        o.error_message.clone().unwrap_or_else(|| {
+            format!(
+                "The server finished the command with this result: {}",
+                o.state.as_str()
+            )
+        }),
     )
 }
 
@@ -326,10 +329,12 @@ pub async fn resolve(
     read_any: Vec<String>,
     idempotency: Option<String>,
 ) -> Result<pb::GitResolved, (String, String)> {
-    let hub = state
-        .agents
-        .as_ref()
-        .ok_or_else(|| ("deploy_failed".to_owned(), "agents are disabled".to_owned()))?;
+    let hub = state.agents.as_ref().ok_or_else(|| {
+        (
+            "deploy_failed".to_owned(),
+            "Server connections are turned off. Ask a Kubeify admin to enable them.".to_owned(),
+        )
+    })?;
     let source = git::source_spec(state, resource.org_id, resource.id, url, git_ref, None)
         .await
         .map_err(|e| ("git_source_invalid".to_owned(), e.to_string()))?;
@@ -537,22 +542,26 @@ pub async fn run(
 ) -> Result<Result<(), End>, JobError> {
     let mut spec = snapshot::spec_of(&d.config).map_err(|e| JobError::permanent(e.to_string()))?;
     let Some(source) = spec.source.clone() else {
-        return Err(JobError::permanent("the deployment has no source"));
+        return Err(JobError::permanent("Choose a source for this deploy."));
     };
     let secrets_ct = d
         .secrets_ciphertext
         .clone()
-        .ok_or_else(|| JobError::permanent("the deployment has no snapshot"))?;
+        .ok_or_else(|| JobError::permanent("This deploy has no saved settings."))?;
     let mut bundle =
         snapshot::open_bundle(&state.keyring, resource.org_id, resource.id, &secrets_ct)
             .await
-            .map_err(|e| JobError::permanent(format!("cannot open the snapshot: {e}")))?;
+            .map_err(|e| {
+                JobError::permanent(format!(
+                    "Kubeify couldn’t open the saved settings. Details: {e}"
+                ))
+            })?;
     set_stage(stages, Stage::Queued, StageState::Succeeded, None);
     set_stage(
         stages,
         Stage::Build,
         StageState::Running,
-        Some("choosing a build server"),
+        Some("Choosing a build server"),
     );
     db::set_deployment_state(&state.pool, d.id, DeploymentState::Building, stages).await?;
     let fail = |code: String, msg: String| Ok(Err(End::failed(&code, msg, true)));
@@ -623,7 +632,7 @@ pub async fn run(
                 state,
                 d.id,
                 "system",
-                &format!("building on server {builder_name}"),
+                &format!("Building on {builder_name}"),
             )
             .await;
         }
@@ -657,7 +666,7 @@ pub async fn run(
     {
         return fail(
             "git_url_invalid".into(),
-            format!("'{url}' is not a supported Git URL"),
+            format!("Use a supported Git address instead of “{url}”."),
         );
     }
     let mut prepared = Prepared {
@@ -691,7 +700,7 @@ pub async fn run(
                     stages,
                     Stage::Build,
                     StageState::Running,
-                    Some("reading the compose file"),
+                    Some("Reading the Compose file"),
                 );
                 db::set_deployment_state(&state.pool, d.id, DeploymentState::Building, stages)
                     .await?;
@@ -718,7 +727,7 @@ pub async fn run(
                     return fail(
                         "compose_file_missing".into(),
                         format!(
-                            "none of {} exists in the repository at {}",
+                            "Kubeify couldn’t find any of {} in the repository at {}.",
                             read.join(", "),
                             r.commit
                         ),
@@ -732,7 +741,7 @@ pub async fn run(
                     state,
                     d.id,
                     "system",
-                    &format!("read {} at {}", r.file_path, r.commit),
+                    &format!("Read {} at {}.", r.file_path, r.commit),
                 )
                 .await;
                 (
@@ -743,7 +752,7 @@ pub async fn run(
             (None, None) => {
                 return fail(
                     "compose_invalid".into(),
-                    "the compose source has no file".into(),
+                    "Choose a Compose file first.".into(),
                 );
             }
         };
@@ -764,13 +773,13 @@ pub async fn run(
                         state,
                         d.id,
                         "system",
-                        &format!("warning: ${{{v}}} is not defined; it was left empty"),
+                        &format!("Warning: Kubeify left ${{{v}}} empty because it wasn’t set."),
                     )
                     .await;
                 }
                 for name in c.services.keys() {
                     if !stack.services.iter().any(|s| &s.name == name) {
-                        log(state, d.id, "system", &format!("warning: settings for '{name}', which the compose file does not define")).await;
+                        log(state, d.id, "system", &format!("Warning: The settings refer to “{name}”, which isn’t in the Compose file.")).await;
                     }
                 }
                 prepared.stack = Some(stack);
@@ -860,7 +869,7 @@ pub async fn run(
             stages,
             Stage::Build,
             StageState::Succeeded,
-            Some("nothing to build"),
+            Some("Nothing to build"),
         );
         set_stage(stages, Stage::Push, StageState::Skipped, None);
     } else {
@@ -870,7 +879,7 @@ pub async fn run(
             (None, None) => {
                 return fail(
                     "compose_build_needs_repository".into(),
-                    "building needs a repository".into(),
+                    "Choose a repository to build from.".into(),
                 );
             }
         };
@@ -883,7 +892,7 @@ pub async fn run(
                 stages,
                 Stage::Build,
                 StageState::Running,
-                Some("waiting for registry garbage collection"),
+                Some("Waiting for the image registry to finish cleaning up old images"),
             );
             db::set_deployment_state(&state.pool, d.id, DeploymentState::Building, stages).await?;
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -892,7 +901,7 @@ pub async fn run(
             stages,
             Stage::Build,
             StageState::Running,
-            Some("preparing the registry"),
+            Some("Preparing the image registry"),
         );
         db::set_deployment_state(&state.pool, d.id, DeploymentState::Building, stages).await?;
         let target = match registry::push_target(state, resource.org_id).await {
@@ -905,7 +914,7 @@ pub async fn run(
                 state,
                 d.id,
                 "system",
-                "untrusted code (a pull request from a fork): building on the org's separate untrusted builder",
+                "Building this pull request from a fork separately from the organization’s trusted builds.",
             )
             .await;
         }
@@ -1127,7 +1136,7 @@ pub async fn run(
                 return fail(
                     "builder_not_honoured".into(),
                     format!(
-                        "the build server {builder_name} built{} with {} although the {} builder was asked for; its agent is probably too old for Railpack builds: update it (Servers, {builder_name}, Update agent)",
+                        "Server {builder_name} built{} with {} when you requested {}. Its Kubeify agent may be too old for automatic builds (Railpack). Go to Servers → {builder_name} → Update agent.",
                         if img.component.is_empty() {
                             String::new()
                         } else {
@@ -1198,7 +1207,7 @@ pub async fn run(
             Stage::Push,
             StageState::Succeeded,
             Some(&format!(
-                "{} image(s) to the {} registry ({} of {} steps cached)",
+                "Images uploaded: {}. Image registry: {}. Steps reused from earlier builds: {} of {}.",
                 result.images.len(),
                 target.kind,
                 result.cached_steps,
@@ -1254,11 +1263,11 @@ pub async fn run(
                     d.id,
                     "system",
                     &format!(
-                        "container port {new} (was {old}): {}; set a port on the resource to choose it yourself",
+                        "App port changed to {new} (previously {old}). Reason: {}. Set the port yourself in the resource settings.",
                         if resolved == kubeify_core::deploy::railpack::Resolved::Railpack {
-                            "Railpack apps listen on PORT, 8080 by default".to_owned()
+                            "Automatic builds (Railpack) use PORT, which defaults to 8080".to_owned()
                         } else {
-                            format!("the Dockerfile exposes {new}")
+                            format!("The Dockerfile specifies port {new}")
                         }
                     ),
                 )
@@ -1277,13 +1286,13 @@ pub async fn run(
                 .ports
                 .iter()
                 .find(|p| p.protocol == "tcp")
-                .map_or_else(|| "not set".to_owned(), |p| p.container_port.to_string());
+                .map_or_else(|| "unset".to_owned(), |p| p.container_port.to_string());
             log(
                 state,
                 d.id,
                 "system",
                 &format!(
-                    "warning: this build listens on {listens} (the Dockerfile's EXPOSE) but the app's port is {port}; change the port in Settings"
+                    "Warning: The Dockerfile specifies port {listens} but the app uses {port}. Change the port in Settings."
                 ),
             )
             .await;
@@ -1296,7 +1305,7 @@ pub async fn run(
             d.id,
             "system",
             &format!(
-                "Railpack build: the app listens on PORT={}",
+                "Automatic build (Railpack): the app uses PORT={}.",
                 railpack_port(&spec)
             ),
         )
@@ -1370,7 +1379,7 @@ pub async fn run(
             Some(p) => Ok(p.clone()),
             None => Err((
                 "build_failed".to_owned(),
-                "the build pushed no image".to_owned(),
+                "The build didn’t upload an image.".to_owned(),
             )),
         }
     };
@@ -1392,7 +1401,7 @@ pub async fn run(
         d.id,
         "system",
         &format!(
-            "pinned {image_digest}{}",
+            "Exact image version: {image_digest}{}",
             prepared
                 .commit
                 .as_ref()
@@ -1425,7 +1434,7 @@ pub async fn repin_compose(
         stages,
         Stage::RollOut,
         StageState::Running,
-        Some("pulling the updated images"),
+        Some("Downloading updated images"),
     );
     db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, stages).await?;
     let mut config = d.config.clone();
@@ -1460,7 +1469,7 @@ pub async fn repin_compose(
             return Ok(Err(End::failed(
                 "image_digest_mismatch",
                 format!(
-                    "service {}: the checked digest {} was not pinned",
+                    "Service {} couldn’t use the exact version Kubeify checked ({}).",
                     p.service.as_deref().unwrap_or_default(),
                     p.digest
                 ),
@@ -1488,7 +1497,7 @@ pub async fn repin_compose(
         state,
         d.id,
         "system",
-        &format!("pinned {}", pinned.join(", ")),
+        &format!("Exact image version: {}", pinned.join(", ")),
     )
     .await;
     d.image_digest = Some(first);
@@ -1512,7 +1521,10 @@ async fn pin_compose_images(
     ctx: &JobContext,
 ) -> Result<Result<String, (String, String)>, JobError> {
     let Some(services) = config["compose"]["services"].as_array_mut() else {
-        return Ok(Err(("compose_invalid".into(), "no services".into())));
+        return Ok(Err((
+            "compose_invalid".into(),
+            "This version has no services.".into(),
+        )));
     };
     for svc in services.iter_mut() {
         if svc["built"].as_bool() == Some(true) {
@@ -1574,7 +1586,7 @@ async fn pin_compose_images(
                 None => {
                     return Ok(Err((
                         "compose_invalid".to_owned(),
-                        format!("service {name}: the checked image reference is not valid"),
+                        format!("Check the image name and version for service {name}."),
                     )));
                 }
             },
@@ -1603,7 +1615,7 @@ async fn pin_compose_images(
                     return Ok(Err((
                         "image_digest_mismatch".to_owned(),
                         format!(
-                            "service {name}: the server pulled {}, not the checked digest {}",
+                            "For service {name}, the server downloaded {} instead of the version Kubeify checked ({}).",
                             p.pinned, want.digest
                         ),
                     )));
@@ -1617,7 +1629,12 @@ async fn pin_compose_images(
         .first()
         .and_then(|s| s["image"].as_str())
         .map(str::to_owned)
-        .ok_or_else(|| ("compose_invalid".to_owned(), "no services".to_owned())))
+        .ok_or_else(|| {
+            (
+                "compose_invalid".to_owned(),
+                "This version has no services.".to_owned(),
+            )
+        }))
 }
 
 /// A registry host as Docker compares it (`index.docker.io` and
@@ -1805,7 +1822,7 @@ pub async fn sync_compose_ports(
             Ok(p) => p,
             Err(PortAllocError::Taken(p) | PortAllocError::InUseOnHost(p)) => {
                 return Ok(Err(format!(
-                    "host port {p}/{proto} ({name}) is already in use on this server"
+                    "Port {p}/{proto} ({name}) is already in use on this server. Choose another port."
                 )));
             }
             Err(e) => return Ok(Err(format!("{name}: {e}"))),
@@ -1825,7 +1842,7 @@ pub async fn sync_compose_ports(
         if let Err(e) = r {
             if e.unique_violation().is_some() {
                 return Ok(Err(format!(
-                    "host port {port}/{proto} is already in use on this server"
+                    "Port {port}/{proto} is already in use on this server. Choose another port."
                 )));
             }
             return Err(e);
@@ -1952,7 +1969,7 @@ pub async fn rollout_compose(
     if services.is_empty() {
         return Ok(End::failed(
             "compose_invalid",
-            "the release has no services",
+            "This version has no services.",
             true,
         ));
     }
@@ -1992,7 +2009,7 @@ pub async fn rollout_compose(
         let Some(image) = svc["image"].as_str().map(str::to_owned) else {
             return Ok(End::failed(
                 "compose_invalid",
-                format!("service {name} has no pinned image"),
+                format!("Choose an exact image version for service {name}."),
                 done.is_empty(),
             ));
         };
@@ -2007,9 +2024,11 @@ pub async fn rollout_compose(
                 done.is_empty(),
             ));
         }
-        let own = own_auth_for(state, resource, &image)
-            .await
-            .map_err(|e| JobError::permanent(format!("registry credentials: {e}")))?;
+        let own = own_auth_for(state, resource, &image).await.map_err(|e| {
+            JobError::permanent(format!(
+                "Kubeify couldn’t use the image registry sign-in details. Details: {e}"
+            ))
+        })?;
         let auth = match pull_auth(state, resource, &image, own).await {
             Ok(a) => a,
             Err(e @ CoreError::InvalidInput(_)) => {
@@ -2043,7 +2062,13 @@ pub async fn rollout_compose(
             }),
         );
         db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, stages).await?;
-        log(state, d.id, "system", &format!("rolling out {detail}")).await;
+        log(
+            state,
+            d.id,
+            "system",
+            &format!("Starting the new version of {detail}"),
+        )
+        .await;
         let rec = hub
             .dispatch(
                 d.server_id,
@@ -2115,7 +2140,7 @@ pub async fn rollout_compose(
                 state,
                 d.id,
                 "system",
-                &format!("removing service {name} (no longer in the compose file)"),
+                &format!("Removing service {name} because it’s no longer in the Compose file."),
             )
             .await;
             if let Ok(rec) = hub

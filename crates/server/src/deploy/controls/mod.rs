@@ -51,7 +51,7 @@ pub fn frozen(env: &Environment, w: &FreezeWindow, until: i64) -> ApiError {
     ApiError::new(
         ErrorCode::PreconditionFailed,
         format!(
-            "deploys to {} are frozen by \"{}\"{why} until {ends}",
+            "Deploys to {} are paused by the deploy freeze “{}”{why} until {ends}.",
             env.name, w.name
         ),
     )
@@ -68,7 +68,7 @@ pub fn frozen(env: &Environment, w: &FreezeWindow, until: i64) -> ApiError {
 pub fn source_not_allowed(env: &Environment, n: &sources::NotAllowed) -> ApiError {
     ApiError::new(
         ErrorCode::PolicyViolation,
-        format!("{} (allowed sources of {})", n.message, env.name),
+        format!("{} Check the allowed sources for {}.", n.message, env.name),
     )
     .with_extension("reason", json!("source_not_allowed"))
     .with_extension("source", json!({"kind": n.kind, "value": n.value}))
@@ -94,24 +94,24 @@ pub fn policy_refusal(e: CoreError) -> ApiError {
 pub fn quota_exceeded(scope: &str, e: &quota::Exceeded) -> ApiError {
     let what = match e.dimension {
         "resources" => "resources",
-        "replicas" => "replicas",
+        "replicas" => "copies",
         "cpu_millicores" => "CPU (millicores)",
         "memory_mb" => "memory (MiB)",
         _ => "storage (MiB)",
     };
     let detail = if e.missing_limit {
         let field = if e.dimension == "cpu_millicores" {
-            "limits.cpu_millicores"
+            "CPU"
         } else {
-            "limits.memory_mb"
+            "memory"
         };
         format!(
-            "the {scope} has a {what} quota of {}: set {field} so the usage can be counted",
+            "The {scope} limit for {what} is {}. Set a {field} limit so Kubeify can count usage.",
             e.limit
         )
     } else {
         format!(
-            "the {scope} quota for {what} is {}; this change would use {}",
+            "The {scope} limit for {what} is {}. This change would use {}. Reduce usage or ask for a higher limit.",
             e.limit, e.used
         )
     };

@@ -188,8 +188,7 @@ pub async fn check_address(
     for ip in &addrs {
         if let Some(reason) = policy.refusal(host, port, *ip) {
             return Err(AccessError::Address(format!(
-                "the API server {host} ({ip}) is {reason}, where Kubeify does not connect; ask \
-                 an instance admin to allow private hosts"
+                "Kubeify can’t connect to {host} ({ip}) because it’s {reason}. Ask a Kubeify admin to allow private addresses."
             )));
         }
     }
@@ -538,7 +537,7 @@ mod tests {
             ("169.254.169.254", "link-local"),
             ("168.63.129.16", "metadata"),
             ("fd00:ec2::254", "metadata"),
-            ("172.30.1.5", "private network"),
+            ("172.30.1.5", "private address used by Kubeify"),
             ("::ffff:127.0.0.1", "loopback"),
             ("0.0.0.0", "non-unicast"),
         ] {

@@ -32,21 +32,21 @@ use crate::error::ValidationFailure;
 #[non_exhaustive]
 pub enum CronError {
     /// Empty input.
-    #[error("cron expression is empty")]
+    #[error("Enter a schedule, such as 0 9 * * * for every day at 09:00.")]
     Empty,
     /// Wrong number of fields.
     #[error(
-        "cron expression has {0} fields; expected 5 (minute hour day-of-month month day-of-week)"
+        "This schedule has {0} parts. Use five in order: minute, hour, day of month, month and day of week. For example, 0 9 * * * runs daily at 09:00."
     )]
     FieldCount(usize),
     /// Unknown `@macro`.
-    #[error("unknown cron macro '{0}'; use @hourly, @daily, @weekly, @monthly or @yearly")]
+    #[error("Kubeify doesn’t recognize “{0}”. Use @hourly, @daily, @weekly, @monthly or @yearly.")]
     UnknownMacro(String),
     /// `@reboot`.
-    #[error("@reboot is not supported; schedules must be time-based")]
+    #[error("Choose a time to run this job. Kubeify doesn’t support @reboot.")]
     Reboot,
     /// Unparseable value inside a field.
-    #[error("{field}: '{value}' is not a valid value")]
+    #[error("Enter a valid {field} instead of “{value}”.")]
     InvalidValue {
         /// Field name.
         field: &'static str,
@@ -54,7 +54,7 @@ pub enum CronError {
         value: String,
     },
     /// Value outside the field's range.
-    #[error("{field}: {value} is out of range ({min}-{max})")]
+    #[error("For {field}, replace {value} with a number from {min} to {max}.")]
     OutOfRange {
         /// Field name.
         field: &'static str,
@@ -66,7 +66,7 @@ pub enum CronError {
         max: u8,
     },
     /// `A-B` with `A > B`.
-    #[error("{field}: range {start}-{end} is reversed")]
+    #[error("For {field}, put the smaller number first in {start}–{end}.")]
     ReversedRange {
         /// Field name.
         field: &'static str,
@@ -76,7 +76,7 @@ pub enum CronError {
         end: u8,
     },
     /// Step of 0 or larger than the field span.
-    #[error("{field}: step {step} is invalid (must be between 1 and {max})")]
+    #[error("For {field}, replace the interval {step} with a number from 1 to {max}.")]
     InvalidStep {
         /// Field name.
         field: &'static str,

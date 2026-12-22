@@ -98,14 +98,14 @@ pub async fn ensure_probe(docker: &Docker, image: &str, network: &str) -> Result
                 },
             )
             .await
-            .map_err(|e| RuntimeError::docker("probe_failed", "creating the probe helper", &e))?;
+            .map_err(|e| RuntimeError::docker("probe_failed", "setting up health checks", &e))?;
         docker
             .start_container(
                 name,
                 None::<bollard::query_parameters::StartContainerOptions>,
             )
             .await
-            .map_err(|e| RuntimeError::docker("probe_failed", "starting the probe helper", &e))?;
+            .map_err(|e| RuntimeError::docker("probe_failed", "starting health checks", &e))?;
     }
     connect(docker, network, name, None).await
 }
@@ -128,7 +128,7 @@ pub async fn probe_once(
                 Ok(())
             } else {
                 Err(format!(
-                    "health command exited with {}: {}",
+                    "The health check command failed (code {}). Details: {}",
                     out.exit_code,
                     out.output.trim().chars().take(200).collect::<String>()
                 ))
@@ -138,7 +138,7 @@ pub async fn probe_once(
         ("tcp", true) => {
             tokio::time::timeout(timeout, tokio::net::TcpStream::connect(("127.0.0.1", port)))
                 .await
-                .map_err(|_| "timed out".to_owned())?
+                .map_err(|_| "The health check timed out.".to_owned())?
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }
@@ -173,10 +173,14 @@ pub async fn probe_once(
             if out.exit_code == 0 {
                 Ok(())
             } else {
-                Err(format!("TCP {container}:{port} refused or timed out"))
+                Err(format!(
+                    "The connection to {container}:{port} was refused or timed out."
+                ))
             }
         }
-        (other, _) => Err(format!("unknown probe type '{other}'")),
+        (other, _) => Err(format!(
+            "Kubeify doesn’t recognize the health check type “{other}”."
+        )),
     }
 }
 
@@ -200,15 +204,16 @@ pub fn http_request(host: &str, port: u16, path: &str) -> Result<String, String>
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
-        return Err(format!("probe host {host:?} is not a container name"));
+        return Err(format!(
+            "The health check can’t use {host:?} as the app’s name."
+        ));
     }
     if !path.starts_with('/')
         || path.len() > 2048
         || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
     {
         return Err(
-            "the health check path must be an absolute URL path without spaces or \
-                    control characters"
+            "Start the health check path with / and remove spaces and control characters."
                 .to_owned(),
         );
     }
@@ -250,10 +255,11 @@ pub fn parse_status(output: &str) -> Option<u16> {
 pub fn judge(path: &str, port: u16, code: Option<u16>) -> Result<(), String> {
     match code {
         Some(c) if (200..400).contains(&c) => Ok(()),
-        Some(c) => Err(format!("GET {path} on port {port}: HTTP {c}")),
+        Some(c) => Err(format!(
+            "The app failed its health check. GET {path} on port {port}: HTTP {c}"
+        )),
         None => Err(format!(
-            "GET {path} on port {port}: no HTTP answer (connection refused, timed out or not \
-             HTTP)"
+            "The app didn’t answer the health check. GET {path} on port {port}: no HTTP answer (connection refused, timed out or not HTTP)"
         )),
     }
 }
@@ -319,28 +325,28 @@ async fn nc_exchange(
             },
         )
         .await
-        .map_err(|e| format!("probe exec: {e}"))?;
+        .map_err(|e| format!("Kubeify couldn’t run the health check. Details: {e}"))?;
     let started = docker
         .start_exec(&created.id, None)
         .await
-        .map_err(|e| format!("probe exec: {e}"))?;
+        .map_err(|e| format!("Kubeify couldn’t run the health check. Details: {e}"))?;
     let StartExecResults::Attached {
         mut output,
         mut input,
     } = started
     else {
-        return Err("probe exec did not attach".to_owned());
+        return Err("Kubeify couldn’t connect to the health check command.".to_owned());
     };
     let mut answer = Vec::new();
     let exchange = async {
         input
             .write_all(request.as_bytes())
             .await
-            .map_err(|e| format!("probe exec: {e}"))?;
+            .map_err(|e| format!("Kubeify couldn’t run the health check. Details: {e}"))?;
         input
             .flush()
             .await
-            .map_err(|e| format!("probe exec: {e}"))?;
+            .map_err(|e| format!("Kubeify couldn’t run the health check. Details: {e}"))?;
         while let Some(chunk) = output.next().await {
             // Only `nc`'s stdout is the answer.
             let Ok(LogOutput::StdOut { message } | LogOutput::Console { message }) = chunk else {
@@ -400,7 +406,7 @@ async fn http_local(port: u16, path: &str, timeout: Duration) -> Result<(), Stri
     };
     tokio::time::timeout(timeout, work)
         .await
-        .map_err(|_| "timed out".to_owned())?
+        .map_err(|_| "The health check timed out.".to_owned())?
 }
 
 /// Container state relevant to health gating.
@@ -416,7 +422,7 @@ async fn container_running(docker: &Docker, name: &str) -> Result<(bool, i64, St
     let running = st.running == Some(true) && st.restarting != Some(true);
     let restarts = c.restart_count.unwrap_or(0);
     let desc = format!(
-        "{} (exit code {})",
+        "{} (code {})",
         st.status
             .map_or_else(|| "unknown".to_owned(), |s| s.to_string()),
         st.exit_code.unwrap_or(0)
@@ -445,7 +451,9 @@ pub async fn wait_healthy(
         return if running && restarts == 0 {
             Ok(())
         } else {
-            Err(format!("the container is not running: {desc}"))
+            Err(format!(
+                "The app stopped or restarted during startup. Details: {desc}"
+            ))
         };
     };
     let start_period = Duration::from_secs(u64::from(hc.start_period_seconds));
@@ -461,7 +469,9 @@ pub async fn wait_healthy(
     loop {
         let (running, restarts, desc) = container_running(docker, container).await?;
         if !running || restarts > 0 {
-            return Err(format!("the container stopped: {desc}"));
+            return Err(format!(
+                "The app stopped or restarted during its health check. Details: {desc}"
+            ));
         }
         match probe_once(docker, container, hc, host_network).await {
             Ok(()) => return Ok(()),
@@ -474,7 +484,7 @@ pub async fn wait_healthy(
                     failures += 1;
                     if failures >= retries {
                         return Err(format!(
-                            "unhealthy after {retries} consecutive failed probes: {last}"
+                            "The app failed consecutive health checks. Number of failures: {retries}. Last check: {last}"
                         ));
                     }
                 }
@@ -536,7 +546,9 @@ pub async fn wait_listening(
     loop {
         let (running, restarts, desc) = container_running(docker, container).await?;
         if !running || restarts > 0 {
-            return Err(format!("the container stopped: {desc}"));
+            return Err(format!(
+                "The app stopped or restarted during its health check. Details: {desc}"
+            ));
         }
         if probe_once(docker, container, check, false).await.is_ok() {
             return Ok(true);
@@ -650,12 +662,14 @@ mod tests {
         assert!(judge("/", 80, Some(399)).is_ok());
         assert_eq!(
             judge("/h", 8080, Some(503)).unwrap_err(),
-            "GET /h on port 8080: HTTP 503"
+            "The app failed its health check. GET /h on port 8080: HTTP 503"
         );
         assert!(judge("/", 80, Some(101)).is_err());
         let none = judge("/h", 8080, None).unwrap_err();
         assert!(
-            none.starts_with("GET /h on port 8080: no HTTP answer"),
+            none.starts_with(
+                "The app didn’t answer the health check. GET /h on port 8080: no HTTP answer"
+            ),
             "{none}"
         );
     }

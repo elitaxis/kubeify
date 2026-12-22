@@ -195,7 +195,7 @@ export function splitProblem(raw: string, code?: string): { title: string; fix: 
   const at = problem.indexOf(": ")
   const head = at > 0 ? problem.slice(0, at) : problem
   const tail = at > 0 ? problem.slice(at + 2) : null
-  return { title: `${capitalize(head)}.`, fix: tail ? `${capitalize(tail)}.` : fixFor(problem) }
+  return { title: /[.!?]$/.test(head) ? capitalize(head) : `${capitalize(head)}.`, fix: tail ? (/[.!?]$/.test(tail) ? capitalize(tail) : `${capitalize(tail)}.`) : fixFor(problem) }
 }
 
 function WithCode({ text }: { text: string }) {

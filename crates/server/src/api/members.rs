@@ -66,7 +66,7 @@ async fn load_role_for(state: &AppState, org: OrgId, id: RoleId) -> Result<Role,
         _ => Err(ApiError::invalid_field(
             "role_id",
             "unknown_role",
-            "no such role in this organization",
+            "Choose a role in this organization.",
         )),
     }
 }
@@ -168,7 +168,7 @@ fn validate_role_request(
             fields.push(
                 "key",
                 "key_immutable",
-                "a role's key cannot be changed after it is created",
+                "You can’t change a role’s key after creating it.",
             );
             None
         }
@@ -180,7 +180,7 @@ fn validate_role_request(
         fields.push(
             "key",
             "key_required",
-            "cannot derive a key from the name; provide one",
+            "Kubeify couldn’t make a key from this name. Enter one yourself.",
         );
     }
     if existing_key.is_none()
@@ -190,7 +190,7 @@ fn validate_role_request(
         fields.push(
             "key",
             "role_key_reserved",
-            "built-in role keys are reserved",
+            "Choose a key that a built-in role doesn’t use.",
         );
     }
     let description = check_description(&mut fields, "description", &req.description);
@@ -261,7 +261,10 @@ async fn load_custom_role(
         .await?
         .ok_or_else(|| not_found("role", id))?;
     let Some(org) = role.org_id else {
-        return Err(CoreError::Conflict("built-in roles cannot be changed".to_owned()).into());
+        return Err(CoreError::Conflict(
+            "You can’t edit a built-in role. Create a custom role instead.".to_owned(),
+        )
+        .into());
     };
     load_org(state, caller, org)
         .await
@@ -367,14 +370,16 @@ pub async fn delete_role(
     let (members, invites) = tenancy::role_usage(&mut *m.conn(), role.id).await?;
     if members > 0 || invites > 0 {
         return Err(CoreError::Conflict(format!(
-            "the role is used by {members} member(s) and {invites} pending invite(s); reassign them first"
+            "This role is still in use. Assign another role first. Members: {members}. Pending invites: {invites}."
         ))
         .into());
     }
     tenancy::delete_role(&mut *m.conn(), role.id)
         .await
         .map_err(|e| match e.foreign_key_violation() {
-            Some(_) => ApiError::from(CoreError::Conflict("the role is still in use".to_owned())),
+            Some(_) => ApiError::from(CoreError::Conflict(
+                "Assign another role before deleting this one.".to_owned(),
+            )),
             None => e.into(),
         })?;
     let before = RoleView::from(&role);
@@ -551,7 +556,7 @@ pub async fn add_member(
             return Err(ApiError::invalid_field(
                 "user_id",
                 "one_of_required",
-                "give exactly one of user_id or email",
+                "Enter either a user ID or an email address.",
             ));
         }
     };
@@ -699,7 +704,7 @@ pub async fn remove_member(
         return Err(crate::auth::with_reason(
             ApiError::new(
                 kubeify_core::ErrorCode::PermissionDenied,
-                "Leaving an organization needs a signed-in browser session, not an API token.",
+                "Sign in through your browser to leave the organization.",
             ),
             "session_required",
         ));
@@ -944,7 +949,7 @@ pub async fn create_invite(
         fields.push(
             "expires_in_hours",
             "out_of_range",
-            "must be between 1 and 720",
+            "Enter a number from 1 to 720.",
         );
     }
     fields.finish()?;
@@ -1099,9 +1104,10 @@ pub async fn revoke_invite(
     .map_err(CoreError::from)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     if !tenancy::revoke_invite(m.conn(), id, caller.user_id()).await? {
-        return Err(
-            CoreError::Conflict("the invite was already accepted or revoked".to_owned()).into(),
-        );
+        return Err(CoreError::Conflict(
+            "Someone already accepted or revoked this invite.".to_owned(),
+        )
+        .into());
     }
     m.commit(AuditEntry::new(
         "invite.revoke",

@@ -291,7 +291,7 @@ export function destinationWhere(destination: Pick<Destination, "kind" | "config
 
 // The org's private-endpoint refusal names the instance setting; admins get a link to it.
 export function mentionsPrivateEndpoints(message: string | null | undefined): boolean {
-  return Boolean(message && /private backup endpoints/i.test(message))
+  return Boolean(message && /private backup (?:endpoints|addresses|destinations)/i.test(message))
 }
 
 export interface ResourceHealth {

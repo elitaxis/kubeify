@@ -275,7 +275,7 @@ pub fn apply(
             errors.push(problem(
                 field,
                 "not_applicable",
-                format!("a {kind} channel has no {}", field.replace('_', " ")),
+                format!("A {kind} channel doesn’t use {}.", field.replace('_', " ")),
             ));
         }
     }
@@ -288,14 +288,12 @@ pub fn apply(
                 Err(_) => errors.push(problem(
                     "address",
                     "invalid_email",
-                    "not a valid email address",
+                    "Enter a valid email address.",
                 )),
             },
-            None if creating => errors.push(problem(
-                "address",
-                "required",
-                "an email address is required",
-            )),
+            None if creating => {
+                errors.push(problem("address", "required", "Enter an email address."))
+            }
             None => {}
         },
         ChannelKind::Slack | ChannelKind::Discord => match &input.webhook_url {
@@ -314,11 +312,7 @@ pub fn apply(
                 }
             }
             None if creating => {
-                errors.push(problem(
-                    "webhook_url",
-                    "required",
-                    "the webhook URL is required",
-                ));
+                errors.push(problem("webhook_url", "required", "Enter the webhook URL."));
             }
             None => {}
         },
@@ -330,13 +324,13 @@ pub fn apply(
                 Some(_) => errors.push(problem(
                     "bot_token",
                     "invalid_token",
-                    "not a Telegram bot token (it looks like 123456789:AA...)",
+                    "Enter a Telegram bot token like 123456789:AA…",
                 )),
                 None if creating => {
                     errors.push(problem(
                         "bot_token",
                         "required",
-                        "the bot token is required",
+                        "Enter the Telegram bot token.",
                     ));
                 }
                 None => {}
@@ -348,11 +342,9 @@ pub fn apply(
                 Some(_) => errors.push(problem(
                     "chat_id",
                     "invalid_chat_id",
-                    "a chat ID is a number (like -1001234567890) or @channelname",
+                    "Enter a chat ID like -1001234567890 or @channelname.",
                 )),
-                None if creating => {
-                    errors.push(problem("chat_id", "required", "the chat ID is required"))
-                }
+                None if creating => errors.push(problem("chat_id", "required", "Enter a chat ID.")),
                 None => {}
             }
         }
@@ -365,7 +357,7 @@ pub fn apply(
                     }
                     Err(m) => errors.push(problem("url", "invalid_url", m)),
                 },
-                None if creating => errors.push(problem("url", "required", "the URL is required")),
+                None if creating => errors.push(problem("url", "required", "Enter a URL.")),
                 None => {}
             }
             match &input.signing_secret {
@@ -375,7 +367,7 @@ pub fn apply(
                 Some(_) => errors.push(problem(
                     "signing_secret",
                     "invalid_secret",
-                    "use 24 to 256 characters (or leave it out to have one generated)",
+                    "Use 24 to 256 characters or leave this empty for Kubeify to generate one.",
                 )),
                 None if creating => match sign::generate_secret() {
                     Ok(s) => {
@@ -385,7 +377,7 @@ pub fn apply(
                     Err(_) => errors.push(problem(
                         "signing_secret",
                         "unavailable",
-                        "cannot generate a secret right now; try again",
+                        "Kubeify couldn’t generate a secret. Try again.",
                     )),
                 },
                 None => {}
@@ -439,22 +431,26 @@ pub async fn send(
     msg: &Message,
 ) -> Result<(), SendError> {
     let official_only = state.config.notifications.official_hosts_only;
-    let kind = ChannelKind::parse(&ch.kind)
-        .ok_or_else(|| SendError::permanent(format!("unknown channel kind '{}'", ch.kind)))?;
+    let kind = ChannelKind::parse(&ch.kind).ok_or_else(|| {
+        SendError::permanent(format!(
+            "Kubeify doesn’t recognize the channel type “{}”.",
+            ch.kind
+        ))
+    })?;
     match kind {
         ChannelKind::Email => {
             let to = ch
                 .config
                 .get("address")
                 .and_then(Value::as_str)
-                .ok_or_else(|| SendError::permanent("the channel has no address"))?;
+                .ok_or_else(|| SendError::permanent("Add an email address to this channel."))?;
             send_email(state, to, msg).await
         }
         ChannelKind::Slack | ChannelKind::Discord => {
             let raw = creds
                 .url
                 .as_deref()
-                .ok_or_else(|| SendError::permanent("the channel has no webhook URL"))?;
+                .ok_or_else(|| SendError::permanent("Add a webhook URL to this channel."))?;
             let target = if kind == ChannelKind::Slack {
                 Target::Slack
             } else {
@@ -478,19 +474,19 @@ pub async fn send(
             let token = creds
                 .bot_token
                 .as_deref()
-                .ok_or_else(|| SendError::permanent("the channel has no bot token"))?;
+                .ok_or_else(|| SendError::permanent("Add a Telegram bot token to this channel."))?;
             let chat = ch
                 .config
                 .get("chat_id")
                 .and_then(Value::as_str)
-                .ok_or_else(|| SendError::permanent("the channel has no chat ID"))?;
+                .ok_or_else(|| SendError::permanent("Add a chat ID to this channel."))?;
             let base = state
                 .config
                 .notifications
                 .telegram_api_base
                 .trim_end_matches('/');
             let url = url::Url::parse(&format!("{base}/bot{token}/sendMessage"))
-                .map_err(|_| SendError::permanent("the Telegram API address is not valid"))?;
+                .map_err(|_| SendError::permanent("Check the Telegram API address."))?;
             let body = format::telegram(msg, chat);
             net::post_json(
                 state,
@@ -504,11 +500,11 @@ pub async fn send(
             let raw = creds
                 .url
                 .as_deref()
-                .ok_or_else(|| SendError::permanent("the channel has no URL"))?;
+                .ok_or_else(|| SendError::permanent("Add a URL to this channel."))?;
             let secret = creds
                 .signing_secret
                 .as_deref()
-                .ok_or_else(|| SendError::permanent("the channel has no signing secret"))?;
+                .ok_or_else(|| SendError::permanent("Add a signing secret to this channel."))?;
             let url = net::check_url(raw, Target::Webhook, official_only)
                 .map_err(SendError::Permanent)?;
             let body = serde_json::to_vec(&format::webhook_payload(ev, msg)).unwrap_or_default();
@@ -534,7 +530,7 @@ pub async fn send_email(state: &AppState, to: &str, msg: &Message) -> Result<(),
         Ok(()) => Ok(()),
         Err(MailError::Transient(m)) => Err(SendError::transient(m)),
         Err(MailError::NotConfigured) => Err(SendError::permanent(
-            "mail is not configured; an instance admin must set up a mail provider",
+            "Ask a Kubeify admin to set up email first.",
         )),
         Err(MailError::Db(e)) => Err(SendError::transient(e.to_string())),
         Err(e) => Err(SendError::permanent(e.to_string())),

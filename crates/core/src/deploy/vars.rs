@@ -104,11 +104,11 @@ pub enum Segment {
 #[non_exhaustive]
 pub enum TemplateError {
     /// `${{` without `}}`.
-    #[error("unterminated reference: '${{{{' without a closing '}}}}'")]
+    #[error("Close the variable reference that starts with ${{{{ by adding }}}}.")]
     Unterminated,
     /// Malformed reference body.
     #[error(
-        "invalid reference '{0}': use NAME, environment.NAME, shared.GROUP.NAME or RESOURCE.NAME"
+        "Check the reference “{0}”. Use NAME, environment.NAME, shared.GROUP.NAME or RESOURCE.NAME."
     )]
     Invalid(String),
 }
@@ -351,7 +351,7 @@ pub enum ResolveError {
         error: TemplateError,
     },
     /// A reference names nothing.
-    #[error("{name}: {reference} does not exist")]
+    #[error("{name} refers to {reference}, which doesn’t exist. Check the variable name.")]
     Unknown {
         /// Variable.
         name: String,
@@ -360,7 +360,7 @@ pub enum ResolveError {
     },
     /// A `shared.GROUP.NAME` reference to a group that is not attached to
     /// the resource being resolved.
-    #[error("{name}: {reference} needs the shared group '{group}' attached to {resource}")]
+    #[error("To use {reference} in {name}, attach the shared group “{group}” to {resource}.")]
     NotAttached {
         /// Variable.
         name: String,
@@ -374,7 +374,7 @@ pub enum ResolveError {
     /// A `RESOURCE.NAME` reference to a resource whose variables (or
     /// secrets) neither the definition's author nor the initiator may read.
     #[error(
-        "{name}: {reference} reads {resource}, whose {what} neither the variable's author nor the deploy initiator may read"
+        "{name} uses {reference}. Neither the person who set the variable nor the person who started the deploy can read the {what} of {resource}."
     )]
     Forbidden {
         /// Variable.
@@ -387,7 +387,7 @@ pub enum ResolveError {
         what: &'static str,
     },
     /// A reference cycle.
-    #[error("{name}: reference cycle {}", .chain.join(" → "))]
+    #[error("{name} refers back to itself. Change one of these references: {}", .chain.join(" → "))]
     Cycle {
         /// Variable.
         name: String,
@@ -978,7 +978,7 @@ mod tests {
         assert_eq!(by["X"].code(), "reference_cycle");
         assert_eq!(
             by["X"].to_string(),
-            "X: reference cycle X → Y → Z → X",
+            "X refers back to itself. Change one of these references: X → Y → Z → X",
             "names the chain"
         );
         assert_eq!(by["SELF"].code(), "reference_cycle");

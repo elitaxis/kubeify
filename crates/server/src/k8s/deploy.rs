@@ -88,7 +88,7 @@ pub async fn client(state: &AppState, cluster: Uuid) -> Result<kube::Client, Cor
     let a = state
         .k8s
         .access()
-        .ok_or_else(|| unavailable("no Kubernetes cluster access is configured"))?;
+        .ok_or_else(|| unavailable("Set up access to a Kubernetes cluster."))?;
     a.client(cluster).await
 }
 
@@ -132,7 +132,7 @@ pub fn snapshot_overrides(config: &Value) -> Result<Vec<OverridePatch>, CoreErro
         Value::Null => Ok(Vec::new()),
         v => serde_json::from_value(v.clone()).map_err(|e| {
             CoreError::Conflict(format!(
-                "the release's override patches cannot be read ({e}); fix the patches and deploy again"
+                "Check the changes to Kubernetes settings and deploy again. Kubeify couldn’t read them. Details: {e}"
             ))
         }),
     }
@@ -141,14 +141,13 @@ pub fn snapshot_overrides(config: &Value) -> Result<Vec<OverridePatch>, CoreErro
 /// Loads a release from its deployment row (`image`: the pinned image).
 pub async fn load_release(state: &AppState, d: &Deployment) -> Result<LoadedRelease, CoreError> {
     let spec = spec_of(&d.config)?;
-    let image = d
-        .image_digest
-        .clone()
-        .ok_or_else(|| CoreError::Conflict("the release has no pinned image".into()))?;
+    let image = d.image_digest.clone().ok_or_else(|| {
+        CoreError::Conflict("This version has no exact image version set.".into())
+    })?;
     let ct = d
         .secrets_ciphertext
         .as_deref()
-        .ok_or_else(|| CoreError::Conflict("the release has no snapshot".into()))?;
+        .ok_or_else(|| CoreError::Conflict("This version has no saved settings.".into()))?;
     let bundle = snapshot::open_bundle(&state.keyring, d.org_id, d.resource_id, ct).await?;
     Ok(LoadedRelease {
         id: d.release_id.unwrap_or(d.id),
@@ -315,7 +314,7 @@ impl Context {
                 && crate::clusters::registry::in_managed_registry(state, image).await?
             {
                 return Err(CoreError::Conflict(format!(
-                    "{image} is in Kubeify's managed registry, which only provisioned clusters can pull from (its nodes hold a registry credential on the mesh); for an imported cluster, set an external registry for the org (Settings, Registry) and deploy again"
+                    "Only clusters set up by Kubeify can download {image} from its image registry. For an imported cluster, set up an external image registry in the organization’s settings and deploy again."
                 )));
             }
             let own = crate::deploy::build::own_auth_for(state, resource, image).await?;
@@ -486,7 +485,7 @@ pub async fn check_foreign(
         Ok(())
     } else {
         Err(format!(
-            "{} already belong to another resource of the environment; rename this resource (or its cron jobs and volumes) so the generated names differ",
+            "Another resource in this environment already uses {}. Rename this resource, its scheduled jobs or its storage volumes.",
             taken.join(", ")
         ))
     }
@@ -726,8 +725,7 @@ fn restore_held(
     let held = |o: &Object| o.kind == Kind::PersistentVolumeClaim && planned.contains(&o.name);
     if !stopping && let Some(o) = objects.iter().find(|o| held(o)) {
         return Err(format!(
-            "a restore is replacing the volume claim {} from its snapshot; deploy once it \
-             finished (or abandon its recovery)",
+            "A restore is replacing storage volume {} from a snapshot. Wait for it to finish or abandon recovery, then deploy.",
             o.name
         ));
     }
@@ -757,7 +755,7 @@ pub async fn claim_locks(
         .map_err(|e| format!("volume claim locks: {e}"))?
         .ok_or_else(|| {
             format!(
-                "a restore of the volume claim(s) {} kept them locked; try again",
+                "A restore is still using storage volumes ({}). Try again later.",
                 claims.join(", ")
             )
         })
@@ -987,7 +985,7 @@ impl Run<'_> {
         let Some(hook) = hook else {
             return Ok(());
         };
-        self.stage(&format!("running the {phase}-deploy hook"))
+        self.stage(&format!("Running the {phase}-deploy command"))
             .await;
         let layout = Layout {
             tracks: vec![track(
@@ -1030,8 +1028,7 @@ impl Run<'_> {
                 .is_some();
         let job_name = if started_before {
             self.log(&format!(
-                "the {phase}-deploy hook Job {legacy} started before Kubeify was upgraded: \
-                 waiting for it instead of starting another"
+                "The {phase}-deploy command ({legacy}) started before the Kubeify update. Waiting for it to finish to avoid running it twice."
             ))
             .await;
             legacy
@@ -1058,10 +1055,13 @@ impl Run<'_> {
         }
         match p {
             Progress::Ready => {
-                self.log(&format!("{phase}-deploy hook succeeded")).await;
+                self.log(&format!("The {phase}-deploy command finished."))
+                    .await;
                 Ok(())
             }
-            Progress::Failed(m) | Progress::Waiting(m) => Err(format!("{phase}-deploy hook: {m}")),
+            Progress::Failed(m) | Progress::Waiting(m) => {
+                Err(format!("The {phase}-deploy command failed. Details: {m}"))
+            }
         }
     }
 }
@@ -1203,7 +1203,7 @@ async fn run_locked(
         stopping: trigger == Trigger::Stop,
     };
     run.log(&format!(
-        "Kubernetes: cluster {}, namespace {}",
+        "Kubernetes cluster {} (namespace {})",
         target.cluster.cluster_id, target.namespace
     ))
     .await;
@@ -1238,7 +1238,7 @@ async fn run_locked(
         Trigger::Build => {
             return Ok(End::failed(
                 "deploy_failed",
-                "a build-only deployment rolls nothing out",
+                "Build only. Nothing will be deployed.",
                 true,
             ));
         }
@@ -1246,7 +1246,7 @@ async fn run_locked(
             let Some(new) = new_release else {
                 return Ok(End::failed(
                     "deploy_failed",
-                    "the release has no pinned image",
+                    "This version has no exact image version set.",
                     true,
                 ));
             };
@@ -1256,7 +1256,7 @@ async fn run_locked(
             let Some(cur) = current.or(new_release) else {
                 return Ok(End::failed(
                     "no_release",
-                    "the resource has no release in the cluster yet; deploy it first",
+                    "Deploy this resource to the cluster first.",
                     true,
                 ));
             };
@@ -1277,7 +1277,7 @@ async fn run_locked(
         {
             Ok(removed) if !removed.is_empty() => {
                 run.log(&format!(
-                    "the first release failed: removed its objects ({})",
+                    "The first deploy failed. Kubeify removed what it created ({}).",
                     removed.join(", ")
                 ))
                 .await;
@@ -1285,7 +1285,7 @@ async fn run_locked(
             Ok(_) => {}
             Err(e) => {
                 run.log(&format!(
-                    "the first release failed and its objects could not be removed ({e}); deleting the resource removes them"
+                    "The first deploy failed. Delete the resource to remove what Kubeify couldn’t clean up. Details: {e}"
                 ))
                 .await;
             }
@@ -1328,7 +1328,10 @@ async fn run_locked(
                     kubeify_core::cluster::ClusterId::from_uuid(target.cluster.cluster_id),
                     None,
                     "warning",
-                    &format!("Published port collision (resource {}): {m}", resource.id),
+                    &format!(
+                        "Another resource ({}) uses this port. Details: {m}",
+                        resource.id
+                    ),
                 )
                 .await;
             }
@@ -1338,7 +1341,7 @@ async fn run_locked(
     if job.cancel_reason().is_some() && out.end.state != DeploymentState::Succeeded {
         return Ok(End::cancelled(
             "cancelled",
-            "cancelled; the previous release keeps serving",
+            "Cancelled. The previous version is still live.",
         ));
     }
     Ok(out.end)
@@ -1491,7 +1494,8 @@ async fn release_inner(
     }
     let serving = serving_workload(&run.ctx.resource.slug, recorded);
     if !matches!(strategy, RolloutStrategy::BlueGreen {}) && serving != run.ctx.resource.slug {
-        run.log("leaving blue-green: the new release starts next to the serving color and takes over once ready").await;
+        run.log("The new version starts alongside the running version and takes over when ready.")
+            .await;
         let target = SwitchTarget {
             name: run.ctx.resource.slug.clone(),
             color: None,
@@ -1555,13 +1559,11 @@ async fn roll_back_inner(
     serving_now: Option<ServingNow<'_>>,
 ) -> bool {
     let Some(prev) = prev else {
-        run.log(&format!(
-            "{why}; there is no previous release to roll back to"
-        ))
-        .await;
+        run.log(&format!("{why} There’s no previous version to restore."))
+            .await;
         return false;
     };
-    run.log(&format!("{why}; rolling back to the previous release"))
+    run.log(&format!("{why} Restoring the previous version."))
         .await;
     let workload = serving_workload(&run.ctx.resource.slug, recorded);
     let color = recorded
@@ -1615,14 +1617,14 @@ async fn roll_back_inner(
             // restoring the previous release alone (below).
             restore
                 .log(&format!(
-                    "cannot bring the previous color back next to {} ({m}); restoring the previous release alone",
+                    "Kubeify couldn’t start the previous version alongside {}. Restoring the previous version alone. Details: {m}",
                     now.workload
                 ))
                 .await;
         } else if let Progress::Failed(m) | Progress::Waiting(m) = restore.wait(&workload).await {
             restore
                 .log(&format!(
-                    "the previous color is not ready ({m}); {} keeps serving",
+                    "The previous version isn’t ready ({m}). {} is still live.",
                     now.workload
                 ))
                 .await;
@@ -1632,18 +1634,22 @@ async fn roll_back_inner(
     match restore.apply(&[prev], &layout, true).await {
         Ok(_) => match restore.wait(&workload).await {
             Progress::Ready => {
-                restore.log("the previous release serves again").await;
+                restore.log("The previous version is live again.").await;
                 true
             }
             Progress::Failed(m) | Progress::Waiting(m) => {
                 restore
-                    .log(&format!("the previous release is not healthy either: {m}"))
+                    .log(&format!(
+                        "The previous version also failed its health check. Details: {m}"
+                    ))
                     .await;
                 true
             }
         },
         Err(m) => {
-            restore.log(&format!("rollback failed: {m}")).await;
+            restore
+                .log(&format!("The rollback failed. Details: {m}"))
+                .await;
             false
         }
     }
@@ -1681,7 +1687,7 @@ async fn rolling_inner(
         weights: Vec::new(),
         restart_nonce: None,
     };
-    run.stage("rolling out").await;
+    run.stage("Starting the new version").await;
     // Switching from blue-green: keep the serving color until the rolling
     // workload is ready (prune removes it afterwards).
     let hash = match run.apply(&[new], &layout, false).await {
@@ -1694,7 +1700,7 @@ async fn rolling_inner(
             current,
             recorded,
             replicas,
-            &format!("the new release did not become ready: {m}"),
+            &format!("The new version didn’t become ready. Details: {m}"),
             None,
         )
         .await;
@@ -1819,7 +1825,7 @@ async fn switch_to_inner(
         start.tracks.push(track(new_name.clone(), 0, n, new_label));
     }
     start.restart_nonce = recorded.and_then(|w| w.restart_nonce.clone());
-    run.stage(&format!("starting {new_name}")).await;
+    run.stage(&format!("Starting {new_name}")).await;
     if let Err(m) = run.apply(&releases, &start, false).await {
         return failed("kubernetes_apply_failed", m, true);
     }
@@ -1829,7 +1835,7 @@ async fn switch_to_inner(
             current,
             recorded,
             replicas,
-            &format!("{new_name} did not become ready: {m}"),
+            &format!("{new_name} didn’t become ready. Details: {m}"),
             None,
         )
         .await;
@@ -1838,7 +1844,7 @@ async fn switch_to_inner(
     // 2. Switch the Service to the new color. A blue-green standby keeps
     //    its pods until the post-deploy hook passed, so switching back is
     //    instant; then it goes to zero (kept for a later switch back).
-    run.stage(&format!("switching traffic to {new_name}")).await;
+    run.stage(&format!("Sending traffic to {new_name}")).await;
     let mut switch = Layout {
         tracks: vec![track(new_name.clone(), 0, n, new_label)],
         ..Layout::default()
@@ -1871,11 +1877,11 @@ async fn switch_to_inner(
             workload: &new_name,
             color: new_color,
         };
-        let why = format!("{new_name} is not ready after the switch: {m}");
+        let why = format!("{new_name} wasn’t ready after the switch. Details: {m}");
         let kept = roll_back(run, current, recorded, replicas, &why, Some(now)).await;
         return failed("rollout_failed", m, kept);
     }
-    run.log(&format!("traffic switched to {new_name}")).await;
+    run.log(&format!("Traffic now goes to {new_name}.")).await;
     if let Err(m) = run.hook(new, "post").await {
         // Switch back to the old color (still at full size).
         let now = ServingNow {
@@ -1892,12 +1898,17 @@ async fn switch_to_inner(
         }
         match run.apply(&switch_releases, &switch, true).await {
             Ok(h) => {
-                run.log(&format!("{serving} scaled to zero (standby)"))
-                    .await;
+                run.log(&format!(
+                    "Stopped all copies of {serving}. It’s on standby."
+                ))
+                .await;
                 h
             }
             Err(m) => {
-                run.log(&format!("scaling {serving} to zero: {m}")).await;
+                run.log(&format!(
+                    "Kubeify couldn’t stop all copies of {serving}. Details: {m}"
+                ))
+                .await;
                 hash
             }
         }
@@ -1978,7 +1989,7 @@ async fn canary_inner(
             restart_nonce: nonce.clone(),
         };
         run.stage(&format!(
-            "canary step {}: {weight}% of traffic",
+            "Trial step {}: {weight}% of traffic",
             completed + 1
         ))
         .await;
@@ -1992,13 +2003,13 @@ async fn canary_inner(
                 cur,
                 recorded,
                 replicas,
-                &format!("the canary did not become ready: {m}"),
+                &format!("The trial version didn’t become ready. Details: {m}"),
             )
             .await;
             return failed("canary_failed", m, kept);
         }
         run.log(&format!(
-            "canary takes {weight}% of traffic; holding {pause} s"
+            "Sending {weight}% of traffic to the trial version for {pause} seconds."
         ))
         .await;
         let before =
@@ -2028,8 +2039,10 @@ async fn canary_inner(
             );
             let unhealthy = match p {
                 Ok(Progress::Failed(m)) => Some(m),
-                Ok(Progress::Waiting(m)) => Some(format!("the canary is no longer ready ({m})")),
-                _ if restarts > 0 => Some(format!("the canary restarted {restarts} times")),
+                Ok(Progress::Waiting(m)) => Some(format!(
+                    "The trial version is no longer ready. Details: {m}"
+                )),
+                _ if restarts > 0 => Some(format!("The trial version restarted {restarts} times.")),
                 _ => None,
             };
             if let Some(m) = unhealthy {
@@ -2048,7 +2061,7 @@ async fn canary_inner(
                         requests,
                     } => {
                         let m = format!(
-                            "the canary's error rate was {rate_percent:.1}% over {requests} requests (threshold {max}%)"
+                            "The trial version failed {rate_percent:.1}% of {requests} requests. The limit is {max}%."
                         );
                         let kept = abort_canary(run, cur, recorded, replicas, &m).await;
                         return failed("canary_error_rate", m, kept);
@@ -2058,20 +2071,20 @@ async fn canary_inner(
                         requests,
                     } => {
                         run.log(&format!(
-                            "error rate {rate_percent:.1}% over {requests} requests"
+                            "Errors on {rate_percent:.1}% of {requests} requests."
                         ))
                         .await;
                     }
                     ErrorRateVerdict::TooFewRequests { requests } => {
                         run.log(&format!(
-                            "only {requests} requests reached the canary; judged on pod health"
+                            "Only {requests} requests reached the trial version. Kubeify used health checks to decide whether to continue."
                         ))
                         .await;
                     }
                 },
                 _ if !metrics_noted => {
                     metrics_noted = true;
-                    run.log("Traefik metrics are not readable; canary steps are judged on pod health only").await;
+                    run.log("Kubeify couldn’t read web traffic measurements. Only copy health checks will determine whether the trial continues.").await;
                 }
                 _ => {}
             }
@@ -2080,7 +2093,7 @@ async fn canary_inner(
     }
     // Promote: the stable workload takes the new release while the canary
     // keeps its share, then the canary goes.
-    run.stage("promoting the canary").await;
+    run.stage("Switching to the trial version").await;
     let last = c.steps.last().map_or(50, |s| s.weight_percent);
     let promote = Layout {
         tracks: vec![
@@ -2170,7 +2183,7 @@ async fn abort_canary_inner(
     why: &str,
 ) -> bool {
     run.log(&format!(
-        "{why}; sending all traffic back to the stable release"
+        "{why} Sending all traffic back to the stable version."
     ))
     .await;
     let stable = serving_workload(&run.ctx.resource.slug, recorded);
@@ -2197,13 +2210,15 @@ async fn abort_canary_inner(
     match restore.apply(&[cur], &layout, true).await {
         Ok(_) => {
             restore
-                .log("the canary was removed; the stable release serves everything")
+                .log("Kubeify removed the trial version. All traffic goes to the stable version.")
                 .await;
             true
         }
         Err(m) => {
             restore
-                .log(&format!("removing the canary failed: {m}"))
+                .log(&format!(
+                    "Kubeify couldn’t remove the trial version. Details: {m}"
+                ))
                 .await;
             false
         }
@@ -2316,14 +2331,14 @@ pub async fn anchor_server(
     spec: &ResourceSpec,
 ) -> Result<kubeify_core::ServerId, crate::error::ApiError> {
     let not_placed = || -> crate::error::ApiError {
-        CoreError::Conflict("the resource is not placed on a server".into()).into()
+        CoreError::Conflict("Choose a server for this resource first.".into()).into()
     };
     if target(state, resource.environment_id).await?.is_none() {
         return Err(not_placed());
     }
     if matches!(spec.source, Some(kubeify_core::deploy::Source::Compose(_))) {
         return Err(CoreError::Conflict(
-            "compose stacks run in Docker mode only; deploy each service as its own resource in a Kubernetes environment".into(),
+            "Compose needs Docker mode. Deploy each service separately in Kubernetes.".into(),
         )
         .into());
     }
@@ -2334,8 +2349,7 @@ pub async fn anchor_server(
         let servers = kubeify_db::servers::list_servers(&state.pool, false).await?;
         return pick_pull_server(&servers, resource.org_id).ok_or_else(|| {
             crate::error::ApiError::from(CoreError::Conflict(
-                "no online server with Docker that is shared or dedicated to this org can \
-                 resolve the image for the cluster"
+                "To find the image, connect a shared server or one reserved for this organization with Docker running."
                     .into(),
             ))
         });
@@ -2344,7 +2358,7 @@ pub async fn anchor_server(
         .await
         .map_err(|(code, msg)| {
             crate::error::ApiError::from(CoreError::Conflict(format!(
-                "no server can build or pull for the cluster ({code}): {msg}"
+                "No server can build or download this image for the cluster ({code}). Details: {msg}"
             )))
         })
 }

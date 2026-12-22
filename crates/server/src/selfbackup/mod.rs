@@ -103,9 +103,7 @@ impl JobHandler for SelfBackupHandler {
     type Job = SelfBackupJob;
 
     async fn handle(&self, job: SelfBackupJob, ctx: JobContext) -> Result<(), JobError> {
-        let _ = ctx
-            .progress(Some(0), "dumping the control-plane database")
-            .await;
+        let _ = ctx.progress(Some(0), "Exporting Kubeify’s database").await;
         let pipeline = pipeline_for(&self.state);
         let status = perform(&self.state, pipeline.as_ref(), job.backup_id, &|| {
             ctx.is_cancelled()
@@ -216,7 +214,7 @@ impl Schedule {
             errors.push(kubeify_core::FieldError {
                 field: "timezone".into(),
                 code: "timezone_unknown".into(),
-                message: "an IANA time zone such as UTC or Europe/Berlin".into(),
+                message: "Enter a time zone such as Europe/Berlin or UTC.".into(),
             });
         }
         match (cron, tz) {
@@ -280,7 +278,7 @@ pub async fn tick(state: &AppState, now: OffsetDateTime) -> Result<Option<Uuid>,
                 scheduled_for: None,
                 requested_by: None,
                 missed_count: missed,
-                error: "the control plane was not running at the scheduled time",
+                error: "The main Kubeify server wasn’t running at the scheduled time.",
             },
         )
         .await?;
@@ -310,7 +308,7 @@ pub async fn tick(state: &AppState, now: OffsetDateTime) -> Result<Option<Uuid>,
                     scheduled_for: None,
                     requested_by: None,
                     missed_count: 1,
-                    error: "the previous self-backup was still running",
+                    error: "The previous backup of Kubeify was still running.",
                 },
             )
             .await?;
@@ -338,7 +336,7 @@ pub async fn reap_stuck(state: &AppState) -> Result<usize, Error> {
     let mut n = 0;
     for id in db::stuck(&state.pool).await? {
         let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-        let msg = "the self-backup was interrupted (the control plane stopped during the run)";
+        let msg = "The backup was interrupted when the main Kubeify server stopped.";
         if db::finish(
             &mut *tx,
             id,
@@ -421,12 +419,14 @@ pub async fn run_now(
     db::lock_settings(&mut tx).await?;
     if let Some(active) = db::active(&mut *tx).await? {
         return Err(Error::Conflict(format!(
-            "self-backup {active} is still running; wait for it to finish"
+            "Wait for the current backup of Kubeify to finish (ID {active})."
         )));
     }
     let id = queue(state, &mut tx, trigger, None, requested_by)
         .await?
-        .ok_or_else(|| Error::Conflict("a self-backup is already queued".into()))?;
+        .ok_or_else(|| {
+            Error::Conflict("A backup of Kubeify is already waiting to start.".into())
+        })?;
     tx.commit().await.map_err(DbError::from)?;
     Ok(id)
 }
@@ -473,8 +473,7 @@ fn problem(code: &str, e: &Error) -> SelfBackupProblem {
 
 fn no_recovery_key() -> Error {
     Error::PreconditionFailed(
-        "no recovery key is set: run `kubeify backup recovery-key export` on the control-plane \
-         host first (self-backups are only useful with it)"
+        "You need a recovery key to restore Kubeify. Run `kubeify backup recovery-key export` on the main Kubeify server first."
             .into(),
     )
 }
@@ -486,9 +485,7 @@ async fn signing_key(
 ) -> Result<ManifestSigningKey, Error> {
     let missing = || {
         Error::PreconditionFailed(
-            "the recovery key was set before self-backups were signed: export a new one \
-             (`kubeify backup recovery-key export --rotate`) so backups get a manifest signature \
-             that `kubeify restore` can check"
+            "Your recovery key predates signed backups. Run `kubeify backup recovery-key export --rotate` to create a key that lets `kubeify restore` verify future backups."
                 .into(),
         )
     };
@@ -518,7 +515,7 @@ pub async fn problems(state: &AppState) -> Result<Vec<SelfBackupProblem>, Error>
             if let Err(e) = RecoveryPublicKey::parse(k) {
                 out.push(SelfBackupProblem {
                     code: "invalid_recovery_key".into(),
-                    message: format!("the stored recovery key is invalid: {e}"),
+                    message: format!("Kubeify can’t read the saved recovery key. Details: {e}"),
                 });
             } else if let Err(e) = signing_key(state, &settings).await {
                 out.push(problem("no_signing_key", &e));
@@ -528,7 +525,7 @@ pub async fn problems(state: &AppState) -> Result<Vec<SelfBackupProblem>, Error>
     if db::destination_ids(&state.pool).await?.is_empty() {
         out.push(SelfBackupProblem {
             code: "no_destination".into(),
-            message: "no self-backup destination is configured".into(),
+            message: "Choose a destination for Kubeify backups first.".into(),
         });
     }
     if let Err(e) = state.keyring.export_master_key() {
@@ -536,7 +533,7 @@ pub async fn problems(state: &AppState) -> Result<Vec<SelfBackupProblem>, Error>
             code: "no_master_key".into(),
             message: match e {
                 crate::secrets::CryptoError::NotConfigured => {
-                    "secrets encryption is not configured (no master key)".into()
+                    "Kubeify needs a master key to encrypt secrets. Ask a Kubeify admin to set one up.".into()
                 }
                 other => other.to_string(),
             },
@@ -568,14 +565,16 @@ pub async fn preflight(state: &AppState) -> Result<Prepared, Error> {
         .ok_or_else(no_recovery_key)
         .and_then(|k| {
             RecoveryPublicKey::parse(k).map_err(|e| {
-                Error::PreconditionFailed(format!("the stored recovery key is invalid: {e}"))
+                Error::PreconditionFailed(format!(
+                    "Kubeify can’t read the saved recovery key. Details: {e}"
+                ))
             })
         })?;
     let signing_key = signing_key(state, &settings).await?;
     let destinations = db::destination_ids(&state.pool).await?;
     if destinations.is_empty() {
         return Err(Error::PreconditionFailed(
-            "no self-backup destination is configured".into(),
+            "Choose a destination for Kubeify backups first.".into(),
         ));
     }
     // The master key is sealed into the backup for the recovery key: a key
@@ -583,9 +582,10 @@ pub async fn preflight(state: &AppState) -> Result<Prepared, Error> {
     // are held locally). Only a provider that never releases its key (none
     // ships today) or no master key at all stops the backup here.
     state.keyring.export_master_key().map_err(|e| match e {
-        crate::secrets::CryptoError::NotConfigured => {
-            Error::PreconditionFailed("secrets encryption is not configured (no master key)".into())
-        }
+        crate::secrets::CryptoError::NotConfigured => Error::PreconditionFailed(
+            "Kubeify needs a master key to encrypt secrets. Ask a Kubeify admin to set one up."
+                .into(),
+        ),
         other => Error::PreconditionFailed(other.to_string()),
     })?;
     let install: InstallSettings = settings
@@ -645,8 +645,7 @@ fn check_signing_agent(name: &str, version: &str) -> Result<(), Error> {
     };
     if v < min {
         return Err(Error::PreconditionFailed(format!(
-            "the agent on control-plane host {name} runs {v}, which cannot sign self-backups \
-             (needs {min} or later): update that agent first"
+            "The Kubeify agent on main server {name} runs {v}. Update it to {min} or later so it can sign backups."
         )));
     }
     Ok(())
@@ -654,8 +653,7 @@ fn check_signing_agent(name: &str, version: &str) -> Result<(), Error> {
 
 fn no_agent() -> Error {
     Error::Unavailable(
-        "the control-plane host's agent is not connected, so the database cannot be dumped; \
-         check `kubeify status` on the control-plane host"
+        "Kubeify can’t export its database because the main server isn’t connected. Check `kubeify status` on the main Kubeify server."
             .into(),
     )
 }
@@ -715,7 +713,7 @@ pub async fn perform(
         .map_err(JobError::retryable)?
     else {
         return Err(JobError::permanent(format!(
-            "self-backup {id} does not exist"
+            "Kubeify couldn’t find the backup with ID {id}."
         )));
     };
     if !matches!(row.status.as_str(), "queued" | "running") {
@@ -931,20 +929,18 @@ pub fn check_signed(
 ) -> Result<(), Error> {
     let refuse = |why: &str| {
         Error::PreconditionFailed(format!(
-            "the self-backup is not usable for disaster recovery ({why}); the control-plane \
-             host's agent may be too old to sign self-backups (it needs {MIN_SIGNING_AGENT} or \
-             later): update that agent and run the backup again"
+            "You can’t recover Kubeify from this backup ({why}). Update the Kubeify agent on the main server to {MIN_SIGNING_AGENT} or later so it can sign backups, then back up again."
         ))
     };
-    let m = manifest.ok_or_else(|| refuse("the agent returned no manifest"))?;
+    let m = manifest.ok_or_else(|| refuse("The server didn’t return a backup file list."))?;
     if m.meta.backup_id != id {
-        return Err(refuse("the manifest belongs to another backup"));
+        return Err(refuse("The file list belongs to another backup."));
     }
     if m.signature.is_none() {
-        return Err(refuse("its manifest is not signed"));
+        return Err(refuse("The backup file list is unsigned."));
     }
     m.verify_signature(verify_key)
-        .map_err(|_| refuse("its manifest signature does not match the signing key"))
+        .map_err(|_| refuse("The signature on the file list doesn’t match the signing key."))
 }
 
 /// Removes backups the retention policy no longer keeps (from every
@@ -1016,7 +1012,7 @@ async fn delete_copies(
             .map(|mut d| {
                 if from.contains(&d.id) {
                     d.ok = false;
-                    d.error = "removed by retention".into();
+                    d.error = "Removed according to the backup schedule.".into();
                 }
                 d
             })

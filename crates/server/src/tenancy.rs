@@ -62,9 +62,7 @@ pub async fn bootstrap_first_owner(
     meta: &RequestMeta,
 ) -> Result<Org, CoreError> {
     if tenancy::count_orgs(&mut *conn).await? > 0 {
-        return Err(CoreError::Conflict(
-            "setup has already been completed".to_owned(),
-        ));
+        return Err(CoreError::Conflict("Kubeify is already set up.".to_owned()));
     }
     let name = DisplayName::parse(org_name).map_err(|e| CoreError::invalid("org_name", &e))?;
     let slug = Slug::suggest(name.as_str())
@@ -72,7 +70,7 @@ pub async fn bootstrap_first_owner(
     let org = tenancy::create_org(&mut *conn, &slug, name.as_str(), true)
         .await
         .map_err(|e| match e.unique_violation() {
-            Some(_) => CoreError::Conflict("setup has already been completed".to_owned()),
+            Some(_) => CoreError::Conflict("Kubeify is already set up.".to_owned()),
             None => e.into(),
         })?;
     let scope = Scope::Org { org_id: org.id };
@@ -200,7 +198,7 @@ pub async fn inviter_may_grant(
     let lacks = || {
         refused(
             "inviter_lacks_rights",
-            "The person who sent this invite can no longer grant this role. Ask an admin of the organization for a new invite.",
+            "The person who invited you can no longer grant this role. Ask an organization admin for a new invitation.",
         )
     };
     let Some(by) = invite.created_by else {
@@ -300,7 +298,10 @@ pub async fn decline_invite(
 ) -> Result<(), InviteError> {
     let invite = own_invite(conn, id, user).await?;
     if !is_pending(&invite) {
-        return Err(refused("invite_invalid", "this invite is no longer valid"));
+        return Err(refused(
+            "invite_invalid",
+            "This invitation is no longer valid. Ask an organization admin for a new one.",
+        ));
     }
     tenancy::revoke_invite(&mut *conn, invite.id, Some(user.id)).await?;
     audit::record(
@@ -357,12 +358,15 @@ async fn accept_locked(
     via: &'static str,
 ) -> Result<AcceptedInvite, InviteError> {
     if !is_pending(&invite) {
-        return Err(refused("invite_invalid", "this invite is no longer valid"));
+        return Err(refused(
+            "invite_invalid",
+            "This invitation is no longer valid. Ask an organization admin for a new one.",
+        ));
     }
     if !invite.email.eq_ignore_ascii_case(user.email.trim()) {
         return Err(refused(
             "invite_other_email",
-            "this invite was sent to a different email address",
+            "This invitation was sent to a different email address. Sign in with that address.",
         ));
     }
     inviter_may_grant(conn, &invite).await?;
@@ -377,7 +381,7 @@ async fn accept_locked(
     .map_err(|e| match e.unique_violation() {
         Some(_) => CoreError::AlreadyExists {
             kind: "membership",
-            key: "you already have a role at this scope".to_owned(),
+            key: "You already have a role here.".to_owned(),
         },
         None => e.into(),
     })?;

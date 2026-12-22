@@ -1842,7 +1842,7 @@ pub async fn reattach_commands(
     let failed = sqlx::query_scalar!(
         r#"UPDATE agent_commands
            SET state = 'failed', finished_at = now(), error_code = 'agent_lost_command',
-               error_message = 'the agent reconnected without this command; it may or may not have run'
+               error_message = 'The server reconnected without reporting this command. Check whether it ran before trying again.'
            WHERE server_id = $1 AND state = 'running' AND NOT (id = ANY($2))
            RETURNING id AS "id: AgentCommandId""#,
         server_id as ServerId,
@@ -2153,11 +2153,11 @@ pub async fn expire_commands<'e>(
                error_code = due.code,
                error_message = CASE due.code
                    WHEN 'agent_unavailable'
-                       THEN 'the agent did not connect before the delivery deadline'
-                   WHEN 'timed_out' THEN 'the command ran past its deadline'
+                       THEN 'The server didn’t connect in time to receive the command.'
+                   WHEN 'timed_out' THEN 'The command timed out.'
                    WHEN 'control_plane_instance_lost'
-                       THEN 'the control-plane instance relaying this command stopped'
-                   ELSE 'the agent''s connection ended and it did not resume this command' END,
+                       THEN 'The main Kubeify server stopped while sending this command.'
+                   ELSE 'The server disconnected and didn’t resume this command.' END,
                finished_at = now()
            FROM due
            WHERE a.id = due.id AND due.code IS NOT NULL AND a.state IN ('pending', 'running')
@@ -2183,7 +2183,7 @@ pub async fn purge_org_commands(
     sqlx::query!(
         r#"UPDATE agent_commands
            SET state = 'cancelled', error_code = 'org_deleted',
-               error_message = 'the organization was deleted', finished_at = now()
+               error_message = 'The organization was deleted.', finished_at = now()
            WHERE org_id = $1 AND state = 'pending'"#,
         org_id.as_uuid(),
     )
@@ -2193,7 +2193,7 @@ pub async fn purge_org_commands(
         r#"UPDATE agent_commands
            SET payload = ''::bytea,
                cancel_requested_at = COALESCE(cancel_requested_at, now()),
-               cancel_reason = COALESCE(cancel_reason, 'the organization was deleted')
+               cancel_reason = COALESCE(cancel_reason, 'The organization was deleted.')
            WHERE org_id = $1 AND state = 'running'
            RETURNING id AS "id: AgentCommandId""#,
         org_id.as_uuid(),

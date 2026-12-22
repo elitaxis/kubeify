@@ -412,7 +412,8 @@ async fn host_maintenance_end_to_end() {
         assert_eq!(kind, "host_update.guarded");
         let log = run["log"].as_str().unwrap();
         assert!(
-            !log.contains("begins no change after") && !log.contains("is refused"),
+            !log.contains("No changes will start after")
+                && !log.contains("Automatic updates exclude Docker"),
             "{log}"
         );
         // The agent resolved first and installed exactly that, pinned.
@@ -512,7 +513,7 @@ async fn host_maintenance_end_to_end() {
         run["error_message"]
             .as_str()
             .unwrap()
-            .contains("nothing was changed"),
+            .contains("Nothing changed."),
         "{run}"
     );
     let steps: Vec<&str> = run["steps"]

@@ -56,7 +56,11 @@ fn parse_time(fields: &mut Fields, name: &str, s: Option<&str>) -> Option<Offset
     match OffsetDateTime::parse(s.trim(), &Rfc3339) {
         Ok(t) => Some(t),
         Err(_) => {
-            fields.push(name, "invalid_timestamp", "expected an RFC 3339 timestamp");
+            fields.push(
+                name,
+                "invalid_timestamp",
+                "Enter a date and time with a time zone, such as 2026-01-01T12:00:00Z.",
+            );
             None
         }
     }
@@ -68,7 +72,7 @@ fn bounded(fields: &mut Fields, name: &str, s: Option<&String>, max: usize) -> O
         return None;
     }
     if s.len() > max || s.chars().any(char::is_control) {
-        fields.push(name, "invalid", format!("at most {max} characters"));
+        fields.push(name, "invalid", format!("Use up to {max} characters."));
         return None;
     }
     Some(s.to_owned())
@@ -122,14 +126,18 @@ fn parse(q: &AuditQuery) -> Result<Parsed, ApiError> {
     };
     let limit = q.limit.unwrap_or(50);
     if !(1..=200).contains(&limit) {
-        fields.push("limit", "out_of_range", "must be between 1 and 200");
+        fields.push("limit", "out_of_range", "Enter a number from 1 to 200.");
     }
     let cursor = match q.cursor.as_deref() {
         None | Some("") => None,
         Some(c) => {
             let parsed = decode_cursor(c);
             if parsed.is_none() {
-                fields.push("cursor", "invalid_cursor", "malformed cursor");
+                fields.push(
+                    "cursor",
+                    "invalid_cursor",
+                    "This page link isn’t valid. Reload the list.",
+                );
             }
             parsed
         }
@@ -472,7 +480,12 @@ fn export_stream(st: ExportState) -> impl futures::Stream<Item = Result<Bytes, s
             Err(e) => {
                 tracing::error!(error = %e, "audit export failed mid-stream");
                 st.done = true;
-                Some((Err(std::io::Error::other("audit export failed")), st))
+                Some((
+                    Err(std::io::Error::other(
+                        "Kubeify couldn’t export the audit log.",
+                    )),
+                    st,
+                ))
             }
         }
     })
@@ -490,7 +503,7 @@ async fn export(
     // Exporting is itself recorded.
     let target = match log {
         AuditLog::Org(org) => AuditTarget::org(org, "audit_log", org, "audit log"),
-        AuditLog::Instance => AuditTarget::instance("audit_log", None, "instance audit log"),
+        AuditLog::Instance => AuditTarget::instance("audit_log", None, "Kubeify audit log"),
     };
     Mutation::begin(&state.pool, caller)
         .await?

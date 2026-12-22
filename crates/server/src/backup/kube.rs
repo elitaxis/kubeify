@@ -240,9 +240,7 @@ pub async fn runner(
     let mut ready: Vec<_> = servers.iter().filter(|s| may_run(s, org)).collect();
     ready.sort_by_key(|s| s.dedicated_org_id.is_none());
     ready.first().map(|s| s.id).ok_or_else(|| {
-        "no online Kubeify server can run the backup pipeline for this cluster: the runner \
-         must be shared or dedicated to this org and not a dedicated build server; bring one \
-         online"
+        "No online Kubeify server can run backups for this cluster. Connect a server that’s shared or reserved for this organization and can run apps."
             .to_owned()
     })
 }

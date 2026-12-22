@@ -65,10 +65,10 @@ impl Message {
         match self.held_emails {
             n if n <= 0 => None,
             1 => Some(
-                "1 other notification email was held back (too many in a minute); your delivery log lists it.".to_owned(),
+                "Kubeify held back 1 other email because too many were sent in a minute. See the delivery log.".to_owned(),
             ),
             n => Some(format!(
-                "{n} other notification emails were held back (too many in a minute); your delivery log lists them."
+                "Kubeify held back {n} other notification emails because too many were sent in a minute. See the delivery log."
             )),
         }
     }
@@ -338,7 +338,7 @@ pub fn email(m: &Message) -> RenderedMail {
             escape_html(u)
         ));
     }
-    let footer = "You get this because of a notification rule in Kubeify, or your own notification settings.";
+    let footer = "Your notification settings or a Kubeify rule sent you this email.";
     text.push_str(&format!("\n--\n{footer}\n"));
     html.push_str(&format!(
         "<p style=\"margin:16px 0 0;color:#777;font-size:12px\">{footer}</p>"
@@ -481,14 +481,8 @@ mod tests {
         assert!(!email(&m).text.contains("held back"));
         m.held_emails = 4;
         let r = email(&m);
-        assert!(
-            r.text
-                .contains("4 other notification emails were held back")
-        );
-        assert!(
-            r.html
-                .contains("4 other notification emails were held back")
-        );
+        assert!(r.text.contains("held back 4 other notification emails"));
+        assert!(r.html.contains("held back 4 other notification emails"));
         // Not a channel concept.
         assert!(!slack(&m)["text"].as_str().unwrap().contains("held back"));
     }

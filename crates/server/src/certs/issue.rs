@@ -242,11 +242,11 @@ pub async fn route_pending(
         .await?
         .map_or_else(|| u.server_id.to_string(), |s| s.name);
     let mut reason = format!(
-        "{}: waiting for server {server} to load its routing (revision {}) so the CA's HTTP-01 request reaches Kubeify; the order starts as soon as its edge router serves it",
+        "{}: Waiting for server {server} to apply web traffic settings (change {}). Kubeify will request the certificate once the provider can reach it.",
         u.hostname, u.revision
     );
     if let Some(e) = u.last_error {
-        reason.push_str(&format!(" (last attempt: {e})"));
+        reason.push_str(&format!(" Last attempt: {e}"));
     }
     Ok(Some(reason))
 }
@@ -289,7 +289,7 @@ async fn preflight(
         let mins = w.as_secs().div_ceil(60);
         (
             format!(
-                "waiting for this organization's certificate order budget ({} new orders per hour); the next order starts in about {mins} min",
+                "This organization reached its limit of {} new certificate requests per hour. The next request starts in about {mins} minutes.",
                 c.org_orders_per_hour
             ),
             w,

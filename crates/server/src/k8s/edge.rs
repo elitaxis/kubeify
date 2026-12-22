@@ -302,7 +302,7 @@ pub fn port_problem(port: u16, proto: &str, load_balancer: bool) -> Result<(), S
     }
     if !load_balancer && !NODE_PORT_RANGE.contains(&port) {
         return Err(format!(
-            "the cluster has no load balancer: published ports must be node ports ({}-{}), not {port}/{proto}",
+            "This cluster has no load balancer. Choose a port from {} to {} instead of {port}/{proto}.",
             NODE_PORT_RANGE.start(),
             NODE_PORT_RANGE.end()
         ));
@@ -849,7 +849,7 @@ mod tests {
         assert!(
             check_published(&high, false, &none)
                 .unwrap_err()
-                .contains("node ports")
+                .contains("Choose a port from")
         );
         for reserved in [8445, 6443, 443, 22, 80, 1023] {
             let s: kubeify_core::deploy::spec::ResourceSpec = serde_json::from_value(

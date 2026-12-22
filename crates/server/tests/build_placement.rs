@@ -194,7 +194,7 @@ async fn an_environment_can_require_a_build_server() {
     assert_eq!(check["ok"], false, "{check}");
     assert_eq!(check["code"], "no_build_server", "{check}");
     let msg = check["message"].as_str().unwrap();
-    assert!(msg.contains("requires a dedicated build server"), "{msg}");
+    assert!(msg.contains("No dedicated build server is online"), "{msg}");
     assert!(msg.contains("Require a build server"), "{msg}");
 
     // With one, it builds there.
@@ -236,7 +236,7 @@ async fn nothing_but_builds_runs_on_a_build_server() {
         v["detail"]
             .as_str()
             .unwrap()
-            .contains("every online server is a dedicated build server"),
+            .contains("All connected servers only run builds"),
         "{v}"
     );
     let app_server = insert_server(&c.db, "app-1", "apps").await;
@@ -734,7 +734,7 @@ async fn kubernetes_anchors_and_backup_runners_respect_dedication() {
     set_offline(&c.db, shared).await;
     let refused = anchor().await.unwrap_err();
     assert!(
-        refused.starts_with("409") && refused.contains("dedicated to this org"),
+        refused.starts_with("409") && refused.contains("reserved for this organization"),
         "{refused}"
     );
     // A shared server resolves the image.
@@ -784,7 +784,7 @@ async fn kubernetes_anchors_and_backup_runners_respect_dedication() {
     // The only shared server offline: nothing may run it.
     set_offline(&c.db, shared).await;
     let none = runner(load().await).await.unwrap_err();
-    assert!(none.contains("no online Kubeify server"), "{none}");
+    assert!(none.contains("No online Kubeify server"), "{none}");
     // A release pinned by Beta's build server (from before its
     // dedication) does not make it a runner either.
     let pinned_on = |server: Uuid| async move {
@@ -893,7 +893,7 @@ async fn untrusted_builds_need_an_agent_that_isolates_them() {
         .unwrap();
     assert_eq!(code, "agent_outdated");
     assert!(
-        msg.contains("update that agent") && msg.contains("app-old"),
+        msg.contains("Update agent") && msg.contains("app-old"),
         "{msg}"
     );
 

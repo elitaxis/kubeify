@@ -33,8 +33,7 @@ use crate::state::AppState;
 fn hub(state: &AppState) -> Result<&AgentHub, ApiError> {
     state.agents.as_ref().ok_or_else(|| {
         CoreError::Unavailable(
-            "agent endpoints are disabled on this control plane (agent.enabled, or no secrets \
-             master key)"
+            "Server connections are off. Ask a Kubeify admin to check agent.enabled and the master key for secrets."
                 .into(),
         )
         .into()
@@ -453,7 +452,7 @@ fn check_build_settings(
         fields.push(
             "build/concurrency",
             "out_of_range",
-            format!("between 1 and {}", m::MAX_BUILD_CONCURRENCY),
+            format!("Enter a number from 1 to {}.", m::MAX_BUILD_CONCURRENCY),
         );
     }
     let cpu_millis = b.cpus.map(|c| (c * 1000.0).round());
@@ -462,7 +461,11 @@ fn check_build_settings(
             && (f64::from(m::MIN_BUILDER_CPU_MILLIS)..=f64::from(m::MAX_BUILDER_CPU_MILLIS))
                 .contains(&c))
     {
-        fields.push("build/cpus", "out_of_range", "between 0.1 and 1024");
+        fields.push(
+            "build/cpus",
+            "out_of_range",
+            "Enter a number from 0.1 to 1024.",
+        );
     }
     if let Some(mb) = b.memory_mb
         && !(m::MIN_BUILDER_MEMORY_MB..=m::MAX_BUILDER_MEMORY_MB).contains(&mb)
@@ -471,7 +474,7 @@ fn check_build_settings(
             "build/memory_mb",
             "out_of_range",
             format!(
-                "between {} and {}",
+                "Enter a number from {} to {}.",
                 m::MIN_BUILDER_MEMORY_MB,
                 m::MAX_BUILDER_MEMORY_MB
             ),
@@ -497,7 +500,7 @@ fn check_server_name(fields: &mut Fields, name: &str) -> String {
         fields.push(
             "name",
             "invalid_server_name",
-            "1-63 letters, digits, '.', '-' or '_'",
+            "Use 1 to 63 letters, numbers, dots, hyphens or underscores.",
         );
     }
     n.to_owned()
@@ -534,8 +537,7 @@ async fn check_builds_only(conn: &mut sqlx::PgConnection, server: &Server) -> Re
     {
         return Err(purpose_refusal(
             format!(
-                "{} is a node of cluster {cluster}, so its pods run there; remove it from the \
-                 cluster before making it a dedicated build server",
+                "{} runs apps in cluster {cluster}. Remove it from the cluster before reserving it for builds.",
                 server.name
             ),
             "server_in_cluster",
@@ -546,9 +548,7 @@ async fn check_builds_only(conn: &mut sqlx::PgConnection, server: &Server) -> Re
         db::AppsRemain::Nowhere => {
             return Err(purpose_refusal(
                 format!(
-                    "{} is the last server that runs apps; add another server (or a cluster) \
-                     before making it a dedicated build server, or keep it as is: it already \
-                     builds its own apps",
+                    "{} is the last server that runs apps. Add another server or cluster before reserving it for builds. You can also leave it as it is. It already builds its own apps.",
                     server.name
                 ),
                 "last_app_server",
@@ -564,10 +564,7 @@ async fn check_builds_only(conn: &mut sqlx::PgConnection, server: &Server) -> Re
             };
             return Err(purpose_refusal(
                 format!(
-                    "{} is the last server that runs apps for {}{more}: the other servers and \
-                     clusters are dedicated to other orgs. Add a shared server (or one dedicated \
-                     to them) before making it a dedicated build server, or keep it as is: it \
-                     already builds its own apps",
+                    "{} is the last server that can run apps for {}{more}. The others are reserved for different organizations. Add a shared server or reserve one for them first. You can also leave this server as it is. It already builds its own apps.",
                     server.name,
                     shown.join(", ")
                 ),
@@ -586,8 +583,7 @@ async fn check_builds_only(conn: &mut sqlx::PgConnection, server: &Server) -> Re
         };
         return Err(purpose_refusal(
             format!(
-                "a dedicated build server runs builds only, and these run on {}: {}{more}. Move \
-                 them to another server (their Settings, Server) or delete them first",
+                "Before reserving {} for builds, move or delete these resources: {}{more}. To move one, choose a different server in its settings.",
                 server.name,
                 shown.join(", ")
             ),
@@ -738,7 +734,7 @@ pub(crate) async fn dedication_org(
         None => Err(ApiError::invalid_field(
             "org_id",
             "org_unknown",
-            "no such org",
+            "Choose an existing organization.",
         )),
     }
 }
@@ -793,7 +789,7 @@ pub async fn set_server_dedication(
         return Err(ApiError::new(
             kubeify_core::ErrorCode::Conflict,
             format!(
-                "{} is a node of cluster {cluster}, whose dedication it carries; change the                  cluster's dedication instead",
+                "{} belongs to cluster {cluster}. Change which organization the whole cluster is reserved for.",
                 current.name
             ),
         )
@@ -878,10 +874,7 @@ pub async fn remove_server(
             .map_or_else(String::new, |c| c.name);
         return Err(ApiError::new(
             kubeify_core::ErrorCode::Conflict,
-            format!(
-                "this server is node {} of cluster {cluster}; remove it from the cluster first",
-                n.name
-            ),
+            format!("Remove server {} from cluster {cluster} first.", n.name),
         )
         .with_extension(
             "reason",
@@ -899,7 +892,7 @@ pub async fn remove_server(
         &mut *m.conn(),
         id,
         "removed",
-        "removed from the pool; its certificate is revoked",
+        "Kubeify removed this server and revoked its certificate.",
         state.agents.as_ref().map(AgentHub::instance_id),
     )
     .await?;
@@ -937,9 +930,7 @@ pub async fn remove_server(
 fn control_plane_refusal() -> ApiError {
     ApiError::new(
         kubeify_core::ErrorCode::Conflict,
-        "this server runs the control plane: every agent reaches Kubeify through it, and \
-         removing it would revoke its own agent and strand the others. To retire it, move the \
-         control plane first (or run `kubeify uninstall` on it).",
+        "All servers connect through this main Kubeify server. Removing it would revoke its own connection and disconnect the others. Move Kubeify first or run `kubeify uninstall` on this server.",
     )
     .with_extension(
         "reason",
@@ -1086,7 +1077,7 @@ pub async fn ping_server(
     }
     if s.status != ServerStatus::Online {
         return Err(CoreError::Unavailable(format!(
-            "the server is {} (its agent is not connected)",
+            "This server isn’t connected ({}).",
             ServerState::from(s.status).label()
         ))
         .into());
@@ -1108,13 +1099,15 @@ pub async fn ping_server(
     let outcome = match hub.wait(record.id, Duration::from_secs(15)).await {
         Ok(o) => o,
         Err(e) => {
-            let _ = hub.cancel(record.id, "no answer in time").await;
+            let _ = hub
+                .cancel(record.id, "The server didn’t respond in time.")
+                .await;
             return Err(CoreError::from(e).into());
         }
     };
     if outcome.state != db::CommandState::Succeeded {
         return Err(CoreError::Unavailable(format!(
-            "the agent did not answer: {}",
+            "The server didn’t respond. Details: {}",
             outcome
                 .error_message
                 .unwrap_or_else(|| outcome.state.as_str().to_owned())
@@ -1321,16 +1314,16 @@ async fn cloudflare_proxied(
     let proxied = crate::cloudflare::proxied::Proxied::load_all(&mut conn).await?;
     drop(conn);
     if proxied.entry(host).is_some_and(|e| e.live || e.wanted) {
-        return Ok(Some("Kubeify's Cloudflare connection proxies its record"));
+        return Ok(Some("Kubeify sends its traffic through Cloudflare"));
     }
     if proxied.counts_proxied(host) {
-        return Ok(Some("it resolves only to Cloudflare's addresses"));
+        return Ok(Some("it points only to Cloudflare addresses"));
     }
     let resolved = crate::routing::dns::resolve_checked(host).await;
     let cf = state.cloudflare_ranges.get();
     Ok(resolved
         .is_some_and(|r| crate::cloudflare::evidence::proxied_by(&cf, &r))
-        .then_some("it resolves only to Cloudflare's addresses"))
+        .then_some("it points only to Cloudflare addresses"))
 }
 
 /// A control-plane host's public address (the first one known, public
@@ -1368,14 +1361,14 @@ pub async fn choose_join_address(
         return Ok(JoinAddressChoice {
             address: Some(a.to_owned()),
             source: JoinAddressSource::Requested,
-            reason: "the join address given with the request".into(),
+            reason: "The address you entered for joining.".into(),
         });
     }
     if let Some(a) = &hub.config().join_address {
         return Ok(JoinAddressChoice {
             address: Some(a.clone()),
             source: JoinAddressSource::Configured,
-            reason: "the agent.join_address setting".into(),
+            reason: "The address set for joining (agent.join_address).".into(),
         });
     }
     let domain = hub.default_join_address();
@@ -1388,14 +1381,14 @@ pub async fn choose_join_address(
         return Ok(JoinAddressChoice {
             address: domain,
             source: JoinAddressSource::PanelDomain,
-            reason: "the address of the panel's public URL".into(),
+            reason: "The public dashboard address.".into(),
         });
     };
     let Some(why) = cloudflare_proxied(state, &host).await? else {
         return Ok(JoinAddressChoice {
             address: domain,
             source: JoinAddressSource::PanelDomain,
-            reason: format!("the panel's domain {host}"),
+            reason: format!("The dashboard domain {host}."),
         });
     };
     let port = kubeify_core::join_token::DEFAULT_JOIN_PORT;
@@ -1404,18 +1397,14 @@ pub async fn choose_join_address(
             address: Some(std::net::SocketAddr::new(ip, port).to_string()),
             source: JoinAddressSource::PublicAddress,
             reason: format!(
-                "the control-plane host's public address: the panel's domain {host} goes \
-                 through Cloudflare's proxy ({why}), and servers cannot join through it"
+                "Servers use the main Kubeify server’s public address because the dashboard domain {host} goes through Cloudflare ({why}). Servers can’t join through Cloudflare."
             ),
         },
         None => JoinAddressChoice {
             address: domain,
             source: JoinAddressSource::PanelDomain,
             reason: format!(
-                "the panel's domain {host}, but it goes through Cloudflare's proxy ({why}) and \
-                 servers cannot join through it: the control-plane host's public address is \
-                 not known, so set it in the server's routing settings, or edit the command's \
-                 --server to the host's address and port {port}"
+                "The dashboard domain {host} goes through Cloudflare ({why}), so servers can’t join there. Set the main Kubeify server’s public address in its traffic settings or change --server in the command to its address and port {port}."
             ),
         },
     })
@@ -1502,8 +1491,7 @@ pub async fn issue_join_token(
         .or_else(|| defaults.join_address.clone())
         .ok_or_else(|| {
             CoreError::PreconditionFailed(
-                "Kubeify does not know the address servers dial to join: pass join_address, or \
-                 re-run kubeify install with --host and the panel domain"
+                "Enter a join address or run kubeify install again with --host and the dashboard domain."
                     .into(),
             )
         })?;
@@ -1568,7 +1556,7 @@ pub async fn create_join_token(
         fields.push(
             "ttl_seconds",
             "out_of_range",
-            "between 60 and 86400 seconds",
+            "Choose a duration from 60 to 86400 seconds.",
         );
     }
     let join_address = match &req.join_address {
@@ -1578,7 +1566,7 @@ pub async fn create_join_token(
                 fields.push(
                     "join_address",
                     "invalid_join_address",
-                    "host[:port] without scheme or path",
+                    "Enter a server address and optional port without a protocol or path.",
                 );
                 None
             }
@@ -1679,9 +1667,10 @@ pub async fn revoke_join_token(
         })?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     if !db::revoke_join_token(m.conn(), id, caller.user_id()).await? {
-        return Err(
-            CoreError::Conflict("the join token was already used or revoked".into()).into(),
-        );
+        return Err(CoreError::Conflict(
+            "This join token was used or revoked. Create a new token.".into(),
+        )
+        .into());
     }
     m.commit(AuditEntry::new(
         "server.join_token_revoke",

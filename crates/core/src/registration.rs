@@ -85,10 +85,10 @@ pub struct RegistrationPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RegistrationDenied {
     /// An invite is required.
-    #[error("new accounts need an invite")]
+    #[error("You need an invitation to create an account.")]
     InviteRequired,
     /// The email domain is not allowed.
-    #[error("registration is restricted to specific email domains")]
+    #[error("Use an email address from an allowed domain to sign up.")]
     DomainNotAllowed,
 }
 

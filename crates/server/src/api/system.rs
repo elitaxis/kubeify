@@ -179,7 +179,10 @@ pub async fn ready(
             probe,
         }))
     } else {
-        Err(not_ready("A readiness check is failing.", &checks))
+        Err(not_ready(
+            "Kubeify isn’t ready yet. Try again shortly.",
+            &checks,
+        ))
     }
 }
 

@@ -372,7 +372,10 @@ async fn cli_build_and_deploy_end_to_end() {
     let log1 = logs(&api, &id1).await;
     assert_eq!(code, ExitCode::Success, "{d1}\n{log1}");
     assert_eq!(d1["trigger"], "build");
-    assert!(log1.contains("uploaded with `kubeify build`"), "{log1}");
+    assert!(
+        log1.contains("uploaded build files with `kubeify build`"),
+        "{log1}"
+    );
     assert!(log1.contains("[context] unpacked"), "{log1}");
     assert!(log1.contains("token: [redacted]"), "{log1}");
     assert!(!log1.contains(SECRET), "the secret leaked into the log");

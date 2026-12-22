@@ -362,7 +362,7 @@ pub(super) async fn install(
     report.log(
         pb::log_chunk::Stream::System,
         &format!(
-            "[railpack] {} (checked against its pinned SHA-256)",
+            "[railpack] {} (verified using its SHA-256 fingerprint)",
             r.stdout.trim()
         ),
     );
@@ -640,7 +640,7 @@ pub(super) async fn prepare(
         if r.code == 75 && attempt < PREPARE_ATTEMPTS {
             on_line(
                 pb::log_chunk::Stream::System,
-                "[railpack] a transient failure; trying again",
+                "[railpack] The build hit a temporary problem. Kubeify will try again.",
             );
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;

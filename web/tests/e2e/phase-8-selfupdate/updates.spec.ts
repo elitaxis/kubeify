@@ -95,7 +95,7 @@ test("settings are validated and saved", async ({ page }) => {
   const tz = page.getByRole("textbox", { name: "Time zone" })
   await tz.fill("Mars/Olympus")
   await page.getByRole("button", { name: "Save update settings" }).click()
-  await expect(page.getByText(/IANA time zone such as UTC or Europe\/Berlin/)).toBeVisible()
+  await expect(page.getByText(/Enter a time zone such as UTC or Europe\/Berlin/)).toBeVisible()
   await tz.fill("Europe/Berlin")
   await page.getByRole("button", { name: "Save update settings" }).click()
   await expect(page.locator("[data-save-bar]").getByText("Saved", { exact: true })).toBeVisible()

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_backups\n           SET status = 'failed', finished_at = now(),\n               error = 'The backup was interrupted because the main Kubeify server was restored from another backup.'\n           WHERE id <> $1 AND status IN ('queued', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "debde9d216c31ffc5af7104726c5839414c93c5749e8b7d554d174b673b2ff84"
+}

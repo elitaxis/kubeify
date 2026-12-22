@@ -345,7 +345,7 @@ async fn destination_tests_refuse_the_control_plane_hosts_addresses() {
         );
         assert_eq!(out["ok"], false, "{name}: {out}");
         let msg = out["message"].as_str().unwrap();
-        assert!(msg.contains("own address"), "{name}: {msg}");
+        assert!(msg.contains("this server’s address"), "{name}: {msg}");
     }
     c.s.shutdown().await;
 }
@@ -853,7 +853,7 @@ async fn agent_updates_are_never_owned_twice() {
         v["blocked_reason"]
             .as_str()
             .unwrap()
-            .contains("update run is in progress"),
+            .contains("Wait for the current Kubeify update to finish"),
         "{v}"
     );
     let (st, v) = owner
@@ -1624,7 +1624,7 @@ async fn takeover_body() {
     kubeify_server::backup::schedule::tick(state).await.unwrap();
     let (st, err, _) = restore_status(&c.db, r5).await;
     assert_eq!(st, "failed");
-    assert_eq!(err.as_deref(), Some("the restore was interrupted"));
+    assert_eq!(err.as_deref(), Some("The restore was interrupted."));
     c.s.shutdown().await;
 }
 
@@ -1840,7 +1840,7 @@ async fn restore_test_takeover_body() {
     tick(state).await.unwrap();
     let (st, msg) = restore_test_status(&c.db, b2).await;
     assert_eq!(st, "passed", "{msg:?}");
-    assert!(msg.unwrap_or_default().contains("restored 42 bytes"));
+    assert!(msg.unwrap_or_default().contains("Restored 42 bytes"));
     let events: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE action = 'backup.restore_test_passed'
            AND metadata->>'backup_id' = $1",
@@ -1875,7 +1875,7 @@ async fn restore_test_takeover_body() {
         restore_test_status(&c.db, b4).await,
         (
             "failed".to_owned(),
-            Some("the restore test was interrupted".to_owned())
+            Some("The restore test was interrupted.".to_owned())
         )
     );
 
@@ -1936,7 +1936,7 @@ async fn restore_test_runs_body() {
         restore_test_status(&c.db, b5).await,
         (
             "failed".to_owned(),
-            Some("the restore test was interrupted".to_owned())
+            Some("The restore test was interrupted.".to_owned())
         )
     );
     // Its command is its own: a live one keeps the second test running.
@@ -1978,7 +1978,7 @@ async fn restore_test_runs_body() {
     // missing copy).
     let (st, msg) = restore_test_status(&c.db, b6).await;
     assert!(
-        st == "running" || msg.as_deref() == Some("the restore test was interrupted"),
+        st == "running" || msg.as_deref() == Some("The restore test was interrupted."),
         "{st} {msg:?}"
     );
     assert_eq!(commands_for(b6).await, 0);

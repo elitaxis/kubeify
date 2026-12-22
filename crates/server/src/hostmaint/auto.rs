@@ -355,7 +355,7 @@ async fn start_run(
     drain.confirm_required = false;
     drain.notes.insert(
         0,
-        "Started automatically by the security updates policy: security packages only. Nothing reboots automatically."
+        "Only security updates will be installed automatically. The server won’t restart automatically."
             .into(),
     );
     let steps = update_steps(&items);
@@ -430,7 +430,7 @@ async fn start_run(
 #[must_use]
 pub fn mismatch(items: &[RunItem], e: Effective, report: &ScanReport) -> Option<String> {
     if !e.enabled {
-        return Some("automatic security updates were turned off for this server".into());
+        return Some("Automatic security updates are off for this server".into());
     }
     let runtime = |c: Component| matches!(c, Component::Docker | Component::Containerd);
     for item in items {
@@ -451,7 +451,7 @@ pub fn mismatch(items: &[RunItem], e: Effective, report: &ScanReport) -> Option<
         for p in &item.packages {
             if runtime(kubeify_core::hostmaint::packages::classify(&p.name)) && !e.include_docker {
                 return Some(format!(
-                    "{} is part of the Docker Engine or container runtime, which automatic updates no longer include",
+                    "{} is part of Docker or the software that runs apps, which automatic updates no longer include",
                     p.name
                 ));
             }
@@ -529,7 +529,7 @@ pub async fn revalidate(
         if !same {
             return Ok(Revalidation::Stop(
                 "window_closed",
-                "the maintenance window closed before the run started; nothing was changed".into(),
+                "The maintenance window ended before the update started. Nothing changed.".into(),
             ));
         }
         d.write_deadline = open.map(|(_, end)| end);
@@ -538,7 +538,7 @@ pub async fn revalidate(
         if !guarded_agents(state).await?.contains(&run.server_id) {
             return Ok(Revalidation::Stop(
                 "agent_outdated",
-                "the server's agent is too old for automatic security updates (update the agent); the automatic run was cancelled before changing anything".into(),
+                "Kubeify cancelled the automatic update without making changes. Update the Kubeify agent on this server first.".into(),
             ));
         }
         let e = effective_for(state, run.server_id, m.cluster_id).await?;
@@ -550,7 +550,7 @@ pub async fn revalidate(
         if let Some(why) = mismatch(&items, e, &report) {
             return Ok(Revalidation::Stop(
                 "policy_changed",
-                format!("{why}; the automatic run was cancelled before changing anything"),
+                format!("{why}. Kubeify cancelled the automatic update without making changes."),
             ));
         }
         d.refuse_runtime = !e.include_docker;
@@ -578,7 +578,7 @@ pub async fn invalidate(
     for s in steps.iter_mut() {
         if matches!(s.state.as_str(), "pending" | "running") {
             s.state = "cancelled".into();
-            s.detail = format!("not run: {reason}");
+            s.detail = format!("Skipped. {reason}");
             s.finished_at = Some(at);
         }
     }
@@ -838,7 +838,11 @@ mod tests {
             enabled: false,
             ..on(true)
         };
-        assert!(mismatch(&os, off, &report).unwrap().contains("turned off"));
+        assert!(
+            mismatch(&os, off, &report)
+                .unwrap()
+                .contains("Automatic security updates are off")
+        );
         // Docker taken out of the policy after the run was queued.
         assert!(
             mismatch(&with_docker, on(false), &report)

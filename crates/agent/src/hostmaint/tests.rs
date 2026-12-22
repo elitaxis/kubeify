@@ -1401,7 +1401,9 @@ async fn a_successful_exit_is_not_a_rollback() {
         assert!(missing.contains(n), "{missing}");
     }
     assert!(
-        out.result.rollback_error.contains("incomplete"),
+        out.result
+            .rollback_error
+            .contains("couldn’t finish rolling back"),
         "{}",
         out.result.rollback_error
     );
@@ -1649,12 +1651,9 @@ async fn a_change_before_the_lock_is_resolved_again_and_never_rolled_back() {
         "{calls:?}"
     );
     assert!(
-        sink.0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|l| l.contains("changed while this update was prepared")
-                && l.contains("libssl3t64")),
+        sink.0.lock().unwrap().iter().any(|l| l
+            .contains("Installed packages changed during the check")
+            && l.contains("libssl3t64")),
         "the log says why it resolved again"
     );
     // The baseline saved for a resumed apply is the second attempt's.
