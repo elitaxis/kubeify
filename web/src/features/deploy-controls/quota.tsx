@@ -8,7 +8,7 @@ import { UsageMeter } from "@/components/ui/meter"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
@@ -59,18 +59,19 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial)
   const hasQuota = Object.values(initial).some((value) => value !== null)
 
-  const save = async (body: Draft, removed = false) => {
+  const save = async (form: HTMLFormElement | null, body: Draft, removed = false) => {
+    const attempt = startSave(form)
     setPending(true)
     setErrors({})
     try {
       await api.put(path, body)
       if (removed) announce("Limits removed")
-      else saved()
+      else attempt.saved()
       await invalidate(path)
     } catch (caught) {
       const byField = fieldErrors(caught)
       setErrors(byField)
-      if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+      attempt.failed(errorMessage(caught), byField)
     } finally {
       setPending(false)
     }
@@ -82,7 +83,7 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
       aria-label={`Limits of this ${scopeLabel}`}
       onSubmit={(event) => {
         event.preventDefault()
-        void save(draft)
+        void save(event.currentTarget, draft)
       }}
     >
       <div className={styles.meters}>
@@ -126,8 +127,8 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
             <Button
               variant="ghost"
               disabled={pending}
-              onClick={() =>
-                void save({ max_resources: null, max_replicas: null, max_cpu_millicores: null, max_memory_mb: null, max_storage_mb: null }, true)
+              onClick={(event) =>
+                void save(event.currentTarget.closest("form"), { max_resources: null, max_replicas: null, max_cpu_millicores: null, max_memory_mb: null, max_storage_mb: null }, true)
               }
             >
               Remove all limits

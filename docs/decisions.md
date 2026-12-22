@@ -5289,7 +5289,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   action, Dismiss in its own reserved place; time by type and length; repeats
   collapse; they move above any bar marked `data-toast-clear`. They are only for
   what happened elsewhere, later or out of sight: a saved form says so on its
-  save row, what the page already shows is only announced to screen readers, a
+  save row (each save on its own, and in a toast with its name once the row is
+  gone), what the page already shows is only announced to screen readers, a
   slow action's toast turns into its result, and a restorable delete offers Undo.
   (7) *Said once*: a problem isn't repeated in the header, a notice and a
   section; the Overview draws Needs attention only when there is something and

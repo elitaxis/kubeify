@@ -157,7 +157,7 @@ One control language for the whole product, sign-in included ([n90](decisions.md
 - **Popups** (select, combobox, token and action menus): 8px corners, 4px inside, 4px under the control, options 28px (44 on touch), the highlighted one on `fill-hover`, the chosen one with a check, at least as wide as the control.
 - **One-time code:** six boxes of the same family, the active one with the focus ring.
 - **Dialogs:** 416 for a question, 480 for a form, 672 for a form with a table or code. Title 15px, Cancel then the action at the right. Focus lands on the first field (on Cancel in a question); Enter submits, in the type-the-name confirm too once the name is right.
-- **Settings save row** (`SaveBar`): appears under the section's fields once something in it changed, with a ghost Discard. It also says how the save went: "Saved" (and when it takes effect, if the page can't show that) in the buttons' place until the next change, or why it couldn't be saved under them. Call `saved(note?)` or `saveFailed(message)` (`save-result.ts`) where a toast used to be; both are read out. Extra actions of the section are always shown. Without permission to edit, the row is gone.
+- **Settings save row** (`SaveBar`): appears under the section's fields once something in it changed, with a ghost Discard. It also says how the save went: "Saved" (and when it takes effect, if the page can't show that) in the buttons' place until the next change, or why it couldn't be saved under them. A result belongs to the save it came from: `const attempt = startSave(event)` (`save-result.ts`) first thing in the submit handler, then `attempt.saved(note?)` or `attempt.failed(message, fieldErrors?)`; both are read out. Two saves at once each answer on their own row. Once the row is gone (another page was opened) the result is a toast that names what was saved: "Couldn’t save “How long to keep”". Field errors the form shows aren't repeated on the row; one for a field the form doesn't have is said there. Extra actions of the section are always shown. Without permission to edit, the row is gone.
 - **A create form's submit bar** stays at the bottom of the window (above the phone's tab bar), so the primary action is there without scrolling, with what's missing said beside it.
 
 ### Toasts
@@ -167,11 +167,11 @@ One control language for the whole product, sign-in included ([n90](decisions.md
 | What happened | Say it with |
 |---|---|
 | A row appeared, changed or went; a switch flipped; a dialog closed onto what it changed; the app moved to the new page | nothing to see: `announce("Added api")` (`announce.ts`) tells a screen reader |
-| A settings form was saved, or couldn't be | the form's own save row: `saved(note?)`, `saveFailed(message)` |
+| A settings form was saved, or couldn't be | the form's own save row, through `startSave`; a toast by itself once that row is gone |
 | A field or a form in a dialog is wrong | the field's `error`, or the thrown error above the dialog's buttons |
 | Work started that shows on another page, or in the background | `notify.success`, with a link to it ("View deploy #12", "See its runs") |
-| Something was deleted and can be restored | `notify.success` with **Undo**, only where the API really restores it (a project, a resource) |
-| A menu or row action that takes a while (a restart, a test) | `notify.promise`: loading, then the result in the same toast |
+| Something was deleted and can be restored | `notify.success` with **Undo**, only where the API really restores it (a project, a resource) and to someone who may (deleting and restoring are one permission). The result is a toast too, and says what restoring doesn't do: "Restored api. Start it to put it back online." (`restoreResource`) |
+| A menu or row action that takes a while (a restart, a test) | `notify.promise`: loading, then the result in the same toast; a failure comes back as a new one if the first was dismissed |
 | An inline action failed and nothing on the page can hold the reason | `notify.error` |
 | Something was copied | the copy button itself |
 
@@ -199,7 +199,7 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 | `Sparkline` | `sparkline.tsx` | History under a reading (server CPU, memory, disk over 24 h): one 1.5px line in `text-2` on a hairline baseline, scaled from 0 to a fixed `max` so a quiet day looks quiet. A caption gives the low and high; hovering shows the value and time at that point. Never on its own: it sits beside the `UsageMeter` with the current value. Hidden below two samples. |
 | `DeployStages` | `deploy-stages.tsx` | `layout="steps"` for a deploy in progress (a ruled band, stage marks along the top); `layout="proportional"` for a finished deploy: one continuous track, each stage as wide as it took, a failed stage in the failing color, skipped stages folded into the next stage's caption ("Build and push skipped"). |
 | `Button`, `buttonClass` | `button.tsx`, `button-class.ts` | `primary` (one per view), `secondary`, `ghost`, `danger-secondary` (a destructive trigger), `danger` (only the confirm inside a confirm dialog). Sizes `sm` 28, `md` 32, `lg` 40; `iconOnly`, `block`; `pending` while an action runs. Server components import `buttonClass` from `button-class.ts`. |
-| `SaveBar`, `saved`, `saveFailed` | `save-bar.tsx`, `save-result.ts` | The row under a settings form's fields: Save and a ghost Discard once something changed (`dirty`), Save shows `pending`, then "Saved" or the reason it couldn't. `onDiscard` resets the draft, `primary` makes Save solid, `saveDisabled`, `saveLabel`, other actions as children (always shown), `canEdit={false}` hides it. |
+| `SaveBar`, `startSave` | `save-bar.tsx`, `save-result.ts` | The row under a settings form's fields: Save and a ghost Discard once something changed (`dirty`), Save shows `pending`, then "Saved" or the reason it couldn't. `onDiscard` resets the draft, `primary` makes Save solid, `saveDisabled`, `saveLabel`, other actions as children (always shown), `canEdit={false}` hides it. |
 | `SettingsColumn` | `settings-column.tsx` | The one column of a settings page with no list of pages beside it (a server's, a project's, an environment's). |
 | `FormField`, `TextInput`, `SearchInput`, `SelectInput`, `NumberField`, `SwitchField`, `Segmented`, `ReferenceInput`, `CodeEditor` | `forms.tsx` | The label above its control, the message and the hint under it ([Controls](#controls)). `optional`, `width`, `labelAside` for a link in the label row; `NumberField` takes `unit`, `stepper`, `arrowStep`, `placeholder`; `inputSize="lg"` on auth screens. `CodeEditor` is the multi-line field for code, configuration and pasted text (`rows` sets its height; mono by default). |
 | `FieldRow`, `FieldStack`, `FilePicker` | `forms.tsx` | `FieldRow`: fields side by side, each as wide as what it holds, with a button lined up with the controls. `FieldStack`: fields 16 apart. `FilePicker`: reads a file into text, drawn as a button. |
@@ -329,7 +329,7 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 - `NumberField`: no buttons unless `stepper`; `buttonStep` is now `arrowStep`; new `placeholder`.
 - `Section`: `layout="aside"` is one column (title, line, fields); new `hideTitle`.
 - `notify` is typed by the app: repeats collapse, durations follow the type and the length. `data-toast-clear` marks a bar the toasts must not cover.
-- New `saved`/`saveFailed` (`save-result.ts`), `announce` (`announce.ts`), `SettingsColumn`, `Button`'s `disabledReason`, `Disclosure`'s `ruled`, `NumberField`'s and `Section`'s sentence-length hints. `notify.promise`'s result may say it failed (`type: "error"`).
+- New `startSave` (`save-result.ts`), `announce` (`announce.ts`), `SettingsColumn`, `Button`'s `disabledReason`, `Disclosure`'s `ruled`, `NumberField`'s and `Section`'s sentence-length hints. `notify.promise`'s result may say it failed (`type: "error"`).
 - The auth screens' `BarTrail` (an arrow or an Enter key at the end of a full-width button) is gone.
 
 ## Words

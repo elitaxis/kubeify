@@ -155,14 +155,8 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
         {servers !== null ? (
           <Figure value={servers ? `${online}/${servers.length}` : "—"} label="servers online" tone={servers && servers.length > online ? "danger" : undefined} href={"/servers" as Route} />
         ) : null}
-        <Figure value={attentionLoading ? "—" : String(attention.length)} label={problems ? `need attention, ${problems} failing` : "need attention"} tone={problems ? "danger" : attention.length ? "warning" : undefined} />
+        <Figure value={attentionLoading ? "—" : String(attention.length)} label={`${attention.length === 1 ? "needs" : "need"} attention${problems ? `, ${problems} failing` : ""}`} tone={problems ? "danger" : attention.length ? "warning" : undefined} />
       </div>
-
-      {fresh ? (
-        <EmptyState id="overview-empty" title="Nothing to show yet" action={newProjectHref ? { label: "Create a project", href: newProjectHref } : addServerHref ? { label: "Add a server", href: addServerHref } : undefined}>
-          {servers !== null ? "Add a server, then create a project to deploy on it." : "Projects you can open will appear here."}
-        </EmptyState>
-      ) : null}
 
       {attention.length > 0 ? (
         <Section id="attention" title="Needs attention">
@@ -170,7 +164,11 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
         </Section>
       ) : null}
 
-      {fresh ? null : (
+      {fresh ? (
+        <EmptyState id="overview-empty" title="Nothing to show yet" action={newProjectHref ? { label: "Create a project", href: newProjectHref } : addServerHref ? { label: "Add a server", href: addServerHref } : undefined}>
+          {servers !== null ? "Add a server, then create a project to deploy on it." : "Projects you can open will appear here."}
+        </EmptyState>
+      ) : (
         <>
           <div className={styles.columns}>
             <Section
@@ -237,7 +235,7 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
           <Section
             id="backups"
             title="Backups"
-            description={backupProblems.length ? `${backupProblems.length} need attention` : undefined}
+            description={backupProblems.length ? `${backupProblems.length} ${backupProblems.length === 1 ? "needs" : "need"} attention` : undefined}
             actions={
               <Link href={backupRoutes.overview} className="link muted">
                 All backups

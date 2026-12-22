@@ -6,16 +6,16 @@
   margin-bottom: var(--space-4);
 }
 
+/* The pickers share what the range and Export leave, so a settings column holds them all on one row. */
 .actionFilter {
-  width: 20rem;
+  flex: 1.5 1 11rem;
+  max-width: 20rem;
 }
 
-.actor {
-  width: 12rem;
-}
-
+.actor,
 .typeFilter {
-  width: 12rem;
+  flex: 1 1 8.5rem;
+  max-width: 12rem;
 }
 
 .export {
@@ -34,7 +34,7 @@
   .actor,
   .typeFilter {
     flex: 1 1 100%;
-    width: auto;
+    max-width: none;
   }
 
   .export {

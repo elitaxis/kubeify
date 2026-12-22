@@ -56,7 +56,9 @@ function follow<Value>(promise: Promise<Value> | (() => Promise<Value>), message
     const said = typeof message === "function" ? message(value) : message
     const options: Options = typeof said === "string" ? { title: said } : said
     const kind = options.type ?? type
-    toaster.update(id, { description: undefined, action: undefined, ...options, type: kind, duration: options.duration ?? durationFor(kind, options) })
+    const shown = toaster.update(id, { description: undefined, action: undefined, ...options, type: kind, duration: options.duration ?? durationFor(kind, options) })
+    // Closing the loading toast is no answer to what went wrong afterwards.
+    if (!shown && (kind === "error" || kind === "warning")) show(kind)(options)
   }
   ;(typeof promise === "function" ? promise() : promise).then(
     (value) => settle("success", messages.success, value),

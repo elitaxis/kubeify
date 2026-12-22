@@ -13,7 +13,7 @@ import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -123,14 +123,15 @@ export function RepositoryAccess({ canEdit }: { canEdit: boolean }) {
               className={styles.form}
               onSubmit={async (event) => {
                 event.preventDefault()
+                const attempt = startSave(event)
                 setSavingToken(true)
                 try {
                   await api.put(`${key}/token`, { token, username: user.trim() || null })
                   setToken("")
-                  saved()
+                  attempt.saved()
                   await invalidate(key)
                 } catch (caught) {
-                  saveFailed(errorMessage(caught))
+                  attempt.failed(errorMessage(caught))
                 } finally {
                   setSavingToken(false)
                 }

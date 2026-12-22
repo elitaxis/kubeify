@@ -249,8 +249,8 @@ test("compose validation shows problems inline and the parsed services", async (
   await editor.fill("services:\n  web:\n    privileged: true\n")
   const problems = page.getByRole("list", { name: "Problems in the compose file" })
   await expect(problems).toBeVisible()
-  await expect(problems).toContainText("web, image: The image is empty.")
-  await expect(problems).toContainText("web, privileged: Full control of the server (privileged) is blocked by the safety rules.")
+  await expect(problems).toContainText("web, image: Enter an image name.")
+  await expect(problems).toContainText("web, privileged: Safety rules block apps from taking full control of the server (privileged container).")
   await review(page, "new-resource-compose-errors", phaseThreeShots)
 
   await editor.fill('services:\n  web:\n    image: nginx:1.27\n    ports:\n      - "80"\n    depends_on: [cache]\n  cache:\n    image: valkey/valkey:8\n')

@@ -8,7 +8,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
-import { saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { AccountBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -55,13 +55,16 @@ function Profile({ account }: { account: AccountView }) {
           onSubmit={async (event) => {
             event.preventDefault()
             setError(undefined)
+            const attempt = startSave(event)
             setSaving(true)
             try {
               setCached("/me", await api.patch<AccountView>("/me", { display_name: name.trim() }))
               await refresh()
-              saved()
+              attempt.saved()
             } catch (caught) {
-              setError(fieldErrors(caught).display_name ?? errorMessage(caught))
+              const shown = fieldErrors(caught).display_name
+              setError(shown)
+              attempt.failed(errorMessage(caught), shown)
             } finally {
               setSaving(false)
             }

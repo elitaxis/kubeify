@@ -8,7 +8,7 @@ import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { AccountBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -65,13 +65,14 @@ function PersonalForm({ data, catalogue }: { data: PersonalNotificationSettings;
     <form
       onSubmit={async (event) => {
         event.preventDefault()
+        const attempt = startSave(event)
         setPending(true)
         try {
           const next = await api.put<PersonalNotificationSettings>(KEY, { email_events: events, min_severity: severity, muted_projects: [...muted] })
           setCached(KEY, next)
-          saved()
+          attempt.saved()
         } catch (caught) {
-          saveFailed(errorMessage(caught))
+          attempt.failed(errorMessage(caught))
         } finally {
           setPending(false)
         }

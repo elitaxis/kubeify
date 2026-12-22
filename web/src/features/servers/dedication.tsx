@@ -7,7 +7,7 @@ import { CheckboxField, FormField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { SaveBar } from "@/components/ui/save-bar"
 import { Section } from "@/components/ui/section"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ItemList, Org } from "@/lib/api/types"
@@ -79,22 +79,25 @@ export function DedicationSection({
           className={shared.form}
           onSubmit={async (event) => {
             event.preventDefault()
+            const attempt = startSave(event)
             setSaving(true)
             try {
               await api.put(`${path}/dedication`, {
                 org_id: choice === SHARED ? null : choice,
                 acknowledge_host_access: hostAccess !== null && acknowledged,
               })
-              saved()
+              attempt.saved()
               setHostAccess(null)
               setAcknowledged(false)
               await onSaved()
             } catch (caught) {
               if (caught instanceof ApiError && caught.reason === "host_access_acknowledgement_required") {
-                setHostAccess(errorMessage(caught))
+                const shown = errorMessage(caught)
+                setHostAccess(shown)
+                attempt.failed(shown, shown)
                 return
               }
-              saveFailed(errorMessage(caught))
+              attempt.failed(errorMessage(caught))
             } finally {
               setSaving(false)
             }

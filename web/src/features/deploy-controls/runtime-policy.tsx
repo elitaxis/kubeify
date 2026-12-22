@@ -11,7 +11,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SettingsColumn } from "@/components/ui/settings-column"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
@@ -61,13 +61,14 @@ function OrgPolicyForm({ data, path, canEdit }: { data: RuntimePolicy; path: str
       aria-label="Organization safety rules"
       onSubmit={async (event) => {
         event.preventDefault()
+        const attempt = startSave(event)
         setPending(true)
         try {
           await api.put(path, draft)
-          saved("They apply from the next deploy.")
+          attempt.saved("They apply from the next deploy.")
           await invalidate(path, (key) => key.endsWith("/runtime-policy"))
         } catch (caught) {
-          saveFailed(errorMessage(caught))
+          attempt.failed(errorMessage(caught))
         } finally {
           setPending(false)
         }
@@ -159,14 +160,15 @@ function ProjectPolicyForm({ data, path, canEdit, canLoosen }: { data: ProjectPo
       aria-label="Project safety rules"
       onSubmit={async (event) => {
         event.preventDefault()
+        const attempt = startSave(event)
         setPending(true)
         try {
           const body = Object.fromEntries(policyRules.map((rule) => [rule.key, overrides[rule.key] ?? null]))
           await api.put(path, body)
-          saved("They apply from the next deploy.")
+          attempt.saved("They apply from the next deploy.")
           await invalidate(path)
         } catch (caught) {
-          saveFailed(errorMessage(caught))
+          attempt.failed(errorMessage(caught))
         } finally {
           setPending(false)
         }

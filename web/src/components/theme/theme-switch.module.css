@@ -3,6 +3,8 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  /* Ends where the switches under it do. */
+  max-width: var(--form-max);
   gap: var(--space-3) var(--space-5);
 }
 

@@ -10,7 +10,7 @@ import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
 import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { OriginFindings } from "@/features/shared/origin-findings"
@@ -67,15 +67,16 @@ function RoutingForm({ serverId, data }: { serverId: string; data: ServerRouting
         onSubmit={async (event) => {
           event.preventDefault()
           setError(undefined)
+          const attempt = startSave(event)
           setSaving(true)
           try {
             const next = await api.put<ServerRouting>(`/servers/${serverId}/routing`, { public_address: address.trim() || null })
             setCached(`/servers/${serverId}/routing`, next)
-            saved()
+            attempt.saved()
           } catch (caught) {
             const byField = fieldErrors(caught)
             setError(byField.public_address)
-            if (!byField.public_address) saveFailed(errorMessage(caught))
+            attempt.failed(errorMessage(caught), byField.public_address)
           } finally {
             setSaving(false)
           }

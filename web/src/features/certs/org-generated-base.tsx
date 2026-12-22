@@ -1,10 +1,10 @@
 "use client"
 
 import { SaveBar } from "@/components/ui/save-bar"
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { FormField, TextInput } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { DnsRecord } from "@/features/instance/dns-record"
 import { LoadError } from "@/features/shared/load-error"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
@@ -46,22 +46,26 @@ function BaseForm({ path, current, waiting, canEdit }: { path: string; current: 
   const changed = next !== current
   // Only a first base publishes what waits: with one already set, those apps have their names.
   const publishing = next && !current && waiting?.resources ? waiting : undefined
+  // Read when the save starts, from Save or from the confirmation.
+  const form = useRef<HTMLFormElement>(null)
   const submit = async () => {
+    const attempt = startSave(form.current)
     setError(undefined)
     try {
       const routing = await api.put<OrgRoutingSettings>(path, { preview_base_domain: base.trim() || null })
       setCached(path, routing)
-      saved(publishing ? `Publishing ${publishing.resources === 1 ? "1 app" : `${publishing.resources} apps`} that waited for an address.` : "Addresses already given out stay the same.")
+      attempt.saved(publishing ? `Publishing ${publishing.resources === 1 ? "1 app" : `${publishing.resources} apps`} that waited for an address.` : "Addresses already given out stay the same.")
       await invalidate(path)
     } catch (caught) {
       const byField = fieldErrors(caught)
       const conflict = caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined
       setError(byField.preview_base_domain ?? conflict)
-      if (!byField.preview_base_domain && !conflict) saveFailed(errorMessage(caught))
+      attempt.failed(errorMessage(caught), byField.preview_base_domain ?? conflict)
     }
   }
   return (
     <form
+      ref={form}
       className={styles.form}
       onSubmit={async (event) => {
         event.preventDefault()

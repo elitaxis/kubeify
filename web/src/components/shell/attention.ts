@@ -14,7 +14,7 @@ export interface AttentionEntry {
   // The page that shows it; sub-navigation items whose href contains this path get the same dot.
   href: Route
   tone: AttentionTone
-  // One sentence: "Mail isn’t set up".
+  // One sentence: "Email isn’t set up".
   title: string
   // The quieter rest: "Invites and password resets can’t be sent."
   detail?: string

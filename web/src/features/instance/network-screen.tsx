@@ -11,7 +11,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -138,15 +138,16 @@ function NetworkForm({ data }: { data: MeshSettings }) {
           setErrors({ rotation_interval_secs: body.error })
           return
         }
+        const attempt = startSave(event)
         setSaving(true)
         try {
           const next = await api.patch<MeshSettings>("/mesh", body)
           setCached("/mesh", next)
-          saved("Servers pick up the change within seconds.")
+          attempt.saved("Servers pick up the change within seconds.")
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+          attempt.failed(errorMessage(caught), byField)
         } finally {
           setSaving(false)
         }

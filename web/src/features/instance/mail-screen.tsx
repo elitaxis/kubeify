@@ -12,7 +12,7 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
 import { SaveBar } from "@/components/ui/save-bar"
-import { saved, saveFailed } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -82,6 +82,7 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
         onSubmit={async (event) => {
           event.preventDefault()
           setErrors({})
+          const attempt = startSave(event)
           setSaving(true)
           try {
             const next = await api.put<MailSettingsView>("/instance/mail", {
@@ -98,11 +99,11 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
             setPassword("")
             setApiKey("")
             setReplacing(false)
-            saved()
+            attempt.saved()
           } catch (caught) {
             const byField = fieldErrors(caught)
             setErrors(byField)
-            if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+            attempt.failed(errorMessage(caught), byField)
           } finally {
             setSaving(false)
           }

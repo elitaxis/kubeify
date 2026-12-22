@@ -9,7 +9,7 @@ import { FieldRow, FormField, TextInput } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import type { Org } from "@/lib/api/types"
@@ -69,15 +69,16 @@ function OrgSettings({ org }: { org: Org }) {
                 onSubmit={async (event) => {
                   event.preventDefault()
                   setErrors({})
+                  const attempt = startSave(event)
                   setSaving(true)
                   try {
                     await api.patch(`/orgs/${org.id}`, { name: name.trim(), slug: slug.trim() })
-                    saved()
+                    attempt.saved()
                     await invalidate("/orgs")
                   } catch (caught) {
                     const byField = fieldErrors(caught)
                     setErrors(byField)
-                    if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+                    attempt.failed(errorMessage(caught), byField)
                   } finally {
                     setSaving(false)
                   }

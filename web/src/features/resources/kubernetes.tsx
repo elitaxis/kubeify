@@ -5,7 +5,7 @@
 // storage) and the advanced panel (generated YAML, override patches).
 
 import { SaveBar } from "@/components/ui/save-bar"
-import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react"
+import { useEffect, useMemo, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
@@ -20,7 +20,7 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
 import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api, ApiError, apiUrl } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -363,20 +363,21 @@ function useKubernetesSave() {
   const { resource, reload } = useResource()
   const [pending, setPending] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
-  const save = async (patch: Partial<KubernetesSettings>) => {
+  const save = async (event: FormEvent<HTMLFormElement>, patch: Partial<KubernetesSettings>) => {
+    const attempt = startSave(event)
     setPending(true)
     setErrors({})
     try {
       const spec = { ...(resource.spec as SpecWithKubernetes), kubernetes: { ...kubernetesOf(resource), ...patch } }
       await api.patch<Resource>(`/resources/${resource.id}`, { spec })
-      saved(resource.current_deployment_id ? "It applies with the next deploy." : undefined)
+      attempt.saved(resource.current_deployment_id ? "It applies with the next deploy." : undefined)
       await reload()
       return true
     } catch (caught) {
       const out: Record<string, string> = {}
       if (caught instanceof ApiError) for (const item of caught.fieldErrors) out[item.field.replace(/^\/?spec\/kubernetes\//, "")] ??= item.message
       setErrors(out)
-      if (Object.keys(out).length === 0) saveFailed(errorMessage(caught))
+      attempt.failed(errorMessage(caught), out)
       return false
     } finally {
       setPending(false)
@@ -404,7 +405,7 @@ export function RolloutSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save({ rollout: rollout.type === "canary" ? { ...rollout, steps } : rollout })
+          void save(event, { rollout: rollout.type === "canary" ? { ...rollout, steps } : rollout })
         }}
       >
         <FormField label="Strategy" disabled={!canEdit || !app} error={firstError(errors, "rollout")}>
@@ -488,7 +489,7 @@ export function AutoscalingSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save({ autoscaling: next })
+          void save(event, { autoscaling: next })
         }}
       >
         <SwitchField label="Add and remove copies with load" checked={enabled} onCheckedChange={setEnabled} disabled={!canEdit} description={enabled ? undefined : `Runs ${resource.spec.replicas ?? 1} ${(resource.spec.replicas ?? 1) === 1 ? "copy" : "copies"}.`} />
@@ -541,7 +542,7 @@ export function SchedulingSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save({
+          void save(event, {
             scheduling: { ...k.scheduling, node_selector: value.node_selector, spread: value.spread, zone_spread: value.zone_spread },
             disruption_budget: value.disruption_budget,
             session_affinity: value.session_affinity,
@@ -587,7 +588,7 @@ export function StorageSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save({ storage_class: value.storage_class || null, volume_access_mode: value.access, read_only_root_filesystem: value.read_only })
+          void save(event, { storage_class: value.storage_class || null, volume_access_mode: value.access, read_only_root_filesystem: value.read_only })
         }}
       >
         <FormField label="Storage class" error={errors["storage_class"]} disabled={!canEdit || !hasVolumes} description={hasVolumes ? undefined : "No storage to place yet."}>

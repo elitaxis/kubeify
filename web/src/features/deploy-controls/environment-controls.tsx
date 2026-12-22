@@ -15,7 +15,7 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -135,15 +135,16 @@ function ProtectionForm({ data, roles, path, environment, canEdit }: { data: Pro
       onSubmit={async (event) => {
         event.preventDefault()
         setErrors({})
+        const attempt = startSave(event)
         setPending(true)
         try {
           await api.put(path, role === "missing" ? { ...body, approver_role_id: undefined } : body)
-          saved()
+          attempt.saved()
           await invalidate(path, `/projects/${environment.project_id}`)
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+          attempt.failed(errorMessage(caught), byField)
         } finally {
           setPending(false)
         }
@@ -489,15 +490,16 @@ function AllowedSourcesForm({ data, path, canEdit }: { data: AllowedSources; pat
       onSubmit={async (event) => {
         event.preventDefault()
         setErrors({})
+        const attempt = startSave(event)
         setPending(true)
         try {
           await api.put(path, body)
-          saved()
+          attempt.saved()
           await invalidate(path)
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+          attempt.failed(errorMessage(caught), byField)
         } finally {
           setPending(false)
         }

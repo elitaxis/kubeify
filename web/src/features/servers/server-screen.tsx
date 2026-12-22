@@ -13,7 +13,7 @@ import { Section } from "@/components/ui/section"
 import { SettingsColumn } from "@/components/ui/settings-column"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { isNotFound, LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
@@ -106,17 +106,18 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
               setErrors({ labels: parsed.error })
               return
             }
+            const attempt = startSave(event)
             setSaving(true)
             try {
               const next = await api.patch<Server>(`/servers/${server.id}`, { name: name.trim(), labels: parsed.labels })
               setCached(`/servers/${server.id}`, next)
-              saved()
+              attempt.saved()
               await invalidate("/servers")
             } catch (caught) {
               const byField = fieldErrors(caught)
               if (caught instanceof ApiError && caught.status === 409) byField.name ??= "Another server already has this name."
               setErrors(byField)
-              if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+              attempt.failed(errorMessage(caught), byField)
             } finally {
               setSaving(false)
             }
@@ -186,7 +187,6 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
 // which; that message shows under the choice.
 function PurposeSection({ server, canManage }: { server: Server; canManage: boolean }) {
   const [purpose, setPurpose] = useState<ServerPurpose>(server.purpose)
-  const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const inCluster = Boolean(server.cluster)
   const options = PURPOSE_OPTIONS.map((option) =>
@@ -201,26 +201,21 @@ function PurposeSection({ server, canManage }: { server: Server; canManage: bool
         onSubmit={async (event) => {
           event.preventDefault()
           if (!canManage) return
-          setError(null)
+          const attempt = startSave(event)
           setSaving(true)
           try {
             const next = await api.patch<Server>(`/servers/${server.id}`, { purpose })
             setCached(`/servers/${server.id}`, next)
-            saved()
+            attempt.saved()
             await invalidate("/servers")
           } catch (caught) {
-            setError(errorMessage(caught))
+            attempt.failed(errorMessage(caught))
           } finally {
             setSaving(false)
           }
         }}
       >
         <RadioField label="Use this server for" name="server-purpose" options={options} value={purpose} onValueChange={(value) => setPurpose(value as ServerPurpose)} disabled={!canManage} />
-        {error ? (
-          <p className={shared.error} role="alert">
-            {error}
-          </p>
-        ) : null}
         <SaveBar canEdit={canManage} dirty={purpose !== server.purpose} pending={saving} primary onDiscard={() => setPurpose(server.purpose)} />
       </form>
     </Section>

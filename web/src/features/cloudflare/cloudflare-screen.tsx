@@ -396,7 +396,8 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
       const r = await api.post<CloudflareConnection>(`${connectionPath(c.id)}/check`)
       await invalidate(connectionsPath(scope))
       // Its status, its permissions and what's wrong with it are all under the button.
-      announce(r.status === "ok" ? `${c.name} works` : r.status === "limited" ? `${c.name} works. Some permissions are missing.` : `${c.name} failed the check`)
+      const works = r.status === "ok" || r.status === "limited"
+      announce(r.status === "ok" ? `${c.name} works` : r.status === "limited" ? `${c.name} works. Some permissions are missing.` : `${c.name} failed the check`, { priority: works ? "polite" : "assertive" })
     } catch (caught) {
       notify.error("Couldn’t check the connection", { description: errorMessage(caught) })
     } finally {

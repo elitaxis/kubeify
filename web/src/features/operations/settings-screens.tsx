@@ -15,7 +15,7 @@ import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
@@ -75,14 +75,15 @@ function OrgRegistryForm({ data, path }: { data: OrgRegistry; path: string }) {
         className={styles.panel}
         onSubmit={async (event) => {
           event.preventDefault()
+          const attempt = startSave(event)
           setPending(true)
           try {
             await api.put(path, mode === "managed" ? { mode } : { mode, external_url: url.trim(), external_username: user.trim(), external_password: password || null })
             setPassword("")
-            saved("The next build pushes there.")
+            attempt.saved("The next build pushes there.")
             await invalidate(path)
           } catch (caught) {
-            saveFailed(errorMessage(caught))
+            attempt.failed(errorMessage(caught))
           } finally {
             setPending(false)
           }
@@ -288,13 +289,14 @@ function ManagedRegistryForm({ data, servers }: { data: ManagedRegistry; servers
         className={styles.panel}
         onSubmit={async (event) => {
           event.preventDefault()
+          const attempt = startSave(event)
           setSaving(true)
           try {
             await api.put("/instance/registry", { enabled, server_id: serverId === "control" ? null : serverId, port })
-            saved()
+            attempt.saved()
             await invalidate("/instance/registry")
           } catch (caught) {
-            saveFailed(errorMessage(caught))
+            attempt.failed(errorMessage(caught))
           } finally {
             setSaving(false)
           }
@@ -345,13 +347,14 @@ function OperationsForm({ data }: { data: OperationsSettings }) {
     <form
       onSubmit={async (event) => {
         event.preventDefault()
+        const attempt = startSave(event)
         setSaving(true)
         try {
           await api.put("/instance/operations", form)
-          saved()
+          attempt.saved()
           await invalidate("/instance/operations")
         } catch (caught) {
-          saveFailed(errorMessage(caught))
+          attempt.failed(errorMessage(caught))
         } finally {
           setSaving(false)
         }

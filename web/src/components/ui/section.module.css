@@ -133,7 +133,7 @@
   letter-spacing: normal;
 }
 
-/* A notice heading the rows (Mail isn't set up) is set off by space: its frame separates it, so the
+/* A notice heading the rows (Email isn't set up) is set off by space: its frame separates it, so the
    first row draws no rule right under it. */
 :global([data-notice]) + .section[data-layout="aside"] {
   margin-top: var(--space-5);

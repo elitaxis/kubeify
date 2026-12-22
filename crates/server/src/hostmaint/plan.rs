@@ -23,6 +23,17 @@ use super::Membership;
 use super::items::{ItemAction, UpdateItemView};
 use crate::state::AppState;
 
+/// An item's label after another word: "Update web router", but "Update
+/// Docker".
+pub(super) fn in_sentence(label: &str) -> String {
+    const COMMON: [&str; 4] = ["Operating system", "Kernel", "Web router", "Main Kubeify"];
+    if COMMON.iter().any(|c| label.starts_with(c)) {
+        label[..1].to_ascii_lowercase() + &label[1..]
+    } else {
+        label.to_owned()
+    }
+}
+
 /// A package with the versions confirmed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[schema(as = UpdatePackageTarget)]
@@ -187,7 +198,10 @@ pub async fn update(
                 return Err(invalid(
                     "items",
                     "self_update_item",
-                    format!("Update {} with Kubeify in Settings → Updates.", item.label),
+                    format!(
+                        "Update {} with Kubeify in Settings → Updates.",
+                        in_sentence(&item.label)
+                    ),
                 ));
             }
             ItemAction::None => {

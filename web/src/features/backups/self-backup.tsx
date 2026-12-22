@@ -17,7 +17,7 @@ import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import formStyles from "@/components/ui/forms.module.css"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
@@ -351,22 +351,23 @@ function ScheduleSection({ settings, destinations }: { settings: SelfBackupSetti
     [...chosen].sort().join() !== [...settings.destination_ids].sort().join()
   const cron = cronProblem(schedule)
 
-  const save = async () => {
+  const save = async (form: HTMLFormElement) => {
     const local: FieldErrors = {}
     if (cron) local.schedule = cron
     for (const [key, message] of Object.entries(retentionProblem(retention, 1))) local[`retention/${key}`] = message
     if (chosen.length > 8) local.destination_ids = "At most 8 destinations."
     setErrors(local)
     if (Object.keys(local).length) return
+    const attempt = startSave(form)
     setPending(true)
     try {
       await api.patch(SETTINGS_KEY, { enabled, schedule: schedule.trim(), timezone, retention, destination_ids: chosen })
-      saved()
+      attempt.saved()
       await invalidate(SETTINGS_KEY)
     } catch (caught) {
       const byPath = pathErrors(caught)
       setErrors(byPath)
-      if (!Object.keys(byPath).length) saveFailed(errorMessage(caught))
+      attempt.failed(errorMessage(caught), byPath)
     } finally {
       setPending(false)
     }
@@ -378,7 +379,7 @@ function ScheduleSection({ settings, destinations }: { settings: SelfBackupSetti
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save()
+          void save(event.currentTarget)
         }}
       >
         <SwitchField label="Back up on a schedule" description="Back up now works either way." checked={enabled} onCheckedChange={(checked: boolean) => setEnabled(checked)} />

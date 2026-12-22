@@ -9,7 +9,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
@@ -77,15 +77,16 @@ function Registration({ settings }: { settings: InstanceSettings }) {
         onSubmit={async (event) => {
           event.preventDefault()
           setErrors({})
+          const attempt = startSave(event)
           setSaving(true)
           try {
             const next = await api.patch<InstanceSettings>("/instance/settings", { registration_mode: mode, registration_domains: domainList })
             setCached("/instance/settings", next)
-            saved()
+            attempt.saved()
           } catch (caught) {
             const byField = fieldErrors(caught)
             setErrors(byField)
-            if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+            attempt.failed(errorMessage(caught), byField)
           } finally {
             setSaving(false)
           }
@@ -154,13 +155,14 @@ function Retention({ settings }: { settings: InstanceSettings }) {
         className={styles.form}
         onSubmit={async (event) => {
           event.preventDefault()
+          const attempt = startSave(event)
           setSaving(true)
           try {
             const next = await api.patch<InstanceSettings>("/instance/settings", { soft_delete_retention_days: softDelete, audit_retention_days: audit })
             setCached("/instance/settings", next)
-            saved()
+            attempt.saved()
           } catch (caught) {
-            saveFailed(errorMessage(caught))
+            attempt.failed(errorMessage(caught))
           } finally {
             setSaving(false)
           }

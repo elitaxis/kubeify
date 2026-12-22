@@ -8,7 +8,7 @@ import { FormField, NumberField, SwitchField } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -54,14 +54,15 @@ function HostPolicyForm({ data }: { data: HostMaintenancePolicy }) {
     <form
       onSubmit={async (event) => {
         event.preventDefault()
+        const attempt = startSave(event)
         setSaving(true)
         try {
           const body: HostMaintenancePolicyUpdate = { auto_security_updates: auto, auto_security_include_docker: docker }
           await api.put(HOST_POLICY, body)
-          saved()
+          attempt.saved()
           await invalidate(HOST_POLICY)
         } catch (caught) {
-          saveFailed(errorMessage(caught))
+          attempt.failed(errorMessage(caught))
         } finally {
           setSaving(false)
         }
@@ -110,13 +111,14 @@ function ScanPolicyForm({ data }: { data: VulnerabilityScanPolicy }) {
     <form
       onSubmit={async (event) => {
         event.preventDefault()
+        const attempt = startSave(event)
         setSaving(true)
         try {
           await api.put(SCAN_POLICY, form)
-          saved()
+          attempt.saved()
           await invalidate(SCAN_POLICY)
         } catch (caught) {
-          saveFailed(errorMessage(caught))
+          attempt.failed(errorMessage(caught))
         } finally {
           setSaving(false)
         }

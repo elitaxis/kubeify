@@ -90,7 +90,7 @@ export function SettingsOverviewScreen() {
     "/settings/cloudflare": summarize(cloudflare, (data) => {
       if (data.items.length === 0) return "Not connected"
       const troubled = data.items.filter((item) => item.status === "failed" || item.status === "error" || item.status === "limited").length
-      return joined(plural(data.items.length, "connection"), troubled > 0 ? <Status tone="warning" label={`${troubled} need attention`} /> : null)
+      return joined(plural(data.items.length, "connection"), troubled > 0 ? <Status tone="warning" label={`${troubled} ${troubled === 1 ? "needs" : "need"} attention`} /> : null)
     }),
     "/settings/registry": summarize(registry, (data) => (data.mode === "external" && data.external_url ? joined("External registry", <span className="mono">{data.external_url}</span>) : "Kubeify’s registry")),
   }

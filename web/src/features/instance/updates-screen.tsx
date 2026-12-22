@@ -19,7 +19,7 @@ import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
@@ -596,6 +596,7 @@ function SettingsForm({ settings }: { settings: UpdateSettingsView }) {
       onSubmit={async (event) => {
         event.preventDefault()
         setErrors({})
+        const attempt = startSave(event)
         setSaving(true)
         const body: PutUpdateSettings = {
           channel,
@@ -610,11 +611,11 @@ function SettingsForm({ settings }: { settings: UpdateSettingsView }) {
         try {
           await api.put<UpdateSettingsView>("/instance/updates/settings", body)
           invalidate(OVERVIEW)
-          saved()
+          attempt.saved()
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+          attempt.failed(errorMessage(caught), byField)
         } finally {
           setSaving(false)
         }

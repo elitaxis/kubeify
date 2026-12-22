@@ -109,6 +109,7 @@ function PasswordSection({ account, run }: { account: AccountView; run: ReturnTy
             setErrors({ confirm: "The passwords don’t match." })
             return
           }
+          const form = event.currentTarget
           setSaving(true)
           try {
             await run((proof) => api.post("/me/password", { ...proof, current_password: account.has_password ? current : (proof.current_password ?? null), new_password: next }))
@@ -123,7 +124,9 @@ function PasswordSection({ account, run }: { account: AccountView; run: ReturnTy
             if (account.has_password && caught instanceof ApiError && (caught.reason === "reauthentication_failed" || caught.reason === "invalid_credentials")) byField.current_password = "That isn’t your current password."
             if (byField.password && !byField.new_password) byField.new_password = byField.password
             setErrors(byField)
-            if (Object.keys(byField).length === 0) setFailure(errorMessage(caught))
+            const message = Object.values(byField)[0] ?? errorMessage(caught)
+            if (!form.isConnected) notify.error("Couldn’t change the password", { description: message })
+            else if (!byField.new_password && !(account.has_password && byField.current_password)) setFailure(message)
           } finally {
             setSaving(false)
           }

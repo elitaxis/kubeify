@@ -10,7 +10,7 @@ import { SaveBar } from "@/components/ui/save-bar"
 import { Section } from "@/components/ui/section"
 import { Status, type Tone } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave, type Save } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -87,16 +87,17 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
   const minutes = interval ?? data.interval_minutes
   const editable = canEdit && canDeploy
 
-  const save = async (enabled: boolean, intervalMinutes: number) => {
+  // The form saves how often to check and passes its own save; the switch turns the updates on or off.
+  const save = async (enabled: boolean, intervalMinutes: number, attempt?: Save) => {
     setPending("save")
     try {
       const next = await api.put<ImageUpdates>(key, { enabled, interval_minutes: intervalMinutes })
       setCached(key, next)
       setIntervalMinutes(null)
-      if (enabled === data.enabled) saved()
+      if (attempt) attempt.saved()
       else announce(enabled ? "Automatic image updates on" : "Automatic image updates off")
     } catch (caught) {
-      if (enabled === data.enabled) saveFailed(errorMessage(caught))
+      if (attempt) attempt.failed(errorMessage(caught))
       else notify.error("Couldn’t save automatic updates", { description: errorMessage(caught) })
     } finally {
       setPending(null)
@@ -161,7 +162,7 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
         <form
           onSubmit={(event) => {
             event.preventDefault()
-            void save(data.enabled, minutes)
+            void save(data.enabled, minutes, startSave(event))
           }}
         >
           <div className={styles.form}>

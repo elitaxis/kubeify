@@ -3,7 +3,7 @@
 import { Check } from "lucide-react"
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { Button } from "./button"
-import { clearSaveResult, forgetOldSaveResult, markSubmitted, saveResultOf, subscribeToSaves } from "./save-result"
+import { clearSaveResult, registerSaveRow, saveResultOf, subscribeToSaves } from "./save-result"
 import styles from "./save-bar.module.css"
 
 export interface SaveBarProps {
@@ -25,16 +25,16 @@ export interface SaveBarProps {
   children?: ReactNode
 }
 
-// Where this row is: the page, the section or form around it, and which of its rows it is.
+// Where this row is: the page (its address says which resource a panel shows), the section or form around it, and which of its rows it is.
 function placeOf(mark: HTMLElement): string {
   const around = mark.closest("section, form[aria-label], form[aria-labelledby], [id]") ?? document.body
   const name = around.getAttribute("aria-labelledby") ?? around.getAttribute("aria-label") ?? around.id
-  return `${window.location.pathname} ${name} ${[...around.querySelectorAll("[data-save-place]")].indexOf(mark)}`
+  return `${window.location.pathname}${window.location.search} ${name} ${[...around.querySelectorAll("[data-save-place]")].indexOf(mark)}`
 }
 
 // The row under a settings form's fields. It appears only once something changed, with Save and a ghost Discard;
 // it submits the form around it (put it inside the <form>). How the save went is said here, where the person is looking:
-// "Saved" takes the buttons' place until the next change, and a failure stands under them (`saved` and `saveFailed` in
+// "Saved" takes the buttons' place until the next change, and a failure stands under them (`startSave` in
 // save-result.ts). It adds no space of its own: the form's 16px gap separates it from the fields.
 export function SaveBar({ dirty, pending = false, onDiscard, canEdit = true, saveLabel = "Save", primary = false, saveDisabled = false, discardLabel = "Discard", children }: SaveBarProps) {
   const mark = useRef<HTMLSpanElement>(null)
@@ -43,18 +43,11 @@ export function SaveBar({ dirty, pending = false, onDiscard, canEdit = true, sav
   const wasDirty = useRef(dirty)
 
   useLayoutEffect(() => {
-    if (!mark.current) return
+    if (!mark.current || !canEdit) return
     const next = placeOf(mark.current)
-    forgetOldSaveResult(next)
     setPlace(next)
-  }, [])
-  useLayoutEffect(() => {
-    const form = mark.current?.closest("form")
-    if (!place || !form) return
-    const submit = () => markSubmitted(place)
-    form.addEventListener("submit", submit)
-    return () => form.removeEventListener("submit", submit)
-  }, [place])
+    return registerSaveRow(next)
+  }, [canEdit])
   // A new change, or giving one up, ends what was said about the last save.
   useLayoutEffect(() => {
     if (place && dirty !== wasDirty.current && (dirty || saveResultOf(place)?.kind === "failed")) clearSaveResult(place)
@@ -64,10 +57,11 @@ export function SaveBar({ dirty, pending = false, onDiscard, canEdit = true, sav
   if (!canEdit) return null
   const showing = dirty || pending
   const done = !showing && result?.kind === "saved" ? result : null
+  const failed = !pending && result?.kind === "failed" ? result : null
   return (
     <>
-      <span ref={mark} hidden data-save-place="" />
-      {showing || done || children ? (
+      <span ref={mark} hidden data-save-place={place ?? ""} />
+      {showing || done || failed || children ? (
         <div className={styles.bar} data-save-bar="" data-toast-clear="">
           {showing ? (
             <>
@@ -90,9 +84,9 @@ export function SaveBar({ dirty, pending = false, onDiscard, canEdit = true, sav
             </p>
           ) : null}
           {children}
-          {result?.kind === "failed" && !pending ? (
+          {failed ? (
             <p className={styles.failed} role="alert">
-              Couldn’t save. {result.message}
+              Couldn’t save. {failed.message}
             </p>
           ) : null}
         </div>

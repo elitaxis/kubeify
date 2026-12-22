@@ -18,7 +18,7 @@ import { Section } from "@/components/ui/section"
 import { SettingsColumn } from "@/components/ui/settings-column"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { environmentSettingsHref, projectPolicyHref } from "@/features/deploy-controls/model"
 import { isPreviewEnvironment } from "@/features/github/previews"
@@ -32,6 +32,7 @@ import type { Environment, ItemList, Membership, Project, ProjectDetail, Resourc
 import { apiKey, invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative, plural } from "@/lib/format"
 import { usePermissions } from "@/lib/workspace"
+import { restoreResource } from "@/features/resources/restore"
 import { NewEnvironmentDialog } from "./new-environment"
 import styles from "@/features/shared/screens.module.css"
 
@@ -314,15 +315,16 @@ function ProjectDetails({ project, canUpdate }: { project: Project; canUpdate: b
         onSubmit={async (event) => {
           event.preventDefault()
           setErrors({})
+          const attempt = startSave(event)
           setSaving(true)
           try {
             await api.patch(`/projects/${project.id}`, { name: name.trim(), slug: slug.trim(), description: description.trim() })
-            saved()
+            attempt.saved()
             await invalidate(`/projects/${project.id}`, (key) => key.startsWith(`/orgs/${project.org_id}/projects`))
           } catch (caught) {
             const byField = fieldErrors(caught)
             setErrors(byField)
-            if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+            attempt.failed(errorMessage(caught), byField)
           } finally {
             setSaving(false)
           }
@@ -367,7 +369,8 @@ function DeleteProject({ project, environmentCount, onDeleted }: { project: Proj
                   try {
                     await api.post(`/projects/${project.id}/restore`)
                     await invalidate((key) => key.startsWith(`/orgs/${project.org_id}/projects`))
-                    announce(`Restored ${project.name}`)
+                    // Said where Undo was: the person may have gone to another page since.
+                    notify.success(`Restored ${project.name}`)
                   } catch (caught) {
                     notify.error(`Couldn’t restore ${project.name}`, { description: errorMessage(caught) })
                   }
@@ -487,18 +490,7 @@ function DeletedInEnvironment({ project, environment }: { project: Project; envi
             header: "",
             align: "end",
             cell: (row) => (
-              <Button
-                size="sm"
-                onClick={async () => {
-                  try {
-                    await api.post(`/resources/${row.id}/restore`)
-                    announce(`Restored ${row.name}`)
-                    await invalidate(`/environments/${environment.id}/resources`)
-                  } catch (caught) {
-                    notify.error(`Couldn’t restore ${row.name}`, { description: errorMessage(caught) })
-                  }
-                }}
-              >
+              <Button size="sm" onClick={() => void restoreResource(row)}>
                 Restore
               </Button>
             ),

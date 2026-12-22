@@ -3,7 +3,7 @@
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import Link from "next/link"
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { ConfirmDialog, DestructiveConfirm } from "@/components/ui/dialog"
 import { Disclosure } from "@/components/ui/disclosure"
@@ -16,7 +16,7 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
 import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
@@ -101,11 +101,12 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
         onSubmit={async (event) => {
           event.preventDefault()
           setError(undefined)
+          const attempt = startSave(event)
           setSaving(true)
           try {
             await save({ panel_domain: panel.trim() })
             setCheck(null)
-            saved(panel.trim() ? "The main Kubeify server picks it up within seconds. The certificate follows once DNS points at it." : "The installer’s address serves the dashboard again.")
+            attempt.saved(panel.trim() ? "The main Kubeify server picks it up within seconds. The certificate follows once DNS points at it." : "The installer’s address serves the dashboard again.")
           } catch (caught) {
             if (caught instanceof ApiError && caught.status === 412 && data.bootstrap_disabled) {
               // Kept as the pending name; the current one keeps serving.
@@ -114,8 +115,9 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
               return
             }
             const byField = fieldErrors(caught)
-            setError(byField.panel_domain ?? (caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined))
-            if (!byField.panel_domain && !(caught instanceof ApiError && caught.status === 409)) saveFailed(errorMessage(caught))
+            const shown = byField.panel_domain ?? (caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined)
+            setError(shown)
+            attempt.failed(errorMessage(caught), shown)
           } finally {
             setSaving(false)
           }
@@ -267,15 +269,16 @@ function Ingress({ data }: { data: RoutingSettings }) {
         onSubmit={async (event) => {
           event.preventDefault()
           setError(undefined)
+          const attempt = startSave(event)
           setSaving(true)
           try {
             await save({ route_from_any_server: anyServer, ingress_hostname: ingress.trim() })
-            saved("Every server’s web router is updated within seconds.")
+            attempt.saved("Every server’s web router is updated within seconds.")
             await invalidate(KEY)
           } catch (caught) {
             const byField = fieldErrors(caught)
             setError(byField.ingress_hostname)
-            if (!byField.ingress_hostname) saveFailed(errorMessage(caught))
+            attempt.failed(errorMessage(caught), byField.ingress_hostname)
           } finally {
             setSaving(false)
           }
@@ -346,14 +349,15 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
         className={styles.form}
         onSubmit={async (event) => {
           event.preventDefault()
+          const attempt = startSave(event)
           setSaving(true)
           try {
             await save({ behind_cloudflare: behind })
-            saved("Every server’s web router restarts once, within seconds.")
+            attempt.saved("Every server’s web router restarts once, within seconds.")
             await invalidate(KEY)
             await invalidate(ORIGIN_KEY)
           } catch (caught) {
-            saveFailed(errorMessage(caught))
+            attempt.failed(errorMessage(caught))
           } finally {
             setSaving(false)
           }
@@ -450,18 +454,21 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
   // What this save publishes: a new base names everything waiting without an org base (a superset of what sslip.io
   // names would), else turning sslip.io names on names what waits on servers with a public address.
   const waiting = nextBase && nextBase !== (data.preview_base_domain ?? "") ? data.would_publish?.base : sslip && !data.sslip_enabled ? data.would_publish?.sslip : undefined
+  // Read when the save starts, from Save or from the confirmation.
+  const form = useRef<HTMLFormElement>(null)
   const submit = async () => {
+    const attempt = startSave(form.current)
     setError(undefined)
     try {
       const next = await save({ preview_base_domain: base.trim(), sslip_enabled: sslip })
-      saved(waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for an address. Addresses already given out stay the same.` : "Addresses already given out stay the same.")
+      attempt.saved(waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for an address. Addresses already given out stay the same.` : "Addresses already given out stay the same.")
       for (const warning of next.warnings ?? []) notify.warning("Addresses already under this domain", { description: warning })
       await invalidate(KEY)
     } catch (caught) {
       const byField = fieldErrors(caught)
       const conflict = caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined
       setError(byField.preview_base_domain ?? conflict)
-      if (!byField.preview_base_domain && !conflict) saveFailed(errorMessage(caught))
+      attempt.failed(errorMessage(caught), byField.preview_base_domain ?? conflict)
     }
   }
   const sslipNow = data.sslip_enabled ? null : publishesNow(data.would_publish?.sslip)
@@ -469,14 +476,15 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
   return (
     <Section id="generated-names" title="Generated addresses" layout="aside" description="Addresses for apps someone publishes with Generate domain, environments set to publish every app, and pull request previews. Apps stay private until then.">
       <form
+        ref={form}
         className={styles.form}
         onSubmit={async (event) => {
           event.preventDefault()
           if (waiting?.resources) setConfirming(true)
           else {
-          setSaving(true)
-          await submit().finally(() => setSaving(false))
-        }
+            setSaving(true)
+            await submit().finally(() => setSaving(false))
+          }
         }}
       >
         <FormField

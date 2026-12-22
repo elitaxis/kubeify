@@ -5,7 +5,7 @@ import { useState } from "react"
 import { DetailList } from "@/components/ui/detail-list"
 import { FieldRow, FormField, NumberField } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { api } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { Server } from "@/lib/api/types"
@@ -46,16 +46,17 @@ export function BuildCapacitySection({ server, canManage }: { server: Server; ca
           const found = checkDraft(draft)
           setErrors(found)
           if (Object.keys(found).length > 0) return
+          const attempt = startSave(event)
           setSaving(true)
           try {
             const next = await api.patch<Server>(`/servers/${server.id}`, { build: payloadOf(draft) })
             setCached(`/servers/${server.id}`, next)
-            saved("Limits apply once no build is running on this server.")
+            attempt.saved("Limits apply once no build is running on this server.")
             await invalidate("/servers")
           } catch (caught) {
             const byField = fieldErrors(caught)
             setErrors(byField)
-            if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+            attempt.failed(errorMessage(caught), byField)
           } finally {
             setSaving(false)
           }

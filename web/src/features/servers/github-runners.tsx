@@ -15,7 +15,7 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { Tag } from "@/components/ui/tag"
-import { saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import shared from "@/features/shared/screens.module.css"
@@ -101,7 +101,6 @@ function RunnerForm({ server, path, settings }: { server: Server; path: string; 
   const [selected, setSelected] = useState(settings.repositories)
   const [clearing, setClearing] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [error, setError] = useState<string | null>(null)
   const hidden = settings.hidden_repositories > 0
   const dedicatedElsewhere = server.dedicated_org_id && server.dedicated_org_id !== org?.id
   const canAdd = org && permissions.can("provider:manage") && !dedicatedElsewhere
@@ -145,7 +144,6 @@ function RunnerForm({ server, path, settings }: { server: Server; path: string; 
     setServices(settings.services_enabled)
     setAllowPublic(settings.allow_public)
     setSelected(settings.repositories)
-    setError(null)
   }
   const repositoryTable = selected.length ? (
     <DataTable
@@ -335,14 +333,13 @@ function RunnerForm({ server, path, settings }: { server: Server; path: string; 
           }}
         />
       ) : null}
-      {error ? <p className={shared.error} role="alert">{error}</p> : null}
       {dirty && saveDisabled && blocker ? <p className={shared.muted}>{blocker}</p> : null}
       <form
         onSubmit={async (event) => {
           event.preventDefault()
           if (saveDisabled) return
+          const attempt = startSave(event)
           setSaving(true)
-          setError(null)
           try {
             const body: SetGithubRunnerSettings = {
               enabled,
@@ -355,9 +352,9 @@ function RunnerForm({ server, path, settings }: { server: Server; path: string; 
               repositories: enabled ? selected.map(({ installation_id, repository_id }) => ({ installation_id, repository_id })) : [],
             }
             setCached(path, await api.put<GithubRunnerSettings>(path, body))
-            saved()
+            attempt.saved()
           } catch (caught) {
-            setError(errorMessage(caught))
+            attempt.failed(errorMessage(caught))
           } finally {
             setSaving(false)
           }

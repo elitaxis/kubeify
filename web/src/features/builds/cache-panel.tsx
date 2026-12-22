@@ -9,7 +9,7 @@ import { FormField, NumberField, SelectInput } from "@/components/ui/forms"
 import { UsageMeter } from "@/components/ui/meter"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { useResource } from "@/features/resources/resource-screen"
 import { LoadError } from "@/features/shared/load-error"
@@ -50,16 +50,17 @@ export function BuildCacheSection({ canEdit }: { canEdit: boolean }) {
   const [pending, setPending] = useState(false)
   const [clearing, setClearing] = useState<{ branch: string | null } | null>(null)
   const dirty = setting !== (build.cache_backend ?? "auto") || (size ?? 0) !== (build.cache_mb ?? 4096)
-  const save = async () => {
+  const save = async (form: HTMLFormElement) => {
+    const attempt = startSave(form)
     setPending(true)
     try {
       const next: BuildSettings = { ...build, cache_mb: size ?? 0, cache_backend: setting as BuildSettings["cache_backend"] }
       if (setting === "auto") delete next.cache_backend
       await api.patch<Resource>(`/resources/${resource.id}`, { spec: { ...resource.spec, build: next } })
-      saved("The next build uses it.")
+      attempt.saved("The next build uses it.")
       await Promise.all([reload(), invalidate(key)])
     } catch (caught) {
-      saveFailed(errorMessage(caught))
+      attempt.failed(errorMessage(caught))
     } finally {
       setPending(false)
     }
@@ -85,7 +86,7 @@ export function BuildCacheSection({ canEdit }: { canEdit: boolean }) {
             className={resourceStyles.form}
             onSubmit={(event) => {
               event.preventDefault()
-              void save()
+              void save(event.currentTarget)
             }}
           >
             <div className={resourceStyles.formPair}>

@@ -26,7 +26,7 @@ import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { RESOURCE_TABS, ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
 import { SaveBar } from "@/components/ui/save-bar"
-import { saved, saveFailed } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { Section } from "@/components/ui/section"
 import { SecretValue } from "@/components/ui/secret-value"
 import { SidePanel } from "@/components/ui/side-panel"
@@ -182,12 +182,13 @@ function SampleSettings() {
       className={styles.stack}
       onSubmit={async (event) => {
         event.preventDefault()
+        const attempt = startSave(event)
         setSaving(true)
         await new Promise((resolve) => setTimeout(resolve, 500))
-        if (name === "fail") saveFailed("Another app has this name.")
+        if (name === "fail") attempt.failed("Another app has this name.")
         else {
           setStored(name)
-          saved("It applies with the next deploy.")
+          attempt.saved("It applies with the next deploy.")
         }
         setSaving(false)
       }}

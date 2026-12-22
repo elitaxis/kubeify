@@ -37,7 +37,7 @@ import type {
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { formatDateTime, formatRelative, plural } from "@/lib/format"
 import { MANAGE_REASON } from "./access"
-import { kindLabel, minutes, planNote, runActive, runStatus, runSummary, stepLabel, stepTone, updatable, volumePhrase, weekdayOptions, windowLabel } from "./updates-model"
+import { inSentence, kindLabel, minutes, planNote, runActive, runStatus, runSummary, stepLabel, stepTone, updatable, volumePhrase, weekdayOptions, windowLabel } from "./updates-model"
 import styles from "./updates.module.css"
 
 export function UpdatesTab({ server, canManage }: { server: Server; canManage: boolean }) {
@@ -111,7 +111,7 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
         row.action === "update" && row.update_available ? (
           canManage ? (
             <Button size="sm" variant="secondary" disabled={busy} onClick={() => setDialogItems([row.component])}>
-              Update…<span className="visually-hidden"> {row.label}</span>
+              Update…<span className="visually-hidden"> {inSentence(row.label)}</span>
             </Button>
           ) : null
         ) : row.action === "self_update" ? (
@@ -379,7 +379,7 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
   const problem = body.items.length === 0 ? "Choose at least one package." : (submitProblem ?? current?.problem ?? null)
 
   const confirmOk = !plan?.plan.confirm_required || typed.trim() === server.name
-  const title = items.includes("all") ? "Update all" : `Update ${updates.items.find((i) => i.component === items[0])?.label ?? items[0]}`
+  const title = items.includes("all") ? "Update all" : `Update ${inSentence(updates.items.find((i) => i.component === items[0])?.label ?? items[0] ?? "")}`
   return (
     <TaskDialog
       open
@@ -408,7 +408,7 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
     >
       {showPackages && os ? (
         <fieldset className={styles.packages}>
-          <legend className={styles.legend}>OS packages{updates.package_manager ? ` (${updates.package_manager})` : ""}</legend>
+          <legend className={styles.legend}>Operating system packages{updates.package_manager ? ` (${updates.package_manager})` : ""}</legend>
           <div className={styles.actions}>
             <CheckboxField
               label="All packages"

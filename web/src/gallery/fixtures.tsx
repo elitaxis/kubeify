@@ -54,7 +54,7 @@ function sampleAttention(): AttentionEntry[] {
     { id: "security_updates:fra-1", kind: "security_updates", section: r("/servers"), href: r("/_gallery/screens/server-host"), tone: "warning", title: "2 security updates on fra-1", detail: "9 updates in all", at: at(3_600_000) },
     { id: "backup_partial:postgres", kind: "backup_partial", section: r("/backups"), href: r("/_gallery/screens/resource-backups-sample"), tone: "warning", title: "The last backup of postgres is missing a copy", detail: "Saved to some destinations only.", at: at(2 * 3_600_000) },
     { id: "certificate_expiring:docs", kind: "certificate_expiring", section: r("/settings"), href: r("/settings/certificates"), tone: "warning", title: "The HTTPS certificate for docs.larchwood.example expires soon", at: at(-5 * 86_400_000) },
-    { id: "mail_not_configured:instance", kind: "mail_not_configured", section: r("/settings"), href: r("/settings/instance/mail"), tone: "warning", title: "Mail isn’t set up", detail: "Invites, sign-up verification and password resets can’t be sent.", at: null },
+    { id: "mail_not_configured:instance", kind: "mail_not_configured", section: r("/settings"), href: r("/settings/instance/mail"), tone: "warning", title: "Email isn’t set up", detail: "Invites, sign-up verification and password resets can’t be sent.", at: null },
     { id: "kubeify_update:instance", kind: "kubeify_update", section: r("/settings"), href: r("/settings/instance/updates"), tone: "warning", title: "Kubeify 1.3.0 is available", at: null },
   ]
 }

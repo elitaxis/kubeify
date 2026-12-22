@@ -61,19 +61,30 @@
   }
 }
 
+/* A number and its unit are one value: the unit stands right beside the number, and the field's label and error run
+   over both. */
 .interval {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: var(--space-3);
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: var(--space-2);
+  row-gap: var(--field-gap);
 }
 
 .interval > :first-child {
-  width: 10rem;
+  display: grid;
+  grid-row: 1 / span 3;
+  grid-column: 1 / -1;
+  grid-template-rows: subgrid;
+  grid-template-columns: subgrid;
+}
+
+.interval > :first-child > :not(:nth-child(2)) {
+  grid-column: 1 / -1;
 }
 
 .interval > :last-child {
-  align-self: flex-end;
+  grid-row: 2;
+  grid-column: 2;
 }
 
 /* A DNS record to create: Type, Name and Value on one ruled line (stacked on phones). */

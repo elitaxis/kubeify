@@ -3,7 +3,7 @@
 import { Plus } from "lucide-react"
 import type { Route } from "next"
 import { useRouter } from "next/navigation"
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { DestructiveConfirm } from "@/components/ui/dialog"
 import { FieldRow, FormField, NumberField, SelectInput, TextInput } from "@/components/ui/forms"
@@ -11,7 +11,7 @@ import { SaveBar } from "@/components/ui/save-bar"
 import { Section } from "@/components/ui/section"
 import { SecretValue } from "@/components/ui/secret-value"
 import { announce } from "@/components/ui/announce"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -30,6 +30,7 @@ import { AdvancedSections, AutoscalingSection, ClaimFiles, ClusterPlacement, Rol
 import { repositoryOf, resourceHref } from "./model"
 import { RepositoryAccess } from "./repository-access"
 import { useResource } from "./resource-screen"
+import { restoreResource } from "./restore"
 import { draftFromSource, SourceEditor, sourceFromDraft, type SourceDraft } from "./source-fields"
 import { errorAt, FilesEditor, HealthEditor, HookEditor, LimitsEditor, pathErrors, PortsEditor, unsealedWithoutContent, VolumesEditor, type FieldErrors, type FileDraft, type RuntimeLimits } from "./spec-fields"
 import styles from "./resources.module.css"
@@ -40,18 +41,19 @@ function useSpecSave() {
   const { resource, reload } = useResource()
   const [errors, setErrors] = useState<FieldErrors>({})
   const [pending, setPending] = useState(false)
-  const save = async (patch: Partial<ResourceSpec>, extra: { files?: { path: string; content: string }[]; placement?: Resource["placement"] } = {}) => {
+  const save = async (event: FormEvent<HTMLFormElement>, patch: Partial<ResourceSpec>, extra: { files?: { path: string; content: string }[]; placement?: Resource["placement"] } = {}) => {
+    const attempt = startSave(event)
     setErrors({})
     setPending(true)
     try {
       await api.patch<Resource>(`/resources/${resource.id}`, { spec: { ...resource.spec, ...patch }, ...extra })
-      saved(resource.current_deployment_id ? "It applies with the next deploy." : undefined)
+      attempt.saved(resource.current_deployment_id ? "It applies with the next deploy." : undefined)
       await Promise.all([reload(), invalidate(`/resources/${resource.id}/deploy/preview`)])
       return true
     } catch (caught) {
       const byPath = pathErrors(caught)
       setErrors(byPath)
-      if (Object.keys(byPath).length === 0) saveFailed(errorMessage(caught))
+      attempt.failed(errorMessage(caught), byPath)
       return false
     } finally {
       setPending(false)
@@ -255,16 +257,17 @@ function GeneralSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={async (event) => {
           event.preventDefault()
+          const attempt = startSave(event)
           setPending(true)
           setErrors({})
           try {
             await api.patch(`/resources/${resource.id}`, { name: name.trim(), slug: slug.trim(), description: description.trim() })
-            saved()
+            attempt.saved()
             await reload()
           } catch (caught) {
             const byPath = pathErrors(caught)
             setErrors(byPath)
-            if (Object.keys(byPath).length === 0) saveFailed(errorMessage(caught))
+            attempt.failed(errorMessage(caught), byPath)
           } finally {
             setPending(false)
           }
@@ -314,7 +317,7 @@ function SourceSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save({ source: sourceFromDraft(draft) })
+          void save(event, { source: sourceFromDraft(draft) })
         }}
       >
         <fieldset className={`${styles.form} ${styles.bare}`} disabled={!canEdit}>
@@ -358,7 +361,7 @@ function BuildSection({ canEdit }: { canEdit: boolean }) {
           event.preventDefault()
           // allow_app_server no longer does anything; keep what's stored.
           // Fields this form doesn't edit (the cache size and location, n87) are kept.
-          void save({ build: { ...build, ...next, cache_mb: build.cache_mb ?? 4096, allow_app_server: build.allow_app_server ?? false } })
+          void save(event, { build: { ...build, ...next, cache_mb: build.cache_mb ?? 4096, allow_app_server: build.allow_app_server ?? false } })
         }}
       >
         <FieldRow>
@@ -436,15 +439,16 @@ function RegistrySection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={async (event) => {
           event.preventDefault()
+          const attempt = startSave(event)
           setPending(true)
           try {
             await api.put(`/resources/${resource.id}/registry-credentials`, { server: server.trim() || null, username: username.trim(), password })
             setPassword("")
             setAdding(false)
-            saved()
+            attempt.saved()
             await reload()
           } catch (caught) {
-            saveFailed(errorMessage(caught))
+            attempt.failed(errorMessage(caught))
           } finally {
             setPending(false)
           }
@@ -507,7 +511,7 @@ function PlacementSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save({}, { placement: { ...resource.placement, server_id: serverId === "auto" ? null : serverId } })
+          void save(event, {}, { placement: { ...resource.placement, server_id: serverId === "auto" ? null : serverId } })
         }}
       >
         <FormField
@@ -552,7 +556,7 @@ function RuntimeLimits({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void limitsSave.save({ replicas: limits.replicas, restart: limits.restart, limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb } })
+          void limitsSave.save(event, { replicas: limits.replicas, restart: limits.restart, limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb } })
         }}
       >
         <fieldset disabled={!canEdit} className={styles.bare}>
@@ -579,7 +583,7 @@ function RuntimeTraffic({ canEdit }: { canEdit: boolean }) {
           className={styles.form}
           onSubmit={(event) => {
             event.preventDefault()
-            void portsSave.save({ ports })
+            void portsSave.save(event, { ports })
           }}
         >
           <fieldset disabled={!canEdit} className={styles.bare}>
@@ -593,7 +597,7 @@ function RuntimeTraffic({ canEdit }: { canEdit: boolean }) {
           className={styles.form}
           onSubmit={(event) => {
             event.preventDefault()
-            void healthSave.save({ health_check: health })
+            void healthSave.save(event, { health_check: health })
           }}
         >
           <fieldset disabled={!canEdit} className={styles.bare}>
@@ -617,7 +621,7 @@ function RuntimeStorage({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void volumesSave.save({ volumes })
+          void volumesSave.save(event, { volumes })
         }}
       >
         <fieldset disabled={!canEdit} className={styles.bare}>
@@ -641,7 +645,7 @@ function HooksSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void hooksSave.save({ pre_deploy: pre, post_deploy: post })
+          void hooksSave.save(event, { pre_deploy: pre, post_deploy: post })
         }}
       >
         <fieldset disabled={!canEdit} className={`${styles.form} ${styles.bare}`}>
@@ -672,7 +676,7 @@ function LimitsOnly({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save({ limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb } })
+          void save(event, { limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb } })
         }}
       >
         <fieldset disabled={!canEdit} className={styles.bare}>
@@ -706,6 +710,7 @@ function FilesSection({ canEdit }: { canEdit: boolean }) {
           setLocalErrors(unsealed)
           if (Object.keys(unsealed).length > 0) return
           void save(
+            event,
             { files: files.map(({ path, secret, mode, uid, gid }) => ({ path, secret, mode, uid, gid })) },
             { files: files.filter((file) => file.path && !(file.secret && file.stored && file.content === "")).map((file) => ({ path: file.path, content: file.content })) },
           )
@@ -761,14 +766,7 @@ function DangerZone() {
               action: {
                 label: "Undo",
                 onAction: async () => {
-                  try {
-                    await api.post(`/resources/${resource.id}/restore`)
-                    await invalidate(`/environments/${resource.environment_id}/resources`, `/resources/${resource.id}`)
-                    announce(`Restored ${resource.name}`)
-                    router.push(resourceHref(resource.id))
-                  } catch (caught) {
-                    notify.error(`Couldn’t restore ${resource.name}`, { description: errorMessage(caught) })
-                  }
+                  if (await restoreResource(resource)) router.push(resourceHref(resource.id))
                 },
               },
             })

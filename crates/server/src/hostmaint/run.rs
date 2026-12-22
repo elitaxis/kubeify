@@ -41,7 +41,7 @@ use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::plan::{DrainPlan, RunItem, starts};
+use super::plan::{DrainPlan, RunItem, in_sentence, starts};
 use super::{Membership, events, hub, membership};
 use crate::agents::commands::{
     AgentCommand, CommandOutcome, CommandOutput, DispatchOptions, proto_duration,
@@ -135,7 +135,10 @@ impl Step {
 pub fn update_steps(items: &[RunItem]) -> Vec<Step> {
     let mut v = vec![Step::new("baseline", "Check current health")];
     for i in items {
-        v.push(Step::new(&i.component, &format!("Update {}", i.label)));
+        v.push(Step::new(
+            &i.component,
+            &format!("Update {}", in_sentence(&i.label)),
+        ));
     }
     v
 }

@@ -49,9 +49,12 @@ export function stepTone(state: string): Tone {
   return stepLabels[state] ?? "idle"
 }
 
+// An item's label after another word: "Update web router", but "Update Docker".
+export const inSentence = (label: string) => (/^(Operating system|Kernel|Web router|Main Kubeify)/.test(label) ? label.charAt(0).toLowerCase() + label.slice(1) : label)
+
 export function runSummary(run: Pick<HostUpdateRun, "kind" | "items">): string {
   if (run.kind === "reboot") return "Restart"
-  const labels = run.items.map((i) => (i.component === "os" && i.packages.length > 0 ? `${i.packages.length === 1 ? i.packages[0]?.name : `${i.packages.length} OS packages`}` : i.label))
+  const labels = run.items.map((i) => (i.component === "os" && i.packages.length > 0 ? `${i.packages.length === 1 ? i.packages[0]?.name : `${i.packages.length} operating system packages`}` : i.label))
   return labels.join(", ")
 }
 

@@ -15,6 +15,7 @@ import { buttonClass } from "@/components/ui/button-class"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Segmented } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
+import { PageHeader } from "@/components/ui/page-header"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { StatusDot } from "@/components/ui/status"
 import { Hint } from "@/components/ui/tooltip"
@@ -107,17 +108,12 @@ export function ProjectCanvasScreen({ projectId }: { projectId: string }) {
     const missing = detail.error instanceof ApiError && detail.error.status === 404
     return (
       <>
-        <TopbarPortal slot="start">
-          <span className={styles.crumbCurrent}>{missing ? "Project not found" : "Project"}</span>
-        </TopbarPortal>
-        <div className={styles.pageNotice}>
-          <h1 className="visually-hidden">{missing ? "Project not found" : "Project"}</h1>
-          {missing ? (
-            <Notice tone="idle" title="This project doesn’t exist, or you don’t have access to it." action={<Link href="/projects" className="link">Go to Projects</Link>} />
-          ) : (
-            <LoadError error={detail.error} onRetry={() => detail.reload()} what="this project" />
-          )}
-        </div>
+        <PageHeader title={missing ? "Project not found" : "Project"} trail={[{ label: "Projects", href: "/projects" as Route }]} />
+        {missing ? (
+          <Notice title="This project doesn’t exist, or you don’t have access to it." action={<Link href="/projects" className="link">Go to Projects</Link>} />
+        ) : (
+          <LoadError error={detail.error} onRetry={() => detail.reload()} what="this project" />
+        )}
       </>
     )
   }

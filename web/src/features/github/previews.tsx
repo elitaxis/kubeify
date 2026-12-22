@@ -10,7 +10,7 @@ import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
-import { saveFailed, saved } from "@/components/ui/save-result"
+import { startSave } from "@/components/ui/save-result"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
@@ -68,15 +68,16 @@ function PreviewForm({ data, path, canEdit, canReadSecrets }: { data: PreviewSet
       onSubmit={async (event) => {
         event.preventDefault()
         setErrors({})
+        const attempt = startSave(event)
         setPending(true)
         try {
           await api.put(path, draft)
-          saved()
+          attempt.saved()
           await invalidate(path)
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) saveFailed(caught instanceof ApiError && caught.status === 409 ? "Previews can’t have previews of their own." : errorMessage(caught))
+          attempt.failed(caught instanceof ApiError && caught.status === 409 ? "Previews can’t have previews of their own." : errorMessage(caught), byField)
         } finally {
           setPending(false)
         }
