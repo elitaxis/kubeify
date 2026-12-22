@@ -674,7 +674,7 @@ pub async fn scan(
         progress,
         5,
         "database",
-        "checking the vulnerability database",
+        "Checking the vulnerability database",
     );
     // The image store decides how an image's platform image is found.
     let (store, root) = match store(rt.socket(), cancel).await {
@@ -699,7 +699,7 @@ pub async fn scan(
                 progress,
                 10,
                 "database",
-                "downloading the vulnerability database",
+                "Downloading the vulnerability database",
             );
             if let Err(e) = download(&docker, scanner, false, limits, cancel).await {
                 out.db_error = format!("cannot download the vulnerability database: {e}");
@@ -730,7 +730,7 @@ pub async fn scan(
             return Err(RuntimeError::new("cancelled", "cancelled"));
         }
         let pct = 20 + u32::try_from(i).unwrap_or(0) * 75 / n;
-        super::stage(progress, pct, "scan", &format!("scanning {image}"));
+        super::stage(progress, pct, "scan", &format!("Scanning {image}"));
         let r = scan_one(
             rt.socket(),
             &docker,

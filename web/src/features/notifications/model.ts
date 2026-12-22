@@ -131,5 +131,5 @@ export function deliveryError(text: string): string {
           : code >= 500
             ? "had a server error"
             : `answered with code ${code}`
-  return `The receiver ${what}${detail ? `: ${detail}` : ""}.`
+  return `The receiver ${what}${detail ? `: ${detail}` : ""}`.replace(/([^.!?…])\.*$/, "$1.")
 }

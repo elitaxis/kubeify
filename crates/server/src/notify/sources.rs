@@ -102,12 +102,14 @@ pub fn deploy_finished(
         ),
         _ => return None,
     };
-    let mut detail = message.unwrap_or_default().to_owned();
+    let mut detail = message.unwrap_or_default().trim_end().to_owned();
     if state == DeploymentState::Failed && kept_previous {
         detail.push_str(if detail.is_empty() {
             "The previous version is still live."
-        } else {
+        } else if detail.ends_with(['.', '!', '?', '…']) {
             " The previous version is still live."
+        } else {
+            ". The previous version is still live."
         });
     }
     Some(
@@ -251,7 +253,11 @@ fn backup_failure(action: &str, meta: &Value) -> Option<(&'static str, String)> 
         "backup.restore_test_failed" => match text(meta, "message") {
             Some(m) if m.starts_with("the verification exited with status ") => Some((
                 "verification_failed",
-                format!("{} ({m}.)", summary_of("verification_failed")),
+                format!(
+                    "{} {}.",
+                    summary_of("verification_failed"),
+                    capitalize(m.trim_end().trim_end_matches('.'))
+                ),
             )),
             _ => failure_detail(meta, &["error", "message"]),
         },
@@ -398,7 +404,10 @@ pub fn certificate_expiring(
         format!("HTTPS certificate for {names} {when}"),
     )
     .severity(severity)
-    .detail(format!("{}.", capitalize(reason)))
+    .detail(format!(
+        "{}.",
+        capitalize(reason.trim_end().trim_end_matches('.'))
+    ))
     .link(link)
     .coalesce(format!("certificate.expiring:{}", c.id))
     .meta(json!({
@@ -909,6 +918,17 @@ mod tests {
         .unwrap();
         assert_eq!(code, "verification_failed");
         assert!(d.contains("exited with status 3"), "{d}");
+        assert_eq!(
+            d,
+            "The restored data failed its checks. The verification exited with status 3."
+        );
+        assert_eq!(
+            backup_failure(
+                "backup.restore_test_failed",
+                &json!({"message": "the verification exited with status 3."})
+            ),
+            Some((code, d.clone()))
+        );
         assert!(!d.contains("secret"), "{d}");
         // Anything else is still reduced to a code.
         let (code, d) = backup_failure(

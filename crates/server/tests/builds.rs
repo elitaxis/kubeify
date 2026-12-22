@@ -724,7 +724,14 @@ async fn builds_end_to_end() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(!push.contains("(0 of"), "{push}");
+    assert!(
+        push.contains("steps reused from earlier builds: "),
+        "{push}"
+    );
+    assert!(
+        !push.contains("steps reused from earlier builds: 0 of"),
+        "{push}"
+    );
 
     // Rollback to #1: no build, the stored digest.
     let rb = expect(

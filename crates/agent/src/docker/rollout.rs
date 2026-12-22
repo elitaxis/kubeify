@@ -644,7 +644,7 @@ fn probe_setup_outcome(explicit: bool, setup: Result<(), RuntimeError>) -> Probe
         Ok(()) => ProbeSetup::Ready,
         Err(e) if explicit => ProbeSetup::Fatal(e),
         Err(e) => ProbeSetup::LivenessOnly(format!(
-            "[health] Warning: The connection check couldn’t start ({}). Kubeify will switch as soon as the new copies are running. Set a health check to wait until they’re ready.",
+            "[health] Warning: The connection check couldn’t start. Kubeify will switch as soon as the new copies are running. Set a health check to wait until they’re ready. Details: {}",
             e.message
         )),
     }
@@ -940,7 +940,7 @@ pub async fn rollout(
             35,
             "stop_old",
             &format!(
-                "Stopping the old copies first ({}). This is necessary because {why}.",
+                "Stopping the old copies first ({}) because {why}",
                 old.len()
             ),
         );
@@ -1056,7 +1056,7 @@ pub async fn rollout(
                         55,
                         "health",
                         &format!(
-                            "{name} passed its health check ({}/{}).",
+                            "{name} passed its health check ({}/{})",
                             progress.new_healthy,
                             new_names.len()
                         ),
@@ -1072,7 +1072,10 @@ pub async fn rollout(
         if let Some((name, why)) = failed {
             report.log(
                 pb::log_chunk::Stream::System,
-                &format!("[health] {name}: {why}. Last log lines:"),
+                &format!(
+                    "[health] {name}: {}. Last log lines:",
+                    why.trim_end().trim_end_matches('.')
+                ),
             );
             for l in super::tail_logs(&docker, &name, 50).await {
                 report.log(pb::log_chunk::Stream::Stderr, &l);
@@ -1190,7 +1193,7 @@ pub async fn rollout(
     progress.stage(
         100,
         "healthy",
-        &format!("Copies serving traffic: {}.", serving.len()),
+        &format!("Copies serving traffic: {}", serving.len()),
     );
     Ok(pb::DockerRolloutResult {
         containers: statuses(&docker, &w.resource_id).await,

@@ -222,7 +222,7 @@ pub async fn check_setup(state: &AppState, s: &Settings) -> Result<Vec<SetupProb
             "connection_not_eligible",
             true,
             format!(
-                "New customer domains are refused: {why}. Existing ones keep working and are still removed through it."
+                "You can’t add new customer domains. {why} Existing domains keep working. Kubeify still uses this connection to remove them."
             ),
         ));
     }
@@ -410,12 +410,12 @@ async fn inspect_setup(
                     "origin_pending",
                     false,
                     format!(
-                        "Kubeify is switching {}{} to send traffic through Cloudflare. Customer domains can reach the app after the switch.",
+                        "Kubeify is switching {} to send traffic through Cloudflare. Customer domains can reach the app after the switch.{}",
                         s.origin_hostname,
                         if detail.is_empty() {
                             String::new()
                         } else {
-                            format!(" ({detail})")
+                            format!(" Details: {detail}")
                         }
                     ),
                 ),
@@ -624,7 +624,7 @@ async fn ensure_fallback(
                     "fallback_record_missing",
                     true,
                     format!(
-                        "{}'s fallback origin is Kubeify's record {name}, whose records are missing in Cloudflare (all or some of them), and Kubeify may not create them again through this connection: {}. Customer domains of this zone cannot reach the app reliably until they exist: create the missing proxied records of {name} (or set another fallback origin under SSL/TLS → Custom Hostnames), or switch customer domains on again with an eligible connection.",
+                        "Customer domains in {} may not reach the app because Cloudflare is missing records for the fallback origin {name}. Kubeify can’t recreate them through this connection. Add the missing proxied records, set a different fallback origin under SSL/TLS → Custom Hostnames or enable customer domains again with a connection that can create records. Details: {}",
                         s.zone_name,
                         record
                             .as_ref()
@@ -806,7 +806,7 @@ async fn ensure_fallback(
                     "fallback_origin",
                     true,
                     format!(
-                        "{} has no fallback origin and Kubeify cannot create {name}: {}. Give the token Zone → DNS → Edit, or create a proxied record yourself and set it as the fallback origin under SSL/TLS → Custom Hostnames.",
+                        "{} has no fallback origin and Kubeify can’t create {name}. Give the token Zone → DNS → Edit, or create a proxied record and set it as the fallback origin under SSL/TLS → Custom Hostnames. Details: {}",
                         s.zone_name,
                         n.detail.as_deref().unwrap_or("Cloudflare refused it")
                     ),
@@ -2059,15 +2059,15 @@ impl Probe {
     #[must_use]
     pub fn detail(&self) -> String {
         match self {
-            Self::Reached => "reached the app through Cloudflare".into(),
+            Self::Reached => "Kubeify reached the app through Cloudflare.".into(),
             Self::Cloudflare526 => {
-                "Cloudflare refused the origin's certificate (its own 526)".into()
+                "Cloudflare rejected the server’s HTTPS certificate (error 526).".into()
             }
             Self::CloudflareError(c) => format!(
-                "Cloudflare answered its own {c}: it cannot reach the app or complete HTTPS with it"
+                "Cloudflare couldn’t reach the app or establish an HTTPS connection (error {c})."
             ),
             Self::Unexpected(c) => format!(
-                "Cloudflare answered {c} without Kubeify's check answer (a firewall rule, a cache, another origin, or a server whose agent is not updated yet)"
+                "Cloudflare’s response ({c}) didn’t include Kubeify’s confirmation. Check for firewall rules, cached responses, traffic going to another server or an outdated Kubeify agent."
             ),
             Self::NotThrough(w) => w.clone(),
         }
@@ -2222,13 +2222,13 @@ async fn probe_pass(state: &AppState) -> Result<(), CoreError> {
                         // read and written again now.
                         db::full_rule_stale(&state.pool, &s.zone_id, s.connection_id).await?;
                         detail = format!(
-                            "{detail}, although Kubeify set SSL Full for {}: check {}'s certificate, and that no later configuration rule sets Full (strict) for it",
+                            "{detail} Kubeify already set SSL Full for {}. Check the certificate for {} and make sure a later rule hasn’t switched it back to Full (strict).",
                             row.hostname, s.origin_hostname
                         );
                     }
                     "declined" => {
                         detail = format!(
-                            "{detail}; the SSL Full exception was removed, so {} fails until the origin's certificate is accepted",
+                            "{detail} The SSL Full exception was removed. Visitors can’t reach {} until Cloudflare accepts the certificate.",
                             row.hostname
                         );
                     }
@@ -2236,13 +2236,13 @@ async fn probe_pass(state: &AppState) -> Result<(), CoreError> {
                         turn_exception_on(state, &s, &row).await?;
                         turned_on = true;
                         detail = format!(
-                            "{detail} twice, at least 10 minutes apart: Kubeify set SSL Full for {} only",
+                            "{detail} This happened twice at least 10 minutes apart. Kubeify set SSL Full for {} only, so Cloudflare no longer checks the server’s certificate for this name.",
                             row.hostname
                         );
                     }
                     _ => {
                         detail = format!(
-                            "{detail}; checked again in 10 minutes before Kubeify sets SSL Full for {} only",
+                            "{detail} Kubeify will check again in 10 minutes. If Cloudflare rejects the certificate again, Kubeify will set SSL Full for {} only, so Cloudflare will stop checking the certificate for this name.",
                             row.hostname
                         );
                     }
@@ -2331,7 +2331,14 @@ async fn verify_tls(
     let mut failed = Vec::new();
     let mut unverified = Vec::new();
     for (host, result, detail) in &sum.failing {
-        let line = format!("{host}: {}", detail.as_deref().unwrap_or(result));
+        let line = format!(
+            "{host}: {}.",
+            detail
+                .as_deref()
+                .unwrap_or(result)
+                .trim_end()
+                .trim_end_matches('.')
+        );
         if result == "cloudflare_526" && sum.exceptions.contains(host) {
             failed.push(line);
         } else {
@@ -2346,7 +2353,7 @@ async fn verify_tls(
                     "ssl_full_rule",
                     true,
                     format!(
-                        "Cloudflare refuses Full (strict) for {} (its own 526): Kubeify cannot add its SSL Full rule for them ({}). Give the token Zone → Config Rules → Edit, or remove the exception on those customer domains.",
+                        "Cloudflare rejected the HTTPS certificate for {} in Full (strict) mode (error 526). Kubeify couldn’t add the SSL Full exception. Give the token Zone → Config Rules → Edit or remove the exception on those customer domains. Details: {}",
                         sum.exceptions.join(", "),
                         rule.as_ref()
                             .and_then(|r| r.detail.clone())
@@ -2370,7 +2377,10 @@ async fn verify_tls(
             SetupProblem::new(
                 "tls_failed",
                 true,
-                format!("still failing with SSL Full: {}", failed.join("; ")),
+                format!(
+                    "These domains still fail with SSL Full. {}",
+                    failed.join(" ")
+                ),
             )
             .url(dashboard_url("", &s.zone_name, "ssl-tls")),
         );
@@ -2380,8 +2390,8 @@ async fn verify_tls(
             "tls_unverified",
             false,
             format!(
-                "not verified end to end yet (checked again every 10 minutes): {}",
-                unverified.join("; ")
+                "Kubeify hasn’t verified these domains yet. It checks again every 10 minutes. {}",
+                unverified.join(" ")
             ),
         ));
     }

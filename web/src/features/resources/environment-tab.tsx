@@ -33,6 +33,7 @@ import type {
 } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { formatRelative } from "@/lib/format"
+import { isShortSecretWarning } from "./model"
 import { useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
@@ -55,9 +56,6 @@ export function EnvironmentTab() {
   if (!perms.can("env:read")) return <p className={styles.later}>You don’t have permission to see this resource’s variables. Ask an organization admin.</p>
   return <EnvironmentPanel />
 }
-
-// Secrets under 4 bytes are accepted but too short to be masked in logs; the API says so in its warnings.
-const isShortSecretWarning = (warning: string) => warning.includes("too short to be masked")
 
 function EnvironmentPanel() {
   const { resource, perms } = useResource()

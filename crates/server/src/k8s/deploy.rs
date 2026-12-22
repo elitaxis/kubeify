@@ -1559,11 +1559,13 @@ async fn roll_back_inner(
     serving_now: Option<ServingNow<'_>>,
 ) -> bool {
     let Some(prev) = prev else {
-        run.log(&format!("{why} There’s no previous version to restore."))
-            .await;
+        run.log(&format!(
+            "There’s no previous version to restore. Details: {why}"
+        ))
+        .await;
         return false;
     };
-    run.log(&format!("{why} Restoring the previous version."))
+    run.log(&format!("Restoring the previous version. Details: {why}"))
         .await;
     let workload = serving_workload(&run.ctx.resource.slug, recorded);
     let color = recorded
@@ -2183,7 +2185,7 @@ async fn abort_canary_inner(
     why: &str,
 ) -> bool {
     run.log(&format!(
-        "{why} Sending all traffic back to the stable version."
+        "Sending all traffic back to the stable version. Details: {why}"
     ))
     .await;
     let stable = serving_workload(&run.ctx.resource.slug, recorded);

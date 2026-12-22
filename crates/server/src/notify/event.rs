@@ -362,8 +362,8 @@ pub const CATALOGUE: &[KindInfo] = &[
     kind(
         "security.two_factor_disabled",
         "security",
-        "Second sign-in step removed",
-        "An account no longer requires a second sign-in step.",
+        "Two-factor authentication turned off",
+        "An account no longer requires two-factor authentication.",
         Severity::Warning,
         Audience::Subject,
     ),

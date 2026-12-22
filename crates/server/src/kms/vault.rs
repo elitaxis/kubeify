@@ -42,8 +42,8 @@ pub enum KmsError {
     },
     /// `401`/`403`: a wrong, expired or under-privileged token.
     #[error(
-        "Vault/OpenBao denied {operation} ({status}): {detail}. Check the token or AppRole \
-         credentials and that their policy grants `update` on {path}"
+        "Vault/OpenBao denied {operation} ({status}). Check the token or AppRole \
+         credentials and that their policy grants `update` on {path}. Details: {detail}"
     )]
     Denied {
         /// What was attempted.

@@ -137,7 +137,7 @@ pub async fn run(run: &Run, version: &str, steps: &[UpgradeStep]) -> Result<(), 
         pool,
         run.cluster,
         "upgrading",
-        &format!("upgrading to {version}"),
+        &format!("Updating to {version}"),
     )
     .await?;
     let total = steps.len().max(1);
@@ -194,10 +194,16 @@ pub async fn run(run: &Run, version: &str, steps: &[UpgradeStep]) -> Result<(), 
         if let Err(e) = upgraded {
             let rolled = rollback(run, &cluster, &rec, step.from.as_deref()).await;
             let msg = match rolled {
-                Ok(v) => format!("{}: {}. Rolled back to {v}.", step.node, e.0),
+                Ok(v) => format!(
+                    "{}: {}. Rolled back to {v}.",
+                    step.node,
+                    e.0.trim_end().trim_end_matches('.')
+                ),
                 Err(r) => format!(
                     "{}: {}. The rollback also failed. Details: {}",
-                    step.node, e.0, r.0
+                    step.node,
+                    e.0.trim_end().trim_end_matches('.'),
+                    r.0
                 ),
             };
             return Err(stop(run, &step.node, &msg).await);
@@ -252,7 +258,7 @@ async fn stop(run: &Run, node: &str, msg: &str) -> OpError {
         &run.state.pool,
         run.cluster,
         "degraded",
-        &format!("upgrade stopped: {msg}"),
+        &format!("Update stopped: {msg}"),
     )
     .await;
     run.event(

@@ -1,6 +1,7 @@
 // Unit tests for the readable names of recorded actions and for quota units (`pnpm test:unit`).
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import { isShortSecretWarning } from "../../src/features/resources/model.ts"
 import { actionPhrase, auditActionChoices, auditSentence, targetName, wordsFrom } from "../../src/features/activity/actions.ts"
 import { scrubTo } from "@ui-sdk/core/number"
 import { formatQuota, fromField, inGigabytes, quotaDimensions, toField } from "../../src/features/deploy-controls/quota-units.ts"
@@ -89,4 +90,13 @@ test("a button step lands on the fine step grid without floating-point noise", (
   assert.equal(scrubTo(1.2 + 0.5, range).value, 1.7)
   // Below the minimum is raised to it.
   assert.equal(scrubTo(0.05, range).value, 0.1)
+})
+
+test("short secrets warn about visible logs without blocking a deploy", () => {
+  const warnings = [
+    "PIN: secret values shorter than 4 bytes are too short to be masked in logs",
+    "Kubeify can’t hide APP_PIN in logs. Use a secret with at least 4 bytes.",
+  ]
+  assert.equal(warnings.every(isShortSecretWarning), true)
+  assert.equal([...warnings, "URL refers to HOST, which doesn’t exist. Check the variable name."].every(isShortSecretWarning), false)
 })

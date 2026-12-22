@@ -360,7 +360,9 @@ pub enum ResolveError {
     },
     /// A `shared.GROUP.NAME` reference to a group that is not attached to
     /// the resource being resolved.
-    #[error("To use {reference} in {name}, attach the shared group “{group}” to {resource}.")]
+    #[error(
+        "{name} refers to {reference}. To use this variable, attach the shared group “{group}” to {resource}."
+    )]
     NotAttached {
         /// Variable.
         name: String,

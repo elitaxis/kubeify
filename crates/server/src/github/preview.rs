@@ -1132,8 +1132,8 @@ pub fn comment_body(
             }
         }
         "skipped" => s.push_str(&format!(
-            "**Kubeify preview** of `{template}`: not created — {}.\n",
-            p.note
+            "**Kubeify preview** of `{template}` was not created. Reason: {}.\n",
+            p.note.trim_end().trim_end_matches('.')
         )),
         "expired" => s.push_str(&format!(
             "**Kubeify preview** of `{template}`: removed after its time to live without new commits.\n"

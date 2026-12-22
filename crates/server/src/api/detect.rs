@@ -231,7 +231,7 @@ fn agent_problem(
             "Check the address and sign-in details. Private repositories can appear missing if you don’t have access.".to_owned(),
         ),
         "git_unreachable" | "host_unreachable" => (
-            format!("The Git host could not be reached from the build server ({message})."),
+            format!("The build server couldn’t reach the Git host. Details: {message}"),
             "Check the URL and that the build server can reach the host.".to_owned(),
         ),
         "host_not_allowed" => (
@@ -251,7 +251,7 @@ fn agent_problem(
             "Check that the build server can download from github.com, then try again.".to_owned(),
         ),
         "railpack_config_invalid" => (
-            format!("{message}."),
+            format!("{}.", message.trim_end().trim_end_matches('.')),
             "Make the Railpack config file a regular file inside the repository (at most 512 KiB), or remove it.".to_owned(),
         ),
         "workspace_full" => (
@@ -263,7 +263,7 @@ fn agent_problem(
             "Check the server's status (Servers), or choose another build server.".to_owned(),
         ),
         "build_server_busy" => (
-            format!("{message}."),
+            format!("{}.", message.trim_end().trim_end_matches('.')),
             "Wait for the running detections to finish and try again.".to_owned(),
         ),
         "unsupported" | "agent_outdated" => (
@@ -649,11 +649,7 @@ async fn run_detection(d: Detection) -> Result<DetectSourceResponse, ApiError> {
                 }
                 _ => "Bring a server online (Servers), or choose another build server.",
             };
-            let mut why = why;
-            if let Some(first) = why.get(..1) {
-                why = format!("{}{}", first.to_uppercase(), &why[1..]);
-            }
-            return Ok(out.problem(code, format!("{why}."), hint));
+            return Ok(out.problem(code, why, hint));
         }
     };
     out.server_id = Some(server.as_uuid());
@@ -850,4 +846,20 @@ fn respond(out: DetectSourceResponse) -> Response {
     // A dry run: nothing is saved (credential use is audited on its own).
     resp.extensions_mut().insert(AuditExempt);
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agent_problem;
+
+    #[test]
+    fn agent_problems_end_in_one_period() {
+        for code in ["railpack_config_invalid", "build_server_busy"] {
+            for message in ["Check failed", "Check failed."] {
+                let (text, _) =
+                    agent_problem(code, message, "https://example.com/repo", "main", ".");
+                assert_eq!(text, "Check failed.");
+            }
+        }
+    }
 }

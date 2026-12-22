@@ -555,7 +555,7 @@ async fn failed(
             )
             .org(ch.org_id)
             .detail(format!(
-                "{DISABLE_AFTER} deliveries in a row failed. Last error: {message}. Fix the channel, then turn it back on."
+                "{DISABLE_AFTER} deliveries in a row failed. Fix the channel, then turn it back on. Last error: {message}"
             ))
             .link("/settings/notifications")
             .meta(json!({"channel_id": ch.id, "channel_name": ch.name, "channel_kind": ch.kind})),

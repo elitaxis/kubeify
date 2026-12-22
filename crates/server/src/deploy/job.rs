@@ -202,13 +202,13 @@ async fn finish_with(
                 stages,
                 Stage::RollOut,
                 StageState::Skipped,
-                Some("build only"),
+                Some("Build only"),
             );
             set_stage(
                 stages,
                 Stage::Healthy,
                 StageState::Skipped,
-                Some("build only"),
+                Some("Build only"),
             );
         }
         DeploymentState::Succeeded => {
@@ -217,7 +217,7 @@ async fn finish_with(
                 stages,
                 Stage::Healthy,
                 StageState::Succeeded,
-                Some("serving"),
+                Some("Serving traffic"),
             );
         }
         DeploymentState::Failed => {
@@ -474,12 +474,16 @@ pub(crate) async fn relay(
             last_progress.clone_from(&outcome.progress_message);
             if let Some(msg) = &outcome.progress_message {
                 let parsed: Value = serde_json::from_str(msg).unwrap_or(json!({"detail": msg}));
-                let detail = parsed["detail"].as_str().unwrap_or_default();
+                let detail = parsed["detail"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_end()
+                    .trim_end_matches('.');
                 let stage = parsed["stage"].as_str().unwrap_or("roll_out");
                 let text = format!("{stage}: {detail}");
                 let dstate = match mode {
                     Relay::Rollout => {
-                        set_stage(stages, Stage::RollOut, StageState::Running, Some(&text));
+                        set_stage(stages, Stage::RollOut, StageState::Running, Some(detail));
                         if let Some(update) = super::rollout_update(&parsed) {
                             super::set_rollout(stages, &update);
                         }
@@ -663,7 +667,7 @@ impl DeployHandler {
                 &mut stages,
                 Stage::RollOut,
                 StageState::Running,
-                Some("starting"),
+                Some("Starting"),
             );
             db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages)
                 .await?;
@@ -811,7 +815,7 @@ impl DeployHandler {
                 &mut stages,
                 Stage::RollOut,
                 StageState::Running,
-                Some("starting"),
+                Some("Starting"),
             );
             db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages)
                 .await?;

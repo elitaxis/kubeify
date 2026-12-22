@@ -1207,7 +1207,7 @@ pub async fn run(
             Stage::Push,
             StageState::Succeeded,
             Some(&format!(
-                "Images uploaded: {}. Image registry: {}. Steps reused from earlier builds: {} of {}.",
+                "Images uploaded: {}, image registry: {}, steps reused from earlier builds: {} of {}",
                 result.images.len(),
                 target.kind,
                 result.cached_steps,

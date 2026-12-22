@@ -1427,7 +1427,7 @@ async fn the_mesh_port_follows_the_config_until_a_node_has_an_address() {
     // Now a different port is refused, with what to do.
     let err = open("52000").await.unwrap_err().to_string();
     assert!(
-        err.contains("51999") && err.contains("can’t change"),
+        err.contains("51999") && err.contains("cannot change"),
         "{err}"
     );
     assert_eq!(

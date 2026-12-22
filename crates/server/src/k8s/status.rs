@@ -61,31 +61,33 @@ pub fn describe(p: &Pod) -> (String, &'static str) {
                 "CrashLoopBackOff" => match last_exit {
                     Some((_, r)) if r == "OOMKilled" => (
                         format!(
-                            "Keeps running out of memory (restarts: {}).",
+                            "Keeps running out of memory (restarts: {})",
                             c.restart_count
                         ),
                         "error",
                     ),
                     Some((code, _)) => (
                         format!(
-                            "Keeps crashing (error code {code}, restarts: {}).",
+                            "Keeps crashing (error code {code}, restarts: {})",
                             c.restart_count
                         ),
                         "error",
                     ),
-                    None => ("Keeps crashing.".into(), "error"),
+                    None => ("Keeps crashing".into(), "error"),
                 },
                 "ImagePullBackOff" | "ErrImagePull" => (
-                    "Kubeify couldn’t download the image. Check the image name and access.".into(),
+                    "Image download failed, check the image name and access".into(),
                     "error",
                 ),
-                "InvalidImageName" => ("Check the image name.".into(), "error"),
+                "InvalidImageName" => ("Check the image name".into(), "error"),
                 "CreateContainerConfigError" => (
                     format!(
                         "Cannot start: {}",
                         w.message
                             .clone()
                             .unwrap_or_else(|| "configuration error".into())
+                            .trim_end()
+                            .trim_end_matches('.')
                     ),
                     "error",
                 ),
@@ -108,6 +110,8 @@ pub fn describe(p: &Pod) -> (String, &'static str) {
                     c.message
                         .clone()
                         .unwrap_or_else(|| "no server meets the requirements".into())
+                        .trim_end()
+                        .trim_end_matches('.')
                 ),
                 "warning",
             );
@@ -125,7 +129,7 @@ pub fn describe(p: &Pod) -> (String, &'static str) {
                 ("Running".into(), "ok")
             } else {
                 (
-                    "Running and waiting for the health check.".into(),
+                    "Running and waiting for the health check".into(),
                     "progress",
                 )
             }
@@ -211,15 +215,12 @@ pub fn headline(
         return ("Stopped".into(), "neutral");
     }
     if let Some(bad) = app.iter().find(|p| p.level == "error") {
-        return (
-            format!("{} of {total} ready. {}", ready, bad.state.to_lowercase()),
-            "error",
-        );
+        return (format!("{ready} of {total} ready: {}", bad.state), "error");
     }
     if ready >= total && total > 0 {
-        (format!("Running, {ready} of {total} ready."), "ok")
+        (format!("Running, {ready} of {total} ready"), "ok")
     } else {
-        (format!("Starting, {ready} of {total} ready."), "progress")
+        (format!("Starting, {ready} of {total} ready"), "progress")
     }
 }
 
@@ -483,10 +484,10 @@ pub fn resource_status(pods: &[PodSummary], desired: i64, release: Option<&str>)
         "running": running,
         "healthy": healthy,
         "summary": match state {
-            "running" => format!("Running, {healthy} of {desired_n} healthy."),
+            "running" => format!("Running, {healthy} of {desired_n} healthy"),
             "stopped" => "Stopped".to_owned(),
-            "failed" => format!("No copies running (0 of {desired_n})."),
-            _ => format!("Needs attention, {healthy} of {desired_n} healthy."),
+            "failed" => format!("No copies running (0 of {desired_n})"),
+            _ => format!("Needs attention, {healthy} of {desired_n} healthy"),
         },
         "containers": [],
     })
@@ -595,7 +596,7 @@ mod tests {
         assert_eq!(describe(&pod("Running", true, None, None)).0, "Running");
         assert_eq!(
             describe(&pod("Running", false, None, None)).0,
-            "Running and waiting for the health check."
+            "Running and waiting for the health check"
         );
         assert_eq!(
             describe(&pod(
@@ -604,10 +605,7 @@ mod tests {
                 Some("CrashLoopBackOff"),
                 Some((1, "Error"))
             )),
-            (
-                "Keeps crashing (error code 1, restarts: 5).".into(),
-                "error"
-            )
+            ("Keeps crashing (error code 1, restarts: 5)".into(), "error")
         );
         assert_eq!(
             describe(&pod(
@@ -617,11 +615,11 @@ mod tests {
                 Some((137, "OOMKilled"))
             ))
             .0,
-            "Keeps running out of memory (restarts: 5)."
+            "Keeps running out of memory (restarts: 5)"
         );
         assert_eq!(
             describe(&pod("Pending", false, Some("ErrImagePull"), None)).0,
-            "Kubeify couldn’t download the image. Check the image name and access."
+            "Image download failed, check the image name and access"
         );
         let mut unsched = pod("Pending", false, None, None);
         if let Some(s) = unsched.status.as_mut() {
@@ -636,7 +634,7 @@ mod tests {
         assert_eq!(
             describe(&unsched),
             (
-                "Waiting for a server: 0/3 nodes are available: 3 Insufficient memory.".into(),
+                "Waiting for a server: 0/3 nodes are available: 3 Insufficient memory".into(),
                 "warning"
             )
         );
@@ -653,11 +651,17 @@ mod tests {
         ));
         assert_eq!(
             resource_status(&[ok.clone(), ok.clone()], 2, None)["summary"],
-            "Running, 2 of 2 healthy."
+            "Running, 2 of 2 healthy"
         );
-        assert_eq!(resource_status(&[ok, bad], 2, None)["state"], "degraded");
+        let degraded = resource_status(&[ok, bad], 2, None);
+        assert_eq!(degraded["state"], "degraded");
+        assert_eq!(degraded["summary"], "Needs attention, 1 of 2 healthy");
         assert_eq!(resource_status(&[], 0, None)["summary"], "Stopped");
         assert_eq!(resource_status(&[], 3, None)["state"], "failed");
+        assert_eq!(
+            resource_status(&[], 3, None)["summary"],
+            "No copies running (0 of 3)"
+        );
     }
 
     /// During a rollout (or a blue-green standby) the other release's pods
@@ -672,18 +676,18 @@ mod tests {
         let pods = [at(Some("old"), true), at(Some("new"), true)];
         assert_eq!(
             resource_status(&pods, 1, Some("new"))["summary"],
-            "Running, 1 of 1 healthy."
+            "Running, 1 of 1 healthy"
         );
         assert_eq!(resource_status(&pods, 1, Some("new"))["running"], 1);
         assert_eq!(
             headline(&pods, Some(1), Some("new")),
-            ("Running, 1 of 1 ready.".into(), "ok")
+            ("Running, 1 of 1 ready".into(), "ok")
         );
         // Still rolling: the serving (old) release's pod is what serves.
         let rolling = [at(Some("old"), true), at(Some("new"), false)];
         assert_eq!(
             resource_status(&rolling, 1, Some("old"))["summary"],
-            "Running, 1 of 1 healthy."
+            "Running, 1 of 1 healthy"
         );
         // The new release serving but not ready yet is not hidden by the
         // old one's ready pod.
@@ -708,14 +712,20 @@ mod tests {
         ));
         assert_eq!(
             headline(&[ok.clone(), ok.clone()], None, None),
-            ("Running, 2 of 2 ready.".into(), "ok")
+            ("Running, 2 of 2 ready".into(), "ok")
         );
         assert_eq!(
             headline(std::slice::from_ref(&ok), Some(3), None),
-            ("Starting, 1 of 3 ready.".into(), "progress")
+            ("Starting, 1 of 3 ready".into(), "progress")
         );
         assert_eq!(headline(&[], Some(0), None), ("Stopped".into(), "neutral"));
-        assert_eq!(headline(&[ok, bad], None, None).1, "error");
+        assert_eq!(
+            headline(&[ok, bad], None, None),
+            (
+                "1 of 2 ready: Keeps crashing (error code 2, restarts: 5)".into(),
+                "error"
+            )
+        );
     }
 
     #[test]

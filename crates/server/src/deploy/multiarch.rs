@@ -723,12 +723,12 @@ fn stage_text(plan: &BuildPlan, runs: &[GroupRun], names: &BTreeMap<ServerId, St
                     if detail.is_empty() {
                         format!("Building on {name}")
                     } else if single {
-                        detail.clone()
+                        detail.trim_end().trim_end_matches('.').to_owned()
                     } else {
-                        format!("{detail} on {name}")
+                        format!("{} on {name}", detail.trim_end().trim_end_matches('.'))
                     }
                 }
-                GroupRun::Done { .. } => "built".to_owned(),
+                GroupRun::Done { .. } => "Built".to_owned(),
                 GroupRun::Failed | GroupRun::Stopped => return None,
             };
             Some(if single || g.platforms.is_empty() {

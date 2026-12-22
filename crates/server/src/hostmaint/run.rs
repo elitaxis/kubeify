@@ -673,7 +673,7 @@ impl Exec<'_> {
         if let Some(i) = i {
             self.steps[i].data = serde_json::to_value(&b).unwrap_or(Value::Null);
             let detail = format!(
-                "Docker: {}. Web router: {}. Healthy apps and databases: {}.",
+                "Docker: {}, web router: {}, healthy apps and databases: {}",
                 if b.docker { "running" } else { "not running" },
                 if b.edge_serving {
                     "serving"

@@ -654,7 +654,7 @@ async fn control_plane(
                 run.id,
                 &step.key,
                 "pending",
-                "Waiting for another main Kubeify server to pass its health checks.",
+                "Waiting for another main Kubeify server to pass its health checks",
             )
             .await?;
             nap(ctx, POLL).await?;
@@ -771,7 +771,7 @@ async fn control_plane(
                 let why = if detail.is_empty() {
                     why
                 } else {
-                    format!("{why}: {detail}")
+                    format!("{why} Details: {}", detail.trim_end())
                 };
                 // The host restored the previous release itself (or never
                 // swapped); otherwise roll it back now.
@@ -809,7 +809,7 @@ impl Outcome {
 
 fn host_detail(r: &pb::SelfUpdateHostReport) -> String {
     match (r.stage.is_empty(), r.detail.is_empty()) {
-        (_, false) => r.detail.clone(),
+        (_, false) => r.detail.trim_end().trim_end_matches('.').to_owned(),
         (false, true) => format!("{} ({})", r.state, r.stage),
         _ => r.state.clone(),
     }
@@ -846,11 +846,12 @@ async fn abort_hosts(
             failures.push(e);
         }
     }
+    let why = why.trim_end().trim_end_matches('.');
     let msg = if failures.is_empty() {
-        format!("{why} Rolled back to {}.", run.from_version)
+        format!("{why}. Rolled back to {}.", run.from_version)
     } else {
         format!(
-            "{why} The rollback failed. Details: {}",
+            "{why}. The rollback failed. Details: {}",
             failures.join("; ")
         )
     };
@@ -1066,7 +1067,7 @@ async fn contract(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<O
             Step::Contract.key(),
             "running",
             &format!(
-                "Waiting for all main Kubeify servers to run version {}. {why}.",
+                "Waiting for all main Kubeify servers to run version {}. {why}",
                 run.to_version
             ),
         )
@@ -1109,7 +1110,7 @@ async fn contract(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<O
         let line = match r {
             Ok(_) => format!("{}: Recorded the final database changes.\n", s.name),
             Err(e) => format!(
-                "{}: Kubeify couldn’t record the database changes on this server. Details: {e}. The `kubeify rollback` command still checks with the main Kubeify server.\n",
+                "{}: Kubeify couldn’t record the database changes on this server. The `kubeify rollback` command still checks with the main Kubeify server. Details: {e}\n",
                 s.name
             ),
         };
@@ -1236,7 +1237,7 @@ async fn agents(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<Out
             Step::Agents.key(),
             "running",
             &format!(
-                "Group {} of {total}. Servers in this group: {}.",
+                "Group {} of {total}, servers in this group: {}",
                 i + 1,
                 batch.len()
             ),

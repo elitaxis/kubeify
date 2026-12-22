@@ -34,7 +34,7 @@ export function hostnameNotes(
   else if (h.last_error) notes.push(h.last_error)
   if (h.ssl_exception === "on") notes.push("For this name only, Cloudflare doesn’t check the app’s certificate, because it refused it.")
   if (h.ssl_exception === "declined") notes.push("Cloudflare checks the app’s certificate for this name again.")
-  if (h.state === "active" && h.check.result && h.check.result !== "reached" && h.check.detail) notes.push(`Not verified end to end: ${h.check.detail}.`)
+  if (h.state === "active" && h.check.result && h.check.result !== "reached" && h.check.detail) notes.push(`Not verified end to end: ${h.check.detail.trimEnd().replace(/([^.!?…])\.*$/, "$1.")}`)
   if (h.state === "deleting" && h.cleanup?.blocked) {
     notes.push(
       h.cleanup.blocked === "auth"

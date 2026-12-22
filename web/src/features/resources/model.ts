@@ -17,6 +17,10 @@ import type {
   StageView,
 } from "@/lib/api/types"
 
+// Secrets under 4 bytes are accepted but too short to be masked in logs; the API says so in its warnings.
+export const isShortSecretWarning = (warning: string) =>
+  warning.includes("too short to be masked") || /^Kubeify can’t hide \S+ in logs\. Use a secret with at least \d+ bytes\.$/.test(warning)
+
 export const kindLabel: Record<ResourceKind, string> = {
   app: "App",
   database: "Database",

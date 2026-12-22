@@ -2658,7 +2658,7 @@ pub async fn build(
     let scrub = Scrubber::new(secrets);
     let docker = rt.client()?;
 
-    stage(report, 5, "build", "preparing the builder");
+    stage(report, 5, "build", "Preparing the build server");
     if builder.upload.is_none() {
         touch_builder(rt.state_dir(), &builder.key());
     }
@@ -3007,7 +3007,7 @@ async fn build_in(
     }
     let (keys, scanned, commit) = match source {
         Fetch::Git(src, url) => {
-            stage(report, 10, "build", &format!("fetching {}", src.url));
+            stage(report, 10, "build", &format!("Downloading {}", src.url));
             let (keys, scanned) =
                 prepare_git(docker, ws, src, url, extra, cancel, scrub, report).await?;
             let commit = fetch(docker, ws, src, url, cancel, scrub, report).await?;
@@ -3346,7 +3346,7 @@ async fn build_in(
                 if progress.line(line) {
                     report.progress(
                         Some(pct + 5),
-                        serde_json::json!({"stage": "push", "detail": format!("pushing {}{label}", img.push_ref)}).to_string(),
+                        serde_json::json!({"stage": "push", "detail": format!("Uploading {}{label}", img.push_ref)}).to_string(),
                     );
                 }
                 report.log(stream, line);
@@ -3466,7 +3466,7 @@ async fn build_in(
         95,
         "push",
         &format!(
-            "{} image(s) pushed ({} of {} steps cached)",
+            "Images uploaded: {}, steps reused: {} of {}",
             result.images.len(),
             result.cached_steps,
             result.total_steps

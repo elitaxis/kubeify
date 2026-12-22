@@ -485,7 +485,7 @@ async fn two_factor_removal_allowed(
     if !still && db::get_settings(&state.pool).await?.require_two_factor {
         return Err(conflict(
             "two_factor_required",
-            "This Kubeify requires a second sign-in step. Add another one first.",
+            "This Kubeify requires two-factor authentication. Add another method before removing this one.",
         ));
     }
     Ok(still)
@@ -535,8 +535,8 @@ async fn notify_two_factor_disabled(
             "security.two_factor_disabled",
             user.id.as_uuid(),
             &user.email,
-            "Second sign-in step removed",
-            "This account no longer requires a second sign-in step.",
+            "Two-factor authentication turned off",
+            "This account no longer requires two-factor authentication.",
             json!({}),
         ),
     )

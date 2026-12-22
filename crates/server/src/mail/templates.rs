@@ -306,12 +306,12 @@ impl Template {
                 when,
                 security_url,
             } => (
-                "Your second sign-in step was turned off".to_owned(),
+                "Two-factor authentication was turned off for your account".to_owned(),
                 Body {
-                    heading: "Second sign-in step removed",
+                    heading: "Two-factor authentication turned off",
                     paragraphs: vec![
                         format!(
-                            "Hi {name}, your account stopped requiring a second sign-in step at {when}."
+                            "Hi {name}, two-factor authentication was turned off for your account at {when}."
                         ),
                         "Your password alone now protects your account.".to_owned(),
                     ],
@@ -368,7 +368,7 @@ impl Template {
                             "Hi {name}, Kubeify temporarily blocked sign-ins for {account} after {attempts} failed attempts."
                         ),
                         format!("Last attempt: {when} from {ip}"),
-                        "If this wasn’t you, check that you have a strong password and a second sign-in step.".to_owned(),
+                        "If this wasn’t you, check that you have a strong password and that two-factor authentication is on.".to_owned(),
                     ],
                     action: Some(("Review security", security_url)),
                     footer: SECURITY,

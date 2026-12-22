@@ -159,7 +159,7 @@ pub async fn drain(
         ));
     }
     report(format!(
-        "Moving apps off {node}. Copies to move: {}. Skipped: {}.",
+        "Moving apps off {node}, copies to move: {}, skipped: {}",
         plan.evict.len(),
         plan.skipped.len()
     ));
@@ -445,7 +445,7 @@ pub async fn drain_op(
         Some(95),
         Some(node),
         &format!(
-            "Moved apps off {node}. Copies removed: {}. New apps are still paused.",
+            "Moved apps off {node}, copies removed: {}, new apps still paused",
             plan.evict.len()
         ),
     )

@@ -184,10 +184,10 @@ pub fn summarize(
         "draining": draining,
         "starting": starting,
         "summary": match state {
-            "running" => format!("Running, {healthy} of {desired} healthy{extra}."),
-            "stopped" => format!("Stopped{extra}."),
-            "failed" => format!("No copies running (0 of {desired}){extra}."),
-            _ => format!("Needs attention, {healthy} of {desired} healthy{extra}."),
+            "running" => format!("Running, {healthy} of {desired} healthy{extra}"),
+            "stopped" => format!("Stopped{extra}"),
+            "failed" => format!("No copies running (0 of {desired}){extra}"),
+            _ => format!("Needs attention, {healthy} of {desired} healthy{extra}"),
         },
         "containers": containers.iter().map(container_json).collect::<Vec<_>>(),
     })
@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(s["draining"], 1);
         assert_eq!(
             s["summary"],
-            "Running, 1 of 1 healthy, 1 finishing requests."
+            "Running, 1 of 1 healthy, 1 finishing requests"
         );
         // The same after the deployment finished and became current.
         let s = summarize(
@@ -406,7 +406,7 @@ mod tests {
         );
         assert_eq!(
             s["summary"],
-            "Running, 1 of 1 healthy, 1 finishing requests."
+            "Running, 1 of 1 healthy, 1 finishing requests"
         );
         // The new replica is still starting: the current one serves.
         let s = summarize(
@@ -417,7 +417,7 @@ mod tests {
         );
         assert_eq!(s["state"], "running");
         assert_eq!(s["starting"], 1);
-        assert_eq!(s["summary"], "Running, 1 of 1 healthy, 1 starting.");
+        assert_eq!(s["summary"], "Running, 1 of 1 healthy, 1 starting");
         // A stopped old container is not draining; one release only.
         let s = summarize(
             2,
@@ -429,7 +429,7 @@ mod tests {
                 r(new, "running", "none"),
             ],
         );
-        assert_eq!(s["summary"], "Running, 2 of 2 healthy.");
+        assert_eq!(s["summary"], "Running, 2 of 2 healthy");
         assert_eq!(s["draining"], 0);
     }
 
@@ -442,7 +442,7 @@ mod tests {
             &[c("running", "none"), c("running", "healthy")],
         );
         assert_eq!(s["state"], "running");
-        assert_eq!(s["summary"], "Running, 2 of 2 healthy.");
+        assert_eq!(s["summary"], "Running, 2 of 2 healthy");
         let s = summarize(
             2,
             "running",
@@ -450,7 +450,13 @@ mod tests {
             &[c("running", "unhealthy"), c("exited", "none")],
         );
         assert_eq!(s["state"], "degraded");
+        assert_eq!(s["summary"], "Needs attention, 0 of 2 healthy");
         assert_eq!(summarize(1, "running", None, &[])["state"], "failed");
+        assert_eq!(
+            summarize(1, "running", None, &[])["summary"],
+            "No copies running (0 of 1)"
+        );
+        assert_eq!(summarize(0, "stopped", None, &[])["summary"], "Stopped");
         assert_eq!(summarize(3, "stopped", None, &[])["state"], "stopped");
     }
 }

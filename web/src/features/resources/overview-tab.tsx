@@ -567,7 +567,7 @@ function PublicAccess({ database }: { database: DatabaseView }) {
           ),
         })
       }
-      if (tls.last_error) out.push({ term: "Last renewal", value: `Failed: ${tls.last_error}. Kubeify retries automatically.` })
+      if (tls.last_error) out.push({ term: "Last renewal", value: `Failed: ${tls.last_error.trimEnd().replace(/([^.!?…])\.*$/, "$1.")} Kubeify retries automatically.` })
     }
     return out
   })()

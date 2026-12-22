@@ -40,6 +40,9 @@ test("notes name the skipped certificate check, a failed end-to-end check and a 
   assert.deepEqual(hostnameNotes(base), [])
   assert.match(hostnameNotes({ ...base, ssl_exception: "on" })[0], /For this name only, Cloudflare doesn’t check/)
   assert.match(hostnameNotes({ ...base, check: { result: "edge_error", detail: "Cloudflare answered 403" } })[0], /Not verified end to end: Cloudflare answered 403/)
+  for (const detail of ["Cloudflare answered 403", "Cloudflare answered 403."]) {
+    assert.deepEqual(hostnameNotes({ ...base, check: { result: "edge_error", detail } }), ["Not verified end to end: Cloudflare answered 403."])
+  }
   assert.deepEqual(hostnameNotes({ ...base, state: "pending", check: { result: "edge_error", detail: "x" } }), [])
   assert.match(hostnameNotes({ ...base, state: "deleting", cleanup: { blocked: "auth" } })[0], /refuses the connection’s token/)
   assert.match(hostnameNotes({ ...base, state: "deleting", cleanup: { blocked: "zone_gone" } })[0], /no longer in the Cloudflare account/)
