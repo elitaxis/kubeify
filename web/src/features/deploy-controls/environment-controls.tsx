@@ -14,6 +14,8 @@ import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -62,7 +64,7 @@ function BuildsSection({ environment, canEdit }: { environment: Environment; can
             setPending(true)
             try {
               await api.put(path, { builds_on_app_servers: !checked })
-              notify.success(checked ? "Builds here now need a build server" : "Builds here may run on the app’s server")
+              announce(checked ? "Builds here now need a build server" : "Builds here may run on the app’s server")
               await invalidate(path)
             } catch (caught) {
               notify.error("Couldn’t save the build settings", { description: errorMessage(caught) })
@@ -136,12 +138,12 @@ function ProtectionForm({ data, roles, path, environment, canEdit }: { data: Pro
         setPending(true)
         try {
           await api.put(path, role === "missing" ? { ...body, approver_role_id: undefined } : body)
-          notify.success(isProtected ? `${environment.name} needs approval to deploy` : `${environment.name} deploys without approval`)
+          saved()
           await invalidate(path, `/projects/${environment.project_id}`)
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) notify.error("Couldn’t save the approval settings", { description: errorMessage(caught) })
+          if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
         } finally {
           setPending(false)
         }
@@ -194,7 +196,7 @@ function FreezeWindowsSection({ environment, canEdit }: { environment: Environme
   const setEnabled = async (window: FreezeWindow, enabled: boolean) => {
     try {
       await api.patch(`/freeze-windows/${window.id}`, { enabled })
-      notify.success(enabled ? `${window.name} is on` : `${window.name} is off`)
+      announce(enabled ? `${window.name} is on` : `${window.name} is off`)
       await invalidate(path)
     } catch (caught) {
       notify.error("Couldn’t change the deploy freeze", { description: errorMessage(caught) })
@@ -288,7 +290,7 @@ function FreezeWindowsSection({ environment, canEdit }: { environment: Environme
           tone="danger"
           onConfirm={async () => {
             await api.delete(`/freeze-windows/${deleting.id}`)
-            notify.success(`Deleted ${deleting.name}`)
+            announce(`Deleted ${deleting.name}`)
             setDeleting(null)
             await invalidate(path)
           }}
@@ -366,7 +368,7 @@ function FreezeWindowDialog({ environment, window, onClose, onSaved }: { environ
         try {
           if (window) await api.patch(`/freeze-windows/${window.id}`, body)
           else await api.post(`/environments/${environment.id}/freeze-windows`, body)
-          notify.success(window ? `Saved ${body.name}` : `Added ${body.name}`)
+          announce(window ? `Saved ${body.name}` : `Added ${body.name}`)
           await onSaved()
         } catch (caught) {
           const byField = fieldErrors(caught)
@@ -490,12 +492,12 @@ function AllowedSourcesForm({ data, path, canEdit }: { data: AllowedSources; pat
         setPending(true)
         try {
           await api.put(path, body)
-          notify.success("Allowed sources saved")
+          saved()
           await invalidate(path)
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) notify.error("Couldn’t save allowed sources", { description: errorMessage(caught) })
+          if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
         } finally {
           setPending(false)
         }

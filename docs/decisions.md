@@ -5283,9 +5283,17 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   same width; the 2px bar read as a drawing error on a rounded button.
   (5) *Layout*: a settings row is one column, title then fields, instead of a
   title column with the form far to its right; a group with one section has one
-  title; a create form's action stays in view. (6) *Toasts*: status mark, title,
-  one detail, one action; time by type and length; repeats collapse; they move
-  above any bar marked `data-toast-clear`. Kept: ink as the only accent, color
+  title; a create form's action stays in view. Rules, tables and notices span
+  the page's one column (832 on settings pages) and only fields stop at 576, so a
+  page has one rule length. (6) *Toasts*: status mark, title, one detail, one
+  action, Dismiss in its own reserved place; time by type and length; repeats
+  collapse; they move above any bar marked `data-toast-clear`. They are only for
+  what happened elsewhere, later or out of sight: a saved form says so on its
+  save row, what the page already shows is only announced to screen readers, a
+  slow action's toast turns into its result, and a restorable delete offers Undo.
+  (7) *Said once*: a problem isn't repeated in the header, a notice and a
+  section; the Overview draws Needs attention only when there is something and
+  lost its updates and certificates section, which repeated it. Kept: ink as the only accent, color
   as status, Geist, the sidebar and canvas, the save row, and every word of the
   plain-language copy except where a layout made it redundant ("Leave empty for
   no limit" is now the placeholder "No limit"). Rejected: a filled gray field (no

@@ -7,6 +7,7 @@ import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api, apiUrl, ApiError } from "@/lib/api"
@@ -142,7 +143,7 @@ function Browser({ volume, writable }: { volume: string; writable: boolean }) {
                     body: file,
                   })
                   if (!response.ok) throw new Error((await response.json().catch(() => null))?.detail ?? response.statusText)
-                  notify.success(`Uploaded ${file.name}`)
+                  announce(`Uploaded ${file.name}`)
                   await refresh()
                 } catch (caught) {
                   notify.error("Couldn’t upload", { description: errorMessage(caught) })
@@ -203,7 +204,7 @@ function Browser({ volume, writable }: { volume: string; writable: boolean }) {
         submitDisabled={!folder.trim() || folder.includes("/") || folder.trim() === ".."}
         onSubmit={async () => {
           await api.post(`${base}/directories`, undefined, { query: { path: join(path, folder.trim()) } })
-          notify.success(`Created ${folder.trim()}`)
+          announce(`Created ${folder.trim()}`)
           await refresh()
         }}
       >
@@ -222,7 +223,7 @@ function Browser({ volume, writable }: { volume: string; writable: boolean }) {
           consequences={[`${join(path, selected.name)} is deleted from the storage ${volume}.`, "Running apps lose access to it right away.", "It can’t be restored."]}
           onConfirm={async () => {
             await api.delete(`${base}/files`, undefined, { query: { path: join(path, selected.name) } })
-            notify.success(`Deleted ${selected.name}`)
+            announce(`Deleted ${selected.name}`)
             setSelected(null)
             setDialog(null)
             await refresh()

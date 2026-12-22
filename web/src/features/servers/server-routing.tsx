@@ -9,6 +9,8 @@ import { FormField, Segmented, TextInput } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
 import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { OriginFindings } from "@/features/shared/origin-findings"
@@ -69,11 +71,11 @@ function RoutingForm({ serverId, data }: { serverId: string; data: ServerRouting
           try {
             const next = await api.put<ServerRouting>(`/servers/${serverId}/routing`, { public_address: address.trim() || null })
             setCached(`/servers/${serverId}/routing`, next)
-            notify.success(address.trim() ? `Public address set to ${address.trim()}` : "Public address detected automatically")
+            saved()
           } catch (caught) {
             const byField = fieldErrors(caught)
             setError(byField.public_address)
-            if (!byField.public_address) notify.error("Couldn’t save", { description: errorMessage(caught) })
+            if (!byField.public_address) saveFailed(errorMessage(caught))
           } finally {
             setSaving(false)
           }
@@ -106,9 +108,7 @@ function CloudflareOnlyBlock({ serverId }: { serverId: string }) {
     try {
       const next = await api.put<ServerOrigin>(key, { cloudflare_only: mode })
       setCached(key, next)
-      notify.success(next.cloudflare_only_active ? "Only Cloudflare reaches ports 80 and 443" : "Ports 80 and 443 stay open to everyone", {
-        description: next.cloudflare_only_active ? "The host firewall is updated within seconds." : next.blockers[0]?.message,
-      })
+      announce(next.cloudflare_only_active ? "Only Cloudflare reaches ports 80 and 443" : "Ports 80 and 443 stay open to everyone")
     } catch (caught) {
       notify.error("Couldn’t change it", { description: errorMessage(caught) })
     } finally {

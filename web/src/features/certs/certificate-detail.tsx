@@ -13,6 +13,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -42,7 +43,7 @@ export function CertificateScreen({ id }: { id: string }) {
     try {
       await api.post(`/certificates/${id}/renew`)
       await invalidate(key)
-      notify.success(c?.chain_pem ? "Renewal started" : "Order started")
+      announce(c?.chain_pem ? "Renewal started" : "Order started")
     } catch (caught) {
       notify.error("Couldn’t start the order", { description: errorMessage(caught) })
     } finally {

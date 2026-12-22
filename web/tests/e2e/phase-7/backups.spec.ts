@@ -289,7 +289,7 @@ test("Kubeify itself: problems first, the recovery key command, and a validated 
   await schedule.getByLabel("Schedule", { exact: true }).fill("15 4 * * *")
   await expect(schedule.getByText("Every day at 04:15, UTC")).toBeVisible()
   await schedule.getByRole("button", { name: "Save schedule" }).click()
-  await expect(page.getByText("Saved Kubeify’s backup schedule")).toBeVisible()
+  await expect(schedule.getByText("Saved", { exact: true })).toBeVisible()
   await settledPage(page)
   await review(page, "kubeify-itself", shots)
 

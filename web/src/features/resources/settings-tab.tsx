@@ -10,6 +10,8 @@ import { FieldRow, FormField, NumberField, SelectInput, TextInput } from "@/comp
 import { SaveBar } from "@/components/ui/save-bar"
 import { Section } from "@/components/ui/section"
 import { SecretValue } from "@/components/ui/secret-value"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -25,7 +27,7 @@ import { FileBrowser } from "./file-browser"
 import { UpdatesSection, watchesImages } from "./image-updates"
 import { BuildPlanSummary } from "./build-plan"
 import { AdvancedSections, AutoscalingSection, ClaimFiles, ClusterPlacement, RolloutSection, SchedulingSection, StorageSection, useKubernetes } from "./kubernetes"
-import { repositoryOf } from "./model"
+import { repositoryOf, resourceHref } from "./model"
 import { RepositoryAccess } from "./repository-access"
 import { useResource } from "./resource-screen"
 import { draftFromSource, SourceEditor, sourceFromDraft, type SourceDraft } from "./source-fields"
@@ -43,13 +45,13 @@ function useSpecSave() {
     setPending(true)
     try {
       await api.patch<Resource>(`/resources/${resource.id}`, { spec: { ...resource.spec, ...patch }, ...extra })
-      notify.success("Saved", { description: resource.current_deployment_id ? "It applies with the next deploy." : undefined })
+      saved(resource.current_deployment_id ? "It applies with the next deploy." : undefined)
       await Promise.all([reload(), invalidate(`/resources/${resource.id}/deploy/preview`)])
       return true
     } catch (caught) {
       const byPath = pathErrors(caught)
       setErrors(byPath)
-      if (Object.keys(byPath).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
+      if (Object.keys(byPath).length === 0) saveFailed(errorMessage(caught))
       return false
     } finally {
       setPending(false)
@@ -257,12 +259,12 @@ function GeneralSection({ canEdit }: { canEdit: boolean }) {
           setErrors({})
           try {
             await api.patch(`/resources/${resource.id}`, { name: name.trim(), slug: slug.trim(), description: description.trim() })
-            notify.success("Saved")
+            saved()
             await reload()
           } catch (caught) {
             const byPath = pathErrors(caught)
             setErrors(byPath)
-            if (Object.keys(byPath).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
+            if (Object.keys(byPath).length === 0) saveFailed(errorMessage(caught))
           } finally {
             setPending(false)
           }
@@ -439,10 +441,10 @@ function RegistrySection({ canEdit }: { canEdit: boolean }) {
             await api.put(`/resources/${resource.id}/registry-credentials`, { server: server.trim() || null, username: username.trim(), password })
             setPassword("")
             setAdding(false)
-            notify.success("Image registry sign-in saved")
+            saved()
             await reload()
           } catch (caught) {
-            notify.error("Couldn’t save the sign-in", { description: errorMessage(caught) })
+            saveFailed(errorMessage(caught))
           } finally {
             setPending(false)
           }
@@ -477,7 +479,7 @@ function RegistrySection({ canEdit }: { canEdit: boolean }) {
               onClick={async () => {
                 try {
                   await api.delete(`/resources/${resource.id}/registry-credentials`)
-                  notify.success("Image registry sign-in removed")
+                  announce("Image registry sign-in removed")
                   await reload()
                 } catch (caught) {
                   notify.error("Couldn’t remove it", { description: errorMessage(caught) })
@@ -755,7 +757,21 @@ function DangerZone() {
           ]}
           onConfirm={async () => {
             await api.delete(`/resources/${resource.id}`, { confirm: resource.slug })
-            notify.success(`Deleted ${resource.name}`, { description: "Restore it from the project page." })
+            notify.success(`Deleted ${resource.name}`, {
+              action: {
+                label: "Undo",
+                onAction: async () => {
+                  try {
+                    await api.post(`/resources/${resource.id}/restore`)
+                    await invalidate(`/environments/${resource.environment_id}/resources`, `/resources/${resource.id}`)
+                    announce(`Restored ${resource.name}`)
+                    router.push(resourceHref(resource.id))
+                  } catch (caught) {
+                    notify.error(`Couldn’t restore ${resource.name}`, { description: errorMessage(caught) })
+                  }
+                },
+              },
+            })
             await invalidate(`/environments/${resource.environment_id}/resources`)
             router.replace(`/projects/${resource.project_id}` as Route)
           }}

@@ -13,7 +13,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
 import formStyles from "@/components/ui/forms.module.css"
 import { isNotFound, LoadError, NotFoundNotice } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -239,7 +239,7 @@ export function BackUpNowDialog({ resource, destinations, policies, kubernetes, 
             destination_ids: snapshot ? undefined : chosen,
             restore_test: snapshot ? false : restoreTest,
           })
-          notify.success(`Backing up ${resource.name}`, { description: "It shows in the list below as it runs." })
+          announce(`Backing up ${resource.name}`)
           await invalidate(`/resources/${resource.id}/backups`, `/resources/${resource.id}/backup-policies`)
         } catch (caught) {
           const byPath = pathErrors(caught)

@@ -15,6 +15,7 @@ import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { ConfigDiff, countChanges } from "@/features/resources/config-diff"
 import { deploymentHref, resourceHref, shortCommit, shortDigest } from "@/features/resources/model"
@@ -102,6 +103,7 @@ export function RequestCard({ request, emphasis = false, linked = true, level = 
       const result = await api.post<DeploymentRequest>(`/deployment-requests/${request.id}/approve`, {})
       notify.success(
         result.state === "dispatched" ? "Approved. The deploy started." : result.state === "approved" ? "Approved. It starts when it can." : `Approved (${result.approvals} of ${result.required_approvals})`,
+        result.deployment_id ? { action: { label: "View deploy", href: deploymentHref(result.resource_id, result.deployment_id) } } : undefined,
       )
       await refreshRequests(request)
     } catch (caught) {
@@ -204,7 +206,7 @@ function DecisionDialogs({ request, dialog, onClose }: { request: DeploymentRequ
       setFailure(decisionError(caught))
       return false
     }
-    notify.success(done)
+    announce(done)
     setComment("")
     await refreshRequests(request)
   }

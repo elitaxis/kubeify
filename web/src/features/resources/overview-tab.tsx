@@ -17,6 +17,7 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { SecretValue } from "@/components/ui/secret-value"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -224,12 +225,18 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
   const stopped = resource.desired_state === "stopped"
 
   const act = async (container: ContainerView, action: "start" | "stop" | "restart") => {
+    // Stopping one can take as long as it needs to finish what it's doing.
+    const run = api.post(`/resources/${resource.id}/containers/${encodeURIComponent(container.name)}/actions`, { action })
+    notify.promise(run, {
+      loading: `${action === "restart" ? "Restarting" : action === "stop" ? "Stopping" : "Starting"} ${container.name}…`,
+      success: `${action === "restart" ? "Restarted" : action === "stop" ? "Stopped" : "Started"} ${container.name}`,
+      error: (caught) => ({ title: `Couldn’t ${action} ${container.name}`, description: errorMessage(caught) }),
+    })
     try {
-      await api.post(`/resources/${resource.id}/containers/${encodeURIComponent(container.name)}/actions`, { action })
-      notify.success(`${action === "restart" ? "Restarted" : action === "stop" ? "Stopped" : "Started"} ${container.name}`)
+      await run
       await Promise.all([reload(), invalidate(`/resources/${resource.id}/containers`)])
-    } catch (caught) {
-      notify.error(`Couldn’t ${action} ${container.name}`, { description: errorMessage(caught) })
+    } catch {
+      // Said by the toast.
     }
   }
 
@@ -309,7 +316,7 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
           consequences={[`${removing.name} stops and is removed from the server.`, "Anything it wrote outside storage volumes is lost. Storage volumes are kept."]}
           onConfirm={async () => {
             await api.post(`/resources/${resource.id}/containers/${encodeURIComponent(removing.name)}/actions`, { action: "remove", confirm: removing.name })
-            notify.success(`Removed ${removing.name}`)
+            announce(`Removed ${removing.name}`)
             setRemoving(null)
             await invalidate(`/resources/${resource.id}/containers`)
           }}

@@ -11,6 +11,7 @@ import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -61,7 +62,7 @@ export function MembersScreen() {
           onClick={async () => {
             try {
               await api.delete(`/invites/${row.id}`)
-              notify.success(`Revoked the invite for ${row.email}`)
+              announce(`Revoked the invite for ${row.email}`)
               await invites.reload()
             } catch (caught) {
               notify.error("Couldn’t revoke the invite", { description: errorMessage(caught) })
@@ -456,7 +457,7 @@ function ChangeRoleDialog({
         const next = roleId ?? membership.role_id
         if (next === membership.role_id) return
         await api.patch(`/memberships/${membership.id}`, { role_id: next })
-        notify.success("Role changed")
+        announce("Role changed")
         setRoleId(null)
         await onChanged()
       }}

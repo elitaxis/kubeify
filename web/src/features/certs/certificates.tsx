@@ -11,12 +11,14 @@ import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { SaveBar } from "@/components/ui/save-bar"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, Segmented, SelectInput, SwitchField, TextInput, CodeEditor, FilePicker } from "@/components/ui/forms"
+import { FormField, NumberField, Segmented, SelectInput, SwitchField, TextInput, CodeEditor, FilePicker } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { WriteOnly } from "@/features/instance/write-only"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
@@ -133,7 +135,7 @@ function OrderDialog({ scope, open, onOpenChange, providers }: { scope: CertScop
             dns_provider_id: effective === "dns-01" ? provider : null,
           })
           await invalidate(certificatesPath(scope))
-          notify.success("Certificate ordered", { description: "It shows as valid once the certificate provider has checked the names." })
+          announce("Certificate ordered")
         } catch (caught) {
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
@@ -223,7 +225,8 @@ function UploadDialog({ scope, open, onOpenChange }: { scope: CertScope; open: b
           const result = await api.post<CertificateResult>(`${certificatesPath(scope)}/upload`, { name: name.trim(), chain_pem: chain, key_pem: key, domains: lines(names) })
           setKey("")
           await invalidate(certificatesPath(scope))
-          notify.success("Certificate uploaded", { description: result.warnings[0] })
+          if (result.warnings[0]) notify.warning("Certificate uploaded", { description: result.warnings[0] })
+          else announce("Certificate uploaded")
           reset()
         } catch (caught) {
           const byField = fieldErrors(caught)
@@ -368,7 +371,7 @@ function ProviderDialog({
           }
           await invalidate(providersPath(scope))
           if (editing) await invalidate(`/dns-providers/${provider.id}`)
-          notify.success(editing ? "DNS provider saved" : "DNS provider added")
+          announce(editing ? "DNS provider saved" : "DNS provider added")
         } catch (caught) {
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
@@ -427,13 +430,17 @@ function ProvidersBlock({ scope, canManage, list, onAdd }: { scope: CertScope; c
   const items = list.data?.items ?? []
   const test = async (p: DnsProvider) => {
     setTesting(p.id)
+    const run = api.post<ProviderTestResult>(`/dns-providers/${p.id}/test`)
+    notify.promise(run, {
+      loading: `Testing ${p.name}…`,
+      success: (r) => (r.ok ? { title: `${p.name} works`, description: r.message } : { title: `${p.name} failed the test`, description: r.message, type: "error" }),
+      error: (caught) => ({ title: "Couldn’t test the provider", description: errorMessage(caught) }),
+    })
     try {
-      const r = await api.post<ProviderTestResult>(`/dns-providers/${p.id}/test`)
-      if (r.ok) notify.success(`${p.name} works`, { description: r.message })
-      else notify.error(`${p.name} failed the test`, { description: r.message })
+      await run
       await invalidate(providersPath(scope))
-    } catch (caught) {
-      notify.error("Couldn’t test the provider", { description: errorMessage(caught) })
+    } catch {
+      // Said by the toast.
     } finally {
       setTesting(null)
     }
@@ -637,10 +644,10 @@ function AcmeSettingsForm({ settings }: { settings: AcmeSettings }) {
           if (replacingHmac && hmac.trim()) setReplacingHmac(false)
           setHmac("")
           await invalidate("/instance/acme")
-          notify.success("Certificate provider saved")
+          saved()
         } catch (caught) {
           const byField = fieldErrors(caught)
-          if (Object.keys(byField).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
+          if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
           setErrors(byField)
         } finally {
           setSaving(false)
@@ -678,7 +685,7 @@ function AcmeSettingsForm({ settings }: { settings: AcmeSettings }) {
         <SelectInput aria-label="Key type" value={keyType} onValueChange={(value) => value && setKeyType(value)} options={KEY_TYPES} />
       </FormField>
       <FormField label="Renew this many days before expiry" description="Short-lived certificates renew at half their lifetime." error={errors.renew_before_days}>
-        <TextInput inputMode="numeric" value={renew} onValueChange={(value: string) => setRenew(value.replace(/\D/g, ""))} />
+        <NumberField unit="days" value={renew === "" ? null : Number(renew)} onValueChange={(value: number | null) => setRenew(value === null ? "" : String(value))} min={1} format={{ useGrouping: false }} />
       </FormField>
       <SwitchField label="Get certificates automatically" description="Each domain routed to a server gets one." checked={auto} onCheckedChange={(checked: boolean) => setAuto(checked)} />
       <SaveBar dirty={dirty} pending={saving} primary />

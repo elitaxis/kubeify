@@ -14,6 +14,7 @@ import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import type { Tone } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -222,7 +223,7 @@ function FallbackReviews({ reviews, onDone }: { reviews: readonly CloudflareFall
         const key = `${r.connection_id}-${r.zone_id}`
         const decide = async (decision: "ours" | "not_ours") => {
           await api.post(`/cloudflare-connections/${r.connection_id}/zones/${r.zone_id}/fallback-origin`, { decision, fallback_origin: r.fallback_origin })
-          notify.success(decision === "ours" ? `Fallback origin of ${r.zone_name} removed` : `Kubeify forgot the fallback origin of ${r.zone_name}`)
+          announce(decision === "ours" ? `Fallback origin of ${r.zone_name} removed` : `Kubeify forgot the fallback origin of ${r.zone_name}`)
           await onDone()
         }
         return (

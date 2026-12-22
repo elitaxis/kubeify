@@ -135,6 +135,8 @@
   --aside-width: 22.5rem;
   /* A column of fields: wide enough for a URL or two names side by side, narrow enough to read down. */
   --form-max: 36rem;
+  /* The column of a settings page: its rules, tables and notices, with the fields inside it. */
+  --settings-max: 52rem;
 }
 
 @media (prefers-reduced-motion: reduce) {

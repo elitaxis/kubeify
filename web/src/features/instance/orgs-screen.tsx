@@ -8,7 +8,7 @@ import { ConfirmDialog } from "@/components/ui/dialog"
 import { Tag } from "@/components/ui/tag"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -87,7 +87,7 @@ export function InstanceOrgsScreen() {
         onConfirm={async () => {
           if (!promoting) return
           await api.put("/instance/default-org", { org_id: promoting.id })
-          notify.success(`${promoting.name} is now the default organization`)
+          announce(`${promoting.name} is now the default organization`)
           await invalidate("/instance/orgs", "/orgs")
         }}
       />

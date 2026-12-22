@@ -111,7 +111,7 @@ test("instance certificates: ACME settings with write-only EAB, instance certifi
   await form.getByLabel("ACME directory URL").fill("https://acme.zerossl.com/v2/DV90")
   await form.getByLabel("Contact email").fill("ops@example.com")
   await form.getByRole("button", { name: "Save" }).click()
-  await expect(page.getByText("Certificate provider saved")).toBeVisible()
+  await expect(form.getByText("Saved", { exact: true })).toBeVisible()
   // ZeroSSL needs external account binding: the key is write-only once saved.
   await form.getByLabel("EAB key ID").fill("kid-e2e")
   await form.getByLabel("EAB HMAC key").fill("c2VjcmV0LWhtYWMta2V5LXZhbHVl")

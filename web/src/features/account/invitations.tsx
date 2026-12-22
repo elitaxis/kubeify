@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -40,7 +41,7 @@ export function Invitations() {
         notify.success(`You joined ${invite.org.name}`)
         await invalidate("/me/invites", "/orgs", "/me/permissions")
       } else {
-        notify.success(`Declined the invite to ${invite.org.name}`)
+        announce(`Declined the invite to ${invite.org.name}`)
         await invalidate("/me/invites")
       }
     } catch (caught) {

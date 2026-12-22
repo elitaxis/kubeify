@@ -15,6 +15,8 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
 import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
@@ -103,9 +105,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
           try {
             await save({ panel_domain: panel.trim() })
             setCheck(null)
-            notify.success(panel.trim() ? `Dashboard address set to ${panel.trim().toLowerCase()}` : "Dashboard address removed", {
-              description: panel.trim() ? "The main Kubeify server picks it up within seconds. The certificate follows once DNS points at it." : "The installer’s address serves the dashboard again.",
-            })
+            saved(panel.trim() ? "The main Kubeify server picks it up within seconds. The certificate follows once DNS points at it." : "The installer’s address serves the dashboard again.")
           } catch (caught) {
             if (caught instanceof ApiError && caught.status === 412 && data.bootstrap_disabled) {
               // Kept as the pending name; the current one keeps serving.
@@ -115,7 +115,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
             }
             const byField = fieldErrors(caught)
             setError(byField.panel_domain ?? (caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined))
-            if (!byField.panel_domain && !(caught instanceof ApiError && caught.status === 409)) notify.error("Couldn’t save", { description: errorMessage(caught) })
+            if (!byField.panel_domain && !(caught instanceof ApiError && caught.status === 409)) saveFailed(errorMessage(caught))
           } finally {
             setSaving(false)
           }
@@ -127,7 +127,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
         {panel.trim() ? <DnsRecord type="A or AAAA" name={panel.trim().toLowerCase()} value={check && check !== "checking" && check.dns.expected.length > 0 ? check.dns.expected.join(", ") : <span>The IP address of the main Kubeify server</span>} /> : null}
         <SaveBar dirty={changed} pending={saving} primary saveLabel="Save dashboard address">
           {data.panel_domain ? (
-            <Button onClick={() => void runCheck()} disabled={check === "checking" || changed}>
+            <Button onClick={() => void runCheck()} pending={check === "checking"} disabledReason={changed ? "Save the address first." : null}>
               Check address
             </Button>
           ) : null}
@@ -145,7 +145,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
                 onClick={async () => {
                   try {
                     await save({ panel_domain: data.panel_domain_pending })
-                    notify.success(`Dashboard address set to ${data.panel_domain_pending}`)
+                    announce(`Dashboard address set to ${data.panel_domain_pending}`)
                   } catch (caught) {
                     notify.warning("Not ready yet", { description: errorMessage(caught) })
                   }
@@ -158,7 +158,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
                 onClick={async () => {
                   try {
                     await save({ panel_domain: data.panel_domain ?? "" })
-                    notify.success("Switch cancelled")
+                    announce("Switch cancelled")
                   } catch (caught) {
                     notify.error("Couldn’t cancel", { description: errorMessage(caught) })
                   }
@@ -206,7 +206,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
                 onClick={async () => {
                   try {
                     await save({ bootstrap_disabled: false })
-                    notify.success("The installer’s address serves the dashboard again")
+                    announce("The installer’s address serves the dashboard again")
                   } catch (caught) {
                     notify.error("Couldn’t turn the installer’s address back on", { description: errorMessage(caught) })
                   }
@@ -230,7 +230,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
                 onConfirm={async () => {
                   try {
                     await save({ bootstrap_disabled: true, confirm: data.panel_domain })
-                    notify.success("The installer’s address no longer serves the dashboard")
+                    announce("The installer’s address no longer serves the dashboard")
                   } catch (caught) {
                     notify.error("The installer’s address stays open", { description: errorMessage(caught) })
                   }
@@ -249,6 +249,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
 // network to the server running the app, so DNS can point at any of them: typically one shared address every domain
 // CNAMEs to.
 function Ingress({ data }: { data: RoutingSettings }) {
+  const [saving, setSaving] = useState(false)
   const [anyServer, setAnyServer] = useState(data.route_from_any_server)
   const [ingress, setIngress] = useState(data.ingress_hostname ?? "")
   const [error, setError] = useState<string | undefined>()
@@ -266,14 +267,17 @@ function Ingress({ data }: { data: RoutingSettings }) {
         onSubmit={async (event) => {
           event.preventDefault()
           setError(undefined)
+          setSaving(true)
           try {
             await save({ route_from_any_server: anyServer, ingress_hostname: ingress.trim() })
-            notify.success("Shared address saved", { description: "Every server’s web router is updated within seconds." })
+            saved("Every server’s web router is updated within seconds.")
             await invalidate(KEY)
           } catch (caught) {
             const byField = fieldErrors(caught)
             setError(byField.ingress_hostname)
-            if (!byField.ingress_hostname) notify.error("Couldn’t save", { description: errorMessage(caught) })
+            if (!byField.ingress_hostname) saveFailed(errorMessage(caught))
+          } finally {
+            setSaving(false)
           }
         }}
       >
@@ -292,7 +296,7 @@ function Ingress({ data }: { data: RoutingSettings }) {
         </FormField>
         {next ? <DnsRecord type="CNAME" name={<span>The app’s own domain</span>} value={next} /> : null}
         {next && !anyServer ? <Notice title="Answering from any server is off">A domain works only at its own server’s address, whatever the shared address says.</Notice> : null}
-        <SaveBar dirty={changed} primary saveLabel="Save shared address" />
+        <SaveBar dirty={changed} pending={saving} primary saveLabel="Save shared address" />
       </form>
     </Section>
   )
@@ -320,6 +324,7 @@ function blockerText(blocker: { kind: string; message: string }): string {
 }
 
 function Cloudflare({ data }: { data: RoutingSettings }) {
+  const [saving, setSaving] = useState(false)
   const [behind, setBehind] = useState(data.behind_cloudflare)
   const origin = useApi<InstanceOrigin>(ORIGIN_KEY)
   return (
@@ -341,13 +346,16 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
         className={styles.form}
         onSubmit={async (event) => {
           event.preventDefault()
+          setSaving(true)
           try {
             await save({ behind_cloudflare: behind })
-            notify.success(behind ? "Behind Cloudflare" : "Not behind Cloudflare", { description: "Every server’s web router restarts once, within seconds." })
+            saved("Every server’s web router restarts once, within seconds.")
             await invalidate(KEY)
             await invalidate(ORIGIN_KEY)
           } catch (caught) {
-            notify.error("Couldn’t save", { description: errorMessage(caught) })
+            saveFailed(errorMessage(caught))
+          } finally {
+            setSaving(false)
           }
         }}
       >
@@ -366,7 +374,7 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
             <span className="mono">CF-Connecting-IP</span>. Servers whose Cloudflare-only firewall is on Automatic let only Cloudflare reach ports 80 and 443 once every address they answer is proxied.
           </p>
         </Disclosure>
-        <SaveBar dirty={behind !== data.behind_cloudflare} primary onDiscard={() => setBehind(data.behind_cloudflare)} />
+        <SaveBar dirty={behind !== data.behind_cloudflare} pending={saving} primary onDiscard={() => setBehind(data.behind_cloudflare)} />
       </form>
       {origin.error ? (
         <LoadError error={origin.error} onRetry={() => origin.reload()} what="the server address check" />
@@ -432,6 +440,7 @@ function ProxyIngressButton() {
 }
 
 function GeneratedNames({ data }: { data: RoutingSettings }) {
+  const [saving, setSaving] = useState(false)
   const [base, setBase] = useState(data.preview_base_domain ?? "")
   const [sslip, setSslip] = useState(data.sslip_enabled)
   const [error, setError] = useState<string | undefined>()
@@ -445,16 +454,14 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
     setError(undefined)
     try {
       const next = await save({ preview_base_domain: base.trim(), sslip_enabled: sslip })
-      notify.success("Generated addresses saved", {
-        description: waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for an address. Addresses already given out stay the same.` : "Addresses already given out stay the same.",
-      })
+      saved(waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for an address. Addresses already given out stay the same.` : "Addresses already given out stay the same.")
       for (const warning of next.warnings ?? []) notify.warning("Addresses already under this domain", { description: warning })
       await invalidate(KEY)
     } catch (caught) {
       const byField = fieldErrors(caught)
       const conflict = caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined
       setError(byField.preview_base_domain ?? conflict)
-      if (!byField.preview_base_domain && !conflict) notify.error("Couldn’t save", { description: errorMessage(caught) })
+      if (!byField.preview_base_domain && !conflict) saveFailed(errorMessage(caught))
     }
   }
   const sslipNow = data.sslip_enabled ? null : publishesNow(data.would_publish?.sslip)
@@ -466,7 +473,10 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
         onSubmit={async (event) => {
           event.preventDefault()
           if (waiting?.resources) setConfirming(true)
-          else await submit()
+          else {
+          setSaving(true)
+          await submit().finally(() => setSaving(false))
+        }
         }}
       >
         <FormField
@@ -484,7 +494,7 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
           onCheckedChange={(checked: boolean) => setSslip(checked)}
         />
         {sslip && !base.trim() ? <Notice title="Fine for trying things out">For anything public, set a domain you control above.</Notice> : null}
-        <SaveBar dirty={changed} primary saveLabel="Save generated addresses" />
+        <SaveBar dirty={changed} pending={saving} primary saveLabel="Save generated addresses" />
       </form>
       {waiting?.resources ? <PublishConfirm value={waiting} open={confirming} onOpenChange={setConfirming} confirmLabel="Save and publish" onConfirm={submit} /> : null}
     </Section>

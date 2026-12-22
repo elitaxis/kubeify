@@ -14,6 +14,7 @@ import { Section } from "@/components/ui/section"
 import { SecretValue } from "@/components/ui/secret-value"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
@@ -200,7 +201,7 @@ function EnvironmentPanel() {
           tone="danger"
           onConfirm={async () => {
             await api.delete(`/variables/${deleting.id}`)
-            notify.success(`Deleted ${deleting.name}`)
+            announce(`Deleted ${deleting.name}`)
             setDeleting(null)
             await refresh()
           }}
@@ -293,7 +294,7 @@ function VariableDialog({
           const result = variable
             ? await api.patch<VariableWriteResult>(`/variables/${variable.id}`, body)
             : await api.post<VariableWriteResult>(`/resources/${resource.id}/variables`, body)
-          notify.success(variable ? `Saved ${trimmed}` : `Added ${trimmed}`, { description: "It applies with the next deploy." })
+          announce(variable ? `Saved ${trimmed}` : `Added ${trimmed}`)
           await onSaved(result)
         } catch (caught) {
           const byField = fieldErrors(caught)
@@ -358,7 +359,7 @@ function ImportDialog({ open, onOpenChange, onImported }: { open: boolean; onOpe
       submitDisabled={lines === 0}
       onSubmit={async () => {
         const result = await api.post<VariableWriteResult>(`/resources/${resource.id}/variables/import`, { dotenv: text, secret, overwrite, build, runtime: true })
-        notify.success(result.items.length === 1 ? "Imported 1 variable" : `Imported ${result.items.length} variables`, { description: "They apply with the next deploy." })
+        announce(result.items.length === 1 ? "Imported 1 variable" : `Imported ${result.items.length} variables`)
         await onImported(result)
       }}
     >
@@ -462,7 +463,7 @@ function AttachedGroups({ groups: state, visible }: { groups: ReturnType<typeof 
   const save = async (ids: string[], message: string) => {
     try {
       await api.put(key, { group_ids: ids })
-      notify.success(message, { description: "It applies with the next deploy." })
+      announce(message)
       await invalidate(key, `/resources/${resource.id}/variables/resolved`, `/resources/${resource.id}/deploy/preview`)
     } catch (caught) {
       notify.error("Couldn’t change the groups", { description: errorMessage(caught) })

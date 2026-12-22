@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { DetailList } from "@/components/ui/detail-list"
 import { Segmented } from "@/components/ui/forms"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { errorAt } from "@/features/resources/spec-fields"
 import { LoadError } from "@/features/shared/load-error"
@@ -78,7 +79,7 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
     })
     if (!done) return
     if (refused) notify.warning(`Created ${finalName}, not deployed`, { description: refused })
-    else if (ctx.can.deploy && environment.protected) notify.success(`Created ${finalName}`, { description: "Its first deploy waits for approval." })
+    else if (ctx.can.deploy && environment.protected) announce(`Created ${finalName}`)
     ctx.finish(done.bound, done.outcome, { tab: "overview" })
   }
 

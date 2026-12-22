@@ -12,6 +12,8 @@ import { FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -125,10 +127,10 @@ export function RepositoryAccess({ canEdit }: { canEdit: boolean }) {
                 try {
                   await api.put(`${key}/token`, { token, username: user.trim() || null })
                   setToken("")
-                  notify.success("Token saved")
+                  saved()
                   await invalidate(key)
                 } catch (caught) {
-                  notify.error("Couldn’t save the token", { description: errorMessage(caught) })
+                  saveFailed(errorMessage(caught))
                 } finally {
                   setSavingToken(false)
                 }
@@ -205,7 +207,7 @@ export function RepositoryAccess({ canEdit }: { canEdit: boolean }) {
         onConfirm={async () => {
           await api.delete(`${key}/credentials`)
           setFresh(null)
-          notify.success("Repository sign-in removed")
+          announce("Repository sign-in removed")
           await invalidate(key)
         }}
       />

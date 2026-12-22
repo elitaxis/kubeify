@@ -94,7 +94,7 @@ export const resources: SampleResource[] = [
   { id: "api", name: "api", kind: "App", image: "ghcr.io/larchwood/api:4.12.1", tone: "success", status: "Running", detail: "3 of 3 healthy", deployedMinutesAgo: 42, deployedLabel: "42 min ago" },
   { id: "web", name: "web", kind: "App", image: "ghcr.io/larchwood/web:2.8.0", tone: "success", status: "Running", detail: "2 of 2 healthy", deployedMinutesAgo: 180, deployedLabel: "3 h ago" },
   { id: "worker", name: "worker", kind: "App", image: "ghcr.io/larchwood/worker:4.12.1", tone: "warning", status: "Degraded", detail: "1 of 2 healthy", deployedMinutesAgo: 42, deployedLabel: "42 min ago" },
-  { id: "postgres", name: "postgres", kind: "Database", image: "PostgreSQL 17.2", tone: "success", status: "Running", detail: "primary + 1 replica", deployedMinutesAgo: 20160, deployedLabel: "14 days ago" },
+  { id: "postgres", name: "postgres", kind: "Database", image: "PostgreSQL 17.2", tone: "success", status: "Running", detail: "main copy + 1 standby", deployedMinutesAgo: 20160, deployedLabel: "14 days ago" },
   { id: "nightly-report", name: "nightly-report", kind: "Cron job", image: "0 2 * * *", imageMono: true, tone: "idle", status: "Idle", detail: "next run 02:00 UTC", deployedMinutesAgo: Number.POSITIVE_INFINITY, deployedLabel: "—" },
 ]
 
@@ -221,7 +221,7 @@ export const activity: ActivityDay[] = [
     label: "Today",
     entries: [
       { id: "a1", tone: "pending", actor: "mira", action: <>requested a deploy of <b>api 4.12.1</b> to production</>, time: "2026-12-01T14:21:00Z", timeLabel: "14:21" },
-      { id: "a2", tone: "warning", actor: "worker", action: "marked degraded", detail: "1 of 2 replicas failing health check", time: "2026-12-01T13:58:00Z", timeLabel: "13:58" },
+      { id: "a2", tone: "warning", actor: "worker", action: "marked degraded", detail: "1 of 2 copies failing health check", time: "2026-12-01T13:58:00Z", timeLabel: "13:58" },
       { id: "a3", tone: "success", actor: "tomasz", action: <>deployed <b>api 4.12.1</b> to staging</>, time: "2026-12-01T13:40:00Z", timeLabel: "13:40" },
       { id: "a4", actor: "ade", action: <>changed 2 variables on <b>api</b> in staging</>, time: "2026-12-01T13:31:00Z", timeLabel: "13:31" },
     ],

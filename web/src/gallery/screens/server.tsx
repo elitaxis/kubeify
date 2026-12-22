@@ -83,8 +83,8 @@ export function ServerMock() {
             <p className={styles.panelNote}>This tab arrives in a later phase.</p>
           ) : (
             <div className={styles.panelStack}>
-              <Notice tone="warning" title="Disk is 88% full" action={<Button size="sm">Free up disk space</Button>}>
-                Unused images take 9.2 GB.
+              <Notice tone="warning" title="Unused images take 9.2 GB" action={<Button size="sm">Free up disk space</Button>}>
+                Removing them brings the disk back under 70%.
               </Notice>
               <div className={styles.split}>
                 <div className={styles.stack}>

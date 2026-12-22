@@ -11,7 +11,7 @@ import { CheckboxField, FormField, Segmented, SelectInput, SwitchField, TextInpu
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { fieldErrors } from "@/lib/api/messages"
@@ -127,7 +127,7 @@ function ImportClusterDialog({ open, onOpenChange }: { open: boolean; onOpenChan
             service_cidr: serviceCidr.trim() || null,
           })
           await invalidate(CLUSTERS_KEY)
-          notify.success(`Imported ${created.cluster.name}`)
+          announce(`Imported ${created.cluster.name}`)
           setKubeconfig("")
           router.push(`/servers/clusters/${created.cluster.id}` as Route)
         } catch (caught) {

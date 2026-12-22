@@ -10,8 +10,9 @@ import { FormField, RadioField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
+import { SettingsColumn } from "@/components/ui/settings-column"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import type { CatalogueView, ChannelList, ChannelView, NotificationRule, NotificationRules, NotificationSeverity, ProjectDetail } from "@/lib/api/types"
@@ -40,29 +41,31 @@ export function ProjectNotificationsScreen({ projectId }: { projectId: string })
   return (
     <>
       <PageHeader title="Notifications" trail={trail} />
-      <Section
-        id="project-channels"
-        title="Channels"
-        description={
-          <>
-            Each channel follows the{" "}
-            <Link href={notificationsHref} className="link">
-              organization’s defaults
-            </Link>{" "}
-            unless this project chooses differently.
-          </>
-        }
-      >
-        {(rules.error && !rules.data) || (channels.error && !channels.data) ? (
-          <LoadError error={rules.error ?? channels.error} onRetry={() => Promise.all([rules.reload(), channels.reload()]).then(() => undefined)} what="notification rules" />
-        ) : !rules.data || !channels.data || !catalogue.data ? (
-          <SkeletonLines lines={4} label="Loading notification rules…" />
-        ) : channels.data.channels.length === 0 ? (
-          <p className={styles.summary}>The organization has no channels yet. Add one in <Link href={notificationsHref} className="link">Settings</Link>.</p>
-        ) : (
-          <ProjectRules projectId={projectId} rules={rules.data} channels={channels.data.channels} catalogue={catalogue.data} />
-        )}
-      </Section>
+      <SettingsColumn>
+        <Section
+          id="project-channels"
+          title="Channels"
+          description={
+            <>
+              Each channel follows the{" "}
+              <Link href={notificationsHref} className="link">
+                organization’s defaults
+              </Link>{" "}
+              unless this project chooses differently.
+            </>
+          }
+        >
+          {(rules.error && !rules.data) || (channels.error && !channels.data) ? (
+            <LoadError error={rules.error ?? channels.error} onRetry={() => Promise.all([rules.reload(), channels.reload()]).then(() => undefined)} what="notification rules" />
+          ) : !rules.data || !channels.data || !catalogue.data ? (
+            <SkeletonLines lines={4} label="Loading notification rules…" />
+          ) : channels.data.channels.length === 0 ? (
+            <p className={styles.summary}>The organization has no channels yet. Add one in <Link href={notificationsHref} className="link">Settings</Link>.</p>
+          ) : (
+            <ProjectRules projectId={projectId} rules={rules.data} channels={channels.data.channels} catalogue={catalogue.data} />
+          )}
+        </Section>
+      </SettingsColumn>
     </>
   )
 }
@@ -123,7 +126,7 @@ function ProjectRules({ projectId, rules, channels, catalogue }: { projectId: st
             if (choice === "none") next.push({ channel_id: editing.id, events: [], min_severity: "info" })
             if (choice === "custom") next.push({ channel_id: editing.id, events, min_severity: severity })
             await api.put(path, { rules: next })
-            notify.success(`Saved what this project sends to ${editing.name}`)
+            announce(`Saved what this project sends to ${editing.name}`)
             await invalidate(path)
           }}
         />

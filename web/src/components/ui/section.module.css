@@ -3,8 +3,9 @@
   scroll-margin-top: var(--space-3);
 }
 
+/* A container that spaces its blocks with a gap sets --section-gap to 0, so the two never add up. */
 .section + .section {
-  margin-top: var(--space-7);
+  margin-top: var(--section-gap, var(--space-7));
 }
 
 .head {
@@ -35,6 +36,27 @@
   overflow-wrap: anywhere;
 }
 
+/* Under the title and beside the actions, which stay on the title's line. */
+.head:has(> [data-sentence]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px var(--space-4);
+}
+
+.description[data-sentence] {
+  grid-row: 2;
+  grid-column: 1;
+  max-width: 64ch;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+}
+
+.head:has(> [data-sentence]) > .actions {
+  grid-row: 1 / span 2;
+  grid-column: 2;
+  align-self: center;
+}
+
 .actions {
   display: flex;
   flex-wrap: wrap;
@@ -45,21 +67,28 @@
 }
 
 .body {
+  --section-gap: var(--space-7);
   min-width: 0;
 }
 
-/* ---- A settings row: its title and a line about it, then its fields, in one column at a readable width. Rows are
-   24px above and below with a rule between, whatever wraps them. ---- */
+/* ---- A settings row: its title and a line about it, then its fields under them. The rule between two rows is as
+   wide as the page's column, like a table's or a notice's, so a page has one rule length; the fields stop at --form-max
+   inside it. Rows are 24px above and below their rule, whatever wraps them. ---- */
 .section[data-layout="aside"] {
-  max-width: var(--form-max);
   margin-top: 0;
   padding: var(--space-5) 0;
   border-top: 1px solid var(--color-border);
 }
 
-/* A table in a row needs more room than a form does. */
-.section[data-layout="aside"]:has(table) {
-  max-width: none;
+/* Beside a section that ends in a table or a list of its own, space separates them, not a second rule. */
+.section:not([data-layout="aside"]) + .section[data-layout="aside"] {
+  margin-top: var(--space-7);
+  padding-top: 0;
+  border-top: 0;
+}
+
+.section[data-layout="aside"] + .section:not([data-layout="aside"]) {
+  margin-top: var(--space-4);
 }
 
 .section[data-layout="aside"] > .head {
@@ -78,7 +107,7 @@
 .section[data-layout="aside"] > .head > .actions {
   grid-row: 1 / span 2;
   grid-column: 2;
-  align-self: start;
+  align-self: center;
 }
 
 /* What a settings row holds (facts, then a form) stacks 16px apart, like fields. */
@@ -87,6 +116,7 @@
 }
 
 *:has(> .section[data-layout="aside"]) {
+  --section-gap: var(--space-7);
   row-gap: 0;
 }
 
@@ -122,4 +152,14 @@
 
 .titleHidden:not(:has(> .description, > .actions)) {
   margin: 0;
+}
+
+/* Twice, so it beats the width the shell gives a page's blocks. */
+.column.column {
+  min-width: 0;
+  max-width: var(--settings-max);
+}
+
+.column > * + :not(.section) {
+  margin-top: var(--space-7);
 }

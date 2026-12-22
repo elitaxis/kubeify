@@ -4,7 +4,7 @@ import { SaveBar } from "@/components/ui/save-bar"
 import { useState } from "react"
 import { FormField, TextInput } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
-import { notify } from "@/components/ui/toast"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { DnsRecord } from "@/features/instance/dns-record"
 import { LoadError } from "@/features/shared/load-error"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
@@ -38,6 +38,7 @@ export function OrgGeneratedBase({ orgId, canEdit }: { orgId: string; canEdit: b
 }
 
 function BaseForm({ path, current, waiting, canEdit }: { path: string; current: string; waiting?: WouldPublish; canEdit: boolean }) {
+  const [saving, setSaving] = useState(false)
   const [base, setBase] = useState(current)
   const [error, setError] = useState<string | undefined>()
   const [confirming, setConfirming] = useState(false)
@@ -48,17 +49,15 @@ function BaseForm({ path, current, waiting, canEdit }: { path: string; current: 
   const submit = async () => {
     setError(undefined)
     try {
-      const saved = await api.put<OrgRoutingSettings>(path, { preview_base_domain: base.trim() || null })
-      setCached(path, saved)
-      notify.success(saved.preview_base_domain ? `Generated addresses go under ${saved.preview_base_domain}` : "Generated addresses use Kubeify’s domain", {
-        description: publishing ? `Publishing ${publishing.resources === 1 ? "1 app" : `${publishing.resources} apps`} that waited for an address.` : "Addresses already given out stay the same.",
-      })
+      const routing = await api.put<OrgRoutingSettings>(path, { preview_base_domain: base.trim() || null })
+      setCached(path, routing)
+      saved(publishing ? `Publishing ${publishing.resources === 1 ? "1 app" : `${publishing.resources} apps`} that waited for an address.` : "Addresses already given out stay the same.")
       await invalidate(path)
     } catch (caught) {
       const byField = fieldErrors(caught)
       const conflict = caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined
       setError(byField.preview_base_domain ?? conflict)
-      if (!byField.preview_base_domain && !conflict) notify.error("Couldn’t save", { description: errorMessage(caught) })
+      if (!byField.preview_base_domain && !conflict) saveFailed(errorMessage(caught))
     }
   }
   return (
@@ -68,7 +67,10 @@ function BaseForm({ path, current, waiting, canEdit }: { path: string; current: 
         event.preventDefault()
         if (!canEdit) return
         if (publishing) setConfirming(true)
-        else await submit()
+        else {
+          setSaving(true)
+          await submit().finally(() => setSaving(false))
+        }
       }}
     >
       <FormField
@@ -92,7 +94,7 @@ function BaseForm({ path, current, waiting, canEdit }: { path: string; current: 
         />
       </FormField>
       {next ? <DnsRecord type="A or AAAA" name={`*.${next}`} value={<span>The IP addresses of your servers</span>} /> : null}
-      <SaveBar canEdit={canEdit} dirty={changed} primary saveLabel="Save domain" />
+      <SaveBar canEdit={canEdit} dirty={changed} pending={saving} primary saveLabel="Save domain" />
       {publishing ? <PublishConfirm value={publishing} open={confirming} onOpenChange={setConfirming} confirmLabel="Save and publish" onConfirm={submit} /> : null}
     </form>
   )

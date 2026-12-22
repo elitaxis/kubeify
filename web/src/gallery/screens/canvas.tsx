@@ -44,7 +44,7 @@ function sampleNodes(now: number, deploying: boolean): CanvasNode[] {
       ...(deploying ? { progress: { number: 1483, stage: 1, done: [true, false, false, false, false], startedAt: now - 72_000 } } : { pending: { age: "7 min" } }),
     },
     base("worker", "app", "App", "worker:4.12.1", "42 minutes ago", "warning", "Degraded, 1 of 2 healthy"),
-    base("postgres", "database", "Database", "postgres:17.2", "14 days ago", "success", "Running, primary + 1 replica"),
+    base("postgres", "database", "Database", "postgres:17.2", "14 days ago", "success", "Running, main copy + 1 standby"),
     base("nightly-report", "cron", "Scheduled job", "report:1.4.0", "9 hours ago", "idle", "Idle, next run 02:00 UTC"),
   ]
 }

@@ -3,9 +3,9 @@
 import { SaveBar } from "@/components/ui/save-bar"
 import { useState } from "react"
 import { DetailList } from "@/components/ui/detail-list"
-import { FormField, NumberField } from "@/components/ui/forms"
+import { FieldRow, FormField, NumberField } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
-import { notify } from "@/components/ui/toast"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { api } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { Server } from "@/lib/api/types"
@@ -50,12 +50,12 @@ export function BuildCapacitySection({ server, canManage }: { server: Server; ca
           try {
             const next = await api.patch<Server>(`/servers/${server.id}`, { build: payloadOf(draft) })
             setCached(`/servers/${server.id}`, next)
-            notify.success(`Saved the build settings of ${next.name}`, { description: "Limits apply once no build is running on this server." })
+            saved("Limits apply once no build is running on this server.")
             await invalidate("/servers")
           } catch (caught) {
             const byField = fieldErrors(caught)
             setErrors(byField)
-            if (Object.keys(byField).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
+            if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
           } finally {
             setSaving(false)
           }
@@ -67,14 +67,16 @@ export function BuildCapacitySection({ server, canManage }: { server: Server; ca
           error={errors["build/concurrency"] ?? errors.concurrency}
           disabled={!canManage}
         >
-          <NumberField value={draft.concurrency} onValueChange={(value: number | null) => set({ concurrency: value })} min={1} max={MAX_CONCURRENCY} step={1} format={{ useGrouping: false }} disabled={!canManage} />
+          <NumberField value={draft.concurrency} onValueChange={(value: number | null) => set({ concurrency: value })} min={1} max={MAX_CONCURRENCY} step={1} placeholder="Automatic" format={{ useGrouping: false }} disabled={!canManage} />
         </FormField>
-        <FormField label="CPU limit" description="For each build engine on this server. Leave empty for no limit." error={errors["build/cpus"] ?? errors.cpus} disabled={!canManage}>
-          <NumberField value={draft.cpus} onValueChange={(value: number | null) => set({ cpus: value })} min={0.1} step={0.001} arrowStep={0.5} unit="cores" format={{ useGrouping: false, maximumFractionDigits: 3 }} disabled={!canManage} />
-        </FormField>
-        <FormField label="Memory limit" description="For each build engine on this server. Leave empty for no limit." error={errors["build/memory_mb"] ?? errors.memory_mb} disabled={!canManage}>
-          <NumberField value={draft.memoryMb} onValueChange={(value: number | null) => set({ memoryMb: value })} min={512} step={1} arrowStep={512} unit="MB" format={{ useGrouping: false }} disabled={!canManage} />
-        </FormField>
+        <FieldRow>
+          <FormField label="CPU limit" description="For each build engine on this server." error={errors["build/cpus"] ?? errors.cpus} disabled={!canManage}>
+            <NumberField value={draft.cpus} onValueChange={(value: number | null) => set({ cpus: value })} min={0.1} step={0.001} arrowStep={0.5} unit="cores" placeholder="No limit" format={{ useGrouping: false, maximumFractionDigits: 3 }} disabled={!canManage} />
+          </FormField>
+          <FormField label="Memory limit" description="For each build engine on this server." error={errors["build/memory_mb"] ?? errors.memory_mb} disabled={!canManage}>
+            <NumberField value={draft.memoryMb} onValueChange={(value: number | null) => set({ memoryMb: value })} min={512} step={1} arrowStep={512} unit="MB" placeholder="No limit" format={{ useGrouping: false }} disabled={!canManage} />
+          </FormField>
+        </FieldRow>
         <SaveBar canEdit={canManage} dirty={!sameDraft(draft, initial)} pending={saving} primary onDiscard={() => setDraft(initial)} />
       </form>
     </Section>

@@ -15,6 +15,7 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { Tag } from "@/components/ui/tag"
+import { saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import shared from "@/features/shared/screens.module.css"
@@ -354,7 +355,7 @@ function RunnerForm({ server, path, settings }: { server: Server; path: string; 
               repositories: enabled ? selected.map(({ installation_id, repository_id }) => ({ installation_id, repository_id })) : [],
             }
             setCached(path, await api.put<GithubRunnerSettings>(path, body))
-            notify.success(enabled ? "Saved GitHub Actions runners" : "Disabled GitHub Actions runners")
+            saved()
           } catch (caught) {
             setError(errorMessage(caught))
           } finally {
@@ -364,7 +365,7 @@ function RunnerForm({ server, path, settings }: { server: Server; path: string; 
       >
         <SaveBar dirty={dirty} pending={saving} saveDisabled={saveDisabled} saveLabel={enabled ? "Save runners" : "Disable runners"} onDiscard={discard} primary>
           {settings.enabled || settings.cleanup_pending || settings.last_error ? (
-            <Button variant="secondary" disabled={saving || settings.cleanup_pending || !settings.can_edit_repositories || hidden} onClick={() => setClearing(true)}>
+            <Button variant="secondary" disabled={saving || !settings.can_edit_repositories || hidden} disabledReason={settings.cleanup_pending ? "They are cleared once running jobs finish." : null} onClick={() => setClearing(true)}>
               Clear runner caches
             </Button>
           ) : null}

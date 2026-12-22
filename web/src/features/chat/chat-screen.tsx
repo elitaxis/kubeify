@@ -200,7 +200,7 @@ function OrganizationChat({ org }: { org: Org }) {
                   <p className={styles.detail}>Ask about apps, deploys, logs, domains, servers and backups. You review any change before it runs.</p>
                 </Section>
               ) : null}
-              <div className={styles.dock} ref={dockRef}>
+              <div className={styles.dock} ref={dockRef} data-toast-clear="">
                 {error ? <Notice live tone="danger" title="Couldn’t send your message">{error}</Notice> : null}
                 <form
                   className={styles.composer}

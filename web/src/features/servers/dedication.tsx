@@ -7,7 +7,7 @@ import { CheckboxField, FormField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { SaveBar } from "@/components/ui/save-bar"
 import { Section } from "@/components/ui/section"
-import { notify } from "@/components/ui/toast"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ItemList, Org } from "@/lib/api/types"
@@ -29,7 +29,6 @@ export function dedicationLabel(orgId: string | null | undefined, orgs: readonly
 // dedicated build server.
 export function DedicationSection({
   kind,
-  name,
   path,
   orgId,
   canManage,
@@ -38,7 +37,6 @@ export function DedicationSection({
   onSaved,
 }: {
   kind: "server" | "cluster"
-  name: string
   path: string
   orgId: string | null | undefined
   canManage: boolean
@@ -87,7 +85,7 @@ export function DedicationSection({
                 org_id: choice === SHARED ? null : choice,
                 acknowledge_host_access: hostAccess !== null && acknowledged,
               })
-              notify.success(choice === SHARED ? `${name} is shared again` : `${name} is now exclusive to ${dedicationLabel(choice, list)}`)
+              saved()
               setHostAccess(null)
               setAcknowledged(false)
               await onSaved()
@@ -96,13 +94,7 @@ export function DedicationSection({
                 setHostAccess(errorMessage(caught))
                 return
               }
-              const title =
-                caught instanceof ApiError && caught.status === 409
-                  ? caught.reason === "relaxed_workloads_present" || caught.reason === "builds_running"
-                    ? "Its organization still runs work here"
-                    : "It’s still in use"
-                  : "Couldn’t save"
-              notify.error(title, { description: errorMessage(caught) })
+              saveFailed(errorMessage(caught))
             } finally {
               setSaving(false)
             }

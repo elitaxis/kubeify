@@ -9,6 +9,8 @@ import { strategySentence } from "@/components/ui/rollout-progress"
 import { SaveBar } from "@/components/ui/save-bar"
 import { Section } from "@/components/ui/section"
 import { Status, type Tone } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -91,11 +93,11 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
       const next = await api.put<ImageUpdates>(key, { enabled, interval_minutes: intervalMinutes })
       setCached(key, next)
       setIntervalMinutes(null)
-      notify.success(enabled ? "Automatic image updates on" : "Automatic image updates off", {
-        description: enabled ? "A new version of the image deploys like any other deploy." : undefined,
-      })
+      if (enabled === data.enabled) saved()
+      else announce(enabled ? "Automatic image updates on" : "Automatic image updates off")
     } catch (caught) {
-      notify.error("Couldn’t save automatic updates", { description: errorMessage(caught) })
+      if (enabled === data.enabled) saveFailed(errorMessage(caught))
+      else notify.error("Couldn’t save automatic updates", { description: errorMessage(caught) })
     } finally {
       setPending(null)
     }

@@ -13,6 +13,7 @@ import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
@@ -159,7 +160,7 @@ function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; gr
     try {
       if (creating) {
         const created = await api.post<Role>(`/orgs/${orgId}/roles`, body)
-        notify.success(`Created ${created.name}`)
+        announce(`Created ${created.name}`)
         await invalidate(`/orgs/${orgId}/roles`)
         router.replace(`/settings/roles/${created.id}` as Route)
       } else if (roleId) {
@@ -247,7 +248,7 @@ function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; gr
                     consequences={["The role is removed from this organization.", "Invites that grant it stop working."]}
                     onConfirm={async () => {
                       await api.delete(`/roles/${roleData!.id}`)
-                      notify.success(`Deleted ${roleData!.name}`)
+                      announce(`Deleted ${roleData!.name}`)
                       if (orgId) await invalidate(`/orgs/${orgId}/roles`)
                       router.replace("/settings/roles" as Route)
                     }}

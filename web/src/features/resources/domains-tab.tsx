@@ -15,6 +15,7 @@ import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Status, type Tone } from "@/components/ui/status"
 import { CertStatusView } from "@/components/certs/cert-status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import type { HostCertStatus } from "@/features/certs/types"
 import {
@@ -271,7 +272,7 @@ function DomainsPanel() {
               ) : null
             ) : null}
             {canManage && !(list.data && (list.data.domains ?? []).length === 0) ? (
-              <Button size="sm" onClick={() => setEditing("new")} disabled={!resource.server_id}>
+              <Button size="sm" onClick={() => setEditing("new")} disabledReason={resource.server_id ? null : "Deploy it first. Addresses point to the server it runs on."}>
                 Add domain
               </Button>
             ) : null}
@@ -320,7 +321,7 @@ function DomainsPanel() {
           tone="danger"
           onConfirm={async () => {
             await api.delete(`/domains/${deleting.id}`)
-            notify.success(`Removed ${deleting.hostname}`)
+            announce(`Removed ${deleting.hostname}`)
             setDeleting(null)
             await refresh()
           }}
@@ -408,7 +409,7 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
     <Button variant="primary" size="sm" onClick={() => void generate()} pending={generating}>
       Generate domain
     </Button>
-  ) : sslip.enabled ? (
+  ) : sslip.enabled && !sslip.failed ? (
     sslip.button
   ) : null
   return (
@@ -487,16 +488,14 @@ function sharing(name: string, services: readonly string[]): string {
 // (`PUT /instance/routing`), which makes "Generate domain" available. It also names, within seconds, every app already
 // waiting for one in any org (environments that publish every app, pull request previews): the API counts them, and
 // the action says so and asks first.
-function useSslipNames(resourceId: string, enabled: boolean): { enabled: boolean; waiting?: WouldPublish; button: ReactNode; dialog: ReactNode } {
+function useSslipNames(resourceId: string, enabled: boolean): { enabled: boolean; failed: boolean; waiting?: WouldPublish; button: ReactNode; dialog: ReactNode } {
   const settings = useApi<RoutingSettings>(enabled ? "/instance/routing" : null)
   const waiting = settings.data?.would_publish?.sslip
   const [saving, setSaving] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const turnOn = async () => {
     await api.put("/instance/routing", { sslip_enabled: true })
-    notify.success("Instant addresses (sslip.io) are on", {
-      description: waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for a name.` : "Nothing else was published.",
-    })
+    announce("Instant addresses (sslip.io) are on")
     await invalidate(domainsKey(resourceId), "/instance/routing")
   }
   const button = (
@@ -524,7 +523,7 @@ function useSslipNames(resourceId: string, enabled: boolean): { enabled: boolean
     </Button>
   )
   const dialog = waiting?.resources ? <PublishConfirm value={waiting} open={confirming} onOpenChange={setConfirming} confirmLabel="Use instant addresses" onConfirm={turnOn} /> : null
-  return { enabled, waiting, button, dialog }
+  return { enabled, failed: Boolean(settings.error), waiting, button, dialog }
 }
 
 function DomainDialog({
@@ -633,7 +632,7 @@ function DomainDialog({
         try {
           if (domain) await api.put(`/domains/${domain.id}`, body)
           else await api.post(`/resources/${resource.id}/domains`, body)
-          notify.success(domain ? `Saved ${host}` : `Added ${host}`, { description: "It starts working within seconds." })
+          announce(domain ? `Saved ${host}` : `Added ${host}`)
           await onSaved()
         } catch (caught) {
           const byField = domainErrors(caught)
@@ -692,7 +691,7 @@ function DomainDialog({
         <SwitchField label="Remove the prefix" description={`The app sees /x instead of ${pathPrefix.trim()}/x.`} checked={strip} onCheckedChange={(checked: boolean) => setStrip(checked)} />
       ) : null}
       <div className={styles.folds}>
-        <Disclosure title="HTTPS and Cloudflare" defaultOpen={httpsOpen || httpsWrong} key={httpsWrong ? "https-wrong" : "https"}>
+        <Disclosure ruled title="HTTPS and Cloudflare" defaultOpen={httpsOpen || httpsWrong} key={httpsWrong ? "https-wrong" : "https"}>
           <div className={styles.form}>
             {isDatabase ? null : (
               <FormField
@@ -777,7 +776,7 @@ function DomainDialog({
             ) : null}
           </div>
         </Disclosure>
-        <Disclosure title="Who can visit" defaultOpen={accessOpen || accessWrong} key={accessWrong ? "access-wrong" : "access"}>
+        <Disclosure ruled title="Who can visit" defaultOpen={accessOpen || accessWrong} key={accessWrong ? "access-wrong" : "access"}>
           <div className={styles.form}>
             {isDatabase ? null : (
               <MiddlewarePicker chain={chain} onChange={setChain} available={available.data?.middlewares ?? []} error={errors.middlewares} loading={!available.data && !available.error} />
@@ -799,7 +798,7 @@ function DomainDialog({
             ) : null}
           </div>
         </Disclosure>
-        <Disclosure title="HTTP headers" defaultOpen={headersOpen || headersWrong} key={headersWrong ? "headers-wrong" : "headers"}>
+        <Disclosure ruled title="HTTP headers" defaultOpen={headersOpen || headersWrong} key={headersWrong ? "headers-wrong" : "headers"}>
           <div className={styles.form}>
             <FormField label="Request headers" error={errors.request_headers} description="Sent to the app. One Name: value per line. An empty value removes the header.">
               <CodeEditor rows={3} value={requestHeaders} onChange={(event) => setRequestHeaders(event.target.value)} spellCheck={false} name="domain-request-headers" />

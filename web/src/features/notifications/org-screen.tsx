@@ -14,6 +14,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -111,19 +112,23 @@ function ChannelTable({ channels, canManage, onChanged }: { channels: ChannelVie
   const [rotated, setRotated] = useState<string | null>(null)
 
   const test = async (c: ChannelView) => {
+    const run = api.post<NotificationTestResult>(`/notification-channels/${c.id}/test`)
+    notify.promise(run, {
+      loading: `Sending a test to ${c.name}…`,
+      success: (r) => (r.ok ? { title: `Test sent to ${c.name}`, description: r.message } : { title: `${c.name} didn’t accept the test`, description: r.message, type: "error" }),
+      error: (caught) => ({ title: "Couldn’t send the test", description: errorMessage(caught) }),
+    })
     try {
-      const r = await api.post<NotificationTestResult>(`/notification-channels/${c.id}/test`)
-      if (r.ok) notify.success(`Test sent to ${c.name}`, { description: r.message })
-      else notify.error(`${c.name} didn’t accept the test`, { description: r.message })
+      await run
       await onChanged()
-    } catch (caught) {
-      notify.error("Couldn’t send the test", { description: errorMessage(caught) })
+    } catch {
+      // Said by the toast.
     }
   }
   const toggle = async (c: ChannelView) => {
     try {
       await api.patch(`/notification-channels/${c.id}`, { enabled: !c.enabled })
-      notify.success(c.enabled ? `${c.name} turned off` : `${c.name} turned on`)
+      announce(c.enabled ? `${c.name} turned off` : `${c.name} turned on`)
       await onChanged()
     } catch (caught) {
       notify.error("Couldn’t change the channel", { description: errorMessage(caught) })
@@ -193,7 +198,7 @@ function ChannelTable({ channels, canManage, onChanged }: { channels: ChannelVie
           consequences={["Its rules in every project are removed.", "Its message history is deleted.", "Saved credentials are deleted."]}
           onConfirm={async () => {
             await api.delete(`/notification-channels/${action.channel.id}`)
-            notify.success(`${action.channel.name} deleted`)
+            announce(`${action.channel.name} deleted`)
             setAction(null)
             await onChanged()
           }}
@@ -277,7 +282,7 @@ function RulesTable({
               .map((r) => ({ channel_id: r.channel_id, events: r.events, min_severity: r.min_severity }))
             if (events.length > 0) next.push({ channel_id: editing.id, events, min_severity: minSeverity })
             await api.put(path, { rules: next })
-            notify.success(`Saved the events for ${editing.name}`)
+            announce(`Saved the events for ${editing.name}`)
             await invalidate(path, (key) => key.endsWith("/notification-rules"))
           }}
         />

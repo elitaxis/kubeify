@@ -9,8 +9,9 @@ import { SwitchField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
+import { SettingsColumn } from "@/components/ui/settings-column"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { notify } from "@/components/ui/toast"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
@@ -63,10 +64,10 @@ function OrgPolicyForm({ data, path, canEdit }: { data: RuntimePolicy; path: str
         setPending(true)
         try {
           await api.put(path, draft)
-          notify.success("Safety rules saved", { description: "They apply from the next deploy." })
+          saved("They apply from the next deploy.")
           await invalidate(path, (key) => key.endsWith("/runtime-policy"))
         } catch (caught) {
-          notify.error("Couldn’t save the safety rules", { description: errorMessage(caught) })
+          saveFailed(errorMessage(caught))
         } finally {
           setPending(false)
         }
@@ -109,10 +110,10 @@ export function ProjectPolicyScreen({ projectId }: { projectId: string }) {
       {!project || perms.loading ? (
         <SkeletonLines lines={8} label="Loading…" />
       ) : (
-        <>
+        <SettingsColumn>
           <ProjectPolicySection projectId={project.id} canEdit={perms.can("settings:manage")} canLoosen={orgPerms.can("settings:manage")} />
           <QuotaSection path={`/projects/${project.id}/quota`} scopeLabel="project" canEdit={perms.can("settings:manage")} />
-        </>
+        </SettingsColumn>
       )}
     </>
   )
@@ -162,10 +163,10 @@ function ProjectPolicyForm({ data, path, canEdit, canLoosen }: { data: ProjectPo
         try {
           const body = Object.fromEntries(policyRules.map((rule) => [rule.key, overrides[rule.key] ?? null]))
           await api.put(path, body)
-          notify.success("Safety rules saved", { description: "They apply from the next deploy." })
+          saved("They apply from the next deploy.")
           await invalidate(path)
         } catch (caught) {
-          notify.error("Couldn’t save the safety rules", { description: errorMessage(caught) })
+          saveFailed(errorMessage(caught))
         } finally {
           setPending(false)
         }

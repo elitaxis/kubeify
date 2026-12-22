@@ -8,7 +8,7 @@ import { FormField, NumberField, SwitchField } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { notify } from "@/components/ui/toast"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -58,10 +58,10 @@ function HostPolicyForm({ data }: { data: HostMaintenancePolicy }) {
         try {
           const body: HostMaintenancePolicyUpdate = { auto_security_updates: auto, auto_security_include_docker: docker }
           await api.put(HOST_POLICY, body)
-          notify.success("Saved")
+          saved()
           await invalidate(HOST_POLICY)
         } catch (caught) {
-          notify.error("Couldn’t save", { description: errorMessage(caught) })
+          saveFailed(errorMessage(caught))
         } finally {
           setSaving(false)
         }
@@ -113,10 +113,10 @@ function ScanPolicyForm({ data }: { data: VulnerabilityScanPolicy }) {
         setSaving(true)
         try {
           await api.put(SCAN_POLICY, form)
-          notify.success("Saved")
+          saved()
           await invalidate(SCAN_POLICY)
         } catch (caught) {
-          notify.error("Couldn’t save", { description: errorMessage(caught) })
+          saveFailed(errorMessage(caught))
         } finally {
           setSaving(false)
         }

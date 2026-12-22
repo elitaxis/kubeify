@@ -59,7 +59,7 @@ function stages(finishedAt: number, build: boolean): StageView[] {
     const started = at
     at += seconds
     const rollout =
-      stage === "roll_out" ? { strategy: "rolling", phase: "healthy", detail: "3 replica(s) serving", old_total: 3, old_serving: 0, new_total: 3, new_healthy: 3 } : undefined
+      stage === "roll_out" ? { strategy: "rolling", phase: "healthy", detail: "3 copies serving", old_total: 3, old_serving: 0, new_total: 3, new_healthy: 3 } : undefined
     return { stage, state: seconds === 0 ? "skipped" : "succeeded", started_at: iso(started), finished_at: iso(at), message: "", ...(rollout ? { rollout } : {}) }
   })
 }
@@ -114,7 +114,7 @@ function deployment(number: number, minutesAgo: number, patch: Partial<Deploymen
   }),
   deployment(1482, 42, { current: true }),
   deployment(1481, 60 * 26, { requested_label: "ade@larchwood.example", commit: "4f8e2a1b9c" }),
-  deployment(1480, 60 * 49, { state: "failed", error_code: "health_check_failed", error_message: "Health check failed on 2 of 3 new replicas", kept_previous: true, commit: "77ab0c3d12" }),
+  deployment(1480, 60 * 49, { state: "failed", error_code: "health_check_failed", error_message: "Health check failed on 2 of 3 new copies", kept_previous: true, commit: "77ab0c3d12" }),
   deployment(1479, 60 * 50, { trigger: "rollback", source_type: "dockerfile", source_deployment_id: "x", stages: stages(-60 * 50 * 60, false), duration_seconds: 104 }),
 ]
 

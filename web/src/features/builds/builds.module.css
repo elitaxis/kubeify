@@ -256,6 +256,7 @@
 }
 
 .page {
+  --section-gap: 0px;
   display: grid;
   gap: var(--space-7);
   min-width: 0;

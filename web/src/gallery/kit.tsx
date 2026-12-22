@@ -25,6 +25,8 @@ import { Sparkline } from "@/components/ui/sparkline"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { RESOURCE_TABS, ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
+import { SaveBar } from "@/components/ui/save-bar"
+import { saved, saveFailed } from "@/components/ui/save-result"
 import { Section } from "@/components/ui/section"
 import { SecretValue } from "@/components/ui/secret-value"
 import { SidePanel } from "@/components/ui/side-panel"
@@ -119,7 +121,7 @@ const legend: { tone: Tone; label: string }[] = [
   { tone: "success", label: "Running, 3 of 3 healthy" },
   { tone: "warning", label: "Degraded, 1 of 2 healthy" },
   { tone: "danger", label: "Failed at build" },
-  { tone: "progress", label: "Deploying, replica 2 of 3" },
+  { tone: "progress", label: "Deploying, copy 2 of 3" },
   { tone: "pending", label: "Waiting for approval" },
   { tone: "idle", label: "Idle, next run 02:00 UTC" },
 ]
@@ -154,7 +156,7 @@ const mocks: { href: string; title: string; note: string }[] = [
   { href: mockRoutes.server, title: "Server overview", note: "Workloads, updates and usage" },
   { href: "/_gallery/screens/server-pool", title: "Servers (Phase 2)", note: "The real list, with sample servers" },
   { href: "/_gallery/screens/server-host", title: "Server (Phase 2)", note: "The real overview: usage, mesh, firewall, events" },
-  { href: "/_gallery/screens/resource-sample", title: "Resource (Phase 3)", note: "The real resource tabs: release timeline, replicas, deployments, logs, terminal" },
+  { href: "/_gallery/screens/resource-sample", title: "Resource (Phase 3)", note: "The real resource tabs: release timeline, copies, deployments, logs, terminal" },
   { href: "/_gallery/screens/deployment-sample", title: "Deploy (Phase 3)", note: "The real deploy page: stages, live build log, config diff" },
   { href: "/_gallery/screens/backups-sample", title: "Backups (Phase 7)", note: "Health by resource, missed schedules, history, destinations" },
   { href: "/_gallery/screens/backup-sample", title: "Backup (Phase 7)", note: "Copies, checksums, restore test, restores" },
@@ -169,6 +171,34 @@ const sparkPoints = Array.from({ length: 97 }, (_, index) => ({
 }))
 
 const stableLog = sampleLog(2400)
+
+function SampleSettings() {
+  const [stored, setStored] = useState("api")
+  const [name, setName] = useState(stored)
+  const [saving, setSaving] = useState(false)
+  return (
+    <form
+      aria-label="Sample settings"
+      className={styles.stack}
+      onSubmit={async (event) => {
+        event.preventDefault()
+        setSaving(true)
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        if (name === "fail") saveFailed("Another app has this name.")
+        else {
+          setStored(name)
+          saved("It applies with the next deploy.")
+        }
+        setSaving(false)
+      }}
+    >
+      <FormField label="Name" width="md">
+        <TextInput name="sample-name" value={name} onValueChange={(value: string) => setName(value)} />
+      </FormField>
+      <SaveBar dirty={name !== stored} pending={saving} onDiscard={() => setName(stored)} />
+    </form>
+  )
+}
 
 export function KitGallery() {
   const [code, setCode] = useState("")
@@ -279,6 +309,7 @@ export function KitGallery() {
               <Button variant="ghost">View logs</Button>
               <Button variant="danger-secondary">Delete app</Button>
               <Button size="sm">Restart</Button>
+              <Button disabledReason="A clean-up is running now.">Clean up</Button>
               <Button disabled focusableWhenDisabled aria-describedby="rollback-reason">
                 Roll back
               </Button>
@@ -354,7 +385,7 @@ export function KitGallery() {
           </div>
           <div className={styles.stack}>
             <SwitchField label="Require approval for production" description="A Maintainer approves each deploy before it starts." defaultChecked />
-            <SwitchField label="Zero-downtime deploys" description="Wait for health checks before stopping old replicas." />
+            <SwitchField label="Zero-downtime deploys" description="Wait for health checks before stopping old copies." />
             <FormField label="Build source">
               <Segmented
                 aria-label="Build source"
@@ -396,6 +427,9 @@ export function KitGallery() {
           </div>
         </div>
         <div className={styles.specimens}>
+          <Specimen name="SaveBar" note="Appears with a change; says how the save went in its own place. Name it “fail” to see a refusal.">
+            <SampleSettings />
+          </Specimen>
           <Specimen name="Field states" note="Every field type in every state; hover and focus are forced on this page">
             <FieldStates />
           </Specimen>
@@ -628,7 +662,7 @@ export function KitGallery() {
             resourceKind="database"
             actionLabel="Delete database"
             consequences={[
-              "Stops postgres and removes its 2 replicas.",
+              "Stops postgres and removes both copies of it.",
               "Deletes the volume with 14.2 GB of data. Backups are kept for 30 days.",
               "api and worker lose their DATABASE_URL reference.",
             ]}
@@ -688,7 +722,7 @@ export function KitGallery() {
             <DiffView label="api · production · environment" before={envBefore} after={envAfter} />
           </Specimen>
           <Specimen name="LogViewer" note="2,400 lines, virtualized; Enter finds the next match; follows until you scroll up">
-            <LogViewer label="Runtime log for api" lines={stableLog} height="22rem" status="api in production, all replicas" fileName="api-production" />
+            <LogViewer label="Runtime log for api" lines={stableLog} height="22rem" status="api in production, all copies" fileName="api-production" />
           </Specimen>
           <Specimen name="TerminalFrame" note="xterm.js mounts into the host later">
             <TerminalFrame target={["api", "production", "ams-1"]} connection={{ tone: "success", label: "Connected" }} height="12rem" note="Audited" actions={<Button size="sm" variant="ghost">Disconnect</Button>}>

@@ -12,6 +12,7 @@ import { CheckboxField, FormField, NumberField, Segmented, SelectInput, SwitchFi
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import formStyles from "@/components/ui/forms.module.css"
 import { api } from "@/lib/api"
@@ -119,7 +120,7 @@ export function SchedulesSection({ resource, policies, loading, destinations, ku
   const runNow = async (policy: Policy) => {
     try {
       await api.post(`/backup-policies/${policy.id}/run`)
-      notify.success(`Backing up ${resource.name}`, { description: `${policy.name} started. Progress shows in the history below.` })
+      announce(`Backing up ${resource.name}`)
       await invalidate(key, `/resources/${resource.id}/backups`)
     } catch (caught) {
       notify.error(`Couldn’t start ${policy.name}`, { description: errorMessage(caught) })
@@ -231,7 +232,7 @@ export function SchedulesSection({ resource, policies, loading, destinations, ku
           tone="danger"
           onConfirm={async () => {
             await api.delete(`/backup-policies/${deleting.id}`)
-            notify.success(`Deleted ${deleting.name}`)
+            announce(`Deleted ${deleting.name}`)
             setDeleting(null)
             await invalidate(key)
           }}
@@ -365,7 +366,7 @@ export function ScheduleDialog({
           const body = requestFrom(form, resource)
           if (policy) await api.patch(`/backup-policies/${policy.id}`, body)
           else await api.post(`/resources/${resource.id}/backup-policies`, body)
-          notify.success(policy ? `Saved ${body.name}` : `Created ${body.name}`)
+          announce(policy ? `Saved ${body.name}` : `Created ${body.name}`)
           await invalidate(`/resources/${resource.id}/backup-policies`)
         } catch (caught) {
           const byPath = pathErrors(caught)

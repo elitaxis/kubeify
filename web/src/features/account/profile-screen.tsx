@@ -8,6 +8,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { AccountBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -58,7 +59,7 @@ function Profile({ account }: { account: AccountView }) {
             try {
               setCached("/me", await api.patch<AccountView>("/me", { display_name: name.trim() }))
               await refresh()
-              notify.success("Profile saved")
+              saved()
             } catch (caught) {
               setError(fieldErrors(caught).display_name ?? errorMessage(caught))
             } finally {

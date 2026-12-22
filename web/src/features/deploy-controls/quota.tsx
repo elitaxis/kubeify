@@ -7,7 +7,8 @@ import { FormField, NumberField } from "@/components/ui/forms"
 import { UsageMeter } from "@/components/ui/meter"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
@@ -58,17 +59,18 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial)
   const hasQuota = Object.values(initial).some((value) => value !== null)
 
-  const save = async (body: Draft, message: string) => {
+  const save = async (body: Draft, removed = false) => {
     setPending(true)
     setErrors({})
     try {
       await api.put(path, body)
-      notify.success(message)
+      if (removed) announce("Limits removed")
+      else saved()
       await invalidate(path)
     } catch (caught) {
       const byField = fieldErrors(caught)
       setErrors(byField)
-      if (Object.keys(byField).length === 0) notify.error("Couldn’t save the limits", { description: errorMessage(caught) })
+      if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
     } finally {
       setPending(false)
     }
@@ -80,7 +82,7 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
       aria-label={`Limits of this ${scopeLabel}`}
       onSubmit={(event) => {
         event.preventDefault()
-        void save(draft, "Limits saved")
+        void save(draft)
       }}
     >
       <div className={styles.meters}>
@@ -105,6 +107,7 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
                   arrowStep={dimension.kind === "cores" ? 0.5 : dimension.kind === "mb" ? 256 : undefined}
                   format={{ useGrouping: false, maximumFractionDigits: dimension.kind === "cores" ? 3 : 0 }}
                   unit={unit}
+                  placeholder="No limit"
                   disabled={!canEdit}
                 />
               </FormField>
@@ -124,7 +127,7 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
               variant="ghost"
               disabled={pending}
               onClick={() =>
-                void save({ max_resources: null, max_replicas: null, max_cpu_millicores: null, max_memory_mb: null, max_storage_mb: null }, "Limits removed")
+                void save({ max_resources: null, max_replicas: null, max_cpu_millicores: null, max_memory_mb: null, max_storage_mb: null }, true)
               }
             >
               Remove all limits

@@ -7,7 +7,7 @@ import { activityEntry } from "@/features/activity/model"
 import { useAttention } from "@/features/attention/use-attention"
 import type { BackupList } from "@/features/backups/model"
 import { addServerHref } from "@/features/servers/add-intent"
-import type { ActivityPage, Server, VersionResponse } from "@/lib/api/types"
+import type { ActivityPage, Server } from "@/lib/api/types"
 import { apiKey, useApi, useApiMany, useNow, usePolling } from "@/lib/data"
 import { useWorkspace } from "@/lib/workspace"
 import { OverviewView, type OverviewDeploy } from "./overview-view"
@@ -36,8 +36,6 @@ export function OverviewScreen() {
   const backupsKey = org ? apiKey(`/orgs/${org.id}/backups`, { limit: 6 }) : null
   const backups = useApi<BackupList>(backupsKey)
   usePolling(backupsKey, 60_000)
-
-  const version = useApi<VersionResponse>("/version")
 
   const recent = useMemo(
     () =>
@@ -84,8 +82,6 @@ export function OverviewScreen() {
         deploys={deploys}
         servers={servers}
         backups={backups.data?.items ?? (backups.error ? [] : undefined)}
-        version={version.data?.version}
-        instanceUpdates={instancePermissions.includes("instance:update")}
         now={now}
         newProjectHref={permissions.can("project:create") ? ("/projects" as Route) : undefined}
         addServerHref={canAddServer ? addServerHref() : undefined}

@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { ConfirmDialog } from "@/components/ui/dialog"
 import { Section } from "@/components/ui/section"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import type { JoinToken } from "@/lib/api/types"
@@ -43,7 +43,7 @@ function RevokeButton({ token }: { token: JoinToken }) {
         confirmLabel="Revoke"
         onConfirm={async () => {
           await api.delete(`/join-tokens/${token.id}`)
-          notify.success(token.server_name ? `Revoked the join command for ${name}` : "Revoked the join command")
+          announce(token.server_name ? `Revoked the join command for ${name}` : "Revoked the join command")
           await invalidate(JOIN_TOKENS_KEY)
         }}
       />

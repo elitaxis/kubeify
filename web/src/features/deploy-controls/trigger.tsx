@@ -5,11 +5,11 @@ import { useRouter } from "next/navigation"
 import { useResourceLinks } from "@/features/resources/links"
 import { navigate } from "@/lib/navigation"
 import { useState, type ReactNode } from "react"
+import { announce } from "@/components/ui/announce"
 import { buttonClass } from "@/components/ui/button-class"
 import { DialogDone, TaskDialog } from "@/components/ui/dialog"
 import { CheckboxField, FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
-import { notify } from "@/components/ui/toast"
 import type { Deployment, DeploymentRequest, Environment, Resource } from "@/lib/api/types"
 import { invalidate } from "@/lib/data"
 import type { Permissions } from "@/lib/workspace"
@@ -141,7 +141,7 @@ export function ReleaseDialog({ open, onOpenChange, resource, environment, perms
             set({ request: outcome.request, refusal: null })
             return false
           }
-          notify.success(started(outcome.deployment))
+          announce(started(outcome.deployment))
           navigate(router, links.deployment(resource.id, outcome.deployment.id))
         } catch (caught) {
           const refusal = controlRefusal(caught)

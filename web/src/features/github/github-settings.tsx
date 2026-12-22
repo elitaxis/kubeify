@@ -21,6 +21,7 @@ import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -465,7 +466,7 @@ export function GithubAppScreen({ appId }: { appId: string }) {
                   ]}
                   onConfirm={async () => {
                     await api.delete(`/github/apps/${data.id}`, { confirm: data.slug ?? data.name })
-                    notify.success(`Removed ${data.name}`)
+                    announce(`Removed ${data.name}`)
                     await invalidate(`/orgs/${data.org_id}/github`)
                     router.push(githubHref)
                   }}
@@ -805,7 +806,7 @@ function Credentials({ app }: { app: GithubApp }) {
     setErrors({})
     try {
       await api.put(`/github/apps/${app.id}/credentials`, body)
-      notify.success(done)
+      announce(done)
       setPem("")
       setSecret("")
     } catch (caught) {

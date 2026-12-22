@@ -1,7 +1,7 @@
 .flow {
   display: grid;
   gap: var(--space-5);
-  max-width: 34rem;
+  max-width: var(--form-max);
 }
 
 .qrRow {
@@ -71,13 +71,12 @@
 .stack {
   display: grid;
   gap: var(--space-4);
-  max-width: 34rem;
 }
 
 .form {
   display: grid;
   gap: var(--space-4);
-  max-width: 26rem;
+  max-width: var(--form-max);
 }
 
 .formActions {
@@ -145,4 +144,9 @@ div.inviteNarrow > span:last-child {
     font-size: var(--text-xs);
     line-height: var(--leading-xs);
   }
+}
+
+.formError {
+  flex-basis: 100%;
+  color: var(--color-bad-text);
 }

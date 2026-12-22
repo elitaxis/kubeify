@@ -19,6 +19,7 @@ import { Section } from "@/components/ui/section"
 import { Status, type Tone } from "@/components/ui/status"
 import { sentenceStart } from "@/features/cloudflare/text"
 import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { ReauthCancelled, useReauth } from "@/features/account/reauth"
 import { LoadError } from "@/features/shared/load-error"
@@ -183,7 +184,7 @@ export function CustomerDomains() {
           <span className={styles.inline}>
             <Status tone={setupTone[s.status] ?? "idle"} label={setupLabel[s.status] ?? s.status} />
             {canManage ? (
-              <Button size="sm" onClick={() => setAdding(true)} disabled={s.count >= s.max_per_resource}>
+              <Button size="sm" onClick={() => setAdding(true)} disabledReason={s.count >= s.max_per_resource ? `This app has all ${s.max_per_resource} customer domains it can have.` : null}>
                 Add customer domain
               </Button>
             ) : null}
@@ -269,7 +270,7 @@ export function CustomerDomains() {
           tone="danger"
           onConfirm={async () => {
             await api.delete(`/custom-hostnames/${removing.id}`)
-            notify.success(`Removed ${removing.hostname}`)
+            announce(`Removed ${removing.hostname}`)
             setRemoving(null)
             await refresh()
           }}
@@ -285,7 +286,7 @@ export function CustomerDomains() {
           tone="danger"
           onConfirm={async () => {
             await api.delete(settingsKey(resource.id))
-            notify.success("Customer domains turned off")
+            announce("Customer domains turned off")
             setTurningOff(false)
             await refresh()
           }}
@@ -308,7 +309,7 @@ export function CustomerDomains() {
           onConfirm={async () => {
             const { h, decision } = resolving
             await api.post(`/custom-hostnames/${h.id}/conflict`, decision === "ours" ? { decision, cloudflare_id: h.conflict?.cloudflare_id } : { decision })
-            notify.success(decision === "ours" ? (h.conflict?.removal ? `${h.hostname} is removed at Cloudflare next` : `${h.hostname} adopted`) : `${h.hostname} forgotten`)
+            announce(decision === "ours" ? (h.conflict?.removal ? `${h.hostname} is removed at Cloudflare next` : `${h.hostname} adopted`) : `${h.hostname} forgotten`)
             setResolving(null)
             await refresh()
           }}
@@ -402,7 +403,7 @@ function TurnOn({ settings, canSwitch, onDone }: { settings: CustomHostnameSetti
             setBusy(true)
             try {
               await api.put(`/resources/${resource.id}/custom-hostnames/settings`, { connection_id, origin_hostname })
-              notify.success("Customer domains turned on")
+              announce("Customer domains turned on")
               await onDone()
             } catch (caught) {
               notify.error("Couldn’t turn customer domains on", { description: errorMessage(caught) })

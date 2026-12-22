@@ -17,6 +17,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, StatusDot, type Tone } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { resourceHref } from "@/features/resources/model"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
@@ -142,7 +143,7 @@ function ConnectDialog({ scope, open, onOpenChange }: { scope: CloudflareScope; 
           })
           await invalidate(connectionsPath(scope))
           const zones = c.zones.length
-          notify.success(`Connected ${c.name}`, { description: zones === 1 ? "1 zone found." : `${zones} zones found.` })
+          announce(`Connected ${c.name}. ${zones === 1 ? "1 zone found." : `${zones} zones found.`}`)
         } catch (caught) {
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
@@ -329,7 +330,7 @@ function ManageDnsPrompt({ scope, connection, onDismiss }: { scope: CloudflareSc
     try {
       await api.patch(connectionPath(connection.id), { manage_dns: true })
       await invalidate(connectionsPath(scope))
-      notify.success("Kubeify manages DNS records now", { description: "Check the DNS status for progress or missing permissions." })
+      announce("Kubeify manages DNS records now")
     } catch (caught) {
       notify.error("Couldn’t turn it on", { description: errorMessage(caught) })
     } finally {
@@ -394,9 +395,8 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
     try {
       const r = await api.post<CloudflareConnection>(`${connectionPath(c.id)}/check`)
       await invalidate(connectionsPath(scope))
-      if (r.status === "ok") notify.success(`${c.name} works`, { description: "Every permission on every zone." })
-      else if (r.status === "limited") notify.success(`${c.name} works`, { description: "Some permissions are missing; see below." })
-      else notify.error(`${c.name} failed the check`, { description: r.status_message ?? undefined })
+      // Its status, its permissions and what's wrong with it are all under the button.
+      announce(r.status === "ok" ? `${c.name} works` : r.status === "limited" ? `${c.name} works. Some permissions are missing.` : `${c.name} failed the check`)
     } catch (caught) {
       notify.error("Couldn’t check the connection", { description: errorMessage(caught) })
     } finally {

@@ -18,6 +18,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { RollbackDialog } from "@/features/deploy-controls/trigger"
@@ -660,7 +661,7 @@ export function DeploymentView({
         tone="danger"
         onConfirm={async () => {
           await api.post(`/deployments/${deployment.id}/cancel`)
-          notify.success(`Cancelling deploy #${deployment.number}`)
+          announce(`Cancelling deploy #${deployment.number}`)
           await invalidate(`/deployments/${deployment.id}`, `/resources/${resource.id}`)
         }}
       />

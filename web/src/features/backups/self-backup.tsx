@@ -16,6 +16,8 @@ import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import formStyles from "@/components/ui/forms.module.css"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
@@ -73,7 +75,7 @@ export function SelfBackupScreen() {
     try {
       const run = await api.post<SelfBackupRun>("/instance/self-backups")
       setJob(run.job_id ?? null)
-      notify.success("Backing up Kubeify", { description: "Its progress shows below." })
+      announce("Backing up Kubeify")
       await invalidate(SETTINGS_KEY, "/instance/self-backups")
     } catch (caught) {
       notify.error("Couldn’t start the backup", { description: errorMessage(caught) })
@@ -359,12 +361,12 @@ function ScheduleSection({ settings, destinations }: { settings: SelfBackupSetti
     setPending(true)
     try {
       await api.patch(SETTINGS_KEY, { enabled, schedule: schedule.trim(), timezone, retention, destination_ids: chosen })
-      notify.success("Saved Kubeify’s backup schedule")
+      saved()
       await invalidate(SETTINGS_KEY)
     } catch (caught) {
       const byPath = pathErrors(caught)
       setErrors(byPath)
-      if (!Object.keys(byPath).length) notify.error("Couldn’t save", { description: errorMessage(caught) })
+      if (!Object.keys(byPath).length) saveFailed(errorMessage(caught))
     } finally {
       setPending(false)
     }
@@ -519,7 +521,7 @@ export function SelfRunsTable({ runs, loading = false, destinations, now }: { ru
           }
           onConfirm={async () => {
             await api.delete(`/instance/self-backups/${deleting.id}`, { confirm: deleting.id })
-            notify.success(running(deleting.status) ? "Backup cancelled" : "Backup deleted")
+            announce(running(deleting.status) ? "Backup cancelled" : "Backup deleted")
             setDeleting(null)
             await invalidate("/instance/self-backups", SETTINGS_KEY)
           }}

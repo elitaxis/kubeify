@@ -142,7 +142,7 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   expect((await owner.get<JoinToken[]>("/join-tokens")).find((token) => token.id === stored.id)?.state).toBe("active")
   await page.getByRole("button", { name: `Revoke join command for ${name}` }).click()
   await confirm.getByRole("button", { name: "Revoke" }).click()
-  await expect(page.getByText(`Revoked the join command for ${name}`)).toBeVisible()
+  await expect(confirm).toBeHidden()
   await expect(row).toHaveCount(0)
   await expect.poll(async () => (await owner.get<JoinToken[]>("/join-tokens")).find((token) => token.id === stored.id)?.state).toBe("revoked")
 })

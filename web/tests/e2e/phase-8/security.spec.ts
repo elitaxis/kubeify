@@ -158,7 +158,7 @@ test("Settings, Security updates: the instance policies are saved", async ({ pag
   await auto.click()
   await expect(docker).toBeEnabled()
   await host.getByRole("button", { name: "Save" }).click()
-  await expect(page.getByText("Saved").first()).toBeVisible()
+  await expect(host.getByText("Saved", { exact: true })).toBeVisible()
 
   const scanning = page.getByRole("region", { name: "Image scanning" })
   await expect(scanning.getByRole("switch", { name: "Scan deployed images" })).toBeChecked()

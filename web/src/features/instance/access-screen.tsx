@@ -8,6 +8,8 @@ import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
@@ -57,6 +59,7 @@ function AccessSettings() {
 }
 
 function Registration({ settings }: { settings: InstanceSettings }) {
+  const [saving, setSaving] = useState(false)
   const [mode, setMode] = useState<RegistrationMode>(settings.registration_mode)
   const [domains, setDomains] = useState(settings.registration_domains.join(", "))
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -74,14 +77,17 @@ function Registration({ settings }: { settings: InstanceSettings }) {
         onSubmit={async (event) => {
           event.preventDefault()
           setErrors({})
+          setSaving(true)
           try {
             const next = await api.patch<InstanceSettings>("/instance/settings", { registration_mode: mode, registration_domains: domainList })
             setCached("/instance/settings", next)
-            notify.success("Sign-up settings saved")
+            saved()
           } catch (caught) {
             const byField = fieldErrors(caught)
             setErrors(byField)
-            if (Object.keys(byField).length === 0) notify.error("Couldn’t save sign-up settings", { description: errorMessage(caught) })
+            if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+          } finally {
+            setSaving(false)
           }
         }}
       >
@@ -91,7 +97,7 @@ function Registration({ settings }: { settings: InstanceSettings }) {
             <TextInput name="registration-domains" spellCheck={false} autoCapitalize="off" value={domains} onValueChange={(value: string) => setDomains(value)} />
           </FormField>
         ) : null}
-        <SaveBar dirty={dirty} />
+        <SaveBar dirty={dirty} pending={saving} />
       </form>
     </Section>
   )
@@ -102,7 +108,7 @@ function SignInMethods({ auth }: { auth: AuthSettingsView }) {
     try {
       const next = await api.patch<AuthSettingsView>("/instance/auth", patch)
       setCached("/instance/auth", next)
-      notify.success(done)
+      announce(done)
     } catch (caught) {
       notify.error("Couldn’t change sign-in", { description: errorMessage(caught) })
     }
@@ -138,6 +144,7 @@ function SignInMethods({ auth }: { auth: AuthSettingsView }) {
 }
 
 function Retention({ settings }: { settings: InstanceSettings }) {
+  const [saving, setSaving] = useState(false)
   const [softDelete, setSoftDelete] = useState<number | null>(settings.soft_delete_retention_days)
   const [audit, setAudit] = useState<number | null>(settings.audit_retention_days)
   const dirty = softDelete !== settings.soft_delete_retention_days || audit !== settings.audit_retention_days
@@ -147,12 +154,15 @@ function Retention({ settings }: { settings: InstanceSettings }) {
         className={styles.form}
         onSubmit={async (event) => {
           event.preventDefault()
+          setSaving(true)
           try {
             const next = await api.patch<InstanceSettings>("/instance/settings", { soft_delete_retention_days: softDelete, audit_retention_days: audit })
             setCached("/instance/settings", next)
-            notify.success("Saved")
+            saved()
           } catch (caught) {
-            notify.error("Couldn’t save", { description: errorMessage(caught) })
+            saveFailed(errorMessage(caught))
+          } finally {
+            setSaving(false)
           }
         }}
       >
@@ -162,7 +172,7 @@ function Retention({ settings }: { settings: InstanceSettings }) {
         <FormField label="Audit log entries" description="Enter 0 to keep them forever.">
           <NumberField value={audit} onValueChange={(value: number | null) => setAudit(value)} min={0} max={3650} unit="days" name="audit-days" />
         </FormField>
-        <SaveBar dirty={dirty} />
+        <SaveBar dirty={dirty} pending={saving} />
       </form>
     </Section>
   )

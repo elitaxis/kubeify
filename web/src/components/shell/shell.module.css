@@ -805,7 +805,7 @@ button.accountButton:hover,
     grid-auto-flow: column;
     grid-auto-columns: minmax(min-content, 1fr);
     height: var(--tabbar-height);
-    padding-bottom: env(safe-area-inset-bottom);
+    padding: 0 6px env(safe-area-inset-bottom);
     border-top: 1px solid var(--color-border);
     background: var(--color-bg-sunken);
   }
@@ -817,7 +817,8 @@ button.accountButton:hover,
     align-content: center;
     gap: 3px;
     color: var(--color-text-3);
-    font-size: var(--text-xs);
+    /* Seven names across the narrowest phone: a step under the scale, only here. */
+    font-size: 0.6875rem;
     font-weight: var(--weight-medium);
     line-height: var(--leading-xs);
   }

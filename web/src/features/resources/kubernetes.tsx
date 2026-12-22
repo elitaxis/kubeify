@@ -20,6 +20,7 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
 import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api, ApiError, apiUrl } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -368,14 +369,14 @@ function useKubernetesSave() {
     try {
       const spec = { ...(resource.spec as SpecWithKubernetes), kubernetes: { ...kubernetesOf(resource), ...patch } }
       await api.patch<Resource>(`/resources/${resource.id}`, { spec })
-      notify.success("Saved", { description: resource.current_deployment_id ? "It applies with the next deploy." : undefined })
+      saved(resource.current_deployment_id ? "It applies with the next deploy." : undefined)
       await reload()
       return true
     } catch (caught) {
       const out: Record<string, string> = {}
       if (caught instanceof ApiError) for (const item of caught.fieldErrors) out[item.field.replace(/^\/?spec\/kubernetes\//, "")] ??= item.message
       setErrors(out)
-      if (Object.keys(out).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
+      if (Object.keys(out).length === 0) saveFailed(errorMessage(caught))
       return false
     } finally {
       setPending(false)

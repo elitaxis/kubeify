@@ -1,7 +1,7 @@
 .form {
   display: grid;
   gap: var(--space-4);
-  max-width: 36rem;
+  max-width: var(--form-max);
 }
 
 .formRow {
@@ -124,8 +124,9 @@
 /* The limit's field and what's in use read as one line: the reading is centered on the control, not on its label. */
 .quotaRow {
   display: grid;
-  grid-template-columns: minmax(0, 14rem) minmax(0, 1fr);
+  grid-template-columns: 9rem minmax(0, 1fr);
   align-items: start;
+  max-width: var(--form-max);
   gap: var(--space-4);
 }
 
@@ -149,16 +150,11 @@
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-3) 0;
-  border-bottom: 1px solid var(--color-border);
 }
 
 /* The project form reserves a column for Reset, so every switch sits in the same place. */
 .policyRowReset {
   grid-template-columns: minmax(0, 1fr) 4rem;
-}
-
-.policyRow:last-child {
-  border-bottom: 0;
 }
 
 .policyMeta {

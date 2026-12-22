@@ -19,8 +19,7 @@
 }
 
 .group + .group {
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--color-border);
+  margin-top: var(--space-1);
 }
 
 .kinds {
@@ -48,7 +47,7 @@
 .form {
   display: grid;
   gap: var(--space-4);
-  max-width: 40rem;
+  max-width: var(--form-max);
 }
 
 .actions {

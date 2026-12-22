@@ -1,5 +1,5 @@
-/* A toast: a status mark, what happened, one quieter line of detail, one action. Dismiss sits on its corner while the
-   pointer or focus is in it, and always on an error or a touch screen. */
+/* A toast: a status mark, what happened, one quieter line of detail, one action, and Dismiss at the end of the title's
+   line. Dismiss has its place whether it shows or not, so nothing moves when the pointer or focus comes in. */
 .region {
   --gap: 8px;
   position: fixed;
@@ -9,7 +9,7 @@
   margin: 0;
   padding: 0;
   overflow: visible;
-  width: min(22.5rem, calc(100% - 2rem));
+  width: min(24rem, calc(100% - 2rem));
   height: var(--toast-front-height);
 }
 
@@ -24,11 +24,11 @@
   bottom: 0;
   z-index: calc(100 - var(--toast-index));
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto 1.25rem;
   align-items: center;
   column-gap: 0.625rem;
   height: var(--toast-height);
-  padding: 0.6875rem var(--space-3);
+  padding: 0.6875rem 0.625rem 0.6875rem var(--space-3);
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-lg);
   background: var(--color-surface);
@@ -113,6 +113,7 @@
 }
 
 .description {
+  text-wrap: pretty;
   color: var(--color-text-2);
 }
 
@@ -129,34 +130,33 @@
 }
 
 .close {
-  position: absolute;
-  top: -0.5625rem;
-  right: -0.5625rem;
+  position: relative;
+  grid-column: 4;
+  align-self: start;
   display: grid;
   place-items: center;
-  width: 1.375rem;
-  height: 1.375rem;
+  width: 1.25rem;
+  height: 1.25rem;
   padding: 0;
-  border: 1px solid var(--color-border-strong);
-  border-radius: 50%;
-  background: var(--color-surface);
-  color: var(--color-text-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--color-text-3);
   cursor: pointer;
   opacity: 0;
   transition: opacity var(--duration-fast) var(--ease-out);
 }
 
-/* A 24px target around the 22px mark (WCAG 2.5.8). */
+/* A 24px target around the 20px button (WCAG 2.5.8). */
 .close::after {
   content: "";
   position: absolute;
-  inset: -4px;
+  inset: -2px;
 }
 
 .close > svg {
-  width: 0.75rem;
-  height: 0.75rem;
-  stroke-width: 2;
+  width: 0.875rem;
+  height: 0.875rem;
 }
 
 .toast:is(:hover, :focus-within, [data-type="error"]) > .close {
@@ -169,7 +169,7 @@
 }
 
 .close:focus-visible {
-  outline-offset: 1px;
+  outline-offset: 0;
 }
 
 @media (max-width: 56.25rem) {
@@ -178,22 +178,14 @@
   }
 }
 
-/* Touch: dismiss is always there, in the toast, with a 44px target; the action goes under the words. */
+/* Touch: dismiss is always there, with a 44px target; the action goes under the words. */
 @media (max-width: 30rem), (pointer: coarse) {
   .toast {
     row-gap: var(--space-2);
   }
 
   .close {
-    position: relative;
-    inset: auto;
     grid-row: 1;
-    grid-column: 3;
-    align-self: start;
-    width: 1.25rem;
-    height: 1.25rem;
-    border: 0;
-    background: none;
     opacity: 1;
   }
 
@@ -204,7 +196,6 @@
   .close > svg {
     width: 1rem;
     height: 1rem;
-    stroke-width: 1.5;
   }
 
   .toast .action {

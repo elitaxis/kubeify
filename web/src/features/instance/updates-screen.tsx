@@ -18,6 +18,8 @@ import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
@@ -316,7 +318,7 @@ function PlanDialog({ version, onClose }: { version: string; onClose: () => void
           backup_override_reason: needsReason ? reason.trim() : null,
         })
         invalidate(OVERVIEW)
-        notify.success(`Updating to ${run.to_version}`)
+        announce(`Updating to ${run.to_version}`)
       }}
     >
       {plan.error && !p ? <Notice tone="danger" title="Couldn’t load the update details">{errorMessage(plan.error)}</Notice> : null}
@@ -373,7 +375,7 @@ function PlanView({ plan }: { plan: UpdatePlan }) {
           },
         ]}
       />
-      <Disclosure title="Update details">
+      <Disclosure title="Update details" ruled>
         <div className={u.plan}>
           <DetailList termWidth="9rem" label="Main Kubeify servers" items={[{ term: "Main servers", value: plan.control_plane.map((h) => h.name).join(", ") || "No main Kubeify server has joined" }]} />
           <DetailList
@@ -444,7 +446,7 @@ function ActiveRun({ id }: { id: string }) {
           await api.post(`/instance/updates/runs/${r.id}/cancel`)
           invalidate(OVERVIEW)
           invalidate(key)
-          notify.success("Cancelling the update")
+          announce("Cancelling the update")
         }}
       />
     </Section>
@@ -484,7 +486,7 @@ function Rollback({ o }: { o: UpdatesOverview }) {
         onConfirm={async () => {
           await api.post("/instance/updates/rollback")
           invalidate(OVERVIEW)
-          notify.success(`Rolling back to ${target ?? ""}`)
+          announce(`Rolling back to ${target ?? ""}`)
         }}
       />
     </Section>
@@ -608,11 +610,11 @@ function SettingsForm({ settings }: { settings: UpdateSettingsView }) {
         try {
           await api.put<UpdateSettingsView>("/instance/updates/settings", body)
           invalidate(OVERVIEW)
-          notify.success("Update settings saved")
+          saved()
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) notify.error("Couldn’t save the update settings", { description: errorMessage(caught) })
+          if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
         } finally {
           setSaving(false)
         }
@@ -681,15 +683,17 @@ function SettingsForm({ settings }: { settings: UpdateSettingsView }) {
       </Section>
       <Section id="batches" title="Update batches" description="One server goes first as a test, then the rest in batches. The update stops once too many fail." layout="aside">
         <div className={styles.form}>
-          <FormField label="Servers per batch" error={errors.agent_batch_size}>
-            <NumberField name="agent-batch" value={batch} onValueChange={(value: number | null) => setBatch(value)} min={1} max={100} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-          </FormField>
-          <FormField label="Pause between batches" error={errors.agent_batch_pause_seconds}>
-            <NumberField name="agent-pause" value={pause} onValueChange={(value: number | null) => setPause(value)} min={0} max={3600} unit="seconds" format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-          </FormField>
-          <FormField label="Failures allowed" description="A server whose update fails keeps its previous version." error={errors.agent_failure_threshold}>
-            <NumberField name="agent-threshold" value={threshold} onValueChange={(value: number | null) => setThreshold(value)} min={0} max={1000} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-          </FormField>
+          <FieldRow>
+            <FormField label="Servers per batch" error={errors.agent_batch_size}>
+              <NumberField name="agent-batch" value={batch} onValueChange={(value: number | null) => setBatch(value)} min={1} max={100} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
+            </FormField>
+            <FormField label="Pause between batches" error={errors.agent_batch_pause_seconds}>
+              <NumberField name="agent-pause" value={pause} onValueChange={(value: number | null) => setPause(value)} min={0} max={3600} unit="seconds" format={{ useGrouping: false, maximumFractionDigits: 0 }} />
+            </FormField>
+            <FormField label="Failures allowed" description="A server whose update fails keeps its previous version." error={errors.agent_failure_threshold}>
+              <NumberField name="agent-threshold" value={threshold} onValueChange={(value: number | null) => setThreshold(value)} min={0} max={1000} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
+            </FormField>
+          </FieldRow>
         </div>
       </Section>
       <SaveBar dirty={dirty} pending={saving} saveLabel="Save update settings" />
@@ -717,7 +721,7 @@ function Upload() {
             setCached(OVERVIEW, next)
             setManifest("")
             setSignature("")
-            notify.success("Version verified and added")
+            announce("Version verified and added")
           }}
         >
           <FormField label="manifest.json">

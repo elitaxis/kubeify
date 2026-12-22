@@ -4,6 +4,7 @@ import type { Route } from "next"
 import Link from "next/link"
 import { SwitchField } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -43,7 +44,7 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
               try {
                 const next = await api.put<EnvironmentRouting>(key, { auto_domains: checked })
                 setCached(key, next)
-                notify.success(checked ? "Publishing every app under a generated name" : "New apps stay private", checked ? undefined : { description: "Names already given out stay until removed." })
+                announce(checked ? "Publishing every app under a generated name" : "New apps stay private")
               } catch (caught) {
                 notify.error("Couldn’t save", { description: errorMessage(caught) })
               }

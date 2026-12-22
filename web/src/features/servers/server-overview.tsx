@@ -655,7 +655,7 @@ export function ServerOverview({ server, now, metrics, events, mesh, firewall, o
         </div>
       </div>
       <Events events={events} />
-      <Disclosure id="technical-details" title="Technical details" summary={attention ? "Needs attention" : "Private network, firewall, system"} defaultOpen={attention}>
+      <Disclosure id="technical-details" ruled title="Technical details" summary={attention ? "Needs attention" : "Private network, firewall, system"} defaultOpen={attention}>
         <div className={styles.technical}>
           {mesh ? <Mesh mesh={mesh} onRotateKey={onRotateKey} /> : null}
           {firewall ? <Firewall firewall={firewall} /> : null}

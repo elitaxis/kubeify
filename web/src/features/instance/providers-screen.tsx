@@ -17,6 +17,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { providerKindLabels } from "@/features/auth/provider-button"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
@@ -66,7 +67,7 @@ function DeleteProvider({ view, onDeleted, triggerSize }: { view: ProviderView; 
       consequences={[`“Continue with ${view.name}” disappears from the sign-in page.`, "People’s links to it are removed. They keep their accounts but must sign in another way."]}
       onConfirm={async () => {
         await api.delete(`/instance/auth/providers/${view.id}`, { confirm: view.slug })
-        notify.success(`Deleted ${view.name}`)
+        announce(`Deleted ${view.name}`)
         await invalidate("/instance/auth/providers", "/auth/providers")
         await onDeleted()
       }}

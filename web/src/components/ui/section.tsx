@@ -4,7 +4,7 @@ import styles from "./section.module.css"
 export interface SectionProps {
   id: string
   title: string
-  // Stack: a short aside after the title ("5", "last 5 min"). In a settings row: a line under the title.
+  // A few words after the title ("5", "last 5 min"); a sentence, and anything in a settings row, on a line under it.
   description?: ReactNode
   actions?: ReactNode
   layout?: "stack" | "aside"
@@ -27,7 +27,11 @@ export function Section({ id, title, description, actions, layout = "stack", lev
         <Heading id={titleId} className={styles.title}>
           {title}
         </Heading>
-        {description ? <span className={styles.description}>{description}</span> : null}
+        {description ? (
+          <span className={styles.description} data-sentence={typeof description === "string" && description.length > 32 ? "" : undefined}>
+            {description}
+          </span>
+        ) : null}
         {actions ? <div className={styles.actions}>{actions}</div> : null}
       </div>
       {children ? <div className={styles.body}>{children}</div> : null}

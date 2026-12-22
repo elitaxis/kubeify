@@ -15,6 +15,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { isNotFound, LoadError } from "@/features/shared/load-error"
 import { useServerAccess } from "@/features/servers/access"
@@ -54,6 +55,8 @@ export interface ClusterActions {
 }
 
 // The live page: loads, polls and wires the actions to the API.
+const BUSY = "Wait until the current change to this cluster is done."
+
 export function ClusterScreen({ clusterId }: { clusterId: string }) {
   const router = useRouter()
   const { canManage } = useServerAccess()
@@ -73,7 +76,7 @@ export function ClusterScreen({ clusterId }: { clusterId: string }) {
   const actions: ClusterActions = {
     cordon: async (n, on) => {
       await api.post(`${node(n)}/${on ? "cordon" : "uncordon"}`, {})
-      notify.success(on ? `New apps are paused on ${n.name}` : `New apps can start on ${n.name} again`)
+      announce(on ? `New apps are paused on ${n.name}` : `New apps can start on ${n.name} again`)
       await refresh()
     },
     drainPlan: (n) => api.get<DrainPlan>(`${node(n)}/drain-plan`),
@@ -248,7 +251,7 @@ export function ClusterView({
         }
         actions={
           manage ? (
-            <Button variant="primary" onClick={() => setAdding(true)} disabled={Boolean(active)}>
+            <Button variant="primary" onClick={() => setAdding(true)} disabledReason={active ? BUSY : null}>
               Add servers
             </Button>
           ) : undefined
@@ -266,7 +269,6 @@ export function ClusterView({
       <DedicationSection
         key={cluster.dedicated_org_id ?? "shared"}
         kind="cluster"
-        name={cluster.name}
         path={`/clusters/${cluster.id}`}
         orgId={cluster.dedicated_org_id}
         canManage={canManage}
@@ -283,7 +285,7 @@ export function ClusterView({
           <div className={styles.row}>
             <span className="mono">{cluster.k3s_version ?? "–"}</span>
             {canManage ? (
-              <Button size="sm" onClick={() => setUpgrading(true)} disabled={Boolean(active)}>
+              <Button size="sm" onClick={() => setUpgrading(true)} disabledReason={active ? BUSY : null}>
                 Upgrade…
               </Button>
             ) : null}
@@ -355,7 +357,7 @@ export function ClusterView({
         />
         {canManage ? (
           <div className={styles.row}>
-            <Button size="sm" onClick={() => actions.reinstall().catch((caught: unknown) => notify.error("Couldn’t start", { description: errorMessage(caught) }))} disabled={Boolean(active)}>
+            <Button size="sm" onClick={() => actions.reinstall().catch((caught: unknown) => notify.error("Couldn’t start", { description: errorMessage(caught) }))} disabledReason={active ? BUSY : null}>
               Reinstall components
             </Button>
           </div>

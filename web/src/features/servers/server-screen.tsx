@@ -10,8 +10,10 @@ import { FormField, LabelsInput, RadioField, TextInput } from "@/components/ui/f
 import { PageHeader } from "@/components/ui/page-header"
 import { ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
 import { Section } from "@/components/ui/section"
+import { SettingsColumn } from "@/components/ui/settings-column"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { isNotFound, LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
@@ -87,7 +89,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
   const dirty = name.trim() !== server.name || !sameLabels(parsed.labels, server.labels)
 
   return (
-    <div>
+    <SettingsColumn>
       <Section
         id="server-details"
         title="Name and labels"
@@ -108,13 +110,13 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
             try {
               const next = await api.patch<Server>(`/servers/${server.id}`, { name: name.trim(), labels: parsed.labels })
               setCached(`/servers/${server.id}`, next)
-              notify.success(`Saved ${next.name}`)
+              saved()
               await invalidate("/servers")
             } catch (caught) {
               const byField = fieldErrors(caught)
               if (caught instanceof ApiError && caught.status === 409) byField.name ??= "Another server already has this name."
               setErrors(byField)
-              if (Object.keys(byField).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
+              if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
             } finally {
               setSaving(false)
             }
@@ -135,7 +137,6 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
         <DedicationSection
           key={server.dedicated_org_id ?? "shared"}
           kind="server"
-          name={server.name}
           path={`/servers/${server.id}`}
           orgId={server.dedicated_org_id}
           canManage={editable}
@@ -176,7 +177,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
           </div>
         </Section>
       ) : null}
-    </div>
+    </SettingsColumn>
   )
 }
 
@@ -205,7 +206,7 @@ function PurposeSection({ server, canManage }: { server: Server; canManage: bool
           try {
             const next = await api.patch<Server>(`/servers/${server.id}`, { purpose })
             setCached(`/servers/${server.id}`, next)
-            notify.success(purpose === "builds" ? `${next.name} is now a dedicated build server` : `${next.name} now runs apps`)
+            saved()
             await invalidate("/servers")
           } catch (caught) {
             setError(errorMessage(caught))

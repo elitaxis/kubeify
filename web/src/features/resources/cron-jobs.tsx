@@ -14,6 +14,7 @@ import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -109,7 +110,7 @@ export function CronJobs({ bare = false }: { bare?: boolean }) {
   const runNow = async (job: CronJob) => {
     try {
       await api.post(`/cron-jobs/${job.id}/run`)
-      notify.success(`Started ${job.name}`, { description: "See its history for the output." })
+      notify.success(`Started ${job.name}`, { action: { label: "See its runs", onAction: () => setHistory(job) } })
       await invalidate(key)
     } catch (caught) {
       notify.error(`Couldn’t start ${job.name}`, { description: errorMessage(caught) })
@@ -187,7 +188,7 @@ export function CronJobs({ bare = false }: { bare?: boolean }) {
           tone="danger"
           onConfirm={async () => {
             await api.delete(`/cron-jobs/${deleting.id}`)
-            notify.success(`Deleted ${deleting.name}`)
+            announce(`Deleted ${deleting.name}`)
             setDeleting(null)
             await invalidate(key)
           }}
@@ -251,7 +252,7 @@ export function CronDialog({ job, onClose }: { job: CronJob | null; onClose: () 
           const body = { name: name.trim(), schedule: schedule.trim(), timezone, command: splitCommand(command), concurrency, timeout_seconds: timeout, starting_deadline_seconds: deadline }
           if (job) await api.patch(`/cron-jobs/${job.id}`, body)
           else await api.post(`/resources/${resource.id}/cron-jobs`, body)
-          notify.success(job ? `Saved ${name.trim()}` : `Created ${name.trim()}`)
+          announce(job ? `Saved ${name.trim()}` : `Created ${name.trim()}`)
           await invalidate(`/resources/${resource.id}/cron-jobs`)
         } catch (caught) {
           const byPath = pathErrors(caught)
@@ -334,7 +335,7 @@ function RunHistory({ job, onClose, canCancel }: { job: CronJob; onClose: () => 
                     onClick={async () => {
                       try {
                         await api.post(`/cron-runs/${run.id}/cancel`)
-                        notify.success("Stopping the run")
+                        announce("Stopping the run")
                         await runs.reload()
                       } catch (caught) {
                         notify.error("Couldn’t stop it", { description: errorMessage(caught) })

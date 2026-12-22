@@ -6,12 +6,14 @@
 }
 
 .stack {
+  --section-gap: 0px;
   display: grid;
   gap: var(--space-7);
   min-width: 0;
 }
 
 .panel {
+  --section-gap: 0px;
   display: grid;
   gap: var(--space-7);
   min-width: 0;
@@ -131,8 +133,9 @@
   margin-left: var(--space-1);
 }
 
-.newForm {
+.newForm.newForm {
   min-width: 0;
+  width: auto;
   max-width: var(--form-max);
 }
 
@@ -164,7 +167,7 @@
   grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr)) auto;
   gap: var(--space-2);
   align-items: start;
-  max-width: 40rem;
+  max-width: var(--form-max);
 }
 
 /* Two-column form fields without a trailing remove button. */
@@ -578,11 +581,6 @@
   .panelOptional {
     display: none;
   }
-}
-
-/* Sections stacked in a column are spaced by the column's gap alone. */
-.stack > section[aria-labelledby] + section {
-  margin-top: 0;
 }
 
 @container resource-panel (max-width: 35rem) {
@@ -999,6 +997,7 @@
 
 /* ---- Settings: a list of the page's groups beside the groups themselves ---- */
 .settings {
+  --section-gap: 0px;
   display: grid;
   grid-template-columns: 11rem minmax(0, 1fr);
   gap: var(--space-7);
@@ -1046,6 +1045,7 @@
 
 .settingsBody {
   min-width: 0;
+  max-width: var(--settings-max);
 }
 
 .settingsNote {
@@ -1058,7 +1058,6 @@
 /* A rule between groups, only space between the rows of one. */
 .settingsGroup {
   min-width: 0;
-  max-width: var(--form-max);
   margin-top: var(--space-6);
   padding-top: var(--space-5);
   scroll-margin-top: 0;
@@ -1071,10 +1070,6 @@
   border-top: 0;
 }
 
-.settingsGroup:has(table) {
-  max-width: none;
-}
-
 .groupRows section[data-layout="aside"][data-level] {
   margin: 0;
   padding: 0;
@@ -1082,7 +1077,7 @@
 }
 
 .groupRows > * + *,
-.groupRows > section + section[data-layout="aside"][data-level] {
+.groupRows > * + section[data-layout="aside"][data-level] {
   margin-top: var(--space-5);
 }
 

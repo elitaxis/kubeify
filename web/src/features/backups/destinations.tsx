@@ -15,6 +15,7 @@ import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -97,7 +98,7 @@ export function DestinationsSection({ scope, canManage, instanceAdmin, title = "
         <EmptyState
           id={`${scope.kind}-destinations-empty`}
           label="No destinations yet"
-          action={canManage ? { label: "Add destination", onAction: () => setAdding(true) } : { label: "Add destination", unavailableReason: "Ask an organization admin to add one." }}
+          action={canManage ? { label: "Add destination", onAction: () => setAdding(true), secondary: scope.kind === "instance" } : { label: "Add destination", unavailableReason: "Ask an organization admin to add one." }}
         >
           {scope.kind === "org"
             ? "Choose where encrypted backups are stored: S3-compatible storage, SFTP, a server’s disk or another server."
@@ -183,7 +184,7 @@ export function DestinationsTable({
           description="Kubeify forgets this destination. Here’s what happens:"
           onConfirm={async () => {
             await api.delete(`/backup-destinations/${deleting.id}`, undefined, { query: { confirm: deleting.name } })
-            notify.success(`Deleted ${deleting.name}`)
+            announce(`Deleted ${deleting.name}`)
             setDeleting(null)
             await invalidate(destinationsPath(scope), "/backups", "/resources")
           }}
@@ -609,7 +610,7 @@ export function TestDialog({
         },
       })
       setPinned(true)
-      notify.success(`Pinned the host key of ${destination.name}`, { description: "Test again to check the connection with it." })
+      announce(`Pinned the host key of ${destination.name}`)
       setOutcome(null)
       await invalidate(destinationsPath(scope))
     } catch (caught) {
@@ -685,7 +686,7 @@ export function PrivateEndpointsSection() {
           try {
             await api.put("/instance/backup-settings", { allow_private_endpoints: checked, mesh_store_port: settings.data?.mesh_store_port })
             await settings.reload()
-            notify.success(checked ? "Private addresses allowed for backup storage" : "Private addresses refused for backup storage")
+            announce(checked ? "Private addresses allowed for backup storage" : "Private addresses refused for backup storage")
           } catch (caught) {
             notify.error("Couldn’t change the setting", { description: errorMessage(caught) })
           } finally {

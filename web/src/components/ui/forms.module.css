@@ -665,6 +665,8 @@ input.ctl,
   grid-template-columns: minmax(0, 1fr) auto;
   align-content: start;
   align-items: center;
+  /* A switch stays within reach of its words, however wide the page's column is. */
+  max-width: var(--form-max);
   gap: 2px var(--space-5);
 }
 
@@ -879,6 +881,11 @@ input.ctl,
   max-width: 100%;
 }
 
+/* A number whose hint is a sentence takes half the row, so the sentence reads as one. */
+.fieldRow > .field[data-sentence]:has(.numberGroup) {
+  flex: 0 1 calc((100% - var(--space-4)) / 2);
+}
+
 /* A hint wraps under its number instead of pushing the next field away. */
 .fieldRow > .field:has(.numberGroup) > :is(.description, .error) {
   width: 0;
@@ -909,6 +916,11 @@ input.ctl,
 
   .field:not([data-width="xs"]) {
     --field-width: none;
+  }
+
+  /* Side by side only where both values fit. */
+  .fieldRow > .field:not([data-width="xs"], [data-width="sm"], :has(.numberGroup)) {
+    flex: 1 1 14rem;
   }
 
   .tokenEditor {
@@ -975,7 +987,8 @@ input.ctl,
     display: inline-flex;
     align-items: center;
     min-width: var(--control-height);
-    min-height: var(--control-height);
+    /* One line makes 44px; a second one keeps the same room under it for the description. */
+    padding-block: calc((var(--control-height) - var(--leading-sm)) / 2);
   }
 
   .switchField > .description,

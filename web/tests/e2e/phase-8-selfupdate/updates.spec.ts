@@ -98,7 +98,7 @@ test("settings are validated and saved", async ({ page }) => {
   await expect(page.getByText(/IANA time zone such as UTC or Europe\/Berlin/)).toBeVisible()
   await tz.fill("Europe/Berlin")
   await page.getByRole("button", { name: "Save update settings" }).click()
-  await expect(page.getByText("Update settings saved")).toBeVisible()
+  await expect(page.locator("[data-save-bar]").getByText("Saved", { exact: true })).toBeVisible()
   await page.reload()
   await settledPage(page)
   await expect(page.getByRole("textbox", { name: "Time zone" })).toHaveValue("Europe/Berlin")
@@ -109,7 +109,7 @@ test("settings are validated and saved", async ({ page }) => {
   await page.getByRole("checkbox", { name: "Sat" }).click()
   await page.getByRole("textbox", { name: "Time zone" }).fill("UTC")
   await page.getByRole("button", { name: "Save update settings" }).click()
-  await expect(page.getByText("Update settings saved").first()).toBeVisible()
+  await expect(page.locator("[data-save-bar]").getByText("Saved", { exact: true })).toBeVisible()
 })
 
 test("a rolled-back update shows each step, its output and why", async ({ page }) => {

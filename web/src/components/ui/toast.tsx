@@ -41,14 +41,29 @@ const show =
     toaster(complete(type, message, options))
 
 type Settled<Value> = string | Options | ((value: Value) => string | Options)
+interface PromiseMessages<Value> {
+  loading: string | Options
+  // Without one the toast goes: the page shows the result.
+  success?: Settled<Value>
+  error?: Settled<unknown>
+}
 
-const settle =
-  <Value,>(type: ToastType, message: Settled<Value>) =>
-  (value: Value): Options => {
+// The loading toast turns into its result, in place. What came back can say it went wrong too (`type: "error"`).
+function follow<Value>(promise: Promise<Value> | (() => Promise<Value>), messages: PromiseMessages<Value>): string {
+  const id = show("loading")(messages.loading)
+  const settle = <Result,>(type: ToastType, message: Settled<Result> | undefined, value: Result) => {
+    if (message === undefined) return toaster.dismiss(id)
     const said = typeof message === "function" ? message(value) : message
     const options: Options = typeof said === "string" ? { title: said } : said
-    return { ...options, duration: options.duration ?? durationFor(type, options) }
+    const kind = options.type ?? type
+    toaster.update(id, { description: undefined, action: undefined, ...options, type: kind, duration: options.duration ?? durationFor(kind, options) })
   }
+  ;(typeof promise === "function" ? promise() : promise).then(
+    (value) => settle("success", messages.success, value),
+    (error: unknown) => settle("error", messages.error, error),
+  )
+  return id
+}
 
 // One queue for the app: notify("Deploy queued"), notify.success(...), notify.error(...). Toast what happened somewhere
 // else, later or out of sight; what the page already shows, or an error that belongs to a field, isn't a toast.
@@ -59,7 +74,7 @@ export const notify: Show & {
   warning: Show
   loading: Show
   // Shows the loading message, then turns the same toast into the result.
-  promise: <Value>(promise: Promise<Value> | (() => Promise<Value>), messages: { loading: string | Options; success?: Settled<Value>; error?: Settled<unknown> }) => string
+  promise: <Value>(promise: Promise<Value> | (() => Promise<Value>), messages: PromiseMessages<Value>) => string
   update: (id: string, options: string | Options) => boolean
   dismiss: (id?: string) => void
 } = Object.assign(show("default"), {
@@ -68,12 +83,7 @@ export const notify: Show & {
   info: show("info"),
   warning: show("warning"),
   loading: show("loading"),
-  promise: <Value,>(promise: Promise<Value> | (() => Promise<Value>), messages: { loading: string | Options; success?: Settled<Value>; error?: Settled<unknown> }) =>
-    toaster.promise(promise, {
-      loading: messages.loading,
-      success: messages.success === undefined ? undefined : settle("success", messages.success),
-      error: messages.error === undefined ? undefined : settle("error", messages.error),
-    }),
+  promise: follow,
   update: (id: string, options: string | Options) => toaster.update(id, options),
   dismiss: (id?: string) => toaster.dismiss(id),
 })

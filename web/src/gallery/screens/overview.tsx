@@ -64,8 +64,6 @@ export function OverviewSample() {
         deploys={data.deploys}
         servers={data.servers}
         backups={data.backups}
-        version="1.2.0"
-        instanceUpdates
         now={now}
         newProjectHref={mockRoutes.projects}
         addServerHref={"/_gallery/screens/server-pool" as Route}

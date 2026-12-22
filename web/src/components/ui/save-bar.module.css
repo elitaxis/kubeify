@@ -5,3 +5,26 @@
   gap: var(--space-2);
   min-width: 0;
 }
+
+/* As tall as the buttons it takes the place of, so nothing under it moves. */
+.saved {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+  font-weight: var(--weight-medium);
+}
+
+.saved > svg {
+  color: var(--color-ok);
+}
+
+.note {
+  color: var(--color-text-2);
+  font-weight: var(--weight-regular);
+}
+
+.failed {
+  flex-basis: 100%;
+  color: var(--color-bad-text);
+}

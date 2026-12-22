@@ -29,6 +29,7 @@ import { usePermissions, type Permissions } from "@/lib/workspace"
 import { domainsKey, exposure, exposureLabel, isWildcard, needsDomainsForExposure, routed, shownDomain, useGenerateDomain } from "./address"
 import { ConfigDiff, countChanges } from "./config-diff"
 import { canRollBackTo, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
+import { useResourceLinks } from "./links"
 import styles from "./resources.module.css"
 
 export type ResourceTab = "overview" | "deployments" | "logs" | "terminal" | "environment" | "domains" | "security" | "settings"
@@ -234,11 +235,12 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
   const compose = resource.spec.source?.type === "compose"
   const address = usePublicAddress(resource, perms.can("domain:manage"))
 
+  const links = useResourceLinks()
   const operate = async (action: "restart" | "start" | "stop") => {
     try {
       const deployment = await api.post<Deployment>(`/resources/${resource.id}/${action}`, {})
       notify.success(`${action === "restart" ? "Restarting" : action === "start" ? "Starting" : "Stopping"} ${resource.name}`, {
-        description: `Started as deploy #${deployment.number}.`,
+        action: { label: `View deploy #${deployment.number}`, href: links.deployment(resource.id, deployment.id) },
       })
       await Promise.all([reload(), invalidate(`/resources/${resource.id}/deployments`)])
     } catch (caught) {

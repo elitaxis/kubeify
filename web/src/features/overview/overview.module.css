@@ -193,3 +193,9 @@ a.row:focus-visible {
     line-height: var(--leading-lg);
   }
 }
+
+/* Right under the numbers, whose own rule is already there. */
+.figures + section:has(> h2) {
+  padding-top: 0;
+  border-top: 0;
+}

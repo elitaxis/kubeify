@@ -72,7 +72,7 @@ export interface FormFieldProps {
 // The label above its control; what's wrong, then the hint, under it.
 export function FormField({ label, labelDetail, labelAside, optional = false, description, error, name, disabled, width, children }: FormFieldProps) {
   return (
-    <Field name={name} invalid={error ? true : undefined} disabled={disabled} className={styles.field} data-width={width}>
+    <Field name={name} invalid={error ? true : undefined} disabled={disabled} className={styles.field} data-width={width} data-sentence={typeof description === "string" && description.length > 30 ? "" : undefined}>
       <div className={styles.head}>
         <FieldLabel className={styles.label}>
           {label}

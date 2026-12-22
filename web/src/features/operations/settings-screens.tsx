@@ -7,13 +7,15 @@ import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { DetailList } from "@/components/ui/detail-list"
-import { FormField, NumberField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { FieldRow, FormField, NumberField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
@@ -77,10 +79,10 @@ function OrgRegistryForm({ data, path }: { data: OrgRegistry; path: string }) {
           try {
             await api.put(path, mode === "managed" ? { mode } : { mode, external_url: url.trim(), external_username: user.trim(), external_password: password || null })
             setPassword("")
-            notify.success("Registry saved", { description: "The next build pushes there." })
+            saved("The next build pushes there.")
             await invalidate(path)
           } catch (caught) {
-            notify.error("Couldn’t save the registry", { description: errorMessage(caught) })
+            saveFailed(errorMessage(caught))
           } finally {
             setPending(false)
           }
@@ -163,7 +165,7 @@ function HostKeys() {
           consequences={[`Every recorded key of ${forgetting.host}:${forgetting.port} is forgotten.`, "The next connection trusts whatever key the server shows and remembers it again."]}
           onConfirm={async () => {
             await api.post(`/orgs/${org?.id}/git-host-keys/forget`, { host: forgetting.host, port: forgetting.port, confirm: forgetting.host })
-            notify.success(`Forgot the keys of ${forgetting.host}`)
+            announce(`Forgot the keys of ${forgetting.host}`)
             setForgetting(null)
             await invalidate(key)
           }}
@@ -226,7 +228,8 @@ function ManagedRegistrySettings() {
               Check now
             </Button>
             <Button
-              disabled={Boolean(data.gc_started_at) || planning}
+              pending={planning}
+              disabledReason={data.gc_started_at ? "A clean-up is running now." : null}
               onClick={async () => {
                 setPlanning(true)
                 try {
@@ -274,6 +277,7 @@ function ManagedRegistrySettings() {
 }
 
 function ManagedRegistryForm({ data, servers }: { data: ManagedRegistry; servers: Server[] }) {
+  const [saving, setSaving] = useState(false)
   const [enabled, setEnabled] = useState(data.enabled)
   const [serverId, setServerId] = useState(data.server_id ?? "control")
   const [port, setPort] = useState<number | null>(data.port)
@@ -284,12 +288,15 @@ function ManagedRegistryForm({ data, servers }: { data: ManagedRegistry; servers
         className={styles.panel}
         onSubmit={async (event) => {
           event.preventDefault()
+          setSaving(true)
           try {
             await api.put("/instance/registry", { enabled, server_id: serverId === "control" ? null : serverId, port })
-            notify.success("Registry saved")
+            saved()
             await invalidate("/instance/registry")
           } catch (caught) {
-            notify.error("Couldn’t save", { description: errorMessage(caught) })
+            saveFailed(errorMessage(caught))
+          } finally {
+            setSaving(false)
           }
         }}
       >
@@ -300,7 +307,7 @@ function ManagedRegistryForm({ data, servers }: { data: ManagedRegistry; servers
         <FormField label="Port" description="On the server’s private-network address.">
           <NumberField value={port} onValueChange={(value: number | null) => setPort(value)} min={1} max={65535} format={{ useGrouping: false }} />
         </FormField>
-        <SaveBar dirty={dirty} primary />
+        <SaveBar dirty={dirty} pending={saving} primary />
       </form>
     </Section>
   )
@@ -330,6 +337,7 @@ function OperationsSettingsForm() {
 }
 
 function OperationsForm({ data }: { data: OperationsSettings }) {
+  const [saving, setSaving] = useState(false)
   const [form, setForm] = useState(data)
   const set = (patch: Partial<OperationsSettings>) => setForm((current) => ({ ...current, ...patch }))
   const dirty = JSON.stringify(form) !== JSON.stringify(data)
@@ -337,12 +345,15 @@ function OperationsForm({ data }: { data: OperationsSettings }) {
     <form
       onSubmit={async (event) => {
         event.preventDefault()
+        setSaving(true)
         try {
           await api.put("/instance/operations", form)
-          notify.success("Saved")
+          saved()
           await invalidate("/instance/operations")
         } catch (caught) {
-          notify.error("Couldn’t save", { description: errorMessage(caught) })
+          saveFailed(errorMessage(caught))
+        } finally {
+          setSaving(false)
         }
       }}
     >
@@ -359,19 +370,21 @@ function OperationsForm({ data }: { data: OperationsSettings }) {
       </Section>
       <Section id="log-retention" title="App logs" description="Defaults for every app. An app can set lower limits." layout="aside">
         <div className={styles.panel}>
-          <FormField label="Keep logs">
-            <NumberField unit="days" value={form.log_retention_days} onValueChange={(value: number | null) => set({ log_retention_days: value ?? 7 })} min={1} max={90} />
-          </FormField>
-          <FormField label="Size limit per app">
-            <NumberField
-              unit="MB"
-              value={Math.round(form.log_max_bytes_per_resource / 1024 ** 2)}
-              onValueChange={(value: number | null) => set({ log_max_bytes_per_resource: (value ?? 1024) * 1024 ** 2 })}
-              min={1}
-              format={{ useGrouping: false }}
-            />
-          </FormField>
-          <SaveBar dirty={dirty} primary />
+          <FieldRow>
+            <FormField label="Keep logs">
+              <NumberField unit="days" value={form.log_retention_days} onValueChange={(value: number | null) => set({ log_retention_days: value ?? 7 })} min={1} max={90} />
+            </FormField>
+            <FormField label="Size limit per app">
+              <NumberField
+                unit="MB"
+                value={Math.round(form.log_max_bytes_per_resource / 1024 ** 2)}
+                onValueChange={(value: number | null) => set({ log_max_bytes_per_resource: (value ?? 1024) * 1024 ** 2 })}
+                min={1}
+                format={{ useGrouping: false }}
+              />
+            </FormField>
+          </FieldRow>
+          <SaveBar dirty={dirty} pending={saving} primary />
         </div>
       </Section>
     </form>

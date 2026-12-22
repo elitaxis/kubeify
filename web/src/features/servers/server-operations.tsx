@@ -11,6 +11,7 @@ import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { useReauth } from "@/features/account/reauth"
 import { TerminalSession } from "@/features/operations/terminal-session"
@@ -37,12 +38,18 @@ export function WorkloadsTab({ server }: { server: Server }) {
 
   const act = async (row: ServerContainer, action: "start" | "stop" | "restart") => {
     if (!row.resource_id) return
+    // Stopping one can take as long as it needs to finish what it's doing.
+    const run = api.post(`/resources/${row.resource_id}/containers/${encodeURIComponent(row.name)}/actions`, { action })
+    notify.promise(run, {
+      loading: `${action === "restart" ? "Restarting" : action === "stop" ? "Stopping" : "Starting"} ${row.name}…`,
+      success: `${action === "restart" ? "Restarted" : action === "stop" ? "Stopped" : "Started"} ${row.name}`,
+      error: (caught) => ({ title: `Couldn’t ${action} ${row.name}`, description: errorMessage(caught) }),
+    })
     try {
-      await api.post(`/resources/${row.resource_id}/containers/${encodeURIComponent(row.name)}/actions`, { action })
-      notify.success(`${action === "restart" ? "Restarted" : action === "stop" ? "Stopped" : "Started"} ${row.name}`)
+      await run
       await invalidate(`/servers/${server.id}/containers`)
-    } catch (caught) {
-      notify.error(`Couldn’t ${action} ${row.name}`, { description: errorMessage(caught) })
+    } catch {
+      // Said by the toast.
     }
   }
 
@@ -130,7 +137,7 @@ export function WorkloadsTab({ server }: { server: Server }) {
           consequences={[`${removing.name} stops and is removed from ${server.name}.`, "Anything it wrote outside storage volumes is lost. Storage volumes are kept."]}
           onConfirm={async () => {
             await api.post(`/resources/${removing.resource_id}/containers/${encodeURIComponent(removing.name)}/actions`, { action: "remove", confirm: removing.name })
-            notify.success(`Removed ${removing.name}`)
+            announce(`Removed ${removing.name}`)
             setRemoving(null)
             await invalidate(`/servers/${server.id}/containers`)
           }}

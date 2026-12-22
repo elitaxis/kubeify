@@ -1,6 +1,7 @@
 "use client"
 
 import { useState } from "react"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -53,7 +54,7 @@ export function useGenerateDomain(resource: Pick<Resource, "id" | "org_id" | "en
   const undo = async (domain: Domain) => {
     try {
       await api.delete(`/domains/${domain.id}`)
-      notify.success(`${domain.hostname} removed`, { description: "It’s private again." })
+      announce(`${domain.hostname} removed`)
     } catch (caught) {
       notify.error(`Couldn’t remove ${domain.hostname}`, { description: errorMessage(caught) })
     }

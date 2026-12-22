@@ -125,7 +125,7 @@ test("Kubeify settings: dashboard address, installer’s address guard and gener
   // An app's domain cannot become the panel domain.
   await page.getByLabel("Address", { exact: true }).fill("shop.larchwood.dev")
   await page.getByRole("button", { name: "Save dashboard address" }).click()
-  await expect(page.getByText(/already routed to an app/)).toBeVisible()
+  await expect(page.getByRole("region", { name: "Dashboard address" }).getByText(/already routed to an app/)).toBeVisible()
   // Clean up: no panel domain for later suites.
   await page.getByLabel("Address", { exact: true }).fill("")
   await page.getByRole("button", { name: "Save dashboard address" }).click()

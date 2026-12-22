@@ -47,7 +47,7 @@ test("instance admins change the key rotation interval on the Private network pa
   await every.blur()
   await expect(save).toBeEnabled()
   await save.click()
-  await expect(page.getByText("Private network settings saved")).toBeVisible()
+  await expect(page.locator("[data-save-bar]").getByText("Saved. Servers pick up the change within seconds.")).toBeVisible()
   await expect.poll(async () => (await owner.get<MeshSettings>("/mesh")).rotation_interval_secs).toBe(14 * DAY)
 
   await page.reload()
@@ -147,7 +147,7 @@ test("the stored Tailscale auth key can be removed, after a confirmation", async
   await page.getByRole("button", { name: "Remove auth key" }).click()
   await review(page, "instance-network-remove-key", phaseTwoShots)
   await confirm.getByRole("button", { name: "Remove key" }).click()
-  await expect(page.getByText("Removed the Tailscale auth key")).toBeVisible()
+  await expect(confirm).toBeHidden()
   expect(sent).toEqual([{ tailscale_auth_key: "" }])
   // No key stored now: the field to set one is shown instead of "Set".
   await expect(page.getByLabel("Auth key", { exact: true })).toBeVisible()

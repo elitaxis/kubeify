@@ -10,7 +10,9 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
+import { SaveBar } from "@/components/ui/save-bar"
+import { saved, saveFailed } from "@/components/ui/save-result"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -64,6 +66,14 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
   const [testing, setTesting] = useState(false)
 
   const configured = data.configured
+  const dirty =
+    !configured ||
+    provider !== data.provider ||
+    fromAddress !== (data.from_address ?? "") ||
+    fromName !== (data.from_name ?? "") ||
+    (provider === "smtp"
+      ? host !== (configuredSmtp?.host ?? "") || port !== (configuredSmtp?.port ?? 587) || security !== (configuredSmtp?.security ?? "starttls") || username !== (configuredSmtp?.username ?? "") || Boolean(password)
+      : Boolean(apiKey))
   const secretSet = provider === "smtp" ? Boolean(data.smtp?.password_set) && data.provider === "smtp" : Boolean(data.resend_api_key_set) && data.provider === "resend"
 
   return (
@@ -85,11 +95,14 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
               resend: provider === "resend" ? (apiKey ? { api_key: apiKey } : {}) : null,
             })
             setCached("/instance/mail", next)
-            notify.success("Email settings saved")
+            setPassword("")
+            setApiKey("")
+            setReplacing(false)
+            saved()
           } catch (caught) {
             const byField = fieldErrors(caught)
             setErrors(byField)
-            if (Object.keys(byField).length === 0) notify.error("Couldn’t save email settings", { description: errorMessage(caught) })
+            if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
           } finally {
             setSaving(false)
           }
@@ -164,11 +177,7 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
                 </FormField>
               </WriteOnly>
             )}
-            <div className={styles.formActions}>
-              <Button type="submit" variant="primary" pending={saving}>
-                Save
-              </Button>
-            </div>
+            <SaveBar primary dirty={dirty} pending={saving} />
           </div>
         </Section>
       </form>
@@ -216,7 +225,7 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
               consequences={["Invites, password resets and alerts stop being emailed.", "The stored password or API key is deleted."]}
               onConfirm={async () => {
                 await api.delete("/instance/mail")
-                notify.success("Email settings removed")
+                announce("Email settings removed")
                 await reload()
               }}
             />

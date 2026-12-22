@@ -189,7 +189,7 @@ test("personal email settings: defaults, choices and muted projects", async ({ p
   await page.getByRole("checkbox", { name: "Deploy failed" }).click()
   await page.getByRole("checkbox", { name: projectName }).click()
   await page.getByRole("button", { name: "Save notification settings" }).click()
-  await expect(page.getByText("Notification settings saved")).toBeVisible()
+  await expect(page.locator("[data-save-bar]").getByText("Saved", { exact: true })).toBeVisible()
   await page.reload()
   await settledPage(page)
   await expect(page.getByRole("checkbox", { name: "Deploy failed" })).toHaveAttribute("aria-checked", "true")

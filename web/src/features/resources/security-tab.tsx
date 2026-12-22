@@ -10,8 +10,10 @@ import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
-import { controlRefusal, triggerRelease } from "@/features/deploy-controls/model"
+import { useResourceLinks } from "./links"
+import { controlRefusal, requestHref, triggerRelease } from "@/features/deploy-controls/model"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -74,6 +76,7 @@ export function SecurityTab() {
 
 function SecurityPanel() {
   const { resource, perms, reload } = useResource()
+  const links = useResourceLinks()
   const key = vulnerabilitiesKey(resource.id)
   const scan = useApi<ResourceVulnerabilities>(key)
   const data = scan.data
@@ -88,7 +91,7 @@ function SecurityPanel() {
     try {
       await api.post(`${key}/scan`)
       await invalidate(key)
-      notify.success("Scan queued", { description: "It runs on the app’s server, one scan at a time." })
+      announce("Scan queued")
     } catch (caught) {
       notify.error("Couldn’t start a scan", { description: errorMessage(caught) })
     } finally {
@@ -164,7 +167,10 @@ function SecurityPanel() {
             try {
               const outcome = await triggerRelease(`/resources/${resource.id}/deploy`, data.fix_action === "rebuild" ? { refresh_base: true } : {})
               notify.success(outcome.kind === "request" ? "Waiting for approval" : `Deploying ${resource.name}`, {
-                description: outcome.kind === "request" ? `Deployment request #${outcome.request.number}.` : `Recorded as #${outcome.deployment.number}.`,
+                action:
+                  outcome.kind === "request"
+                    ? { label: "Open the request", href: requestHref(outcome.request.id) }
+                    : { label: `View deploy #${outcome.deployment.number}`, href: links.deployment(resource.id, outcome.deployment.id) },
               })
               setFixing(false)
               await Promise.all([reload(), invalidate(`/resources/${resource.id}/deployments`)])

@@ -15,6 +15,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
@@ -110,7 +111,7 @@ export function BackupDetailView({ backup, restores, restoresLoading = false, ca
   const testRestore = async () => {
     try {
       await api.post(`/backups/${backup.id}/restore-test`)
-      notify.success("Testing the restore", { description: "It restores into a temporary copy and checks that it opens." })
+      announce("Testing the restore")
       await invalidate(`/backups/${backup.id}`)
     } catch (caught) {
       notify.error("Couldn’t start the restore test", { description: errorMessage(caught) })
@@ -272,7 +273,7 @@ function FileDetails({ backup, snapshot }: { backup: Backup; snapshot: boolean }
   const claim = backup.kubernetes?.claim
   const snapshotName = backup.kubernetes?.snapshot
   return (
-    <Disclosure title="File details">
+    <Disclosure title="File details" ruled>
       <DetailList
         termWidth="8.5rem"
         items={[

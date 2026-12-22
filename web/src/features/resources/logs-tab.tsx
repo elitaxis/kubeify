@@ -7,7 +7,7 @@ import { buttonClass } from "@/components/ui/button-class"
 import { FormField, NumberField, SearchInput, Segmented, SelectInput } from "@/components/ui/forms"
 import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
 import { Notice } from "@/components/ui/notice"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
 import { Hint } from "@/components/ui/tooltip"
 import { apiFetch, api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -299,7 +299,7 @@ function LogSettings() {
             submitLabel="Save"
             onSubmit={async () => {
               await api.put(`/resources/${resource.id}/log-settings`, { retention_days: days, max_bytes: mb ? mb * 1024 ** 2 : null })
-              notify.success("Log settings saved")
+              announce("Log settings saved")
               await usage.reload()
             }}
           >

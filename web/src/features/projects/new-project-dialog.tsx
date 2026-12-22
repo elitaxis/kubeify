@@ -3,7 +3,7 @@
 import { useState } from "react"
 import { TaskDialog } from "@/components/ui/dialog"
 import { FormField, TextInput } from "@/components/ui/forms"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
 import { api, ApiError } from "@/lib/api"
 import { fieldErrors } from "@/lib/api/messages"
 import type { ProjectDetail } from "@/lib/api/types"
@@ -57,7 +57,7 @@ export function NewProjectDialog({
               .filter(Boolean),
           })
           await invalidate(`/orgs/${orgId}/projects`)
-          notify.success(`Created ${detail.project.name}`)
+          announce(`Created ${detail.project.name}`)
           reset()
           onCreated(detail.project)
         } catch (caught) {

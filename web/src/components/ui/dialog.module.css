@@ -32,6 +32,8 @@
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-xl);
   background: var(--color-surface);
+  /* The dialog is the column: fields fill it. */
+  --form-max: 100%;
   /* A pinned table column paints over what scrolls under it in this color. */
   --table-bg: var(--color-surface);
   color: var(--color-text);

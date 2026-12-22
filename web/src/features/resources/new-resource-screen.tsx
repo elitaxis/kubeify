@@ -11,6 +11,7 @@ import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -296,10 +297,7 @@ function NewResourceForm({
       if (deployRefused) {
         notify.warning(`Created ${name.trim()}, not deployed`, { description: deployRefused })
       } else {
-        notify.success(
-          `Created ${name.trim()}`,
-          kind === "database" ? { description: canDeploy ? "Its first deploy has started." : "Someone who can deploy starts its first deploy." } : undefined,
-        )
+        announce(`Created ${name.trim()}`)
       }
       await invalidate(`/environments/${environmentId}/resources`)
       const needsAccess = kind !== "database" && kind !== "volume" && (source.type === "dockerfile" || (source.type === "compose" && source.composeFrom === "repository"))
@@ -413,7 +411,7 @@ function NewResourceForm({
           <Section id="more" title="More options" description="You can also change all of these later in Settings." layout="aside">
             <div className={styles.folds}>
               {(kind === "app" || kind === "service") && !compose ? (
-                <Disclosure
+                <Disclosure ruled
                   title="Ports and health check"
                   summary={ports.length ? `${ports.length === 1 ? "1 port" : `${ports.length} ports`}${health ? ", health check on" : ""}` : undefined}
                   defaultOpen={ports.length > 0 || hasError("ports", "health_check")}
@@ -425,12 +423,12 @@ function NewResourceForm({
                   </div>
                 </Disclosure>
               ) : null}
-              <Disclosure title={compose || kind === "database" ? "CPU and memory limits" : "Copies and limits"} defaultOpen={hasError("replicas", "limits")} key={hasError("replicas", "limits") ? "wrong-limits" : "limits"}>
+              <Disclosure ruled title={compose || kind === "database" ? "CPU and memory limits" : "Copies and limits"} defaultOpen={hasError("replicas", "limits")} key={hasError("replicas", "limits") ? "wrong-limits" : "limits"}>
                 <LimitsEditor value={limits} onChange={setLimits} errors={errors} showReplicas={!compose && kind !== "database"} showRestart={!compose && kind !== "database"} />
               </Disclosure>
               {(kind === "app" || kind === "service") && !compose ? (
                 <>
-                  <Disclosure
+                  <Disclosure ruled
                     title="Storage and files"
                     summary={volumes.length + files.length ? `${volumes.length} storage, ${files.length} files` : undefined}
                     defaultOpen={volumes.length + files.length > 0 || hasError("volumes", "files")}
@@ -441,7 +439,7 @@ function NewResourceForm({
                       <FilesEditor value={files} onChange={setFiles} errors={errors} />
                     </div>
                   </Disclosure>
-                  <Disclosure title="Commands before and after a deploy" summary={preDeploy || postDeploy ? "Set" : undefined} defaultOpen={Boolean(preDeploy || postDeploy) || hasError("pre_deploy", "post_deploy")} key={hasError("pre_deploy", "post_deploy") ? "wrong-hooks" : "hooks"}>
+                  <Disclosure ruled title="Commands before and after a deploy" summary={preDeploy || postDeploy ? "Set" : undefined} defaultOpen={Boolean(preDeploy || postDeploy) || hasError("pre_deploy", "post_deploy")} key={hasError("pre_deploy", "post_deploy") ? "wrong-hooks" : "hooks"}>
                     <div className={styles.form}>
                       <HookEditor label="Before a deploy" description="Runs once before the new version starts serving, for example to migrate a database." value={preDeploy ?? null} onChange={setPreDeploy} errors={errors} path="pre_deploy" />
                       <HookEditor label="After a deploy" description="Runs once after the new copies are healthy." placeholder={'sh -c "./notify-release"'} value={postDeploy ?? null} onChange={setPostDeploy} errors={errors} path="post_deploy" />

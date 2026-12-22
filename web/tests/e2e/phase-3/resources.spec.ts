@@ -181,7 +181,6 @@ test("Settings → Updates: how deploys replace replicas, and opt-in image updat
   const toggle = updates.getByRole("switch", { name: "Deploy new versions of the image automatically" })
   await expect(toggle).not.toBeChecked()
   await toggle.click()
-  await expect(page.getByText("Automatic image updates on")).toBeVisible()
   await expect(toggle).toBeChecked()
   await expect(updates.getByText("Next check")).toBeVisible()
   await review(page, "resource-settings-updates", phaseThreeShots)

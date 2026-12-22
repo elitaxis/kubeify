@@ -5,10 +5,11 @@ import { useRouter } from "next/navigation"
 import { useState } from "react"
 import { HOME_ROUTE } from "@/components/shell/nav-items"
 import { DestructiveConfirm } from "@/components/ui/dialog"
-import { FormField, TextInput } from "@/components/ui/forms"
+import { FieldRow, FormField, TextInput } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import type { Org } from "@/lib/api/types"
@@ -33,6 +34,7 @@ export function OrgGeneralScreen() {
 function OrgSettings({ org }: { org: Org }) {
   const router = useRouter()
   const { permissions, projects, instanceAdmin } = useWorkspace()
+  const [saving, setSaving] = useState(false)
   const [name, setName] = useState(org.name)
   const [slug, setSlug] = useState(org.slug)
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -67,24 +69,29 @@ function OrgSettings({ org }: { org: Org }) {
                 onSubmit={async (event) => {
                   event.preventDefault()
                   setErrors({})
+                  setSaving(true)
                   try {
                     await api.patch(`/orgs/${org.id}`, { name: name.trim(), slug: slug.trim() })
-                    notify.success("Organization saved")
+                    saved()
                     await invalidate("/orgs")
                   } catch (caught) {
                     const byField = fieldErrors(caught)
                     setErrors(byField)
-                    if (Object.keys(byField).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
+                    if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
+                  } finally {
+                    setSaving(false)
                   }
                 }}
               >
-                <FormField label="Name" error={errors.name} disabled={!canManage}>
-                  <TextInput name="org-name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!canManage} />
-                </FormField>
-                <FormField label="Short name" error={errors.slug} disabled={!canManage}>
-                  <TextInput name="org-slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} disabled={!canManage} />
-                </FormField>
-                <SaveBar canEdit={canManage} dirty={dirty} primary />
+                <FieldRow>
+                  <FormField label="Name" width="md" error={errors.name} disabled={!canManage}>
+                    <TextInput name="org-name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!canManage} />
+                  </FormField>
+                  <FormField label="Short name" width="md" error={errors.slug} disabled={!canManage}>
+                    <TextInput name="org-slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} disabled={!canManage} />
+                  </FormField>
+                </FieldRow>
+                <SaveBar canEdit={canManage} dirty={dirty} pending={saving} primary />
               </form>
             </Section>
             {canDelete ? (

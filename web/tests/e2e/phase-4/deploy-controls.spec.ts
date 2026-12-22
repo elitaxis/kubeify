@@ -194,7 +194,7 @@ test("deploy controls: protection, deploy freezes, allowed sources and limits, w
   await protection.getByRole("combobox", { name: "Who can approve" }).click()
   await page.getByRole("option", { name: "Maintainer or above" }).click()
   await protection.getByRole("button", { name: "Save protection" }).click()
-  await expect(page.getByText("production needs approval to deploy")).toBeVisible()
+  await expect(protection.getByText("Saved", { exact: true })).toBeVisible()
 
   // A one-off window that ends before it starts is refused with the reason next to the field.
   await page.getByRole("button", { name: "Add deploy freeze" }).click()
@@ -223,7 +223,7 @@ test("deploy controls: protection, deploy freezes, allowed sources and limits, w
   await sources.getByRole("switch", { name: "Only listed images" }).click()
   await sources.locator('[contenteditable="true"]').last().fill("mirror.gcr.io/library/* ")
   await sources.getByRole("button", { name: "Save allowed sources" }).click()
-  await expect(page.getByText("Allowed sources saved")).toBeVisible()
+  await expect(sources.getByText("Saved", { exact: true })).toBeVisible()
 
   const quota = page.getByRole("form", { name: "Limits of this environment" })
   await quota.getByLabel("Resources", { exact: true }).fill("5")
@@ -256,7 +256,7 @@ test("deploy controls: protection, deploy freezes, allowed sources and limits, w
   await memory.press("ArrowDown")
   await expect(memory).toHaveValue("1100")
   await quota.getByRole("button", { name: "Save limits" }).click()
-  await expect(page.getByText("Limits saved")).toBeVisible()
+  await expect(quota.getByText("Saved", { exact: true })).toBeVisible()
   await expect(quota.getByRole("meter", { name: "Resources in use" })).toBeVisible()
   await review(page, "deploy-controls", phaseFourShots)
 
@@ -272,7 +272,7 @@ test("deploy controls: protection, deploy freezes, allowed sources and limits, w
   await limits.getByLabel("CPU", { exact: true }).fill("")
   await limits.getByLabel("Memory", { exact: true }).fill("")
   await limits.getByRole("button", { name: "Save limits" }).click()
-  await expect(page.getByText("Limits saved").last()).toBeVisible()
+  await expect(limits.getByText("Saved", { exact: true })).toBeVisible()
   await expect(limits.getByLabel("CPU", { exact: true })).toHaveValue("")
   await expect(page.getByRole("form", { name: "Protection" }).getByRole("switch", { name: "Require approval to deploy" })).toBeChecked()
   await expect(page.getByRole("form", { name: "Allowed sources" })).toContainText("mirror.gcr.io/library/*")
@@ -289,7 +289,8 @@ test("deploy controls: protection, deploy freezes, allowed sources and limits, w
   await expect(page.getByRole("switch", { name: "Preview pull requests", exact: true })).toBeVisible()
   await page.getByRole("switch", { name: "Preview pull requests", exact: true }).click()
   await page.getByRole("button", { name: "Save previews" }).click()
-  await expect(page.getByText("Pull request previews are on")).toBeVisible()
+  await expect(page.locator("[data-save-bar]").getByText("Saved", { exact: true })).toBeVisible()
+  await expect(page.getByRole("switch", { name: "Preview pull requests", exact: true })).toBeChecked()
   await review(page, "environment-previews", phaseFourShots)
 })
 
@@ -303,7 +304,7 @@ test("runtime policy: the project is stricter than the org, and a deploy that br
   await policy.getByRole("switch", { name: "Require exact image versions (digest)" }).click()
   await expect(policy).toContainText("Stricter here than in the organization")
   await policy.getByRole("button", { name: "Save safety rules" }).click()
-  await expect(page.getByText("Safety rules saved")).toBeVisible()
+  await expect(policy.getByText("Saved. They apply from the next deploy.")).toBeVisible()
   await review(page, "project-policy", phaseFourShots)
 
   await open(page, `/resources/${workerId}`)

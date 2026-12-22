@@ -14,6 +14,7 @@ import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, StatusDot } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { agentConnected, formatBytes } from "@/features/resources/model"
 import { LoadError } from "@/features/shared/load-error"
@@ -67,7 +68,7 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
     try {
       await api.post(`${key}/detect`)
       await invalidate(key)
-      notify.success("Checked for updates")
+      announce("Checked for updates")
     } catch (caught) {
       notify.error("Couldn’t check for updates", { description: errorMessage(caught) })
     } finally {
@@ -128,7 +129,7 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
         actions={
           canManage ? (
             <span className={styles.actions}>
-              <Button size="sm" variant="secondary" onClick={() => void check()} disabled={!connected} pending={checking}>
+              <Button size="sm" variant="secondary" onClick={() => void check()} disabledReason={connected ? null : "The server isn’t connected."} pending={checking}>
                 Check now
               </Button>
               {pending.length > 0 ? (
@@ -190,7 +191,7 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
           confirmLabel="Cancel run"
           onConfirm={async () => {
             await api.post(`${base}/updates/runs/${cancelling.id}/cancel`)
-            notify.success("Cancelling")
+            announce("Cancelling")
             await invalidate(key, runsKey)
             setCancelling(null)
           }}
@@ -394,7 +395,7 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
         setErrors({})
         try {
           await api.post<HostUpdateRun>(`${base}/updates/runs`, { ...body, when, confirm: plan?.plan.confirm_required ? typed.trim() : undefined })
-          notify.success(when === "window" ? "Scheduled for the maintenance window" : "Update started")
+          announce(when === "window" ? "Scheduled for the maintenance window" : "Update started")
           await invalidate(`${base}/updates`, (k) => k.startsWith(`${base}/updates/runs`))
           return true
         } catch (caught) {
@@ -641,7 +642,7 @@ function AutomaticSection({ server, canManage }: { server: Server; canManage: bo
         ...patch,
       }
       await api.put(key, body)
-      notify.success("Saved")
+      announce("Saved")
       await invalidate(key, `/servers/${server.id}/updates`)
     } catch (caught) {
       notify.error("Couldn’t save", { description: errorMessage(caught) })
@@ -753,7 +754,7 @@ function WindowsSection({ server, updates, canManage }: { server: Server; update
           tone="danger"
           onConfirm={async () => {
             await api.delete(`/maintenance-windows/${removing.id}`)
-            notify.success("Window removed")
+            announce("Window removed")
             await invalidate(key, `/servers/${server.id}/updates`)
             setRemoving(null)
           }}
@@ -785,7 +786,7 @@ function WindowDialog({ serverId, onClose }: { serverId: string; onClose: () => 
         setErrors({})
         try {
           await api.post(`/servers/${serverId}/maintenance-windows`, { weekdays: days, start_time: start, duration_minutes: Number(duration), timezone: tz.trim() })
-          notify.success("Window added")
+          announce("Window added")
           await invalidate(`/servers/${serverId}/maintenance-windows`, `/servers/${serverId}/updates`)
           return true
         } catch (caught) {

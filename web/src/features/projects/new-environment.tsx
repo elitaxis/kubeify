@@ -3,7 +3,7 @@
 import { useState } from "react"
 import { TaskDialog } from "@/components/ui/dialog"
 import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
 import { api, ApiError } from "@/lib/api"
 import { fieldErrors } from "@/lib/api/messages"
 import type { Environment } from "@/lib/api/types"
@@ -47,7 +47,7 @@ export function NewEnvironmentDialog({
         setErrors({})
         try {
           const created = await api.post<Environment>(`/projects/${projectId}/environments`, { name: name.trim(), slug: slug.trim() || null, protected: isProtected })
-          notify.success(`Created ${created.name}`)
+          announce(`Created ${created.name}`)
           await onCreated(created)
         } catch (caught) {
           const byField = fieldErrors(caught)

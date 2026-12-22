@@ -10,6 +10,7 @@ import { EmptyState } from "@/components/ui/empty-state"
 import { SearchInput, Segmented } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { Status, type Tone } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { useServerAccess } from "@/features/servers/access"
 import { addServerHref } from "@/features/servers/add-intent"
@@ -39,7 +40,7 @@ export function projectStatus(summary: ProjectSummary | null | undefined): Proje
   if (!summary) return null
   const { attention } = summary
   const workloads = summary.running + summary.degraded + summary.failed + summary.deploying + summary.stopped + summary.not_deployed + summary.unknown
-  if (summary.resources === 0) return { tone: "idle", label: "No resources yet", rank: 0 }
+  if (summary.resources === 0) return { tone: "idle", label: "No apps yet", rank: 0 }
   if (workloads === 0) return { tone: "idle", label: "No apps or databases", rank: 0 }
   const where = (count: number, state: string) => (count === 1 && attention?.state === state ? ` in ${attention.environment_name}` : "")
   if (summary.failed) return { tone: "danger", label: `${summary.failed} failing${where(summary.failed, "failed")}`, rank: 4 }
@@ -70,14 +71,14 @@ const columns: Column<Project>[] = [
     header: "Status",
     cell: (row) => {
       const status = projectStatus(row.summary)
-      return status ? <Status tone={status.tone} label={status.label} /> : "—"
+      return status ? <Status tone={status.tone} label={status.label} /> : null
     },
     sortValue: (row) => projectStatus(row.summary)?.rank ?? -1,
   },
   {
     key: "deployed",
     header: "Last deploy",
-    cell: (row) => formatRelative(row.summary?.last_deployed_at),
+    cell: (row) => (row.summary?.last_deployed_at ? formatRelative(row.summary.last_deployed_at) : null),
     sortValue: (row) => row.summary?.last_deployed_at ?? "",
     muted: true,
     hideOnNarrow: true,
@@ -133,7 +134,7 @@ export function ProjectsScreen() {
             onClick={async () => {
               try {
                 await api.post(`/projects/${row.id}/restore`)
-                notify.success(`Restored ${row.name}`)
+                announce(`Restored ${row.name}`)
                 await invalidate(`/orgs/${row.org_id}/projects`)
               } catch (caught) {
                 notify.error(`Couldn’t restore ${row.name}`, { description: errorMessage(caught) })

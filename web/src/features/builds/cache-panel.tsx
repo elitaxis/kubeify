@@ -9,6 +9,7 @@ import { FormField, NumberField, SelectInput } from "@/components/ui/forms"
 import { UsageMeter } from "@/components/ui/meter"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { useResource } from "@/features/resources/resource-screen"
 import { LoadError } from "@/features/shared/load-error"
@@ -55,10 +56,10 @@ export function BuildCacheSection({ canEdit }: { canEdit: boolean }) {
       const next: BuildSettings = { ...build, cache_mb: size ?? 0, cache_backend: setting as BuildSettings["cache_backend"] }
       if (setting === "auto") delete next.cache_backend
       await api.patch<Resource>(`/resources/${resource.id}`, { spec: { ...resource.spec, build: next } })
-      notify.success("Saved", { description: "The next build uses it." })
+      saved("The next build uses it.")
       await Promise.all([reload(), invalidate(key)])
     } catch (caught) {
-      notify.error("Couldn’t save", { description: errorMessage(caught) })
+      saveFailed(errorMessage(caught))
     } finally {
       setPending(false)
     }

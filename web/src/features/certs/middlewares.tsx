@@ -9,7 +9,7 @@ import { EmptyState } from "@/components/ui/empty-state"
 import { FormField, NumberField, SelectInput, SwitchField, TextInput, CodeEditor } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
@@ -117,7 +117,7 @@ export function OrgMiddlewares({ orgId, canManage }: { orgId: string; canManage:
           onConfirm={async () => {
             await api.delete(`/middlewares/${deleting.id}`)
             await invalidate(middlewaresPath(orgId))
-            notify.success(`Deleted ${deleting.name}`)
+            announce(`Deleted ${deleting.name}`)
             setDeleting(null)
           }}
         />
@@ -158,9 +158,7 @@ function MiddlewareDialog({ orgId, middleware, onClose }: { orgId: string; middl
           if (middleware) await api.put(`/middlewares/${middleware.id}`, body)
           else await api.post(middlewaresPath(orgId), body)
           await invalidate(middlewaresPath(orgId))
-          notify.success(middleware ? `Saved ${body.name}` : `Added ${body.name}`, {
-            description: middleware && middleware.domains > 0 ? "Every domain using it picks the change up within seconds." : undefined,
-          })
+          announce(middleware ? `Saved ${body.name}` : `Added ${body.name}`)
         } catch (caught) {
           // `config/address` → `config.address`-ish keys the fields below read.
           const byField: Record<string, string> = {}

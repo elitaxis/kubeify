@@ -10,7 +10,8 @@ import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
+import { saveFailed, saved } from "@/components/ui/save-result"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -141,11 +142,11 @@ function NetworkForm({ data }: { data: MeshSettings }) {
         try {
           const next = await api.patch<MeshSettings>("/mesh", body)
           setCached("/mesh", next)
-          notify.success("Private network settings saved", { description: "Servers pick up the change within seconds." })
+          saved("Servers pick up the change within seconds.")
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) notify.error("Couldn’t save the private network settings", { description: errorMessage(caught) })
+          if (Object.keys(byField).length === 0) saveFailed(errorMessage(caught))
         } finally {
           setSaving(false)
         }
@@ -242,7 +243,7 @@ function NetworkForm({ data }: { data: MeshSettings }) {
               onConfirm={async () => {
                 const next = await api.patch<MeshSettings>("/mesh", { tailscale_auth_key: "" })
                 setCached("/mesh", next)
-                notify.success("Removed the Tailscale auth key")
+                announce("Removed the Tailscale auth key")
               }}
             />
           </div>

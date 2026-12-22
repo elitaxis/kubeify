@@ -12,6 +12,7 @@ import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { PermissionChecklist } from "@/features/settings/permissions"
 import { AccountBody } from "@/features/settings/settings-body"
@@ -78,7 +79,7 @@ export function SessionsScreen() {
             onClick={async () => {
               try {
                 await api.delete(`/me/sessions/${row.id}`)
-                notify.success("Signed out that session")
+                announce("Signed out that session")
                 await sessions.reload()
               } catch (caught) {
                 notify.error("Couldn’t sign it out", { description: errorMessage(caught) })
@@ -146,7 +147,7 @@ export function SessionsScreen() {
             await signOut().catch(() => undefined)
             return
           }
-          notify.success(result.revoked === 1 ? "Signed out 1 session" : `Signed out ${result.revoked} sessions`)
+          announce(result.revoked === 1 ? "Signed out 1 session" : `Signed out ${result.revoked} sessions`)
           await sessions.reload()
         }}
       >
@@ -249,7 +250,7 @@ export function TokensScreen() {
           consequences={["Anything using it is refused from now on."]}
           onConfirm={async () => {
             await api.delete(`/me/tokens/${revoking.id}`)
-            notify.success(`Revoked ${revoking.name}`)
+            announce(`Revoked ${revoking.name}`)
             await tokens.reload()
           }}
         />
