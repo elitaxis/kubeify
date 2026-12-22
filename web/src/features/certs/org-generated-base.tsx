@@ -1,10 +1,11 @@
 "use client"
 
+import { SaveBar } from "@/components/ui/save-bar"
 import { useState } from "react"
-import { Button } from "@/components/ui/button"
 import { FormField, TextInput } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { notify } from "@/components/ui/toast"
+import { DnsRecord } from "@/features/instance/dns-record"
 import { LoadError } from "@/features/shared/load-error"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
@@ -13,8 +14,8 @@ import type { OrgRoutingSettings, WouldPublish } from "@/lib/api/types"
 import { invalidate, setCached, useApi } from "@/lib/data"
 import styles from "./certs.module.css"
 
-// The organization's own wildcard base for generated names (`/orgs/{id}/routing`). Without one, the instance's
-// base or sslip.io names apply. Setting it also names, within seconds, this organization's apps already waiting for
+// The organization's own domain for generated addresses (`/orgs/{id}/routing`). Without one, Kubeify's domain
+// or sslip.io addresses apply. Setting it also names, within seconds, this organization's apps already waiting for
 // one (environments that publish every app, pull request previews; decision n56): the API counts them, the copy says
 // how many and saving asks first when it isn't none. Org admins (`settings:manage`) change it; others read it.
 export function OrgGeneratedBase({ orgId, canEdit }: { orgId: string; canEdit: boolean }) {
@@ -24,11 +25,11 @@ export function OrgGeneratedBase({ orgId, canEdit }: { orgId: string; canEdit: b
   return (
     <Section
       id="generated-domains"
-      title="Generated domains"
-      description={`Where Generate domain names this organization’s apps.${now ? ` Setting it ${now}.` : ""}`}
+      title="Generated addresses"
+      description={`Your own domain for the addresses Kubeify generates for this organization’s apps.${now ? ` Setting it ${now}.` : ""}`}
     >
       {routing.error ? (
-        <LoadError error={routing.error} onRetry={() => routing.reload()} what="generated domain settings" />
+        <LoadError error={routing.error} onRetry={() => routing.reload()} what="the generated address settings" />
       ) : routing.data ? (
         <BaseForm key={routing.data.preview_base_domain ?? ""} path={key} current={routing.data.preview_base_domain ?? ""} waiting={routing.data.would_publish ?? undefined} canEdit={canEdit} />
       ) : null}
@@ -49,8 +50,8 @@ function BaseForm({ path, current, waiting, canEdit }: { path: string; current: 
     try {
       const saved = await api.put<OrgRoutingSettings>(path, { preview_base_domain: base.trim() || null })
       setCached(path, saved)
-      notify.success(saved.preview_base_domain ? `Generated domains go under ${saved.preview_base_domain}` : "Generated domains use the instance’s base", {
-        description: publishing ? `Publishing ${publishing.resources === 1 ? "1 app" : `${publishing.resources} apps`} that waited for a name.` : "Names already given out keep their host.",
+      notify.success(saved.preview_base_domain ? `Generated addresses go under ${saved.preview_base_domain}` : "Generated addresses use Kubeify’s domain", {
+        description: publishing ? `Publishing ${publishing.resources === 1 ? "1 app" : `${publishing.resources} apps`} that waited for an address.` : "Addresses already given out stay the same.",
       })
       await invalidate(path)
     } catch (caught) {
@@ -71,12 +72,12 @@ function BaseForm({ path, current, waiting, canEdit }: { path: string; current: 
       }}
     >
       <FormField
-        label="Wildcard base"
+        label="Domain for generated addresses"
         error={error}
         description={
           canEdit
-            ? "Needs a *.base DNS record pointing at your servers, e.g. apps.example.com gives web-production-shop.apps.example.com. Empty: the instance’s."
-            : "An owner or admin of this organization changes it."
+            ? "Apps get addresses under it: apps.example.com gives web-production-shop.apps.example.com. Leave empty to use Kubeify’s."
+            : "An organization admin changes it."
         }
       >
         <TextInput
@@ -90,13 +91,8 @@ function BaseForm({ path, current, waiting, canEdit }: { path: string; current: 
           disabled={!canEdit}
         />
       </FormField>
-      {canEdit ? (
-        <div className={styles.actions}>
-          <Button type="submit" variant="primary" disabled={!changed}>
-            Save base
-          </Button>
-        </div>
-      ) : null}
+      {next ? <DnsRecord type="A or AAAA" name={`*.${next}`} value={<span>The IP addresses of your servers</span>} /> : null}
+      <SaveBar canEdit={canEdit} dirty={changed} primary saveLabel="Save domain" />
       {publishing ? <PublishConfirm value={publishing} open={confirming} onOpenChange={setConfirming} confirmLabel="Save and publish" onConfirm={submit} /> : null}
     </form>
   )

@@ -1,6 +1,5 @@
 "use client"
 
-import { Plus, Upload } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
@@ -10,9 +9,9 @@ import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
-import { Tag } from "@/components/ui/tag"
+import { SaveBar } from "@/components/ui/save-bar"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { FormField, Segmented, SelectInput, SwitchField, TextInput, CodeEditor, FilePicker } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -87,14 +86,9 @@ export function CertificateTable({ items, label = "Certificates" }: { items: rea
           key: "source",
           header: "Source",
           hideOnNarrow: true,
-          cell: (row) => (
-            <span className={styles.tags}>
-              {certSourceLabel(row)}
-              {row.auto ? <Tag>Automatic</Tag> : null}
-            </span>
-          ),
+          cell: (row) => certSourceLabel(row),
         },
-        { key: "issuer", header: "Issuer", hideOnNarrow: true, muted: true, cell: (row) => row.issuer ?? "—" },
+        { key: "issuer", header: "Issued by", hideOnNarrow: true, muted: true, cell: (row) => row.issuer ?? "—" },
         {
           key: "expires",
           header: "Expires",
@@ -127,7 +121,7 @@ function OrderDialog({ scope, open, onOpenChange, providers }: { scope: CertScop
         onOpenChange(next)
       }}
       title="Order a certificate"
-      description="Kubeify orders it from the ACME CA in the instance settings and renews it before it expires."
+      description="Kubeify gets it from the certificate provider chosen in Kubeify settings and renews it before it expires."
       submitLabel="Order certificate"
       submitDisabled={lines(names).length === 0}
       onSubmit={async () => {
@@ -139,7 +133,7 @@ function OrderDialog({ scope, open, onOpenChange, providers }: { scope: CertScop
             dns_provider_id: effective === "dns-01" ? provider : null,
           })
           await invalidate(certificatesPath(scope))
-          notify.success("Certificate ordered", { description: "It appears as valid once the CA has validated the names." })
+          notify.success("Certificate ordered", { description: "It shows as valid once the certificate provider has checked the names." })
         } catch (caught) {
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
@@ -148,38 +142,38 @@ function OrderDialog({ scope, open, onOpenChange, providers }: { scope: CertScop
         }
       }}
     >
-      <FormField label="Names" description="One per line or separated by commas. A wildcard (*.example.com) is validated with DNS-01." error={errors.domains}>
-        <textarea className={styles.code} rows={3} value={names} onChange={(event) => setNames(event.target.value)} spellCheck={false} placeholder="shop.example.com" aria-label="Names" />
+      <FormField label="Domain names" description="One per line or separated by commas. A name like *.example.com (every subdomain) is always checked by DNS record." error={errors.domains}>
+        <CodeEditor rows={3} value={names} onChange={(event) => setNames(event.target.value)} spellCheck={false} placeholder="shop.example.com" aria-label="Domain names" />
       </FormField>
-      <FormField label="Validation" error={errors.challenge}>
+      <FormField label="How to prove you own them" error={errors.challenge}>
         <Segmented
-          aria-label="Validation"
+          aria-label="How to prove you own them"
           value={effective}
           onValueChange={(value) => value && setChallenge(value)}
           options={[
-            { value: "http-01", label: "HTTP-01", disabled: wildcard },
-            { value: "dns-01", label: "DNS-01" },
+            { value: "http-01", label: "By web request", disabled: wildcard },
+            { value: "dns-01", label: "By DNS record" },
           ]}
         />
       </FormField>
       {effective === "dns-01" ? (
         providers.length === 0 ? (
           <Notice tone="warning" title="No DNS provider yet">
-            DNS-01 needs one for the zone. Add it under DNS providers first.
+            Checking by DNS record needs a DNS provider for the domain. Add one under DNS providers first.
           </Notice>
         ) : (
-          <FormField label="DNS provider" description="Empty: chosen by the zone of each name." error={errors.dns_provider_id}>
+          <FormField label="DNS provider" description="Leave empty to choose by each name’s domain." error={errors.dns_provider_id}>
             <SelectInput
               aria-label="DNS provider"
               value={provider}
               onValueChange={setProvider}
-              placeholder="By zone"
+              placeholder="By domain"
               options={providers.map((p) => ({ value: p.id, label: p.zones.length ? `${p.name} (${p.zones.join(", ")})` : p.name }))}
             />
           </FormField>
         )
       ) : (
-        <p className={styles.note}>The names must point at a server whose Traefik routes them, on port 80.</p>
+        <p className={styles.note}>The names must already be routed to one of your servers and reachable on port 80.</p>
       )}
     </TaskDialog>
   )
@@ -187,22 +181,14 @@ function OrderDialog({ scope, open, onOpenChange, providers }: { scope: CertScop
 
 function PemArea({ label, value, onChange, error, placeholder, autoComplete }: { label: string; value: string; onChange: (value: string) => void; error?: string; placeholder: string; autoComplete?: string }) {
   return (
-    <FormField label={label} error={error}>
-      <div className={styles.pem}>
-        <textarea className={styles.code} value={value} onChange={(event) => onChange(event.target.value)} spellCheck={false} placeholder={placeholder} aria-label={label} autoComplete={autoComplete} />
-        <label className={styles.file}>
-          <span>Or choose a file</span>
-          <input
-            type="file"
-            accept=".pem,.crt,.key,.cer,application/x-pem-file,text/plain"
-            onChange={async (event) => {
-              const file = event.target.files?.[0]
-              if (file) onChange(await file.text())
-            }}
-          />
-        </label>
+    <div className={styles.pem}>
+      <FormField label={label} error={error}>
+        <CodeEditor rows={5} value={value} onChange={(event) => onChange(event.target.value)} spellCheck={false} placeholder={placeholder} autoComplete={autoComplete} />
+      </FormField>
+      <div>
+        <FilePicker label="Or choose a file" accept=".pem,.crt,.key,.cer,application/x-pem-file,text/plain" onText={onChange} />
       </div>
-    </FormField>
+    </div>
   )
 }
 
@@ -228,7 +214,7 @@ function UploadDialog({ scope, open, onOpenChange }: { scope: CertScope; open: b
         onOpenChange(next)
       }}
       title="Upload a certificate"
-      description="The key is encrypted and never shown again. Kubeify checks it matches, the chain is complete and the certificate is valid now."
+      description="The key is encrypted and never shown again. Kubeify checks that it matches, the chain of certificates is complete and the certificate is valid now."
       submitLabel="Upload certificate"
       submitDisabled={!name.trim() || !chain.trim() || !key.trim()}
       onSubmit={async () => {
@@ -248,11 +234,11 @@ function UploadDialog({ scope, open, onOpenChange }: { scope: CertScope; open: b
       }}
     >
       <FormField label="Name" error={errors.name}>
-        <TextInput value={name} onValueChange={(value: string) => setName(value)} placeholder="Shop (EV)" />
+        <TextInput value={name} onValueChange={(value: string) => setName(value)} placeholder="Shop certificate" />
       </FormField>
       <PemArea label="Certificate chain" value={chain} onChange={setChain} error={errors.chain_pem} placeholder="-----BEGIN CERTIFICATE-----" />
       <PemArea label="Private key" value={key} onChange={setKey} error={errors.key_pem} placeholder="-----BEGIN PRIVATE KEY-----" autoComplete="off" />
-      <FormField label="Serve for" description="Names it should serve. Empty: every name it covers." error={errors.domains}>
+      <FormField label="Serve for" description="The names it should serve. Leave empty to use every name it covers." error={errors.domains}>
         <TextInput mono value={names} onValueChange={(value: string) => setNames(value)} placeholder="shop.example.com, www.shop.example.com" spellCheck={false} />
       </FormField>
     </TaskDialog>
@@ -287,10 +273,12 @@ function CertificatesBlock({
       ) : items.length === 0 ? (
         <EmptyState
           id={`certs-empty-${scope.kind}`}
-          title="No certificates yet"
-          action={canManage ? { label: "Order certificate", onAction: () => setDialog("order") } : { label: "Order certificate", unavailableReason: "Ask an admin to order one." }}
+          label="No certificates"
+          action={canManage ? { label: "Order certificate", onAction: () => setDialog("order") } : { label: "Order certificate", unavailableReason: scope.kind === "org" ? "Ask an organization admin to order one." : "Ask a Kubeify admin to order one." }}
         >
-          Names routed to your servers get certificates automatically. Order one here for a wildcard
+          {scope.kind === "org"
+            ? "No certificates yet. Names routed to your servers get one automatically. Order one here for a certificate that covers every subdomain (*.example.com)"
+            : "No certificates of its own yet. The dashboard address gets one automatically. Order one here for a certificate every organization can use"}
           {canManage ? (
             <>
               , or{" "}
@@ -359,7 +347,7 @@ function ProviderDialog({
       open={open}
       onOpenChange={onOpenChange}
       title={editing ? `Edit ${provider.name}` : "Add a DNS provider"}
-      description="Used for DNS-01: Kubeify adds a TXT record, waits until every authoritative name server has it, and removes it after validation."
+      description="Kubeify adds a TXT record to prove you own a domain, waits until it is visible everywhere, then removes it."
       submitLabel={editing ? "Save" : "Add provider"}
       submitDisabled={!name.trim()}
       onSubmit={async () => {
@@ -406,7 +394,7 @@ function ProviderDialog({
       <FormField label="Name" error={errors.name}>
         <TextInput value={name} onValueChange={(value: string) => setName(value)} placeholder="Cloudflare (example.com)" />
       </FormField>
-      <FormField label="Zones" description="The zones it holds, e.g. example.com. Kubeify picks the provider by zone." error={errors.zones}>
+      <FormField label="Zones" description="The domains this provider manages, like example.com. Kubeify picks the provider by domain." error={errors.zones}>
         <TextInput mono value={zones} onValueChange={(value: string) => setZones(value)} placeholder="example.com" spellCheck={false} />
       </FormField>
       {fields
@@ -457,8 +445,8 @@ function ProvidersBlock({ scope, canManage, list, onAdd }: { scope: CertScope; c
       ) : !list.data ? (
         <SkeletonLines lines={2} label="Loading DNS providers…" />
       ) : items.length === 0 ? (
-        <EmptyState id={`dns-empty-${scope.kind}`} title="No DNS providers" action={canManage ? { label: "Add DNS provider", onAction: onAdd } : { label: "Add DNS provider", unavailableReason: "Ask an owner or admin to add one." }}>
-          Wildcard certificates need one: a Cloudflare connection, Route 53 or an RFC 2136 server.
+        <EmptyState id={`dns-empty-${scope.kind}`} label="No DNS providers" action={canManage ? { label: "Add DNS provider", onAction: onAdd, secondary: true } : { label: "Add DNS provider", secondary: true, unavailableReason: "Ask an organization admin to add one." }}>
+          {scope.kind === "org" ? "No DNS providers yet. A certificate for every subdomain needs one:" : "No DNS providers yet. Kubeify’s own certificates for every subdomain need one:"} a Cloudflare connection, Amazon Route 53 or an RFC 2136 server.
         </EmptyState>
       ) : (
         <DataTable<DnsProvider>
@@ -520,7 +508,7 @@ function ProvidersBlock({ scope, canManage, list, onAdd }: { scope: CertScope; c
           resourceName={deleting.name}
           resourceKind="DNS provider"
           actionLabel="Delete provider"
-          consequences={["Its credentials are erased.", "Wildcard renewals that used it fail until another provider holds the zone."]}
+          consequences={["Its credentials are erased.", "Certificates for every subdomain that used it fail to renew until another DNS provider manages the domain."]}
           onConfirm={async () => {
             await api.delete(`/dns-providers/${deleting.id}`, { confirm: deleting.name })
             await invalidate(providersPath(scope))
@@ -539,11 +527,10 @@ function ProvidersSection({ scope, canManage, list }: { scope: CertScope; canMan
     <Section
       id={`dns-providers-${scope.kind}`}
       title="DNS providers"
-      description="For DNS-01"
+      description={scope.kind === "org" ? "Let Kubeify add the DNS record that proves you own a domain, as a certificate for every subdomain (*.example.com) needs." : "Used for Kubeify’s own certificates. Each organization adds its own."}
       actions={
         canManage && (list.data?.items.length ?? 0) > 0 ? (
           <Button size="sm" onClick={() => setAdding(true)}>
-            <Plus aria-hidden="true" />
             Add DNS provider
           </Button>
         ) : undefined
@@ -570,17 +557,13 @@ export function OrgCertificatesScreen() {
   return (
     <>
       <PageHeader
-        title="Certificates"
+        title="Domains and certificates"
         trail={trail}
         actions={
           canManage && hasCerts ? (
             <>
-              <Button onClick={() => setDialog("upload")}>
-                <Upload aria-hidden="true" />
-                Upload
-              </Button>
+              <Button onClick={() => setDialog("upload")}>Upload certificate</Button>
               <Button variant="primary" onClick={() => setDialog("order")}>
-                <Plus aria-hidden="true" />
                 Order certificate
               </Button>
             </>
@@ -590,7 +573,7 @@ export function OrgCertificatesScreen() {
       <SettingsBody>
         {scope ? (
           <div className={styles.page}>
-            <Section id="certificates" title="Certificates">
+            <Section id="certificates" title="Certificates" description="HTTPS certificates for your domains.">
               <CertificatesBlock scope={scope} canManage={canManage} providers={providers.data?.items ?? []} dialog={dialog} setDialog={setDialog} />
             </Section>
             {canProviders ? <ProvidersSection scope={scope} canManage={canProviders} list={providers} /> : null}
@@ -625,6 +608,15 @@ function AcmeSettingsForm({ settings }: { settings: AcmeSettings }) {
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
   const preset = settings.presets.find((p) => p.url === directory)
+  const dirty =
+    directory !== settings.directory_url ||
+    contact !== (settings.contact_email ?? "") ||
+    kid !== (settings.eab_kid ?? "") ||
+    replacingHmac !== !settings.eab_hmac_key_set ||
+    hmac !== "" ||
+    keyType !== settings.key_type ||
+    renew !== String(settings.renew_before_days) ||
+    auto !== settings.auto_issue
   return (
     <form
       className={styles.form}
@@ -645,7 +637,7 @@ function AcmeSettingsForm({ settings }: { settings: AcmeSettings }) {
           if (replacingHmac && hmac.trim()) setReplacingHmac(false)
           setHmac("")
           await invalidate("/instance/acme")
-          notify.success("ACME settings saved")
+          notify.success("Certificate provider saved")
         } catch (caught) {
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
@@ -655,66 +647,62 @@ function AcmeSettingsForm({ settings }: { settings: AcmeSettings }) {
         }
       }}
     >
-      <FormField label="Certificate authority" description={preset ? undefined : "A custom ACME directory"}>
+      <FormField label="Provider" description={preset ? undefined : "A custom provider: enter its ACME directory address below."}>
         <SelectInput
-          aria-label="Certificate authority"
+          aria-label="Provider"
           value={preset?.url ?? null}
           placeholder="Custom"
           onValueChange={(value) => value && setDirectory(value)}
           options={settings.presets.map((p) => ({ value: p.url, label: p.name }))}
         />
       </FormField>
-      <FormField label="Directory URL" error={errors.directory_url}>
+      <FormField label="ACME directory URL" error={errors.directory_url}>
         <TextInput mono value={directory} onValueChange={(value: string) => setDirectory(value)} spellCheck={false} />
       </FormField>
-      <FormField label="Contact email" description="The CA writes here about problems with your certificates." error={errors.contact_email}>
+      <FormField label="Contact email" description="The certificate provider writes here about problems with your certificates." error={errors.contact_email}>
         <TextInput type="email" value={contact} onValueChange={(value: string) => setContact(value)} />
       </FormField>
       {preset?.eab || settings.eab_kid ? (
         <>
-          <FormField label="EAB key ID" description="External account binding, from the CA’s dashboard." error={errors.eab_kid}>
+          <FormField label="Provider account ID (EAB key ID)" description="From your certificate provider’s dashboard." error={errors.eab_kid}>
             <TextInput mono value={kid} onValueChange={(value: string) => setKid(value)} spellCheck={false} />
           </FormField>
-          <WriteOnly label="EAB HMAC key" isSet={settings.eab_hmac_key_set} editing={replacingHmac} onEdit={() => setReplacingHmac(true)}>
-            <FormField label="EAB HMAC key" error={errors.eab_hmac_key}>
+          <WriteOnly label="Provider account key (EAB HMAC key)" isSet={settings.eab_hmac_key_set} editing={replacingHmac} onEdit={() => setReplacingHmac(true)}>
+            <FormField label="Provider account key (EAB HMAC key)" error={errors.eab_hmac_key}>
               <TextInput type="password" autoComplete="new-password" value={hmac} onValueChange={(value: string) => setHmac(value)} />
             </FormField>
           </WriteOnly>
         </>
       ) : null}
-      <FormField label="Key type" description="For new certificates; every issuance uses a fresh key." error={errors.key_type}>
+      <FormField label="Key type" description="Used for new certificates. Every certificate gets a fresh key." error={errors.key_type}>
         <SelectInput aria-label="Key type" value={keyType} onValueChange={(value) => value && setKeyType(value)} options={KEY_TYPES} />
       </FormField>
-      <FormField label="Renew before expiry (days)" description="Short-lived certificates renew at half their lifetime." error={errors.renew_before_days}>
+      <FormField label="Renew this many days before expiry" description="Short-lived certificates renew at half their lifetime." error={errors.renew_before_days}>
         <TextInput inputMode="numeric" value={renew} onValueChange={(value: string) => setRenew(value.replace(/\D/g, ""))} />
       </FormField>
-      <SwitchField label="Issue certificates for routed names" description="Each domain routed to a server gets one automatically." checked={auto} onCheckedChange={(checked: boolean) => setAuto(checked)} />
-      <div>
-        <Button type="submit" variant="primary" disabled={saving}>
-          Save
-        </Button>
-      </div>
+      <SwitchField label="Get certificates automatically" description="Each domain routed to a server gets one." checked={auto} onCheckedChange={(checked: boolean) => setAuto(checked)} />
+      <SaveBar dirty={dirty} pending={saving} primary />
       {settings.account_url ? (
         <div className={styles.account}>
           <p className={styles.note}>
-            Account registered: <span className="mono">{settings.account_url}</span>
+            Registered with the provider as <span className="mono">{settings.account_url}</span>
           </p>
           <DestructiveConfirm
             triggerSize="sm"
             resourceName={directoryHost(settings.directory_url)}
-            resourceKind="ACME account"
+            resourceKind="provider account"
             actionLabel="Forget account"
             confirmLabel="Type the directory’s host name to confirm"
             description="For a leaked account key or a contact problem. Kubeify keeps no copy:"
             consequences={[
               "The next order registers a new account with a new key and the current contact email.",
-              "The old account stays registered at the CA, unused.",
+              "The old account stays registered at the certificate provider, unused.",
               "Issued certificates keep working and renew under the new account.",
             ]}
             onConfirm={async () => {
               await api.post("/instance/acme/account/forget", { confirm: directoryHost(settings.directory_url) })
               await invalidate("/instance/acme")
-              notify.success("ACME account forgotten", { description: "The next order registers a new one." })
+              notify.success("Provider account forgotten", { description: "The next order registers a new one." })
             }}
           />
         </div>
@@ -744,24 +732,24 @@ export function InstanceCertificatesScreen() {
       <SettingsBody>
         <RequireInstanceAdmin>
           <div className={styles.page}>
-            <Section id="acme" title="ACME" description="Where certificates come from" layout="aside">
+            <Section id="acme" title="Certificate provider" description="Where HTTPS certificates come from, like Let’s Encrypt." layout="aside">
               {acme.error && !acme.data ? (
-                <LoadError error={acme.error} onRetry={() => acme.reload()} what="ACME settings" />
+                <LoadError error={acme.error} onRetry={() => acme.reload()} what="the certificate provider settings" />
               ) : acme.data ? (
                 <AcmeSettingsForm key={acme.data.directory_url + String(acme.data.saved)} settings={acme.data} />
               ) : (
-                <SkeletonLines lines={4} label="Loading ACME settings…" />
+                <SkeletonLines lines={4} label="Loading the certificate provider settings…" />
               )}
             </Section>
             <Section
               id="instance-certificates"
-              title="Instance certificates"
-              description="Panel domain, instance-wide wildcards"
+              title="Kubeify certificates"
+              description="The dashboard address and any certificate every organization can use. Organizations keep their own under Domains and certificates."
               actions={
                 hasCerts ? (
                   <span className={styles.actions}>
                     <Button size="sm" onClick={() => setDialog("upload")}>
-                      Upload
+                      Upload certificate
                     </Button>
                     <Button size="sm" onClick={() => setDialog("order")}>
                       Order certificate

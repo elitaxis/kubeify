@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
 import { FormField, NumberField, SwitchField } from "@/components/ui/forms"
 import { strategySentence } from "@/components/ui/rollout-progress"
+import { SaveBar } from "@/components/ui/save-bar"
 import { Section } from "@/components/ui/section"
 import { Status, type Tone } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
@@ -43,8 +44,8 @@ const resultTone: Record<string, Tone> = {
 
 const resultLabel: Record<string, string> = {
   up_to_date: "Up to date",
-  update_found: "New digest found",
-  waiting: "Waiting to roll out",
+  update_found: "New version found",
+  waiting: "Waiting to deploy",
   skipped: "Skipped",
   not_eligible: "Nothing to watch",
   error: "Check failed",
@@ -55,15 +56,15 @@ function shortSha(digest: string | null | undefined): string {
   return digest.startsWith("sha256:") ? `sha256:${digest.slice(7, 19)}` : digest
 }
 
-// Settings → Updates: how deploys replace running replicas, and (for pulled images) image updates: watch the
-// tag for a new digest and roll it out through the normal deploy pipeline.
+// Settings, Automatic updates: how deploys replace running copies, and (for pulled images) image updates: watch
+// the tag for a new digest and deploy it through the normal deploy pipeline.
 export function UpdatesSection({ canEdit, kubernetes }: { canEdit: boolean; kubernetes: boolean }) {
   const { resource } = useResource()
   const strategy = kubernetes ? null : strategySentence(dockerStrategy(resource))
   const watches = watchesImages(resource)
   if (!watches && !strategy) return null
   return (
-    <Section id="updates" title="Updates" description={strategy ?? "Rollouts follow the Kubernetes strategy below."} layout="aside">
+    <Section id="updates" title="How updates happen" description={strategy ?? "Updates follow the strategy set under Cluster options."} layout="aside" level={3}>
       {watches ? <ImageUpdatesForm canEdit={canEdit} /> : null}
     </Section>
   )
@@ -78,9 +79,9 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
   const canDeploy = perms.can("deploy:create")
   const [interval, setIntervalMinutes] = useState<number | null>(null)
   const [pending, setPending] = useState<"save" | "check" | null>(null)
-  if (state.error) return <LoadError error={state.error} onRetry={() => state.reload()} what="image updates" />
+  if (state.error) return <LoadError error={state.error} onRetry={() => state.reload()} what="automatic updates" />
   const data = state.data
-  if (!data) return <p className={styles.muted}>Loading image updates…</p>
+  if (!data) return <p className={styles.muted}>Loading automatic updates…</p>
   const minutes = interval ?? data.interval_minutes
   const editable = canEdit && canDeploy
 
@@ -90,11 +91,11 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
       const next = await api.put<ImageUpdates>(key, { enabled, interval_minutes: intervalMinutes })
       setCached(key, next)
       setIntervalMinutes(null)
-      notify.success(enabled ? "Image updates on" : "Image updates off", {
-        description: enabled ? "New digests of the tag roll out like any deploy." : undefined,
+      notify.success(enabled ? "Automatic image updates on" : "Automatic image updates off", {
+        description: enabled ? "A new version of the image deploys like any other deploy." : undefined,
       })
     } catch (caught) {
-      notify.error("Couldn’t save image updates", { description: errorMessage(caught) })
+      notify.error("Couldn’t save automatic updates", { description: errorMessage(caught) })
     } finally {
       setPending(null)
     }
@@ -144,10 +145,10 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
   return (
     <div className={styles.form}>
       <SwitchField
-        label="Roll out new image digests"
+        label="Deploy new versions of the image automatically"
         description={
           data.eligible
-            ? "Kubeify checks the tag for a new digest and deploys it: freeze windows, approvals, health checks and automatic rollback apply. Never for images pinned by digest."
+            ? "Kubeify checks the image’s version tag and deploys a change like any other deploy: deploy freezes, approvals and automatic rollback all apply. Images that name an exact version (digest) never change."
             : (data.ineligible_reason ?? "Nothing to watch yet.")
         }
         checked={data.enabled}
@@ -156,22 +157,17 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
       />
       {data.enabled || data.eligible ? (
         <form
-          className={styles.formRow}
           onSubmit={(event) => {
             event.preventDefault()
             void save(data.enabled, minutes)
           }}
         >
-          <FormField label="Check every (minutes)" description="5 minutes to 7 days; each check is spread by up to a tenth." disabled={!editable}>
-            <NumberField value={minutes} onValueChange={(value: number | null) => setIntervalMinutes(value)} min={5} max={10080} step={5} format={{ useGrouping: false }} disabled={!editable} />
-          </FormField>
-          {editable && interval !== null && interval !== data.interval_minutes ? (
-            <div className={styles.formActions}>
-              <Button type="submit" disabled={pending !== null} aria-busy={pending === "save" || undefined}>
-                Save
-              </Button>
-            </div>
-          ) : null}
+          <div className={styles.form}>
+            <FormField label="Check every" description="From 5 minutes to 7 days." disabled={!editable}>
+              <NumberField unit="minutes" value={minutes} onValueChange={(value: number | null) => setIntervalMinutes(value)} min={5} max={10080} step={5} format={{ useGrouping: false }} disabled={!editable} />
+            </FormField>
+            <SaveBar canEdit={editable} dirty={interval !== null && interval !== data.interval_minutes} pending={pending === "save"} onDiscard={() => setIntervalMinutes(null)} />
+          </div>
         </form>
       ) : null}
       {data.eligible || data.last_checked_at ? <DetailList items={items} /> : null}
@@ -180,14 +176,14 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
           <Button
             variant="ghost"
             disabled={pending !== null}
-            aria-busy={pending === "check" || undefined}
+            pending={pending === "check"}
             onClick={async () => {
               setPending("check")
               try {
                 const next = await api.post<ImageUpdates>(`${key}/check`)
                 setCached(key, next)
               } catch (caught) {
-                notify.error("Couldn’t check the registry", { description: errorMessage(caught) })
+                notify.error("Couldn’t check the image registry", { description: errorMessage(caught) })
               } finally {
                 setPending(null)
               }

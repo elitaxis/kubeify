@@ -1,6 +1,6 @@
 "use client"
 
-import { ChevronRight, Plus } from "lucide-react"
+import { ChevronRight } from "lucide-react"
 import { buttonClass } from "@/components/ui/button-class"
 import { StatusDot, type Tone } from "@/components/ui/status"
 import { ActivityPreview } from "@/features/activity/project-activity"
@@ -90,7 +90,6 @@ export function PhoneList({
       </div>
       <PhoneRows label={`Resources in ${environment.name}`} nodes={nodes} onOpen={onOpen} />
       <button type="button" className={`${buttonClass({ variant: "secondary", block: true })} ${styles.phoneNew}`} onClick={onNew} data-new-resource="">
-        <Plus aria-hidden="true" />
         New resource
       </button>
       <ActivityPreview project={project} environments={environments} id="phone-activity" limit={5} />

@@ -67,8 +67,8 @@ function filterQuery(filters: Filters) {
 
 export function LogsTab() {
   const { resource, perms } = useResource()
-  if (resource.kind === "volume") return <p className={styles.later}>Volumes don’t write logs.</p>
-  if (!perms.can("log:read")) return <p className={styles.later}>You don’t have access to this resource’s logs. Ask an admin for it.</p>
+  if (resource.kind === "volume") return <p className={styles.later}>Storage doesn’t write logs.</p>
+  if (!perms.can("log:read")) return <p className={styles.later}>You don’t have permission to read this resource’s logs. Ask an organization admin.</p>
   return <LogsPanel />
 }
 
@@ -90,14 +90,14 @@ function LogsPanel() {
       <div className={styles.logQuery}>
         <SearchInput
           aria-label="Show only lines matching"
-          placeholder={filters.regex ? "Only lines matching a regular expression" : "Only lines containing"}
+          placeholder={filters.regex ? "Show lines that match this pattern" : "Show lines containing"}
           value={filters.q}
           onValueChange={(value: string) => set({ q: value })}
           spellCheck={false}
         />
         <Hint
-          hint={filters.regex ? "Regular expression on" : "Match a regular expression"}
-          aria-label="Regular expression"
+          hint={filters.regex ? "Pattern matching is on (regular expression)" : "Use pattern matching (regular expression)"}
+          aria-label="Use pattern matching (regular expression)"
           aria-pressed={filters.regex}
           className={`${buttonClass({ variant: "ghost", size: "sm" })} ${styles.regexToggle}`}
           onClick={() => set({ regex: !filters.regex })}
@@ -107,23 +107,23 @@ function LogsPanel() {
       </div>
       <div className={styles.logFilters} role="group" aria-label="Log filters">
         <Segmented
-          aria-label="Stream"
+          aria-label="Kind of output"
           value={filters.stream}
           onValueChange={(value) => set({ stream: String(value) })}
           options={[
             { value: "all", label: "All" },
-            { value: "stdout", label: "stdout" },
-            { value: "stderr", label: "stderr" },
+            { value: "stdout", label: "Output" },
+            { value: "stderr", label: "Errors" },
           ]}
         />
         <div className={styles.filterSelect}>
-          <SelectInput aria-label="Level" options={levels} value={filters.level} onValueChange={(value) => set({ level: value ?? "all" })} />
+          <SelectInput aria-label="Log level" options={levels} value={filters.level} onValueChange={(value) => set({ level: value ?? "all" })} />
         </div>
         {replicas.length > 1 ? (
           <div className={styles.filterSelect}>
             <SelectInput
-              aria-label="Replica"
-              options={[{ value: "all", label: "All replicas" }, ...replicas.map((replica) => ({ value: String(replica), label: `Replica ${replica}` }))]}
+              aria-label="Copy"
+              options={[{ value: "all", label: "All copies" }, ...replicas.map((replica) => ({ value: String(replica), label: `Copy ${replica}` }))]}
               value={filters.replica}
               onValueChange={(value) => set({ replica: value ?? "all" })}
             />
@@ -158,7 +158,7 @@ function LogsPanel() {
       {feed.more ? (
         <div>
           <Button size="sm" disabled={feed.more.loading} onClick={feed.more.load}>
-            Load older
+            Load older lines
           </Button>
         </div>
       ) : null}
@@ -205,11 +205,11 @@ function LiveLogs({ filters, showReplica, onFeed }: { filters: Filters; showRepl
     { reconnect: true },
   )
   useEffect(() => {
-    onFeed({ lines, live: state === "open", status: paused ? "Paused while the tab is hidden" : state === "open" ? "Following live · times in UTC" : state === "error" ? "Disconnected, reconnecting…" : "Connecting…" })
+    onFeed({ lines, live: state === "open", status: paused ? "Paused while the tab is hidden" : state === "open" ? "Following live. Times are in UTC." : state === "error" ? "Disconnected, reconnecting…" : "Connecting…" })
   }, [lines, state, paused, onFeed])
   return skipped > 0 ? (
     <Notice tone="warning" title={`Some lines were skipped (${skipped.toLocaleString("en-US")})`}>
-      The stream couldn’t keep up. Pick a time range to search the history.
+      The stream couldn’t keep up. Choose a time range to find them in the history.
     </Notice>
   ) : null
 }
@@ -250,13 +250,13 @@ function HistoryLogs({ filters, showReplica, onFeed }: { filters: Filters; showR
   }, [load])
 
   useEffect(() => {
-    onFeed({ lines, status: loading ? "Searching…" : "History · times in UTC", more: cursor ? { loading, load: () => void load(cursor) } : undefined })
+    onFeed({ lines, status: loading ? "Searching…" : "History. Times are in UTC.", more: cursor ? { loading, load: () => void load(cursor) } : undefined })
   }, [lines, loading, cursor, load, onFeed])
 
   return (
     <>
       {error ? <Notice tone="danger" title="Couldn’t search the logs">{errorMessage(error)}</Notice> : null}
-      {limited ? <Notice tone="warning" title="The search stopped early">It looked at its limit of lines. Load older to keep searching, or narrow the range.</Notice> : null}
+      {limited ? <Notice tone="warning" title="The search stopped early">It reached its limit of lines. Load older lines to keep searching, or choose a shorter range.</Notice> : null}
     </>
   )
 }
@@ -273,7 +273,7 @@ function LogSettings() {
     <>
     <p className={styles.note}>
       Stored {formatBytes(data.bytes)} of {formatBytes(data.effective_max_bytes)} · {data.lines.toLocaleString("en-US")} lines · kept {data.effective_retention_days} days
-      {data.dropped > 0 ? <span className={styles.warning}> · {data.dropped.toLocaleString("en-US")} lines dropped by rate limits</span> : null}
+      {data.dropped > 0 ? <span className={styles.warning}> · {data.dropped.toLocaleString("en-US")} lines dropped because the app logged too fast</span> : null}
       {perms.can("resource:update") ? (
         <>
           {" · "}
@@ -286,7 +286,7 @@ function LogSettings() {
               setOpen(true)
             }}
           >
-            Change retention
+            Change how long logs are kept
           </button>
         </>
       ) : null}
@@ -294,20 +294,20 @@ function LogSettings() {
       <TaskDialog
             open={open}
             onOpenChange={setOpen}
-            title="Log retention"
-            description="Leave a field empty to use the instance default."
+            title="How long to keep logs"
+            description="Leave a field empty to use this Kubeify’s default."
             submitLabel="Save"
             onSubmit={async () => {
               await api.put(`/resources/${resource.id}/log-settings`, { retention_days: days, max_bytes: mb ? mb * 1024 ** 2 : null })
-              notify.success("Log retention saved")
+              notify.success("Log settings saved")
               await usage.reload()
             }}
           >
-            <FormField label="Days to keep" description="1–90, never longer than the instance keeps logs.">
-              <NumberField value={days} onValueChange={(value: number | null) => setDays(value)} min={1} max={90} />
+            <FormField label="Keep logs for" description="From 1 to 90 days, and never longer than this Kubeify keeps logs.">
+              <NumberField unit="days" value={days} onValueChange={(value: number | null) => setDays(value)} min={1} max={90} />
             </FormField>
-            <FormField label="Size cap (MB)">
-              <NumberField value={mb} onValueChange={(value: number | null) => setMb(value)} min={1} />
+            <FormField label="Size limit">
+              <NumberField unit="MB" value={mb} onValueChange={(value: number | null) => setMb(value)} min={1} />
             </FormField>
           </TaskDialog>
     </>

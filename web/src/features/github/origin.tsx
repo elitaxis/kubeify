@@ -32,7 +32,7 @@ export function GithubOrigin({ origin }: { origin: DeployOrigin }) {
 export function ImageUpdateOrigin({ origin }: { origin: DeployOrigin }) {
   return (
     <span>
-      New digest of <span className="mono">{imageTag(origin)}</span>
+      New version of <span className="mono">{imageTag(origin)}</span>
       {origin.digest ? <span className="mono"> · {shortSha(origin.digest)}</span> : null}
     </span>
   )
@@ -47,7 +47,7 @@ function shortSha(digest: string): string {
 }
 
 export function originShort(origin: DeployOrigin): string {
-  if (origin.kind === "image_update") return `${imageTag(origin)} · ${origin.digest ? shortSha(origin.digest) : "new digest"}`
+  if (origin.kind === "image_update") return `${imageTag(origin)} · ${origin.digest ? shortSha(origin.digest) : "new version"}`
   return origin.kind === "pull_request" ? `PR #${origin.pull_request ?? "?"}` : origin.kind === "push" ? `push to ${origin.branch}` : "manual"
 }
 

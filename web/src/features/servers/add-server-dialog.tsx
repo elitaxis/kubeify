@@ -5,6 +5,8 @@ import Link from "next/link"
 import { useCallback, useEffect, useState } from "react"
 import { buttonClass } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
+import { DetailList, type DetailItem } from "@/components/ui/detail-list"
+import { Disclosure } from "@/components/ui/disclosure"
 import { DialogDone, TaskDialog } from "@/components/ui/dialog"
 import { CheckboxField, FormField, LabelsInput, RadioField, Segmented, TextInput } from "@/components/ui/forms"
 import { Status } from "@/components/ui/status"
@@ -13,7 +15,7 @@ import { fieldErrors } from "@/lib/api/messages"
 import type { CreatedJoinToken, ItemList, JoinToken, Org, Server } from "@/lib/api/types"
 import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
 import { countdown, JOIN_TOKENS_KEY } from "./join-tokens"
-import { parseLabel, PURPOSE_OPTIONS, type ServerPurpose } from "./model"
+import { joinReason, parseLabel, PURPOSE_OPTIONS, type ServerPurpose } from "./model"
 import styles from "./servers.module.css"
 
 const SERVERS_KEY = "/servers"
@@ -66,6 +68,19 @@ function JoinCommand({ token, onJoined }: { token: CreatedJoinToken; onJoined: (
   const joinedId = stored?.used_by_server_id
   const joined = joinedId ? servers.data?.find((server) => server.id === joinedId) : undefined
   const watching = !joined && left > 0 && stored?.state !== "revoked"
+  const details: DetailItem[] = [
+    {
+      term: "Connects to",
+      value: (
+        <span>
+          <code className="mono">{token.join_address}</code>
+          <span className={styles.muted}> · {joinReason(token)}</span>
+        </span>
+      ),
+    },
+    ...(token.shared ? [{ term: "Shared server", value: "Yes: no server terminal, and no apps that take full control of the server." }] : []),
+    { term: "Kubeify’s certificate", value: <Copyable value={token.ca_fingerprint} display={shortFingerprint(token.ca_fingerprint)} label="certificate fingerprint" /> },
+  ]
   usePolling(watching ? JOIN_TOKENS_KEY : null, WATCH_MS)
   usePolling(joinedId && !joined ? SERVERS_KEY : null, WATCH_MS)
   // The list behind the dialog shares this cache: refresh it the moment the token reports a server.
@@ -78,20 +93,18 @@ function JoinCommand({ token, onJoined }: { token: CreatedJoinToken; onJoined: (
 
   return (
     <div className={styles.joinResult}>
-      <p className={styles.joinLead}>Run this as root on the new server. It works once; it isn’t shown again after you close this.</p>
+      <p className={styles.joinLead}>Paste this in the new server’s terminal, as administrator (root). It works once and isn’t shown again after you close this.</p>
       <Copyable value={token.command} display={joinCommandDisplay(token.command)} label="join command" variant="block" />
-      <p className={styles.joinMeta}>
-        Connects to <code>{token.join_address}</code>: {token.join_address_reason}.
-      </p>
-      {token.shared ? <p className={styles.joinMeta}>Joins as a shared server: no host shell and no privileged workloads on it.</p> : null}
-      <p className={styles.joinMeta}>
-        The agent pins the CA <Copyable value={token.ca_fingerprint} display={shortFingerprint(token.ca_fingerprint)} label="CA fingerprint" />
-      </p>
+      <div className={styles.joinDetails}>
+        <Disclosure title="Details">
+          <DetailList items={details} termWidth="9rem" label="Join command details" />
+        </Disclosure>
+      </div>
       <div className={styles.joinStatus}>
         {joined ? (
           <Status tone="success" label={`${joined.name} joined`} live />
         ) : joinedId ? (
-          <Status tone="progress" label="Enrolled, loading the server…" live />
+          <Status tone="progress" label="Joined, loading the server…" live />
         ) : stored?.state === "revoked" ? (
           <Status tone="idle" label="This command was revoked" live />
         ) : left <= 0 ? (
@@ -147,7 +160,7 @@ export function AddServerDialog({ open, onOpenChange, defaultPurpose = "apps" }:
         onOpenChange(next)
       }}
       title="Add server"
-      description={created ? undefined : "Creates a single-use command that connects a Linux server running Docker."}
+      description={created ? undefined : "Creates a one-time command that connects a Linux server running Docker."}
       submitLabel="Create join command"
       size="lg"
       footer={
@@ -192,27 +205,23 @@ export function AddServerDialog({ open, onOpenChange, defaultPurpose = "apps" }:
         <JoinCommand token={created} onJoined={onJoined} />
       ) : (
         <>
-          <FormField label="Name" description="Leave empty to use the server’s host name." error={errors.name || undefined}>
+          <FormField label="Name" description="Leave empty to use the server’s own name." error={errors.name || undefined}>
             <TextInput name="server-name" mono spellCheck={false} autoCapitalize="off" placeholder="ams-2" value={name} onValueChange={(value: string) => setName(value)} autoFocus />
           </FormField>
           <RadioField label="Purpose" name="server-purpose" options={PURPOSE_OPTIONS} value={purpose} onValueChange={(value) => setPurpose(value as ServerPurpose)} />
           {errors.purpose ? <span className={styles.error}>{errors.purpose}</span> : null}
-          <FormField label="Labels" description="key=value, like zone=ams. Placement can ask for them. Space or Enter adds one." error={errors.labels || undefined}>
+          <FormField label="Labels" description="Apps can ask for servers by label. Type key=value, like zone=ams, then press Space or Enter." error={errors.labels || undefined}>
             <LabelsInput key={generation} onValueChange={setLabels} placeholder="zone=ams" />
           </FormField>
           <CheckboxField
-            label="Other orgs’ apps or builds may run here"
-            description="Turns off the host shell and privileged workloads (privileged containers, host paths, the host network) on this server. Leave it off only for a server one org uses, or one you’ll make exclusive to an org."
+            label="Let other organizations’ apps and builds run here"
+            description="Turns off the server terminal and apps that take full control of the server (privileged containers, host paths, host network). Leave it unchecked only if one organization will use this server."
             checked={shared}
             onCheckedChange={setSharedChoice}
           />
-          <div className={styles.choice}>
-            <span className={styles.choiceLabel} aria-hidden="true">
-              Expires after
-            </span>
-            <Segmented aria-label="Expires after" value={ttl} onValueChange={(value) => setTtl(String(value))} options={lifetimes} />
-            {errors.ttl ? <span className={styles.error}>{errors.ttl}</span> : null}
-          </div>
+          <FormField label="Command expires after" error={errors.ttl || undefined}>
+            <Segmented aria-label="Command expires after" value={ttl} onValueChange={(value) => setTtl(String(value))} options={lifetimes} />
+          </FormField>
         </>
       )}
     </TaskDialog>

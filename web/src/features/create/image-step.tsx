@@ -1,6 +1,5 @@
 "use client"
 
-import { Box, HardDrive } from "lucide-react"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { FormField, TextInput } from "@/components/ui/forms"
 import { errorAt } from "@/features/resources/spec-fields"
@@ -41,7 +40,7 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
   }, [setGhost, created, name, image, portNumber])
   useEffect(() => () => setGhost(null), [setGhost])
 
-  const summary = deploySummary(name.trim(), ctx, "pulls the image")
+  const summary = deploySummary(name.trim(), ctx, "then pulls and starts it")
   const blocked = !ctx.can.create
     ? `You can’t add resources to ${environment.name}.`
     : !image.trim()
@@ -93,7 +92,6 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
         <fieldset className={styles.group} disabled={created}>
         <legend className="visually-hidden">Run a Docker image</legend>
         <StepHead
-          icon={Box}
           name={name}
           onName={(value) => {
             setNameTouched(true)
@@ -104,7 +102,7 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
         >
           <EnvironmentSelect environments={ctx.environments} current={environment} onSelect={ctx.switchEnvironment} />
         </StepHead>
-        <FormField label="Image" description="Any registry. Pin a digest to deploy exactly that build." error={errorAt(flow.state.fieldErrors, "source/image")}>
+        <FormField label="Image" description="From any image registry. Add @sha256:… to run an exact version." error={errorAt(flow.state.fieldErrors, "source/image")}>
           <TextInput
             mono
             value={image}
@@ -120,7 +118,7 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
           />
         </FormField>
         <div className={styles.narrow}>
-          <FormField label="Port (optional)" description="The port the container listens on. Empty: no traffic, like a worker." error={portInvalid ? "A number from 1 to 65535." : errorAt(flow.state.fieldErrors, "ports/0/container_port")}>
+          <FormField label="Port (optional)" description="The port the app listens on. Leave empty if it receives no traffic, like a background worker." error={portInvalid ? "A number from 1 to 65535." : errorAt(flow.state.fieldErrors, "ports/0/container_port")}>
             <TextInput mono inputMode="numeric" value={port} onValueChange={(value: string) => setPort(value)} placeholder="8080" name="port" />
           </FormField>
         </div>
@@ -129,14 +127,14 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
         <fieldset className={styles.group} disabled={created}>
         <Fold title="Registry sign-in" summary={registry.username.trim() ? registry.username.trim() : "Only for private images"}>
           <div className={styles.pair}>
-            <FormField label="Registry" description="Empty: the image’s registry.">
+            <FormField label="Registry" description="Leave empty to use the image’s own registry.">
               <TextInput mono value={registry.server} onValueChange={(value: string) => setRegistry({ ...registry, server: value })} placeholder="ghcr.io" spellCheck={false} />
             </FormField>
-            <FormField label="User" description="Empty for a public image.">
+            <FormField label="User" description="Leave empty for a public image.">
               <TextInput value={registry.username} onValueChange={(value: string) => setRegistry({ ...registry, username: value })} autoComplete="off" />
             </FormField>
           </div>
-          <FormField label="Password or token" description="Stored encrypted; never shown again.">
+          <FormField label="Password or token" description="Stored encrypted and never shown again.">
             <TextInput type="password" value={registry.password} onValueChange={(value: string) => setRegistry({ ...registry, password: value })} autoComplete="new-password" />
           </FormField>
         </Fold>
@@ -158,11 +156,11 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
           {
             note:
               vars && registry.password
-                ? "Pasted variables and the registry password don’t carry over: add them after creating."
+                ? "Pasted variables and the registry password don’t carry over. Add them after creating."
                 : vars
-                  ? "Pasted variables don’t carry over: add them in Environment after creating."
+                  ? "Pasted variables don’t carry over. Add them on the Variables tab after creating."
                   : registry.password
-                    ? "The registry password doesn’t carry over: enter it again there."
+                    ? "The registry password doesn’t carry over. Enter it again there."
                     : null,
           },
         )}
@@ -180,7 +178,7 @@ export function VolumeStep({ ctx }: { ctx: StepContext }) {
   const created = Boolean(flow.state.bound)
   const { setGhost } = ctx
   useEffect(() => {
-    setGhost(created ? null : { name: name.trim() || "new volume", kind: "volume", meta: "Volume", status: "Mount it from an app’s Settings" })
+    setGhost(created ? null : { name: name.trim() || "new storage", kind: "volume", meta: "Storage", status: "Use it from an app’s settings" })
   }, [setGhost, created, name])
   useEffect(() => () => setGhost(null), [setGhost])
   const blocked = !ctx.can.create ? `You can’t add resources to ${environment.name}.` : !name.trim() ? "Give it a name." : null
@@ -204,14 +202,14 @@ export function VolumeStep({ ctx }: { ctx: StepContext }) {
     <form className={styles.form} data-add-form="" noValidate onSubmit={submit}>
       <div className={styles.formScroll} {...readOnlyScroll(created)}>
         <fieldset className={styles.formBody} disabled={created}>
-        <legend className="visually-hidden">Add a volume</legend>
-        <StepHead icon={HardDrive} name={name} onName={setName} nameError={errorAt(flow.state.fieldErrors, "name") ?? errorAt(flow.state.fieldErrors, "slug")} placeholder="data">
+        <legend className="visually-hidden">Add storage</legend>
+        <StepHead name={name} onName={setName} nameError={errorAt(flow.state.fieldErrors, "name") ?? errorAt(flow.state.fieldErrors, "slug")} placeholder="data">
           <EnvironmentSelect environments={ctx.environments} current={environment} onSelect={ctx.switchEnvironment} />
         </StepHead>
-        <p className={styles.note}>Storage that several apps in {environment.name} can mount. Nothing runs; mount it from an app’s Settings.</p>
+        <p className={styles.note}>Storage that several apps in {environment.name} can use. Nothing runs in it. Connect it to an app from the app’s settings.</p>
       </fieldset>
       </div>
-      <FlowFooter flow={flow.state} action={{ label: `Create ${name.trim() || "volume"}`, icon: "create", blocked, summary: `Creates ${name.trim() || "it"} in ${environment.name}.` }} more={ctx.more({ kind: "volume", name: name.trim() })} environment={environment.name} />
+      <FlowFooter flow={flow.state} action={{ label: `Create ${name.trim() || "storage"}`, blocked, summary: `Creates ${name.trim() || "it"} in ${environment.name}.` }} more={ctx.more({ kind: "volume", name: name.trim() })} environment={environment.name} />
     </form>
   )
 }

@@ -20,7 +20,7 @@ import {
 } from "@ui-sdk/react/dialog"
 import { useId, useState, type ReactNode } from "react"
 import { errorMessage } from "@/lib/api/messages"
-import { buttonClass, type ButtonVariant } from "./button"
+import { Button, buttonClass, type ButtonVariant } from "./button"
 import { FormField, TextInput } from "./forms"
 import styles from "./dialog.module.css"
 
@@ -115,18 +115,12 @@ export function TaskDialog({
           <div className={styles.footer}>
             {footer ?? (
               <>
-                <DialogClose className={buttonClass({ variant: "secondary" })} disabled={pending}>
+                <DialogClose className={buttonClass({ variant: "ghost" })} disabled={pending}>
                   Cancel
                 </DialogClose>
-                <button
-                  type="submit"
-                  className={buttonClass({ variant: "primary" })}
-                  disabled={submitDisabled || pending}
-                  aria-busy={pending || undefined}
-                  data-pending={pending || undefined}
-                >
+                <Button type="submit" variant="primary" disabled={submitDisabled} pending={pending}>
                   {submitLabel}
-                </button>
+                </Button>
               </>
             )}
           </div>
@@ -177,7 +171,7 @@ export function DestructiveConfirm({
   errorContent,
   confirmLabel,
   onConfirm,
-  description = "This can’t be undone. Here’s what happens:",
+  description = "This can’t be undone. This will happen:",
   trigger = true,
   triggerLabel,
   triggerSize,
@@ -266,8 +260,10 @@ export function DestructiveConfirm({
                   </p>
                 ) : null}
                 <div className={styles.footer}>
-                  <AlertDialogClose className={buttonClass({ variant: "secondary" })}>Cancel</AlertDialogClose>
-                  <button {...props}>{actionLabel}</button>
+                  <AlertDialogClose className={buttonClass({ variant: "ghost" })}>Cancel</AlertDialogClose>
+                  <button {...props} aria-busy={state.pending || undefined} data-pending={state.pending ? "" : undefined}>
+                    {actionLabel}
+                  </button>
                 </div>
               </>
             )
@@ -315,8 +311,10 @@ export function ConfirmDialog({ title, description, confirmLabel, onConfirm, ope
                 </p>
               ) : null}
               <div className={styles.footer}>
-                <AlertDialogClose className={buttonClass({ variant: "secondary" })}>Cancel</AlertDialogClose>
-                <button {...props}>{confirmLabel}</button>
+                <AlertDialogClose className={buttonClass({ variant: "ghost" })}>Cancel</AlertDialogClose>
+                <button {...props} aria-busy={state.pending || undefined} data-pending={state.pending ? "" : undefined}>
+                  {confirmLabel}
+                </button>
               </div>
             </>
           )}

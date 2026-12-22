@@ -33,7 +33,7 @@ async function open(page: Page, url: string) {
 
 test("org certificates: upload, DNS provider, wildcard order and the certificate page", async ({ page }) => {
   await open(page, "/settings/certificates")
-  await expect(page.getByRole("heading", { level: 1, name: "Certificates" })).toBeVisible()
+  await expect(page.getByRole("heading", { level: 1, name: "Domains and certificates" })).toBeVisible()
 
   // Upload: a mismatched key is refused with the reason next to the field.
   const shop = selfSigned([`shop.${zone}`, `www.shop.${zone}`], 60)
@@ -75,12 +75,12 @@ test("org certificates: upload, DNS provider, wildcard order and the certificate
   // Order a wildcard: DNS-01 is chosen for it; the closed test CA makes it fail with a reason.
   await page.getByRole("button", { name: "Order certificate" }).first().click()
   const order = page.getByRole("dialog", { name: "Order a certificate" })
-  await order.getByLabel("Names").fill(`*.${zone}`)
+  await order.getByLabel("Domain names").fill(`*.${zone}`)
   await order.getByRole("button", { name: "Order certificate" }).click()
   await expect(order).toBeHidden()
   const wildcardRow = table.getByRole("row", { name: new RegExp(`\\*\\.${zone.replace(/\./g, "\\.")}`) })
-  await expect(wildcardRow).toContainText("ACME, DNS-01")
-  await expect(wildcardRow).toContainText("Issuing failed", { timeout: 30_000 })
+  await expect(wildcardRow).toContainText("Ordered by you")
+  await expect(wildcardRow).toContainText("Couldn’t get a certificate", { timeout: 30_000 })
   await page.reload()
   await settledPage(page)
   await review(page, "certificates", shots)
@@ -106,12 +106,12 @@ test("org certificates: upload, DNS provider, wildcard order and the certificate
 test("instance certificates: ACME settings with write-only EAB, instance certificates", async ({ page }) => {
   await open(page, "/settings/instance/certificates")
   await expect(page.getByRole("heading", { level: 1, name: "Certificates" })).toBeVisible()
-  const form = page.getByRole("region", { name: "ACME" })
-  await expect(form.getByLabel("Directory URL")).toHaveValue("https://127.0.0.1:9/directory")
-  await form.getByLabel("Directory URL").fill("https://acme.zerossl.com/v2/DV90")
+  const form = page.getByRole("region", { name: "Certificate provider" })
+  await expect(form.getByLabel("ACME directory URL")).toHaveValue("https://127.0.0.1:9/directory")
+  await form.getByLabel("ACME directory URL").fill("https://acme.zerossl.com/v2/DV90")
   await form.getByLabel("Contact email").fill("ops@example.com")
   await form.getByRole("button", { name: "Save" }).click()
-  await expect(page.getByText("ACME settings saved")).toBeVisible()
+  await expect(page.getByText("Certificate provider saved")).toBeVisible()
   // ZeroSSL needs external account binding: the key is write-only once saved.
   await form.getByLabel("EAB key ID").fill("kid-e2e")
   await form.getByLabel("EAB HMAC key").fill("c2VjcmV0LWhtYWMta2V5LXZhbHVl")

@@ -32,7 +32,7 @@ export function OrgAuditScreen() {
 export function InstanceAuditScreen() {
   return (
     <>
-      <PageHeader title="Instance audit log" trail={trail} />
+      <PageHeader title="Audit log" trail={trail} />
       <SettingsBody>
         <RequireInstanceAdmin>
           <AuditLog basePath="/instance/audit" />

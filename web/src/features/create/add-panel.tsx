@@ -31,10 +31,10 @@ const titles: Record<AddStep, string> = {
   list: "New resource",
   github: "Deploy from GitHub",
   git: "Deploy from a Git URL",
-  image: "Docker image",
-  compose: "Docker Compose",
+  image: "Run a Docker image",
+  compose: "Deploy Docker Compose",
   database: "New database",
-  volume: "New volume",
+  volume: "New storage",
 }
 
 
@@ -217,10 +217,13 @@ export function AddPanel(props: AddPanelProps) {
         <h2 id="add-panel-title" tabIndex={-1} className={styles.panelTitle} data-panel-heading="">
           {heading}
         </h2>
-        <span className={styles.panelWhere}>
-          in <span translate="no">{shownEnv.name}</span>
-          {shownEnv.protected ? <Lock aria-label="protected" className={styles.lock} /> : null}
-        </span>
+        {/* The forms have an Environment field of their own: the head names it only on the list and once something was created. */}
+        {query.step === "list" || boundEnv ? (
+          <span className={styles.panelWhere}>
+            in <span translate="no">{shownEnv.name}</span>
+            {shownEnv.protected ? <Lock aria-label="protected" className={styles.lock} /> : null}
+          </span>
+        ) : null}
         <div className={styles.panelWindow}>
           {!phone && props.onToggleMaximize ? (
             <Hint

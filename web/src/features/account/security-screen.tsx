@@ -1,6 +1,5 @@
 "use client"
 
-import { Plus } from "lucide-react"
 import { useEffect, useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
@@ -66,8 +65,8 @@ export function SecurityScreen() {
       <PageHeader title="Security" trail={[{ label: "Account", href: "/account" }]} />
       <AccountBody>
         {mustEnroll && account.data && !account.data.two_factor.enabled ? (
-          <Notice tone="warning" title="Add a second factor to continue" live>
-            This instance requires two-factor authentication. Set up an authenticator app or add a passkey.
+          <Notice tone="warning" title="Set up two-factor sign-in to continue" live>
+            This Kubeify requires two-factor sign-in. Set up an authenticator app or add a passkey.
           </Notice>
         ) : null}
         {account.error ? (
@@ -95,6 +94,7 @@ function PasswordSection({ account, run }: { account: AccountView; run: ReturnTy
   const [next, setNext] = useState("")
   const [confirm, setConfirm] = useState("")
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const [saving, setSaving] = useState(false)
   return (
     <Section id="password" title="Password" description={account.has_password ? "Changing it signs out your other sessions." : "You sign in without a password. Set one as a fallback."} layout="aside">
       <form
@@ -106,6 +106,7 @@ function PasswordSection({ account, run }: { account: AccountView; run: ReturnTy
             setErrors({ confirm: "The passwords don’t match." })
             return
           }
+          setSaving(true)
           try {
             await run((proof) => api.post("/me/password", { ...proof, current_password: account.has_password ? current : (proof.current_password ?? null), new_password: next }))
             setCurrent("")
@@ -120,6 +121,8 @@ function PasswordSection({ account, run }: { account: AccountView; run: ReturnTy
             if (byField.password && !byField.new_password) byField.new_password = byField.password
             setErrors(byField)
             if (Object.keys(byField).length === 0) notify.error("Couldn’t change the password", { description: errorMessage(caught) })
+          } finally {
+            setSaving(false)
           }
         }}
       >
@@ -136,7 +139,9 @@ function PasswordSection({ account, run }: { account: AccountView; run: ReturnTy
           <TextInput type="password" name="confirm-password" autoComplete="new-password" required value={confirm} onValueChange={(value: string) => setConfirm(value)} />
         </FormField>
         <div className={styles.formActions}>
-          <Button type="submit">{account.has_password ? "Change password" : "Set password"}</Button>
+          <Button type="submit" pending={saving}>
+            {account.has_password ? "Change password" : "Set password"}
+          </Button>
         </div>
       </form>
     </Section>
@@ -154,7 +159,7 @@ function TwoFactorSection({ account, run, onChange }: { account: AccountView; ru
     <Section
       id="two-factor"
       title="Two-factor authentication"
-      description={factor.required ? "Required on this instance." : "A second step after your password: a code or a passkey."}
+      description={factor.required ? "Required on this Kubeify." : "A second step after your password: a code or a passkey."}
       layout="aside"
     >
       <div className={styles.stack}>
@@ -275,7 +280,6 @@ function PasskeysSection({ run, onChange }: { run: Run; onChange: () => Promise<
               setAdding(true)
             }}
           >
-            <Plus aria-hidden="true" />
             Add passkey
           </Button>
           {!supported ? <span className={screen.note}>This browser doesn’t support passkeys.</span> : null}

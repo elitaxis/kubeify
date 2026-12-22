@@ -4,12 +4,12 @@
 import type { MiddlewareConfig, MiddlewareKind } from "@/lib/api/types"
 
 export const KINDS: readonly { value: MiddlewareKind; label: string; hint: string }[] = [
-  { value: "forward_auth", label: "Forward auth", hint: "Ask an authentication service (TinyAuth, Authelia, oauth2-proxy…) before anything reaches the app." },
-  { value: "basic_auth", label: "Basic auth", hint: "A user name and password prompt." },
-  { value: "ip_allow_list", label: "IP allowlist", hint: "Only these client addresses get through; the others get 403." },
-  { value: "headers", label: "Headers", hint: "Add or remove request and response headers." },
-  { value: "rate_limit", label: "Rate limit", hint: "Requests per second per client address; extra ones get 429." },
-  { value: "redirect_regex", label: "Redirect", hint: "Redirect URLs matching a regular expression." },
+  { value: "forward_auth", label: "Sign-in service", hint: "Asks a sign-in service (TinyAuth, Authelia, oauth2-proxy…) before anything reaches the app." },
+  { value: "basic_auth", label: "Password prompt", hint: "Asks for a user name and password." },
+  { value: "ip_allow_list", label: "Allowed IP addresses", hint: "Only these IP addresses get through; everyone else is refused." },
+  { value: "headers", label: "HTTP headers", hint: "Adds or removes HTTP headers on requests and responses." },
+  { value: "rate_limit", label: "Request limit", hint: "Limits requests per second for each visitor; extra requests are blocked." },
+  { value: "redirect_regex", label: "Redirect", hint: "Sends visitors to another address when the URL matches a pattern." },
 ]
 
 export function kindLabel(kind: string): string {
@@ -153,7 +153,7 @@ export function summary(config: MiddlewareConfig): string {
       return `${n} ${n === 1 ? "header" : "headers"}`
     }
     case "rate_limit":
-      return `${config.average} req/s per client, burst ${config.burst}`
+      return `${config.average} requests per second per visitor, short bursts up to ${config.burst}`
     case "redirect_regex":
       return `${config.permanent ? "Permanent" : "Temporary"} redirect to ${config.replacement}`
   }
@@ -169,15 +169,15 @@ export function move<T>(list: readonly T[], index: number, delta: number): T[] {
   return next
 }
 
-/** How the edge talks to a domain's backend, in words. */
+/** How Kubeify’s web router talks to a domain's app, in words. */
 export function upstreamLabel(scheme: string | undefined, insecure: boolean | undefined): string | null {
   if (scheme !== "https") return null
-  return insecure ? "HTTPS backend (certificate not checked)" : "HTTPS backend"
+  return insecure ? "HTTPS to the app (certificate not checked)" : "HTTPS to the app"
 }
 
-/** The setup line a domain form shows: CNAME to the ingress host name when the instance has one. */
+/** The setup line a domain form shows: a CNAME to the shared address when Kubeify has one. */
 export function dnsInstruction(ingress: string | null | undefined, anyServer: boolean | undefined): string {
-  if (ingress) return `Point the name at ${ingress} with a CNAME record${anyServer ? "; every Kubeify server routes it to this app" : ""}.`
-  if (anyServer) return "Create an A or AAAA record pointing at any Kubeify server (or a CNAME to a name that does); every server routes it to this app."
-  return "Create an A or AAAA record for the name pointing at this resource’s server first; a CNAME to another name works too."
+  if (ingress) return `At your domain provider, add a CNAME record for the name pointing at ${ingress}${anyServer ? ". Every Kubeify server then routes it to this app" : ""}.`
+  if (anyServer) return "At your domain provider, add an A or AAAA record pointing at any Kubeify server (or a CNAME to a name that does). Every server then routes it to this app."
+  return "At your domain provider, add an A or AAAA record for the name pointing at this app’s server first. A CNAME to another name works too."
 }

@@ -31,12 +31,26 @@ const stepLabels: Record<string, Tone> = {
   cancelled: "idle",
 }
 
+const stepNames: Record<string, string> = {
+  pending: "Waiting",
+  running: "Running",
+  succeeded: "Done",
+  failed: "Failed",
+  rolled_back: "Rolled back",
+  skipped: "Skipped",
+  cancelled: "Cancelled",
+}
+
+export function stepLabel(state: string): string {
+  return stepNames[state] ?? state.replaceAll("_", " ")
+}
+
 export function stepTone(state: string): Tone {
   return stepLabels[state] ?? "idle"
 }
 
 export function runSummary(run: Pick<HostUpdateRun, "kind" | "items">): string {
-  if (run.kind === "reboot") return "Reboot"
+  if (run.kind === "reboot") return "Restart"
   const labels = run.items.map((i) => (i.component === "os" && i.packages.length > 0 ? `${i.packages.length === 1 ? i.packages[0]?.name : `${i.packages.length} OS packages`}` : i.label))
   return labels.join(", ")
 }
@@ -70,6 +84,13 @@ export function updatable(items: readonly UpdateItem[]): UpdateItem[] {
   return items.filter((i) => i.action === "update" && i.update_available)
 }
 
+const pruneKinds: Record<string, string> = { image: "Image", container: "Container", volume: "Storage volume", build_cache: "Build cache" }
+
+// What kind of Docker object a disk clean-up candidate is, in words.
+export function kindLabel(kind: string): string {
+  return pruneKinds[kind] ?? kind.replaceAll("_", " ")
+}
+
 export function volumePhrase(n: number): string {
   return n === 1 ? "delete 1 volume" : `delete ${n} volumes`
 }
@@ -77,4 +98,22 @@ export function volumePhrase(n: number): string {
 export function shortVersion(v: string | null | undefined): string {
   if (!v) return "—"
   return v
+}
+
+// The plan's notes arrive as sentences from the API. Each known one is said once in plain words; the planned
+// outage is left out because the dialog lists what stops. Unknown notes are shown as they are.
+export function planNote(note: string): string | null {
+  if (note.startsWith("Planned outage")) return null
+  if (note.startsWith("The Docker Engine restarts; no Kubeify workloads")) return "Docker restarts. No Kubeify apps run on this server."
+  if (note.startsWith("This server runs the control plane: the dashboard and API are unavailable")) return "This server runs Kubeify itself, so the dashboard is unavailable while Docker restarts."
+  if (note.startsWith("This server runs the control plane: the dashboard and API are down")) return "This server runs Kubeify itself, so the dashboard is unavailable until it is back."
+  const upgrade = /^Upgrades (.+?): control-plane nodes first/.exec(note)
+  if (upgrade) return `Upgrades the cluster ${upgrade[1]} one server at a time, managers first. Each server has its apps moved off first, is upgraded and checked, then takes apps again. A server that fails gets its previous k3s back.`
+  if (note.startsWith("The new kernel is only installed")) return "The new kernel is only installed. It runs after you restart the server, which you do separately."
+  if (note.startsWith("This server's agent is older than the control plane")) {
+    return "The Kubeify agent on this server is older than this Kubeify, so it doesn’t check what an update pulls in or stop at the end of a maintenance window. Update the agent first."
+  }
+  const node = /^Node (.+?) of cluster (.+?) is drained first/.exec(note)
+  if (node) return `Apps on ${node[1]} (cluster ${node[2]}) are moved off first, and it takes apps again after the restart.`
+  return note
 }

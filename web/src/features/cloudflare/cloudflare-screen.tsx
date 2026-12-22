@@ -1,6 +1,6 @@
 "use client"
 
-import { ExternalLink, Plus } from "lucide-react"
+import { ExternalLink } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useState } from "react"
@@ -129,7 +129,7 @@ function ConnectDialog({ scope, open, onOpenChange }: { scope: CloudflareScope; 
       onOpenChange={onOpenChange}
       size="lg"
       title="Connect Cloudflare"
-      description="Kubeify uses one API token for DNS records of your domains (proxied through Cloudflare where it can), Cloudflare origin certificates, per-name SSL settings and DNS-01 certificates."
+      description="One Cloudflare API token lets Kubeify keep your domains’ DNS records, send them through Cloudflare, create origin certificates and prove ownership for a certificate that covers every subdomain."
       submitLabel="Connect"
       submitDisabled={!token.trim()}
       onSubmit={async () => {
@@ -290,7 +290,7 @@ function ManageDnsSwitch({ scope, connection, canManage }: { scope: CloudflareSc
   return (
     <SwitchField
       label="Manage DNS records"
-      description="Kubeify creates and updates the records of your domains in these zones (proxied where Cloudflare can), with origin certificates and SSL Full (strict) per name. Turning it off keeps the records as they are."
+      description="Kubeify creates and updates your domains’ records in these zones, sends them through Cloudflare where it can, and sets SSL Full (strict) per name. Turning it off leaves the records as they are."
       checked={connection.manage_dns}
       disabled={!canManage || saving}
       onCheckedChange={async (checked: boolean) => {
@@ -322,10 +322,8 @@ function readDismissed(id: string): boolean {
   }
 }
 
-function ManageDnsPrompt({ scope, connection }: { scope: CloudflareScope; connection: CloudflareConnection }) {
+function ManageDnsPrompt({ scope, connection, onDismiss }: { scope: CloudflareScope; connection: CloudflareConnection; onDismiss: () => void }) {
   const [saving, setSaving] = useState(false)
-  const [dismissed, setDismissed] = useState(() => readDismissed(connection.id))
-  if (dismissed) return null
   const enable = async () => {
     setSaving(true)
     try {
@@ -344,7 +342,7 @@ function ManageDnsPrompt({ scope, connection }: { scope: CloudflareScope; connec
     } catch {
       // Private windows: hidden until the page reloads.
     }
-    setDismissed(true)
+    onDismiss()
   }
   return (
     <Notice
@@ -352,8 +350,8 @@ function ManageDnsPrompt({ scope, connection }: { scope: CloudflareScope; connec
       title="Let Kubeify manage DNS records for these zones"
       action={
         <span className={styles.actions}>
-          <Button size="sm" variant="primary" onClick={() => void enable()} disabled={saving}>
-            {saving ? "Turning on…" : "Manage DNS records"}
+          <Button size="sm" onClick={() => void enable()} pending={saving}>
+            Manage DNS records
           </Button>
           <Button size="sm" variant="ghost" onClick={dismiss} disabled={saving}>
             Not now
@@ -361,13 +359,13 @@ function ManageDnsPrompt({ scope, connection }: { scope: CloudflareScope; connec
         </span>
       }
     >
-      Kubeify then creates and updates your domains’ records in these zones itself: proxied through Cloudflare where it can, with a Cloudflare origin certificate
-      and SSL Full (strict) per name. Records Kubeify didn’t create are never changed without your say.
+      Kubeify then creates and updates your domains’ records in these zones itself, through Cloudflare where it can, with a Cloudflare origin certificate and SSL Full (strict)
+      per name. Records Kubeify didn’t create are never changed without your say.
     </Notice>
   )
 }
 
-// Organizations' domains Kubeify no longer manages through the instance's connection (the instance has several orgs now).
+// Organizations' domains Kubeify no longer manages through its own connection (there are several organizations now).
 function OrgNamesNotices({ scope, notices }: { scope: CloudflareScope; notices: OrgNamesNotice[] }) {
   if (notices.length === 0) return null
   return (
@@ -375,7 +373,7 @@ function OrgNamesNotices({ scope, notices }: { scope: CloudflareScope; notices: 
       {notices.map((n) => (
         <Notice key={n.org_id} tone="warning" title={scope.kind === "org" ? "Connect your own Cloudflare token" : `${n.org_name} needs its own Cloudflare token`}>
           {scope.kind === "org"
-            ? `${n.count === 1 ? "Your domain" : `${n.count} of your domains`} (${n.hostnames.slice(0, 3).join(", ")}${n.count > 3 ? ", …" : ""}) ${n.count === 1 ? "is" : "are"} in Cloudflare zones only the instance’s connection holds. Since this instance has several organizations, Kubeify no longer keeps those records through it; they stay at Cloudflare as they are. Connect a token for those zones here.`
+            ? `${n.count === 1 ? "Your domain" : `${n.count} of your domains`} (${n.hostnames.slice(0, 3).join(", ")}${n.count > 3 ? ", …" : ""}) ${n.count === 1 ? "is" : "are"} in Cloudflare zones that only Kubeify’s own connection holds. This Kubeify has several organizations now, so it no longer keeps those records through that connection. They stay at Cloudflare as they are. Connect a token for those zones here.`
             : n.message}
         </Notice>
       ))}
@@ -389,6 +387,7 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
   // What Kubeify still keeps at Cloudflare through the connection (a refused disconnect): disconnecting anyway leaves
   // it there. Its own state, not `dialog`: the first dialog closes (and resets `dialog`) after its action returns.
   const [leftBehind, setLeftBehind] = useState<LeftBehind | null>(null)
+  const [promptDismissed, setPromptDismissed] = useState(() => readDismissed(connection.id))
   const c = connection
   const check = async () => {
     setChecking(true)
@@ -409,12 +408,12 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
     <Section
       id={`cloudflare-${c.id}`}
       title={c.name}
-      description={c.org_id ? undefined : "Instance"}
+      description={c.org_id ? undefined : "Kubeify-wide"}
       actions={
         canManage ? (
           <span className={styles.actions}>
-            <Button size="sm" onClick={() => void check()} disabled={checking}>
-              {checking ? "Checking…" : "Check now"}
+            <Button size="sm" onClick={() => void check()} pending={checking}>
+              Check connection
             </Button>
             <ActionMenu
               label={`Actions for ${c.name}`}
@@ -439,8 +438,11 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
             Its token and zones moved here; certificates that used it keep working. Check it once to see its zones and permissions.
           </Notice>
         ) : null}
-        {canManage && !c.manage_dns && c.status !== "failed" ? <ManageDnsPrompt scope={scope} connection={c} /> : null}
-        <ManageDnsSwitch scope={scope} connection={c} canManage={canManage} />
+        {canManage && !c.manage_dns && c.status !== "failed" && !promptDismissed ? (
+          <ManageDnsPrompt scope={scope} connection={c} onDismiss={() => setPromptDismissed(true)} />
+        ) : (
+          <ManageDnsSwitch scope={scope} connection={c} canManage={canManage} />
+        )}
         <DetailList
           label={`About ${c.name}`}
           columns={2}
@@ -450,7 +452,6 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
             { term: "Token", value: c.token_kind === "account" ? "Account-owned" : c.token_kind === "user" ? "User-owned" : "—" },
             { term: "Expires", value: c.token_expires_at ? formatDate(c.token_expires_at) : "Never" },
             { term: "Accounts", value: c.accounts.map((a) => a.name || a.id).join(", ") || "—" },
-            { term: "Zones", value: String(zones) },
           ]}
         />
         {c.status !== "unchecked" && c.status !== "failed" ? (
@@ -490,7 +491,7 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
           consequences={[
             "Its token is erased.",
             "DNS records Kubeify created stay at Cloudflare as they are; Kubeify stops updating them.",
-            "Wildcard certificates of its zones fail to renew until another connection or DNS provider holds the zone.",
+            "Certificates for every subdomain of its zones fail to renew until another Cloudflare connection or DNS provider manages the zone.",
           ]}
           errorContent={(caught) => (isReason(caught, "customer_domains_in_use") ? <CustomerDomainsInUse caught={caught} /> : null)}
           onConfirm={async () => {
@@ -517,7 +518,7 @@ function ConnectionView({ scope, connection, canManage }: { scope: CloudflareSco
               Disconnect <span translate="no">{c.name}</span> anyway?
             </>
           }
-          description="Kubeify still keeps these at Cloudflare through this connection. Without its token nothing can clean them up later:"
+          description="These are still at Cloudflare through this connection. Without its token, nothing can clean them up later:"
           resourceName={c.name}
           resourceKind="Cloudflare connection"
           actionLabel="Disconnect anyway"
@@ -540,7 +541,7 @@ function CustomerDomainsInUse({ caught }: { caught: unknown }) {
   if (!resources.length) return <p className={styles.inUseLead}>{errorMessage(caught)}</p>
   return (
     <div className={styles.inUse}>
-      <p className={styles.inUseLead}>Customer domains use this connection. Turn them off in {resources.length === 1 ? "this resource" : "these resources"} first:</p>
+      <p className={styles.inUseLead}>Customer domains use this connection. Turn them off in {resources.length === 1 ? "this app" : "these apps"} first:</p>
       <ul className={styles.inUseList}>
         {resources.map((r) => (
           <li key={r.id}>
@@ -569,24 +570,23 @@ function Connections({ scope, canManage }: { scope: CloudflareScope; canManage: 
         <EmptyState
           id={`cloudflare-empty-${scope.kind}`}
           title="Cloudflare isn’t connected"
-          action={canManage ? { label: "Connect Cloudflare", onAction: () => setConnecting(true) } : { label: "Connect Cloudflare", unavailableReason: "Ask an owner or admin to connect it." }}
+          action={canManage ? { label: "Connect Cloudflare", onAction: () => setConnecting(true) } : { label: "Connect Cloudflare", unavailableReason: "Ask an organization admin to connect it." }}
         >
-          One token lets Kubeify keep your domains’ DNS records at Cloudflare, proxy them, give your servers Cloudflare origin certificates and validate wildcard
-          certificates.
+          One token lets Kubeify keep your domains’ DNS records at Cloudflare, send them through Cloudflare, give your servers origin certificates and prove you own
+          your domains.
         </EmptyState>
       ) : (
         <div className={styles.page}>
+          {items.map((c) => (
+            <ConnectionView key={c.id} scope={scope} connection={c} canManage={canManage} />
+          ))}
           {canManage ? (
             <div>
               <Button size="sm" onClick={() => setConnecting(true)}>
-                <Plus aria-hidden="true" />
                 Connect another token
               </Button>
             </div>
           ) : null}
-          {items.map((c) => (
-            <ConnectionView key={c.id} scope={scope} connection={c} canManage={canManage} />
-          ))}
           <ManagedDns scope={scope} />
         </div>
       )}
@@ -610,7 +610,7 @@ export function OrgCloudflareScreen() {
         ) : canManage ? (
           <Connections scope={{ kind: "org", orgId: org.id }} canManage />
         ) : (
-          <Notice title="Only owners and admins can see this.">Cloudflare connections hold API tokens; managing them needs the provider:manage permission.</Notice>
+          <Notice title="Only organization admins can see this.">Cloudflare connections hold API tokens. Ask an organization admin for the permission “Manage integrations and their credentials”.</Notice>
         )}
       </SettingsBody>
     </>
@@ -625,13 +625,10 @@ export function InstanceCloudflareScreen() {
         <RequireInstanceAdmin>
           <Connections scope={{ kind: "instance" }} canManage />
           <p className={styles.note}>
-            While this instance has a single organization, these connections also keep that organization’s domains (records, origin certificates, SSL rules and
-            wildcard certificates). Once a second organization exists, each organization connects its own token.
-          </p>
-          <p className={styles.note}>
-            To hide your servers’ addresses behind Cloudflare’s proxy and let only Cloudflare reach ports 80 and 443, see{" "}
+            While this Kubeify has one organization, these connections also keep that organization’s domains. Once there is a second organization, each one connects its own token. To
+            hide your servers’ addresses behind Cloudflare’s proxy, see{" "}
             <Link className="link" href={"/settings/instance/domains#cloudflare" as Route}>
-              Panel and generated domains → Cloudflare
+              Addresses → Cloudflare proxy
             </Link>
             .
           </p>

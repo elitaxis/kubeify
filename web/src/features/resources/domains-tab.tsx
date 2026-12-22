@@ -1,15 +1,16 @@
 "use client"
 
-import { ArrowDown, ArrowUp, Plus, X } from "lucide-react"
+import { ArrowDown, ArrowUp, X } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
-import { useState, type CSSProperties, type ReactNode } from "react"
+import { useState, type ReactNode } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { Copyable } from "@/components/ui/copyable"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
-import { FormField, NumberField, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { Disclosure } from "@/components/ui/disclosure"
+import { FormField, NumberField, SelectInput, SwitchField, TextInput, CodeEditor, FieldRow } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Status, type Tone } from "@/components/ui/status"
@@ -39,31 +40,26 @@ import { invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import { domainsKey, exposure, exposureLabel, privateAddress, refreshDomains, routed, servicesPhrase, useGenerateDomain } from "./address"
 import { CustomerDomains } from "./customer-domains"
+import { PasswordUsers, type UserDraft } from "./password-users"
 import { useResourceLinks } from "./links"
 import { serverName, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
 type WwwRedirect = "none" | "www_to_apex" | "apex_to_www"
 
-interface UserDraft {
-  username: string
-  password: string
-  stored: boolean
-}
-
 const dnsTone: Record<string, Tone> = { ok: "success", proxied: "idle", mismatch: "warning", unresolved: "warning", unknown: "idle" }
-const dnsLabel: Record<string, string> = { ok: "Points to Kubeify", proxied: "Behind Cloudflare", mismatch: "Points elsewhere", unresolved: "Not resolving", unknown: "Address unknown" }
+const dnsLabel: Record<string, string> = { ok: "Points to Kubeify", proxied: "Through Cloudflare", mismatch: "Points elsewhere", unresolved: "Doesn’t resolve", unknown: "Address unknown" }
 
 function summary(d: Domain): string {
   const parts: string[] = []
   parts.push(d.https_redirect ? "HTTPS only" : "HTTP and HTTPS")
   if (d.www_alias) parts.push(`${d.www_alias} redirects here`)
   if (d.path_prefix !== "/" && d.strip_prefix) parts.push("prefix removed")
-  if (d.basic_auth_users.length) parts.push(`basic auth (${d.basic_auth_users.length})`)
+  if (d.basic_auth_users.length) parts.push(`password prompt (${d.basic_auth_users.length})`)
   if (d.ip_allowlist.length) parts.push(`${d.ip_allowlist.length} allowed ${d.ip_allowlist.length === 1 ? "range" : "ranges"}`)
-  if (d.rate_limit) parts.push(`${d.rate_limit.average} req/s per client`)
+  if (d.rate_limit) parts.push(`${d.rate_limit.average} requests per second per visitor`)
   const headers = Object.keys(d.request_headers).length + Object.keys(d.response_headers).length
-  if (headers) parts.push(`${headers} ${headers === 1 ? "header" : "headers"}`)
+  if (headers) parts.push(`${headers} HTTP ${headers === 1 ? "header" : "headers"}`)
   if (d.middlewares.length) parts.push(d.middlewares.map((m) => m.name).join(" → "))
   const upstream = upstreamLabel(d.upstream_scheme, d.upstream_insecure_skip_verify)
   if (upstream) parts.push(upstream)
@@ -122,7 +118,7 @@ function DnsState({ domain, check, brief = false }: { domain: Domain; check: Dns
 
 export function DomainsTab() {
   const { resource } = useResource()
-  if (resource.kind === "volume") return <p className={styles.later}>Volumes have no domains.</p>
+  if (resource.kind === "volume") return <p className={styles.later}>Storage has no domains.</p>
   return <DomainsPanel />
 }
 
@@ -157,7 +153,7 @@ function DomainsPanel() {
         delete next[d.id]
         return next
       })
-      notify.error("DNS check failed", { description: errorMessage(caught) })
+      notify.error("Couldn’t check the DNS record", { description: errorMessage(caught) })
     }
   }
 
@@ -196,14 +192,14 @@ function DomainsPanel() {
     },
     {
       key: "target",
-      header: "Target",
+      header: "Sends traffic to",
       mono: true,
       hideOnNarrow: true,
       cell: (row) => `${row.component ? `${row.component}:` : ""}${row.target_port}`,
     },
     {
       key: "certificate",
-      header: "Certificate",
+      header: "HTTPS certificate",
       hideOnNarrow: true,
       cell: (row) => {
         const status = certFor(row.hostname)
@@ -257,27 +253,25 @@ function DomainsPanel() {
   return (
     <div className={styles.panel}>
       {routing?.last_error ? (
-        <Notice tone="danger" title="The server’s edge router didn’t apply the latest routing">
+        <Notice tone="danger" title="The server didn’t apply the latest web traffic settings">
           {routing.last_error} Kubeify retries on its own.
         </Notice>
       ) : null}
-      {routing?.warnings.length ? <Notice tone="warning" title="Routing warnings">{routing.warnings.join(" ")}</Notice> : null}
+      {routing?.warnings.length ? <Notice tone="warning" title="Warnings about web traffic">{routing.warnings.join(" ")}</Notice> : null}
       <Section
         id="domains"
         title="Domains"
-        description={list.data ? String(list.data.domains.length) : undefined}
         actions={
           <span className={styles.inline}>
             {routing && count > 0 ? (
               applying ? (
                 <Status tone="progress" label="Applying" live />
               ) : routing.in_sync && routing.revision > 0 ? (
-                <Status tone="success" label="Edge up to date" />
+                <Status tone="success" label="Up to date" />
               ) : null
             ) : null}
             {canManage && !(list.data && (list.data.domains ?? []).length === 0) ? (
               <Button size="sm" onClick={() => setEditing("new")} disabled={!resource.server_id}>
-                <Plus aria-hidden="true" />
                 Add domain
               </Button>
             ) : null}
@@ -299,7 +293,7 @@ function DomainsPanel() {
           />
         )}
         {list.data?.domains?.length ? (
-          <p className={styles.tableNote}>Changes apply within seconds, without a deploy. Certificates are issued once a name resolves to the server.</p>
+          <p className={styles.tableNote}>Changes apply within seconds, without a deploy. A certificate is issued once the name points to the server.</p>
         ) : null}
       </Section>
       {resource.kind === "app" || resource.kind === "service" ? <CustomerDomains /> : null}
@@ -321,7 +315,7 @@ function DomainsPanel() {
           open
           onOpenChange={(open) => (open ? undefined : setDeleting(null))}
           title={`Remove ${deleting.hostname}${deleting.path_prefix === "/" ? "" : deleting.path_prefix}?`}
-          description="Requests for it stop reaching this resource within seconds. Its certificate is kept until it expires."
+          description="Visitors to it stop reaching this app within seconds. Its HTTPS certificate is kept until it expires."
           confirmLabel="Remove domain"
           tone="danger"
           onConfirm={async () => {
@@ -364,44 +358,44 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
     reason === "no_generated_base" ? (
       instanceAdmin ? (
         <>
-          Generated names need a wildcard base or sslip.io names. sslip.io names like <span className="mono">{sslipExample}</span> work without DNS setup;
-          turning them on {publishesNow(sslip.waiting) ?? "also names apps already waiting for one"}. Or{" "}
+          Generated addresses aren’t set up yet. Instant addresses (sslip.io) such as <span className="mono">{sslipExample}</span> need no DNS setup, but turning them on{" "}
+          {publishesNow(sslip.waiting) ?? "also names apps already waiting for one"}. Or{" "}
           <Link className="link" href={"/settings/instance/domains" as Route}>
-            set a wildcard base
+            set a domain for generated addresses
           </Link>
           .
         </>
       ) : orgPerms.can("settings:manage") ? (
         <>
-          Generated names need a wildcard base. Set your organization’s own in{" "}
+          Generated addresses need a domain of your own. Set one in{" "}
           <Link className="link" href={"/settings/certificates#generated-domains" as Route}>
-            Settings → Domains and certificates
+            Settings, Domains and certificates
           </Link>
-          , or ask an instance admin for one.
+          , or ask a Kubeify admin for one.
         </>
       ) : (
-        "Generated names need a wildcard base, which an org or instance admin sets up. Ask one of them."
+        "Generated addresses need a domain that an organization admin or a Kubeify admin sets up. Ask one of them."
       )
     ) : reason === "no_public_address" ? (
       instanceAdmin && resource.server_id ? (
         <>
-          sslip.io names are made from the server’s public IP address, and {server ?? "its server"} has none Kubeify can use. Set it in{" "}
+          Instant addresses (sslip.io) are made from the server’s public IP address, and {server ?? "its server"} has none Kubeify can use. Set it in{" "}
           <Link className="link" href={`/servers/${resource.server_id}/settings#server-routing` as Route}>
-            {server ?? "the server"} → Settings
+            {server ?? "the server"}, Settings
           </Link>
           .
         </>
       ) : (
-        "sslip.io names need the server’s public IP address, which an instance admin sets in the server’s settings."
+        "Instant addresses (sslip.io) need the server’s public IP address, which a Kubeify admin sets in the server’s settings."
       )
     ) : portless ? (
       <>
-        {resource.name} has no port to publish. Add one in <Link className="link" href={links.tab(resource.id, "settings")}>Settings</Link>.
+        {resource.name} has no port, so it can’t get an address. Add a port in <Link className="link" href={links.tab(resource.id, "settings")}>Settings</Link>.
       </>
     ) : reason === "not_placed" ? (
-      "Deploy it first: domains route to the server it runs on."
+      "Deploy it first. Addresses point to the server it runs on."
     ) : reason === "compose" ? (
-      "A compose stack is published per service: add a domain that names the service."
+      "A compose app gets an address per service: add a domain that names the service."
     ) : null
 
   if (!routed(resource)) {
@@ -411,8 +405,8 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
   // One row of actions with one primary: a generated name when one can be made, else (for instance admins, with no
   // base) sslip.io names; your own name beside it.
   const primary = canGenerate ? (
-    <Button variant="primary" size="sm" onClick={() => void generate()} disabled={generating}>
-      {generating ? "Generating…" : "Generate domain"}
+    <Button variant="primary" size="sm" onClick={() => void generate()} pending={generating}>
+      Generate domain
     </Button>
   ) : sslip.enabled ? (
     sslip.button
@@ -424,7 +418,7 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
           <strong>{exposureLabel(reach)}.</strong> Anyone who can reach {at} can open {servicesPhrase(reach.services) ?? resource.name} there, without a domain
           {address ? (
             <>
-              ; resources in {where} use <Copyable value={address} label="private address" />
+              . Other apps in {where} use <Copyable value={address} label="private address" />
             </>
           ) : null}
           .
@@ -435,7 +429,7 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
         </p>
       ) : (
         <p>
-          <strong>Private.</strong> Only resources in {where} can reach {resource.name}
+          <strong>Private.</strong> Only other apps in {where} can reach {resource.name}
           {address ? (
             <>
               , at <Copyable value={address} label="private address" />
@@ -455,13 +449,12 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
           {primary}
           {onAdd ? (
             <Button variant={primary ? "secondary" : "primary"} size="sm" onClick={onAdd}>
-              <Plus aria-hidden="true" />
               Add custom domain
             </Button>
           ) : null}
         </div>
       ) : !onAdd && !primary ? (
-        <p className={styles.muted}>Someone who can manage domains can publish it.</p>
+        <p className={styles.muted}>Ask someone who can manage domains to give it an address.</p>
       ) : null}
       {sslip.dialog}
     </div>
@@ -501,7 +494,7 @@ function useSslipNames(resourceId: string, enabled: boolean): { enabled: boolean
   const [confirming, setConfirming] = useState(false)
   const turnOn = async () => {
     await api.put("/instance/routing", { sslip_enabled: true })
-    notify.success("sslip.io names are on", {
+    notify.success("Instant addresses (sslip.io) are on", {
       description: waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for a name.` : "Nothing else was published.",
     })
     await invalidate(domainsKey(resourceId), "/instance/routing")
@@ -510,8 +503,8 @@ function useSslipNames(resourceId: string, enabled: boolean): { enabled: boolean
     <Button
       variant="primary"
       size="sm"
-      disabled={saving || !settings.data}
-      aria-busy={saving || undefined}
+      disabled={!settings.data}
+      pending={saving}
       onClick={async () => {
         if (waiting?.resources) {
           setConfirming(true)
@@ -521,16 +514,16 @@ function useSslipNames(resourceId: string, enabled: boolean): { enabled: boolean
         try {
           await turnOn()
         } catch (caught) {
-          notify.error("Couldn’t turn on sslip.io names", { description: errorMessage(caught) })
+          notify.error("Couldn’t turn on instant addresses", { description: errorMessage(caught) })
         } finally {
           setSaving(false)
         }
       }}
     >
-      Use sslip.io names
+      Use instant addresses (sslip.io)
     </Button>
   )
-  const dialog = waiting?.resources ? <PublishConfirm value={waiting} open={confirming} onOpenChange={setConfirming} confirmLabel="Use sslip.io names" onConfirm={turnOn} /> : null
+  const dialog = waiting?.resources ? <PublishConfirm value={waiting} open={confirming} onOpenChange={setConfirming} confirmLabel="Use instant addresses" onConfirm={turnOn} /> : null
   return { enabled, waiting, button, dialog }
 }
 
@@ -581,10 +574,18 @@ function DomainDialog({
   const host = hostname.trim().toLowerCase()
   const apex = host.startsWith("www.") ? host.slice(4) : host
   const wwwOptions = [
-    { value: "none", label: "No www redirect" },
+    { value: "none", label: "No redirect" },
     { value: "www_to_apex", label: host && !host.startsWith("www.") ? `www.${host} → ${host}` : "www → this name", disabled: host.startsWith("www.") || host.startsWith("*.") },
     { value: "apex_to_www", label: host.startsWith("www.") ? `${apex} → ${host}` : "Apex → this www name", disabled: !host.startsWith("www.") },
   ]
+
+  // Each fold is open from the start when something in it is set, and opens by itself when something in it is wrong.
+  const [httpsOpen] = useState(() => Boolean(domain && (!domain.https_redirect || domain.www_redirect !== "none" || domain.upstream_scheme === "https" || (domain.cloudflare_proxy ?? "auto") !== "auto" || domain.cloudflare.length)))
+  const [accessOpen] = useState(() => Boolean(domain && (domain.basic_auth_users.length || domain.ip_allowlist.length || domain.rate_limit || domain.middlewares.length)))
+  const [headersOpen] = useState(() => Boolean(domain && (Object.keys(domain.request_headers).length || Object.keys(domain.response_headers).length)))
+  const httpsWrong = ["cloudflare_proxy", "www_redirect", "upstream_scheme", "upstream_insecure_skip_verify"].some((field) => errors[field])
+  const accessWrong = ["middlewares", "basic_auth", "ip_allowlist", "rate_limit"].some((field) => errors[field])
+  const headersWrong = ["request_headers", "response_headers"].some((field) => errors[field])
 
   const checkDns = async () => {
     setDns("checking")
@@ -632,7 +633,7 @@ function DomainDialog({
         try {
           if (domain) await api.put(`/domains/${domain.id}`, body)
           else await api.post(`/resources/${resource.id}/domains`, body)
-          notify.success(domain ? `Saved ${host}` : `Added ${host}`, { description: "The edge router picks it up within seconds." })
+          notify.success(domain ? `Saved ${host}` : `Added ${host}`, { description: "It starts working within seconds." })
           await onSaved()
         } catch (caught) {
           const byField = domainErrors(caught)
@@ -643,8 +644,8 @@ function DomainDialog({
         }
       }}
     >
-      <FormField label="Domain" error={errors.hostname} description="A name like app.example.com, or *.example.com for every subdomain.">
-        <div className={styles.inputRow}>
+      <FieldRow>
+        <FormField label="Domain" error={errors.hostname} description="A name like app.example.com, or *.example.com for every subdomain.">
           <TextInput
             mono
             value={hostname}
@@ -658,18 +659,18 @@ function DomainDialog({
             placeholder="app.example.com"
             name="domain-hostname"
           />
-          <Button onClick={() => void checkDns()} disabled={!host || dns === "checking"}>
-            Check DNS
-          </Button>
-        </div>
-      </FormField>
+        </FormField>
+        <Button onClick={() => void checkDns()} disabled={!host} pending={dns === "checking"}>
+          Check DNS
+        </Button>
+      </FieldRow>
       {dns === "checking" ? <Status tone="progress" label="Looking up…" live /> : dns ? <DnsResult check={dns} /> : null}
       <div className={styles.formPair}>
-        <FormField label="Path prefix" error={errors.path_prefix} description="/ routes every path.">
+        <FormField label="Path prefix" error={errors.path_prefix} description="Use / to send every path to the app.">
           <TextInput mono value={pathPrefix} onValueChange={(next: string) => setPathPrefix(next)} spellCheck={false} placeholder="/" name="domain-path" />
         </FormField>
         {ports.length > 0 && !compose ? (
-          <FormField label="Container port" error={errors.target_port}>
+          <FormField label="Port in the app" error={errors.target_port}>
             <SelectInput
               options={ports.map((p) => ({ value: String(p), label: String(p) }))}
               value={port === null ? null : String(port)}
@@ -677,7 +678,7 @@ function DomainDialog({
             />
           </FormField>
         ) : (
-          <FormField label="Container port" error={errors.target_port}>
+          <FormField label="Port in the app" error={errors.target_port}>
             <NumberField value={port} onValueChange={(next: number | null) => setPort(next)} min={1} max={65535} format={{ useGrouping: false }} />
           </FormField>
         )}
@@ -690,152 +691,131 @@ function DomainDialog({
       {pathPrefix.trim() !== "/" && pathPrefix.trim() !== "" ? (
         <SwitchField label="Remove the prefix" description={`The app sees /x instead of ${pathPrefix.trim()}/x.`} checked={strip} onCheckedChange={(checked: boolean) => setStrip(checked)} />
       ) : null}
-      <p className={styles.dialogDivider}>TLS and backend</p>
-      {isDatabase ? null : (
-        <FormField
-          label="Cloudflare proxy"
-          error={errors.cloudflare_proxy}
-          description={
-            domain?.cloudflare.length
-              ? "Kubeify manages this name’s record at Cloudflare. Proxied names get a Cloudflare origin certificate and SSL Full (strict) for this name only; DNS only uses Let’s Encrypt."
-              : "Applies when a Cloudflare connection manages this name’s zone (Settings → Cloudflare). Automatic proxies names Cloudflare’s free certificate covers."
-          }
-        >
-          <SelectInput aria-label="Cloudflare proxy" options={PROXY_OPTIONS} value={proxy} onValueChange={(next) => setProxy((next as ProxyChoice | null) ?? "auto")} />
-        </FormField>
-      )}
-      {(domain?.cloudflare ?? []).map((n) =>
-        n.state === "conflict" ? (
-          <Notice key={n.hostname} tone="warning" title={`${n.hostname} has records Kubeify didn’t create`}>
-            <p>
-              {recordsText(n.conflicts)}. Kubeify leaves them alone until you take them over; then it points them at your servers{n.proxied ? " through Cloudflare" : ""}.
-              {n.ssl_strict_rule && n.proxied_live ? " Kubeify keeps its SSL Full (strict) rule for this live name meanwhile." : ""}
-            </p>
-            <TakeOverButton name={n} onDone={onSaved} />
-          </Notice>
-        ) : unapprovedOverlap(n).length > 0 ? (
-          <Notice
-            key={n.hostname}
-            tone="warning"
-            title={n.ssl_strict_rule ? `${n.hostname}’s SSL rule also covers names Kubeify doesn’t manage` : `${n.hostname}’s SSL rule would cover names Kubeify doesn’t manage`}
-          >
-            <p>
-              {n.ssl_strict_rule
-                ? `Kubeify keeps the rule (the site is live): ${unapprovedOverlap(n).join(", ")} get SSL Full (strict) too. Accept them, or move them out from under ${n.hostname.slice(2)}.`
-                : n.detail}
-            </p>
-            <WildcardRuleButton name={n} onDone={onSaved} />
-          </Notice>
-        ) : n.trust_conflict ? (
-          <Notice key={n.hostname} tone="warning" title={`${n.hostname} uses another origin-pull certificate`}>
-            <p>{n.trust_conflict}</p>
-            <OriginPullTakeOverButton name={n} onDone={onSaved} />
-          </Notice>
-        ) : n.adopted_dns_only ? (
-          <Notice key={n.hostname} tone="idle" title={`${n.hostname} stays DNS only (adopted)`}>
-            <p>Its record already pointed at your servers, so Kubeify adopted it as it was. Switch it to proxied to hide your servers behind Cloudflare.</p>
-            <ProxyAdoptedButton name={n} onDone={onSaved} />
-          </Notice>
-        ) : n.state !== "ok" || n.warning ? (
-          <ManagedNameStatus key={n.hostname} name={n} />
-        ) : null,
-      )}
-      <SwitchField
-        label="Redirect HTTP to HTTPS"
-        description="Off serves plain HTTP too. Certificate challenges always work over HTTP."
-        checked={httpsRedirect}
-        onCheckedChange={(checked: boolean) => setHttpsRedirect(checked)}
-      />
-      <FormField label="www redirect" error={errors.www_redirect}>
-        <SelectInput options={wwwOptions} value={www} onValueChange={(next) => setWww((next as WwwRedirect | null) ?? "none")} />
-      </FormField>
-      <FormField
-        label="Backend protocol"
-        error={errors.upstream_scheme}
-        description="How the edge connects to the container. HTTPS for apps that only serve TLS on their port (Warpgate’s web UI, for example)."
-      >
-        <SelectInput
-          aria-label="Backend protocol"
-          options={[
-            { value: "http", label: "HTTP" },
-            { value: "https", label: "HTTPS" },
-          ]}
-          value={scheme}
-          onValueChange={(next) => setScheme(next === "https" ? "https" : "http")}
-        />
-      </FormField>
-      {scheme === "https" ? (
-        <SwitchField
-          label="Skip the backend’s certificate check"
-          description="For a self-signed certificate. Traffic stays encrypted, but the edge can’t tell it’s talking to your app. Not available in Kubernetes environments."
-          checked={insecure}
-          onCheckedChange={(checked: boolean) => setInsecure(checked)}
-        />
-      ) : null}
-      {errors.upstream_insecure_skip_verify ? (
-        <Notice tone="danger" title="Can’t skip the certificate check here">
-          {errors.upstream_insecure_skip_verify}
-        </Notice>
-      ) : null}
-      <p className={styles.dialogDivider}>Access, limits and headers</p>
-      {isDatabase ? null : (
-        <MiddlewarePicker chain={chain} onChange={setChain} available={available.data?.middlewares ?? []} error={errors.middlewares} loading={!available.data && !available.error} />
-      )}
-      <FormField label="Basic auth" error={errors.basic_auth} description={users.length ? "Leave a stored user’s password empty to keep it." : "Ask for a user name and password before anything reaches the app."}>
-        <div className={styles.listEditor}>
-          {users.map((user, index) => (
-            <div key={index} className={styles.listRow} style={{ "--cols": 2 } as CSSProperties}>
-              <FormField label="User">
-                <TextInput value={user.username} onValueChange={(next: string) => setUsers(users.map((u, at) => (at === index ? { ...u, username: next } : u)))} autoCapitalize="off" spellCheck={false} />
+      <div className={styles.folds}>
+        <Disclosure title="HTTPS and Cloudflare" defaultOpen={httpsOpen || httpsWrong} key={httpsWrong ? "https-wrong" : "https"}>
+          <div className={styles.form}>
+            {isDatabase ? null : (
+              <FormField
+                label="Cloudflare"
+                error={errors.cloudflare_proxy}
+                description={
+                  domain?.cloudflare.length
+                    ? "Kubeify manages this name’s record at Cloudflare. Through Cloudflare gets a Cloudflare origin certificate and strict encryption for this name only. Direct (DNS only) uses Let’s Encrypt."
+                    : "Used when a Cloudflare connection manages this name’s domain (Settings, Cloudflare). Automatic goes through Cloudflare for names its free certificate covers."
+                }
+              >
+                <SelectInput aria-label="Cloudflare" options={PROXY_OPTIONS} value={proxy} onValueChange={(next) => setProxy((next as ProxyChoice | null) ?? "auto")} />
               </FormField>
-              <FormField label="Password">
-                <TextInput
-                  type="password"
-                  value={user.password}
-                  onValueChange={(next: string) => setUsers(users.map((u, at) => (at === index ? { ...u, password: next } : u)))}
-                  autoComplete="new-password"
-                  placeholder={user.stored ? "Unchanged" : "8 characters or more"}
-                />
-              </FormField>
-              <Button variant="ghost" size="sm" iconOnly aria-label={`Remove user ${user.username || index + 1}`} onClick={() => setUsers(users.filter((_, at) => at !== index))}>
-                <X aria-hidden="true" />
-              </Button>
-            </div>
-          ))}
-          <div>
-            <Button size="sm" onClick={() => setUsers([...users, { username: "", password: "", stored: false }])}>
-              <Plus aria-hidden="true" />
-              Add user
-            </Button>
+            )}
+            {(domain?.cloudflare ?? []).map((n) =>
+              n.state === "conflict" ? (
+                <Notice key={n.hostname} tone="warning" title={`${n.hostname} has records Kubeify didn’t create`}>
+                  <p>
+                    {recordsText(n.conflicts)}. Kubeify leaves them alone until you take them over; then it points them at your servers{n.proxied ? " through Cloudflare" : ""}.
+                    {n.ssl_strict_rule && n.proxied_live ? " Kubeify keeps its strict encryption rule for this live name meanwhile." : ""}
+                  </p>
+                  <TakeOverButton name={n} onDone={onSaved} />
+                </Notice>
+              ) : unapprovedOverlap(n).length > 0 ? (
+                <Notice
+                  key={n.hostname}
+                  tone="warning"
+                  title={n.ssl_strict_rule ? `${n.hostname}’s encryption rule also covers names Kubeify doesn’t manage` : `${n.hostname}’s encryption rule would cover names Kubeify doesn’t manage`}
+                >
+                  <p>
+                    {n.ssl_strict_rule
+                      ? `Kubeify keeps the rule (the site is live): ${unapprovedOverlap(n).join(", ")} get strict encryption too. Accept them, or move them out from under ${n.hostname.slice(2)}.`
+                      : n.detail}
+                  </p>
+                  <WildcardRuleButton name={n} onDone={onSaved} />
+                </Notice>
+              ) : n.trust_conflict ? (
+                <Notice key={n.hostname} tone="warning" title={`${n.hostname} uses another origin-pull certificate`}>
+                  <p>{n.trust_conflict}</p>
+                  <OriginPullTakeOverButton name={n} onDone={onSaved} />
+                </Notice>
+              ) : n.adopted_dns_only ? (
+                <Notice key={n.hostname} tone="idle" title={`${n.hostname} stays direct (DNS only)`}>
+                  <p>Its record already pointed at your servers, so Kubeify kept it as it was. Switch it to go through Cloudflare to hide your servers behind it.</p>
+                  <ProxyAdoptedButton name={n} onDone={onSaved} />
+                </Notice>
+              ) : n.state !== "ok" || n.warning ? (
+                <ManagedNameStatus key={n.hostname} name={n} />
+              ) : null,
+            )}
+            <SwitchField label="Redirect HTTP to HTTPS" description="When off, the site also works over plain HTTP." checked={httpsRedirect} onCheckedChange={(checked: boolean) => setHttpsRedirect(checked)} />
+            <FormField label="www redirect" error={errors.www_redirect}>
+              <SelectInput options={wwwOptions} value={www} onValueChange={(next) => setWww((next as WwwRedirect | null) ?? "none")} />
+            </FormField>
+            <FormField
+              label="How Kubeify connects to the app"
+              error={errors.upstream_scheme}
+              description="Choose HTTPS for apps that only serve encrypted connections on their port (Warpgate’s web UI, for example)."
+            >
+              <SelectInput
+                aria-label="How Kubeify connects to the app"
+                options={[
+                  { value: "http", label: "HTTP" },
+                  { value: "https", label: "HTTPS" },
+                ]}
+                value={scheme}
+                onValueChange={(next) => setScheme(next === "https" ? "https" : "http")}
+              />
+            </FormField>
+            {scheme === "https" ? (
+              <SwitchField
+                label="Don’t check the app’s certificate"
+                description="For a self-signed certificate. Traffic stays encrypted, but Kubeify can’t tell it’s talking to your app. Not available in Kubernetes environments."
+                checked={insecure}
+                onCheckedChange={(checked: boolean) => setInsecure(checked)}
+              />
+            ) : null}
+            {errors.upstream_insecure_skip_verify ? (
+              <Notice tone="danger" title="Can’t skip the certificate check here">
+                {errors.upstream_insecure_skip_verify}
+              </Notice>
+            ) : null}
           </div>
-        </div>
-      </FormField>
-      <FormField label="Allowed client addresses" error={errors.ip_allowlist} description="IPs or ranges like 203.0.113.0/24, one per line. Empty allows everyone.">
-        <textarea className={`${styles.code} ${styles.codeShort}`} value={allowlist} onChange={(event) => setAllowlist(event.target.value)} spellCheck={false} name="domain-allowlist" />
-      </FormField>
-      <SwitchField label="Rate limit" description="Per client address; extra requests get 429." checked={limited} onCheckedChange={(checked: boolean) => setLimited(checked)} />
-      {limited ? (
-        <div className={styles.formPair}>
-          <FormField label="Requests per second" error={errors.rate_limit}>
-            <NumberField value={average} onValueChange={(next: number | null) => setAverage(next)} min={1} max={100000} format={{ useGrouping: false }} />
-          </FormField>
-          <FormField label="Burst">
-            <NumberField value={burst} onValueChange={(next: number | null) => setBurst(next)} min={1} max={100000} format={{ useGrouping: false }} />
-          </FormField>
-        </div>
-      ) : null}
-      <FormField label="Request headers" error={errors.request_headers} description="Name: value, one per line. An empty value removes the header.">
-        <textarea className={`${styles.code} ${styles.codeShort}`} value={requestHeaders} onChange={(event) => setRequestHeaders(event.target.value)} spellCheck={false} name="domain-request-headers" />
-      </FormField>
-      <FormField label="Response headers" error={errors.response_headers}>
-        <textarea className={`${styles.code} ${styles.codeShort}`} value={responseHeaders} onChange={(event) => setResponseHeaders(event.target.value)} spellCheck={false} name="domain-response-headers" />
-      </FormField>
+        </Disclosure>
+        <Disclosure title="Who can visit" defaultOpen={accessOpen || accessWrong} key={accessWrong ? "access-wrong" : "access"}>
+          <div className={styles.form}>
+            {isDatabase ? null : (
+              <MiddlewarePicker chain={chain} onChange={setChain} available={available.data?.middlewares ?? []} error={errors.middlewares} loading={!available.data && !available.error} />
+            )}
+            <PasswordUsers id="domain-users" title="Password prompt" users={users} onChange={setUsers} error={errors.basic_auth} />
+            <FormField label="Allowed IP addresses" error={errors.ip_allowlist} description="Addresses or ranges like 203.0.113.0/24, one per line. Leave empty to allow everyone.">
+              <CodeEditor rows={3} value={allowlist} onChange={(event) => setAllowlist(event.target.value)} spellCheck={false} name="domain-allowlist" />
+            </FormField>
+            <SwitchField label="Request limit" description="Per visitor address. Requests over the limit are blocked." checked={limited} onCheckedChange={(checked: boolean) => setLimited(checked)} />
+            {limited ? (
+              <div className={styles.formPair}>
+                <FormField label="Requests allowed" error={errors.rate_limit}>
+                  <NumberField unit="per second" value={average} onValueChange={(next: number | null) => setAverage(next)} min={1} max={100000} format={{ useGrouping: false }} />
+                </FormField>
+                <FormField label="Short bursts up to">
+                  <NumberField unit="requests" value={burst} onValueChange={(next: number | null) => setBurst(next)} min={1} max={100000} format={{ useGrouping: false }} />
+                </FormField>
+              </div>
+            ) : null}
+          </div>
+        </Disclosure>
+        <Disclosure title="HTTP headers" defaultOpen={headersOpen || headersWrong} key={headersWrong ? "headers-wrong" : "headers"}>
+          <div className={styles.form}>
+            <FormField label="Request headers" error={errors.request_headers} description="Sent to the app. One Name: value per line. An empty value removes the header.">
+              <CodeEditor rows={3} value={requestHeaders} onChange={(event) => setRequestHeaders(event.target.value)} spellCheck={false} name="domain-request-headers" />
+            </FormField>
+            <FormField label="Response headers" error={errors.response_headers} description="Sent to visitors, in the same format.">
+              <CodeEditor rows={3} value={responseHeaders} onChange={(event) => setResponseHeaders(event.target.value)} spellCheck={false} name="domain-response-headers" />
+            </FormField>
+          </div>
+        </Disclosure>
+      </div>
     </TaskDialog>
   )
 }
 
-// The ordered named middlewares of a domain (decision n61): they run after the domain's own allowlist, rate limit
-// and basic auth, top to bottom. Defined in Settings → Domains and certificates.
+// The ordered access rules of a domain (decision n61): they run after the domain's own allowed IP addresses, request
+// limit and password prompt, top to bottom. Defined in Settings, Domains and certificates.
 function MiddlewarePicker({
   chain,
   onChange,
@@ -850,49 +830,50 @@ function MiddlewarePicker({
   loading: boolean
 }) {
   const unused = available.filter((m) => !chain.some((c) => c.id === m.id))
+  const hint =
+    available.length || chain.length
+      ? "They run in this order, after the password prompt, allowed IP addresses and request limit below."
+      : loading
+        ? "Loading…"
+        : "None yet. Add them in Settings, Domains and certificates (a sign-in service, for example)."
   return (
-    <FormField
-      label="Middlewares"
-      error={error}
-      description={
-        available.length || chain.length
-          ? "Run in this order, after the allowlist, rate limit and basic auth below."
-          : loading
-            ? "Loading…"
-            : "None defined yet. Add them in Settings → Domains and certificates (a TinyAuth forward-auth, for example)."
-      }
-    >
-      <div className={styles.listEditor}>
-        {chain.map((m, index) => (
-          <div key={m.id} className={styles.middlewareRow}>
-            <span className="mono">{m.name}</span>
-            <span className={styles.muted}>{kindLabel(m.kind)}</span>
-            <span className={styles.middlewareControls}>
-              <Button variant="ghost" size="sm" iconOnly aria-label={`Move ${m.name} up`} disabled={index === 0} onClick={() => onChange(move(chain, index, -1))}>
-                <ArrowUp aria-hidden="true" />
-              </Button>
-              <Button variant="ghost" size="sm" iconOnly aria-label={`Move ${m.name} down`} disabled={index === chain.length - 1} onClick={() => onChange(move(chain, index, 1))}>
-                <ArrowDown aria-hidden="true" />
-              </Button>
-              <Button variant="ghost" size="sm" iconOnly aria-label={`Remove ${m.name}`} onClick={() => onChange(chain.filter((c) => c.id !== m.id))}>
-                <X aria-hidden="true" />
-              </Button>
-            </span>
-          </div>
-        ))}
-        {unused.length ? (
-          <SelectInput
-            aria-label="Add a middleware"
-            placeholder="Add a middleware…"
-            options={unused.map((m) => ({ value: m.id, label: `${m.name} (${kindLabel(m.kind)})` }))}
-            value={null}
-            onValueChange={(id) => {
-              const m = unused.find((u) => u.id === id)
-              if (m) onChange([...chain, { id: m.id, name: m.name, kind: m.kind }])
-            }}
-          />
-        ) : null}
+    <div role="group" aria-labelledby="domain-rules-title" className={styles.form}>
+      <div>
+        <p id="domain-rules-title" className={styles.fieldTitle}>
+          Access rules
+        </p>
+        <p className={styles.note}>{hint}</p>
       </div>
-    </FormField>
+      {chain.map((m, index) => (
+        <div key={m.id} className={styles.middlewareRow}>
+          <span className="mono">{m.name}</span>
+          <span className={styles.muted}>{kindLabel(m.kind)}</span>
+          <span className={styles.middlewareControls}>
+            <Button variant="ghost" size="sm" iconOnly aria-label={`Move ${m.name} up`} disabled={index === 0} onClick={() => onChange(move(chain, index, -1))}>
+              <ArrowUp aria-hidden="true" />
+            </Button>
+            <Button variant="ghost" size="sm" iconOnly aria-label={`Move ${m.name} down`} disabled={index === chain.length - 1} onClick={() => onChange(move(chain, index, 1))}>
+              <ArrowDown aria-hidden="true" />
+            </Button>
+            <Button variant="ghost" size="sm" iconOnly aria-label={`Remove ${m.name}`} onClick={() => onChange(chain.filter((c) => c.id !== m.id))}>
+              <X aria-hidden="true" />
+            </Button>
+          </span>
+        </div>
+      ))}
+      {unused.length ? (
+        <SelectInput
+          aria-label="Add an access rule"
+          placeholder="Add an access rule…"
+          options={unused.map((m) => ({ value: m.id, label: `${m.name} (${kindLabel(m.kind)})` }))}
+          value={null}
+          onValueChange={(id) => {
+            const m = unused.find((u) => u.id === id)
+            if (m) onChange([...chain, { id: m.id, name: m.name, kind: m.kind }])
+          }}
+        />
+      ) : null}
+      {error ? <p className={styles.danger}>{error}</p> : null}
+    </div>
   )
 }

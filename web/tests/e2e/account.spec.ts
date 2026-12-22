@@ -22,11 +22,11 @@ test("create an API token: shown once, then listed and revocable", async ({ page
   const dialog = page.getByRole("dialog")
   await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(name)
   await dialog.getByRole("button", { name: "Create token" }).click()
-  await expect(dialog.getByRole("alert")).toHaveText("Pick at least one scope.")
-  await dialog.getByLabel("project:read").check()
-  await dialog.getByLabel("deploy:create").check()
+  await expect(dialog.getByRole("alert")).toHaveText("Choose at least one permission.")
+  await dialog.getByLabel("See projects and their environments").check()
+  await dialog.getByLabel("Deploy and redeploy").check()
   // Only permissions the owner holds are offered (owner-only ones never are).
-  await expect(dialog.getByLabel("org:delete")).toHaveCount(0)
+  await expect(dialog.getByLabel("Delete the organization")).toHaveCount(0)
   await review(page, "token-create")
   await createConfirmingIfAsked(page, () => dialog.getByRole("button", { name: "Create token" }).click())
 

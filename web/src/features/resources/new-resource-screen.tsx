@@ -5,6 +5,7 @@ import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import { Button } from "@/components/ui/button"
+import { Disclosure } from "@/components/ui/disclosure"
 import { CheckboxField, FormField, RadioField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
@@ -92,10 +93,10 @@ function readPrefill(query: URLSearchParams) {
 }
 
 const kindHelp: Record<Kind, string> = {
-  app: "Something you build or pull and run, usually serving traffic.",
-  service: "A supporting process without public traffic, like a worker or a cache.",
-  database: "A managed Postgres, MySQL, MariaDB, MongoDB, Redis or Valkey with a connection string.",
-  volume: "Storage that several apps in this environment can mount.",
+  app: "A website, API or other program that people or apps connect to.",
+  service: "A program that keeps running in the background, like a worker that processes jobs.",
+  database: "A ready-made database (PostgreSQL, MySQL, MariaDB, MongoDB, Redis or Valkey) that apps can connect to.",
+  volume: "Disk space that apps in this environment can share.",
 }
 
 export function NewResourceScreen({ projectId }: { projectId: string }) {
@@ -228,7 +229,9 @@ function NewResourceForm({
   const versions = chosenEngine?.versions ?? []
   const chosenVersion = version ?? versions.find((item) => item.default)?.version ?? versions[0]?.version ?? null
   const placement = serverId === "auto" ? {} : { server_id: serverId }
-  const label = kind === "app" ? "app" : kind === "service" ? "service" : kind === "database" ? "database" : "volume"
+  // A disclosure opens by itself when something in it is wrong.
+  const hasError = (...fields: string[]) => fields.some((field) => Object.keys(errors).some((path) => path.startsWith(field) || path.startsWith(`spec/${field}`)))
+  const label = kind === "app" ? "app" : kind === "service" ? "background service" : kind === "database" ? "database" : "storage"
 
   const serverOptions = useMemo(
     () => [
@@ -304,7 +307,7 @@ function NewResourceForm({
     } catch (caught) {
       const byPath = pathErrors(caught)
       setErrors(byPath)
-      setFailure(Object.keys(byPath).length ? "Some fields need a look." : errorMessage(caught))
+      setFailure(Object.keys(byPath).length ? "Check the fields marked in red and try again." : errorMessage(caught))
     } finally {
       setPending(false)
     }
@@ -321,7 +324,7 @@ function NewResourceForm({
           void submit()
         }}
       >
-        <Section id="kind" title="Kind" description={kindHelp[kind]} layout="aside">
+        <Section id="kind" title="What to create" description={kindHelp[kind]} layout="aside">
           <div className={styles.form}>
             <Segmented
               aria-label="Kind"
@@ -330,15 +333,15 @@ function NewResourceForm({
               options={[
                 { value: "app", label: "App" },
                 { value: "database", label: "Database" },
-                { value: "service", label: "Service" },
-                { value: "volume", label: "Volume" },
+                { value: "service", label: "Background service" },
+                { value: "volume", label: "Storage" },
               ]}
             />
             <div className={styles.formRow}>
               <FormField label="Name" error={errorAt(errors, "name")}>
                 <TextInput name="resource-name" required value={name} onValueChange={(next: string) => setName(next)} autoFocus placeholder={kind === "database" ? "postgres" : "api"} />
               </FormField>
-              <FormField label="Slug" description="Its host name inside the environment." error={errorAt(errors, "slug")}>
+              <FormField label="Short name" description={kind === "volume" ? "Apps that use this storage refer to it by this name." : "Other apps connect to it by this name."} error={errorAt(errors, "slug")}>
                 <TextInput name="resource-slug" mono value={slug} onValueChange={(next: string) => setSlug(next)} placeholder={slugify(name) || "api"} spellCheck={false} autoCapitalize="off" />
               </FormField>
             </div>
@@ -346,7 +349,7 @@ function NewResourceForm({
         </Section>
 
         {kind === "database" ? (
-          <Section id="engine" title="Engine" description="Images are pinned by digest." layout="aside">
+          <Section id="engine" title="Database" layout="aside">
             {catalogue.error ? (
               <LoadError error={catalogue.error} onRetry={() => catalogue.reload()} what="the database catalogue" />
             ) : !catalogue.data ? (
@@ -354,14 +357,14 @@ function NewResourceForm({
             ) : (
               <div className={styles.form}>
                 <RadioField
-                  label="Engine"
+                  label="Type"
                   name="engine"
                   value={chosenEngine?.engine ?? null}
                   onValueChange={(next) => {
                     setEngine(next as Engine)
                     setVersion(null)
                   }}
-                  options={engines.map((item) => ({ value: item.engine, label: item.label, description: `Port ${item.port} · backups with ${item.backup_method}` }))}
+                  options={engines.map((item) => ({ value: item.engine, label: item.label, description: `Port ${item.port}` }))}
                 />
                 <FormField label="Version" error={errorAt(errors, "version")}>
                   <SelectInput options={versions.map((item) => ({ value: item.version, label: item.default ? `${item.version} (default)` : item.version }))} value={chosenVersion} onValueChange={setVersion} />
@@ -372,21 +375,21 @@ function NewResourceForm({
         ) : null}
 
         {kind === "app" || kind === "service" ? (
-          <Section id="source" title="Source" description="Where the image comes from." layout="aside">
+          <Section id="source" title="What it runs" layout="aside">
             <div className={styles.form}>
               <SourceEditor value={source} onChange={setSource} errors={errors} environmentId={environmentId} />
               {source.type === "image" ? (
                 <>
-                  <CheckboxField label="The registry needs a sign-in" checked={registry.use} onCheckedChange={(checked) => setRegistry({ ...registry, use: checked })} />
+                  <CheckboxField label="Sign in to a private registry" description="For private images. A registry is where app images are stored." checked={registry.use} onCheckedChange={(checked) => setRegistry({ ...registry, use: checked })} />
                   {registry.use ? (
                     <div className={styles.formRow}>
-                      <FormField label="Registry" description="Empty: the image’s registry.">
+                      <FormField label="Registry" description="Leave empty to use the image’s own registry.">
                         <TextInput mono value={registry.server} onValueChange={(next: string) => setRegistry({ ...registry, server: next })} placeholder="ghcr.io" />
                       </FormField>
-                      <FormField label="User" error={errorAt(errors, "registry/username")}>
+                      <FormField label="Username" error={errorAt(errors, "registry/username")}>
                         <TextInput value={registry.username} onValueChange={(next: string) => setRegistry({ ...registry, username: next })} autoComplete="off" />
                       </FormField>
-                      <FormField label="Password or token" description="Stored encrypted; never shown again." error={errorAt(errors, "registry/password")}>
+                      <FormField label="Password or token" description="Stored encrypted and never shown again." error={errorAt(errors, "registry/password")}>
                         <TextInput type="password" value={registry.password} onValueChange={(next: string) => setRegistry({ ...registry, password: next })} autoComplete="new-password" />
                       </FormField>
                     </div>
@@ -397,51 +400,61 @@ function NewResourceForm({
           </Section>
         ) : null}
 
-        <Section id="placement" title="Placement" description="Each resource runs on exactly one server; its replicas share it." layout="aside">
+        <Section id="placement" title="Where it runs" description="All copies run on the same server." layout="aside">
           <div className={styles.form}>
             <FormField label="Server" error={errorAt(errors, "placement/server_id")}>
               <SelectInput options={serverOptions} value={serverId} onValueChange={(next) => setServerId(next ?? "auto")} />
             </FormField>
-            {onlineServers.length === 0 && servers.data ? <p className={styles.warning}>No servers yet. Add one under Servers before creating a resource.</p> : null}
+            {onlineServers.length === 0 && servers.data ? <p className={styles.warning}>No servers yet. Add one under Servers before creating anything.</p> : null}
           </div>
         </Section>
 
-        {(kind === "app" || kind === "service") && !compose ? (
-          <>
-            <Section id="ports" title="Ports" description="Ports the container listens on." layout="aside">
-              <PortsEditor value={ports} onChange={setPorts} errors={errors} />
-            </Section>
-            <Section id="health" title="Health check" description="New replicas get traffic only once healthy." layout="aside">
-              <HealthEditor value={health} onChange={setHealth} errors={errors} defaultPort={ports[0]?.container_port} />
-            </Section>
-          </>
-        ) : null}
-
         {kind !== "volume" ? (
-          <Section id="limits" title={compose ? "Limits" : "Replicas and limits"} description={compose ? "Replicas come from the compose file." : undefined} layout="aside">
-            <LimitsEditor value={limits} onChange={setLimits} errors={errors} showReplicas={!compose && kind !== "database"} />
+          <Section id="more" title="More options" description="You can also change all of these later in Settings." layout="aside">
+            <div className={styles.folds}>
+              {(kind === "app" || kind === "service") && !compose ? (
+                <Disclosure
+                  title="Ports and health check"
+                  summary={ports.length ? `${ports.length === 1 ? "1 port" : `${ports.length} ports`}${health ? ", health check on" : ""}` : undefined}
+                  defaultOpen={ports.length > 0 || hasError("ports", "health_check")}
+                  key={hasError("ports", "health_check") ? "wrong-traffic" : "traffic"}
+                >
+                  <div className={styles.form}>
+                    <PortsEditor value={ports} onChange={setPorts} errors={errors} />
+                    <HealthEditor value={health} onChange={setHealth} errors={errors} defaultPort={ports[0]?.container_port} />
+                  </div>
+                </Disclosure>
+              ) : null}
+              <Disclosure title={compose || kind === "database" ? "CPU and memory limits" : "Copies and limits"} defaultOpen={hasError("replicas", "limits")} key={hasError("replicas", "limits") ? "wrong-limits" : "limits"}>
+                <LimitsEditor value={limits} onChange={setLimits} errors={errors} showReplicas={!compose && kind !== "database"} showRestart={!compose && kind !== "database"} />
+              </Disclosure>
+              {(kind === "app" || kind === "service") && !compose ? (
+                <>
+                  <Disclosure
+                    title="Storage and files"
+                    summary={volumes.length + files.length ? `${volumes.length} storage, ${files.length} files` : undefined}
+                    defaultOpen={volumes.length + files.length > 0 || hasError("volumes", "files")}
+                    key={hasError("volumes", "files") ? "wrong-storage" : "storage"}
+                  >
+                    <div className={styles.form}>
+                      <VolumesEditor value={volumes} onChange={setVolumes} errors={errors} />
+                      <FilesEditor value={files} onChange={setFiles} errors={errors} />
+                    </div>
+                  </Disclosure>
+                  <Disclosure title="Commands before and after a deploy" summary={preDeploy || postDeploy ? "Set" : undefined} defaultOpen={Boolean(preDeploy || postDeploy) || hasError("pre_deploy", "post_deploy")} key={hasError("pre_deploy", "post_deploy") ? "wrong-hooks" : "hooks"}>
+                    <div className={styles.form}>
+                      <HookEditor label="Before a deploy" description="Runs once before the new version starts serving, for example to migrate a database." value={preDeploy ?? null} onChange={setPreDeploy} errors={errors} path="pre_deploy" />
+                      <HookEditor label="After a deploy" description="Runs once after the new copies are healthy." placeholder={'sh -c "./notify-release"'} value={postDeploy ?? null} onChange={setPostDeploy} errors={errors} path="post_deploy" />
+                    </div>
+                  </Disclosure>
+                </>
+              ) : null}
+            </div>
           </Section>
         ) : null}
 
-        {(kind === "app" || kind === "service") && !compose ? (
-          <>
-            <Section id="volumes" title="Volumes" description="Data that outlives a deploy." layout="aside">
-              <VolumesEditor value={volumes} onChange={setVolumes} errors={errors} />
-            </Section>
-            <Section id="files" title="File mounts" description="Config files written into the container." layout="aside">
-              <FilesEditor value={files} onChange={setFiles} errors={errors} />
-            </Section>
-            <Section id="hooks" title="Deploy commands" description="Like migrations. A failure aborts the rollout and keeps the previous release." layout="aside">
-              <div className={styles.form}>
-                <HookEditor label="Before deploy" description="Runs once in a new container before traffic moves." value={preDeploy ?? null} onChange={setPreDeploy} errors={errors} path="pre_deploy" />
-                <HookEditor label="After deploy" description="Runs once after the new replicas are healthy." placeholder={'sh -c "./notify-release"'} value={postDeploy ?? null} onChange={setPostDeploy} errors={errors} path="post_deploy" />
-              </div>
-            </Section>
-          </>
-        ) : null}
-
         <div className={styles.formActions}>
-          <Button type="submit" variant="primary" disabled={pending || !name.trim()} aria-busy={pending || undefined}>
+          <Button type="submit" variant="primary" disabled={!name.trim()} pending={pending}>
             Create {label}
           </Button>
           <Link href={`/projects/${projectId}?environment=${encodeURIComponent(environment.slug)}` as Route} className="link muted">
@@ -452,7 +465,7 @@ function NewResourceForm({
               {failure}
             </p>
           ) : (
-            <p className={styles.note}>{kind === "database" ? "It deploys right away." : kind === "volume" ? "" : "Nothing runs until you deploy it."}</p>
+            <p className={styles.note}>{kind === "database" ? "It starts right away." : kind === "volume" ? "" : "Nothing runs until you deploy it."}</p>
           )}
         </div>
       </form>

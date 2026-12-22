@@ -47,7 +47,6 @@ export function ProviderButton({ provider, onStart }: { provider: PublicProvider
     <Button size="lg" block className={styles.alt} onClick={onStart} pendingAnnouncement="Opening the provider">
       <ProviderIcon kind={provider.kind} />
       Continue with {provider.name}
-      {provider.kind === "oidc" ? <span className={styles.hint}>OIDC</span> : null}
       <BarTrail />
     </Button>
   )

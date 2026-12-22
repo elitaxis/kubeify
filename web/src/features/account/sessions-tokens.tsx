@@ -1,6 +1,5 @@
 "use client"
 
-import { Plus } from "lucide-react"
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
@@ -33,8 +32,8 @@ const methodLabels: Record<string, string> = {
   totp: "Authenticator app",
   passkey: "Passkey",
   recovery_code: "Recovery code",
-  oauth: "Provider",
-  setup_token: "Setup",
+  oauth: "Linked account",
+  setup_token: "Setup token",
 }
 
 export function SessionsScreen() {
@@ -63,7 +62,7 @@ export function SessionsScreen() {
       ),
       sortValue: (row) => (row.current ? "0" : `1${row.last_seen_at}`),
     },
-    { key: "methods", header: "Signed in with", cell: (row) => row.auth_methods.map((method) => methodLabels[method] ?? method).join(" + "), muted: true, hideOnNarrow: true },
+    { key: "methods", header: "Signed in with", cell: (row) => row.auth_methods.map((method) => methodLabels[method] ?? method.replace(/_/g, " ")).join(" + "), muted: true, hideOnNarrow: true },
     { key: "seen", header: "Last active", cell: (row) => (row.current ? "Now" : formatRelative(row.last_seen_at)), sortValue: (row) => row.last_seen_at, muted: true },
     { key: "created", header: "Signed in", cell: (row) => formatDate(row.created_at), muted: true, hideOnNarrow: true },
     {
@@ -154,7 +153,7 @@ export function SessionsScreen() {
         {confirm === "all" ? (
           <CheckboxField
             label="Also revoke all API tokens"
-            description="Scripts and the CLI using them get 401 Unauthorized. Recommended if you think someone else had access."
+            description="Scripts and the command line using them stop working. Recommended if you think someone else had access."
             checked={revokeTokens}
             onCheckedChange={setRevokeTokens}
           />
@@ -175,11 +174,11 @@ export function TokensScreen() {
     { key: "name", header: "Name", cell: (row) => <StackedCell primary={row.name} secondary={`${row.prefix}…`} mono />, sortValue: (row) => row.name },
     {
       key: "scopes",
-      header: "Scopes",
+      header: "Permissions",
       cell: (row) =>
         [
           plural(row.permissions.length, "permission"),
-          row.instance_permissions.length ? `${row.instance_permissions.length} instance` : null,
+          row.instance_permissions.length ? `${row.instance_permissions.length} for all of Kubeify` : null,
           // A token limited to one resource (an app's own token for its customer domains).
           row.resource_id ? "one resource only" : null,
         ]
@@ -222,7 +221,6 @@ export function TokensScreen() {
         actions={
           list.length > 0 ? (
             <Button variant="primary" onClick={() => setCreating(true)}>
-              <Plus aria-hidden="true" />
               Create token
             </Button>
           ) : undefined
@@ -233,7 +231,7 @@ export function TokensScreen() {
           <LoadError error={tokens.error} onRetry={() => tokens.reload()} what="API tokens" />
         ) : tokens.data && list.length === 0 ? (
           <EmptyState id="tokens-empty" title="No API tokens" action={{ label: "Create token", onAction: () => setCreating(true) }}>
-            Tokens let the CLI and scripts act as you, limited to the scopes you pick.
+            Tokens let the command line and scripts act as you, limited to the permissions you pick.
           </EmptyState>
         ) : (
           <DataTable label="API tokens" columns={columns} rows={list} rowKey={(row) => row.id} loading={!tokens.data} />
@@ -248,7 +246,7 @@ export function TokensScreen() {
           resourceName={revoking.name}
           resourceKind="token"
           actionLabel="Revoke token"
-          consequences={["Anything using it gets 401 Unauthorized from now on."]}
+          consequences={["Anything using it is refused from now on."]}
           onConfirm={async () => {
             await api.delete(`/me/tokens/${revoking.id}`)
             notify.success(`Revoked ${revoking.name}`)
@@ -307,13 +305,13 @@ function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; o
           onOpenChange(next)
         }}
         title={token ? "Token created" : "Create API token"}
-        description={token ? undefined : "It acts as you, limited to these scopes and never more than you hold."}
+        description={token ? undefined : "It acts as you, limited to the permissions you pick and never more than you have."}
         submitLabel="Create token"
         footer={token ? <DialogDone /> : undefined}
         onSubmit={async () => {
           setErrors({})
           if (selected.size === 0 && instance.size === 0) {
-            setErrors({ permissions: "Pick at least one scope." })
+            setErrors({ permissions: "Choose at least one permission." })
             return false
           }
           try {
@@ -349,7 +347,7 @@ function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; o
               <Copyable variant="block" label="API token" value={token.token ?? ""} />
             </FormField>
             <p className={screen.note}>
-              Use it as <span className="mono">Authorization: Bearer …</span>. It expires {formatDate(token.expires_at)}.
+              Send it in this header: <span className="mono">Authorization: Bearer …</span>. It expires {formatDate(token.expires_at)}.
             </p>
           </>
         ) : (
@@ -363,7 +361,7 @@ function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; o
               </FormField>
             </div>
             <div>
-              <p className={screen.legend}>Scopes</p>
+              <p className={screen.legend}>Permissions</p>
               {errors.permissions ? (
                 <p className={screen.errorBlock} role="alert">
                   {errors.permissions}
@@ -379,7 +377,7 @@ function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; o
             </div>
             {user.instance_admin && instancePermissions.length > 0 ? (
               <div>
-                <p className={screen.legend}>Instance scopes</p>
+                <p className={screen.legend}>Permissions for all of Kubeify</p>
                 <PermissionChecklist permissions={instancePermissions} selected={instance} onChange={setInstance} />
               </div>
             ) : null}

@@ -25,19 +25,19 @@ const NO_SAFETY_PHRASE = "no safety backup"
 
 // What replacing the data does to the running resource, in the order it happens.
 export function downtimeLines(backup: Pick<Backup, "source" | "engine" | "method" | "kubernetes">, kubernetes: boolean): string[] {
-  const lines = ["Nothing is written until the backup’s checksums and encryption tags check out."]
+  const lines = ["Nothing changes until Kubeify has checked that the backup is intact."]
   if (backup.method === "snapshot") {
-    lines.push("A safety snapshot is taken, then the volume’s claim is replaced by one restored from this snapshot.")
-    lines.push("The workloads using this volume are scaled to zero during the restore.")
+    lines.push("A safety snapshot is taken, then the storage is replaced by one restored from this snapshot.")
+    lines.push("Apps using this storage are stopped during the restore.")
     return lines
   }
   const claim = backup.source === "volume" || REDIS.has(backup.engine ?? "")
   if (claim && kubernetes) {
-    lines.push("The workloads using this volume are scaled to zero during the restore, before the backup is downloaded, and scaled back afterwards.")
+    lines.push("Apps using this storage are stopped before the backup is downloaded and started again afterwards.")
   } else if (claim) {
-    lines.push("Its containers stop while the data volume is rewritten, then start again.")
+    lines.push("The app stops while its data is rewritten, then starts again.")
   } else {
-    lines.push(`The dump is loaded into the running database (${engineLabel(backup.engine ?? "database")}); existing tables or collections are dropped and replaced. Apps may see errors until it finishes.`)
+    lines.push("Existing tables or collections in the running database are dropped and replaced. Apps may see errors until it finishes.")
   }
   return lines
 }
@@ -86,14 +86,14 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
     })
     out.push({
       value: "new",
-      label: isVolume ? "Restore into a new volume" : "Restore into a new database",
+      label: isVolume ? "Restore into new storage" : "Restore into a new database",
       description: isVolume
-        ? "Creates a volume resource with its own claim. Kubernetes environments only."
+        ? "Creates a new storage volume. Only in Kubernetes environments."
         : `Creates a ${engineLabel(backup.engine ?? "database")} database of the same version, in any environment and on any server.`,
       disabled: snapshot && !live,
     })
     if (!snapshot) {
-      out.push({ value: "other", label: "Restore into another resource", description: isVolume ? "Overwrites a volume of another resource." : "Overwrites another database of the same engine, in any environment." })
+      out.push({ value: "other", label: "Restore into another resource", description: isVolume ? "Replaces the data in another app’s storage volume." : "Replaces the data of another database of the same type, in any environment." })
     }
     return out
   }, [live, isVolume, snapshot, backup.engine])
@@ -174,7 +174,7 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
             {isVolume ? null : (
               <FormField label="Server" description="Leave empty to let Kubeify place it." error={errors["new/server_id"]}>
                 <SelectInput
-                  options={[{ value: "", label: "Choose for me" }, ...(servers.data ?? []).filter((server) => !server.removed_at).map((server) => ({ value: server.id, label: server.name }))]}
+                  options={[{ value: "", label: "Let Kubeify choose" }, ...(servers.data ?? []).filter((server) => !server.removed_at).map((server) => ({ value: server.id, label: server.name }))]}
                   value={serverId ?? ""}
                   onValueChange={(value) => setServerId(value ? value : null)}
                 />
@@ -196,7 +196,7 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
             }}
           />
           <ResourceSelect
-            label={isVolume ? "Resource" : "Database"}
+            label={isVolume ? "App or storage" : "Database"}
             environmentId={place.environmentId}
             value={target?.id ?? null}
             onChange={(resource) => {
@@ -208,7 +208,7 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
             error={errors.target_resource_id}
           />
           {isVolume && target && target.kind !== "volume" ? (
-            <FormField label="Its volume" error={errors.target_volume}>
+            <FormField label="Storage volume" error={errors.target_volume}>
               <SelectInput options={volumesOf(target).map((volume) => ({ value: volume, label: volume }))} value={targetVolume} onValueChange={setTargetVolume} />
             </FormField>
           ) : null}
@@ -218,11 +218,11 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
       {confirmTarget ? (
         <div className={styles.choice}>
           <Notice tone="danger" title={`${confirmTarget.name}’s current data is replaced.`}>
-            {mode === "same" ? "Changes made since this backup are lost unless the safety backup keeps them." : "Its data is overwritten with another resource’s backup."}
+            {mode === "same" ? "Everything saved since this backup is lost, unless you keep the safety backup below." : "Its data is overwritten with the backup of another resource."}
             {overwritten ? (
               <>
                 {" "}
-                Volume <span className={styles.mono}>{overwritten}</span> is backed up first and overwritten.
+                Storage volume <span className={styles.mono}>{overwritten}</span> is overwritten.
               </>
             ) : null}
           </Notice>
@@ -236,7 +236,7 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
           </ul>
           <CheckboxField
             label={snapshot ? "Take a safety snapshot first" : "Back up the current data first"}
-            description="Recommended: if the restore isn’t what you wanted, restore the safety backup."
+            description="Recommended. If the restore isn’t what you wanted, you can restore this copy."
             checked={safety}
             onCheckedChange={setSafety}
           />
@@ -244,7 +244,7 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
             <FormField
               label={`Type ${NO_SAFETY_PHRASE} to restore without a safety backup`}
               error={errors.confirm_no_safety_backup}
-              description={`The current data of ${confirmTarget?.name ?? "the target"} is rewritten in place; without a safety backup nothing can bring it back.`}
+              description={`This replaces the data of ${confirmTarget?.name ?? "the target"} for good. Without a safety backup nothing can bring it back.`}
             >
               <TextInput mono value={noSafetyTyped} onValueChange={(value: string) => setNoSafetyTyped(value)} name="restore-no-safety" spellCheck={false} autoCapitalize="off" />
             </FormField>
@@ -252,11 +252,7 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
           <FormField
             label={`Type ${confirmTarget.slug} to confirm`}
             error={errors.confirm}
-            description={
-              <>
-                Enter <span className={styles.mono}>{confirmTarget.slug}</span> exactly. The restore is recorded in the audit log.
-              </>
-            }
+            description="The restore is recorded in the audit log."
           >
             <TextInput mono value={typed} onValueChange={(value: string) => setTyped(value)} name="restore-confirm" spellCheck={false} autoCapitalize="off" />
           </FormField>
@@ -264,7 +260,7 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
       ) : null}
 
       {mode && !snapshot && stored.length > 1 ? (
-        <FormField label="Read from" description="Default: the best copy the target’s server can reach." error={errors.destination_id}>
+        <FormField label="Read from" description="By default Kubeify uses the best copy the server can reach." error={errors.destination_id}>
           <SelectInput
             options={[{ value: "", label: "Best copy" }, ...stored.map((copy) => ({ value: copy.destination_id, label: copy.destination_name ?? copy.destination_id }))]}
             value={destinationId ?? ""}
@@ -333,8 +329,8 @@ export function RestoreProgress({ restore: initial, onClose }: { restore: Restor
           ))}
         </ol>
         {restore.recovery ? (
-          <Notice tone="warning" title="The original volume is already replaced; the restore keeps retrying to finish it.">
-            {restore.recovery}. The app stays stopped until the restored volume is in place.
+          <Notice tone="warning" title="The original storage is already replaced. Kubeify keeps retrying to finish the restore.">
+            {restore.recovery}. The app stays stopped until the restored storage is in place.
           </Notice>
         ) : null}
         {restore.error ? <pre className={styles.error}>{restore.error}</pre> : null}

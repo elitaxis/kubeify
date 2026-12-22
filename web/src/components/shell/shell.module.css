@@ -64,7 +64,7 @@
   place-items: center;
   width: 1.5rem;
   height: 1.5rem;
-  border-radius: 5px;
+  border-radius: 0;
   background: var(--color-ink);
   color: var(--color-ink-text);
 }
@@ -184,9 +184,6 @@
     scale var(--duration-fast) ease;
 }
 
-.railItem:active .railIcon {
-  scale: 0.96;
-}
 
 .railIcon svg {
   width: 1.125rem;
@@ -719,6 +716,12 @@ button.accountButton:hover,
   margin-top: var(--space-7);
 }
 
+/* Settings rows are 24px above and below with a rule between, whatever wraps them (a form around each row,
+   say): the wrapper doesn't add the page's 40px between blocks. */
+.main > :not([data-topbar], [data-page-head], [data-layer], [data-bleed]):has(> [data-layout="aside"]) + :not([data-topbar], [data-layer], [data-bleed]):has(> [data-layout="aside"]) {
+  margin-top: 0;
+}
+
 .main:has(> [data-bleed]) {
   padding-bottom: 0;
 }
@@ -873,4 +876,15 @@ button.accountButton:hover,
   .railItem:active .railIcon {
     scale: 1;
   }
+}
+
+/* Pressed: the current fill, on every shell control that has a hover fill. */
+.org:active,
+.railItem:active:not([aria-current]),
+.sidebarToggle:active,
+button.accountButton:active,
+.orgCrumb:active,
+.approvals:active {
+  background: var(--color-fill-current);
+  color: var(--color-text);
 }

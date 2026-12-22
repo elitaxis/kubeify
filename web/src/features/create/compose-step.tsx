@@ -1,10 +1,11 @@
 "use client"
 
-import { CircleAlert, Layers, TriangleAlert } from "lucide-react"
+import { CircleAlert, TriangleAlert } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { DataTable } from "@/components/ui/data-table"
 import { FormField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
 import { StatusDot } from "@/components/ui/status"
+import { problemLine } from "@/features/resources/compose-problems"
 import { errorAt } from "@/features/resources/spec-fields"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -144,7 +145,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
         ? "Correct the values to resume."
         : null
 
-  const summary = deploySummary(name.trim(), ctx, `starts ${services.length ? plural(services.length, "service") : "its services"}`)
+  const summary = deploySummary(name.trim(), ctx, `then starts ${services.length ? plural(services.length, "service") : "its services"}`)
   const label = summary.label === "Deploy" && services.length ? `Deploy ${plural(services.length, "service")}` : summary.label
   const blocked = !ctx.can.create
     ? `You can’t add resources to ${environment.name}.`
@@ -210,11 +211,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
         <div className={styles.formBody}>
         <fieldset className={styles.group} disabled={created}>
         <legend className="visually-hidden">Deploy a Docker Compose stack</legend>
-        <StepHead icon={Layers} name={name} onName={setName} nameError={errorAt(flow.state.fieldErrors, "name") ?? errorAt(flow.state.fieldErrors, "slug")} placeholder="analytics">
-          <span className={`${styles.source} mono`}>
-            <Layers aria-hidden="true" />
-            {from === "paste" ? "pasted file" : (chosenRepo?.full_name ?? (url.trim() || "repository file"))}
-          </span>
+        <StepHead name={name} onName={setName} nameError={errorAt(flow.state.fieldErrors, "name") ?? errorAt(flow.state.fieldErrors, "slug")} placeholder="analytics">
           <EnvironmentSelect environments={ctx.environments} current={environment} onSelect={ctx.switchEnvironment} />
         </StepHead>
         <div className={styles.composeBar}>
@@ -227,7 +224,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
               { value: "repository", label: "From a repository" },
             ]}
           />
-          <span className={styles.quiet}>{from === "paste" ? "Checked by the server as you type" : "Checked when the deploy starts"}</span>
+          <span className={styles.quiet}>{from === "paste" ? "Checked as you type" : "Checked when the deploy starts"}</span>
         </div>
         {from === "paste" ? (
           <>
@@ -254,8 +251,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
                         ) : (
                           <CircleAlert aria-hidden="true" className={styles.lineIcon} />
                         )}
-                        <span className={styles.problemMessage}>{problem.message}</span>
-                        <code className={styles.problemPath}>{problem.field}</code>
+                        <span className={styles.problemMessage}>{problemLine(problem)}</span>
                       </li>
                     ))}
                   </ul>
@@ -263,10 +259,10 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
               ) : (
                 <p className={styles.resultLine}>
                   <StatusDot tone="success" />
-                  <strong>Valid</strong>
+                  <strong>The file is valid</strong>
                   <span className={styles.quiet}>
                     {plural(check.result.services.length, "service")}
-                    {check.result.volumes.length ? `, ${plural(check.result.volumes.length, "volume")}` : ""}, in start order
+                    {check.result.volumes.length ? `, ${plural(check.result.volumes.length, "storage volume")}` : ""}, in start order
                   </span>
                 </p>
               )}
@@ -302,7 +298,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
                 />
               </FormField>
             ) : (
-              <FormField label="Repository URL" description="HTTPS, or SSH with a deploy key added after creating it.">
+              <FormField label="Repository URL" description="An HTTPS address, or SSH with a deploy key you add after creating it.">
                 <TextInput mono value={url} onValueChange={(value: string) => setUrl(value)} placeholder="https://git.example.com/acme/stack.git" spellCheck={false} autoCapitalize="off" name="repository-url" />
               </FormField>
             )}
@@ -310,7 +306,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
               <FormField label="Branch">
                 <TextInput mono value={branch} onValueChange={(value: string) => setBranch(value)} spellCheck={false} autoCapitalize="off" name="branch" />
               </FormField>
-              <FormField label="Path in the repository" description="Empty: compose.yaml, compose.yml or docker-compose.y(a)ml, the first that exists." error={pathProblem ?? errorAt(flow.state.fieldErrors, "source/path")}>
+              <FormField label="Path in the repository" description="Leave empty to use the first of compose.yaml, compose.yml or docker-compose.yml that exists." error={pathProblem ?? errorAt(flow.state.fieldErrors, "source/path")}>
                 <TextInput mono value={path} onValueChange={(value: string) => setPath(value)} placeholder="deploy/compose.yaml" spellCheck={false} autoCapitalize="off" name="compose-path" />
               </FormField>
             </div>
@@ -319,8 +315,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
                 {Object.entries(flow.state.fieldErrors).map(([field, message]) => (
                   <li key={field}>
                     <CircleAlert aria-hidden="true" className={styles.lineIcon} />
-                    <span className={styles.problemMessage}>{message}</span>
-                    <code className={styles.problemPath}>{field}</code>
+                    <span className={styles.problemMessage}>{problemLine({ field, code: "", message })}</span>
                   </li>
                 ))}
               </ul>
@@ -334,16 +329,15 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
                 <p className={styles.warnText}>
                   <TriangleAlert aria-hidden="true" />
                   <span>
-                    The file uses {plural(unset.length, "variable")} with no value yet.{" "}
-                    {required.length ? `Set each to deploy (${blank.length} of ${required.length} still empty). ` : ""}Values used only in environment are stored as secrets on the stack; the rest
-                    (an image tag, a port) as plain variables, because the server substitutes those outside environment.
+                    The file uses {plural(unset.length, "variable")} that {unset.length === 1 ? "has" : "have"} no value yet.{" "}
+                    {required.length ? `Set each one to deploy (${blank.length} of ${required.length} still empty). ` : ""}Values a service only receives are stored as secrets. Values used elsewhere in the file, like an image tag or a port, are stored as plain variables.
                   </span>
                 </p>
                 {unset.map((variable) => (
                   <div key={variable} className={styles.unsetRow}>
                     <FormField
                       label={variable}
-                      description={`${defaults.has(variable) ? "Optional: the file has a default. " : ""}${plainUse.has(variable) ? "Stored as a plain variable: the file uses it outside environment." : "Stored as a secret."}`}
+                      description={`${defaults.has(variable) ? "Optional, because the file has a default. " : ""}${plainUse.has(variable) ? "Stored as a plain variable, because the file uses it outside a service’s environment section." : "Stored as a secret."}`}
                     >
                       <TextInput type="password" value={values[variable] ?? ""} onValueChange={(value: string) => setValues((current) => ({ ...current, [variable]: value }))} placeholder={defaults.has(variable) ? "default from the file" : "required"} autoComplete="new-password" />
                     </FormField>
@@ -359,7 +353,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
         action={{ label, blocked, summary: summary.summary }}
         more={ctx.more(
           { kind: "app", source: from === "paste" ? "compose" : chosenRepo ? "github-compose" : "compose-repository", name: name.trim(), installation: chosenRepo?.installationId, repository: chosenRepo?.full_name, url: chosenRepo ? null : url.trim(), ref: branch.trim(), path: path.trim() },
-          { stash: { inline: from === "paste" ? text : null }, note: Object.values(values).some((value) => value.trim()) ? "The values for the file’s variables don’t carry over: add them in Environment after creating." : null },
+          { stash: { inline: from === "paste" ? text : null }, note: Object.values(values).some((value) => value.trim()) ? "The values for the file’s variables don’t carry over. Add them on the Variables tab after creating." : null },
         )}
         environment={environment.name}
         resumeBlocked={resumeBlocked}

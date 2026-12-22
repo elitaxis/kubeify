@@ -13,7 +13,7 @@ import { notify } from "@/components/ui/toast"
 import type { Deployment, DeploymentRequest, Environment, Resource } from "@/lib/api/types"
 import { invalidate } from "@/lib/data"
 import type { Permissions } from "@/lib/workspace"
-import { controlRefusal, dimensionLabel, formatWhen, requestHref, ruleLabel, triggerRelease, type Refusal } from "./model"
+import { controlRefusal, policyRules, dimensionWord, formatDimension, formatWhen, requestHref, ruleLabel, triggerRelease, type Refusal } from "./model"
 import styles from "./controls.module.css"
 
 // What a deploy control said, in plain words: the rule, source, window or limit it names.
@@ -30,19 +30,20 @@ export function RefusalNotice({ refusal, environment }: { refusal: Refusal; envi
     case "source_not_allowed":
       return (
         <Notice tone="danger" title={`This ${refusal.source?.kind ?? "source"} isn’t allowed${environment ? ` in ${environment}` : ""}`} live>
-          {refusal.detail} The environment’s allowed sources decide what may deploy.
+          {refusal.detail} The environment’s allowed sources decide what can deploy.
         </Notice>
       )
     case "policy_violation":
       return (
-        <Notice tone="danger" title={`Blocked by the runtime policy: ${ruleLabel(refusal.rule)}`} live>
-          {refusal.detail}
+        <Notice tone="danger" title={`Blocked by a safety rule: ${ruleLabel(refusal.rule)}`} live>
+          {policyRules.find((item) => item.key === refusal.rule)?.help ?? refusal.detail}
+          {policyRules.some((item) => item.key === refusal.rule) ? " Change the app’s settings, or ask an organization admin to change the safety rules." : ""}
         </Notice>
       )
     case "quota_exceeded":
       return (
-        <Notice tone="danger" title={refusal.quota ? `Over the ${refusal.quota.scope} quota for ${dimensionLabel(refusal.quota.dimension).toLowerCase()}` : "Over a quota"} live>
-          {refusal.quota && !refusal.quota.missing_limit ? `Limit ${refusal.quota.limit}; this change would use ${refusal.quota.used}. ` : ""}
+        <Notice tone="danger" title={refusal.quota ? `Over the ${refusal.quota.scope === "org" ? "organization" : refusal.quota.scope} limit for ${dimensionWord(refusal.quota.dimension)}` : "Over a limit"} live>
+          {refusal.quota && !refusal.quota.missing_limit ? `The limit is ${formatDimension(refusal.quota.dimension, refusal.quota.limit)}; this change would use ${formatDimension(refusal.quota.dimension, refusal.quota.used)}. ` : ""}
           {refusal.detail}
         </Notice>
       )
@@ -61,8 +62,7 @@ export function RequestCreatedNotice({ request }: { request: DeploymentRequest }
         </Link>
       }
     >
-      {request.environment_name} is protected: {request.required_approvals === 1 ? "one approval" : `${request.required_approvals} approvals`} from someone other than you{" "}
-      {request.required_approvals === 1 ? "is" : "are"} needed. It expires {formatWhen(request.expires_at)}.
+      {request.environment_name} is protected. It needs {request.required_approvals === 1 ? "one approval" : `${request.required_approvals} approvals`} from someone other than you, and the request expires {formatWhen(request.expires_at)}.
     </Notice>
   )
 }
@@ -160,7 +160,7 @@ export function ReleaseDialog({ open, onOpenChange, resource, environment, perms
           {frozen && canOverride && !state.emergency ? (
             <CheckboxField
               label="Override the freeze"
-              description="You may deploy during a freeze. The override and your reason are recorded in the audit log."
+              description="Lets you deploy during a freeze. The override and your reason are recorded in the audit log."
               checked={state.override}
               onCheckedChange={(checked: boolean) => set({ override: checked })}
             />
@@ -169,13 +169,13 @@ export function ReleaseDialog({ open, onOpenChange, resource, environment, perms
           {canEmergency && (protectedEnv || frozen) ? (
             <CheckboxField
               label="Emergency rollback"
-              description="Skip approval and freeze windows. Recorded in the audit log with your reason."
+              description="Skips approval and any deploy freeze. Recorded in the audit log with your reason."
               checked={state.emergency}
               onCheckedChange={(checked: boolean) => set({ emergency: checked, override: false })}
             />
           ) : null}
           {needsReason ? (
-            <FormField label="Reason" description="Required. Shown in the audit log.">
+            <FormField label="Reason" description="Required. Recorded in the audit log.">
               <TextInput value={state.reason} onValueChange={(value: string) => set({ reason: value })} maxLength={1000} required autoFocus />
             </FormField>
           ) : protectedEnv ? (
@@ -220,10 +220,10 @@ export function RollbackDialog({
       environment={environment}
       perms={perms}
       title={`${forward ? "Return" : "Roll back"} ${resource.name} to #${target.number}?`}
-      description={`Runs the image and configuration of #${target.number} again; nothing is rebuilt. Your saved variables and settings don’t change.`}
+      description={`Runs version #${target.number} again with its image and settings. Nothing is rebuilt, and your saved variables and settings don’t change.`}
       submitLabel={`${forward ? "Return" : "Roll back"} to #${target.number}`}
       action={{ path: "rollback", body: { deployment_id: target.id } }}
-      started={(deployment) => `${forward ? "Returning" : "Rolling back"} to #${target.number} (recorded as #${deployment.number})`}
+      started={(deployment) => `${forward ? "Returning" : "Rolling back"} to #${target.number} (as #${deployment.number})`}
     />
   )
 }

@@ -51,46 +51,48 @@ export function Invitations() {
     }
   }
 
+  const actions = (row: MyInvite) => (
+    <span className={screen.rowActions}>
+      <Button size="sm" variant="ghost" disabled={busy !== null} aria-label={`Decline the invite to ${row.org.name}`} onClick={() => act(row, "decline")}>
+        Decline
+      </Button>
+      <Button size="sm" variant="primary" disabled={!verified || busy !== null} aria-label={`Accept the invite to ${row.org.name}`} onClick={() => act(row, "accept")}>
+        Accept
+      </Button>
+    </span>
+  )
+
+  // On a phone the role and the two buttons move under the organization, so nothing is cut off at the edge.
   const columns: Column<MyInvite>[] = [
     {
       key: "org",
       header: "Organization",
-      cell: (row) => <StackedCell primary={row.org.name} secondary={row.invited_by ? `From ${row.invited_by}` : undefined} />,
+      cell: (row) => (
+        <>
+          <StackedCell primary={row.org.name} secondary={row.invited_by ? `From ${row.invited_by}` : undefined} />
+          <div className={styles.inviteNarrow}>
+            <span>
+              {row.role.name} · {where(row)}
+            </span>
+            {actions(row)}
+          </div>
+        </>
+      ),
       sortValue: (row) => row.org.name,
     },
-    { key: "role", header: "Role", cell: (row) => <StackedCell primary={row.role.name} secondary={where(row)} /> },
+    { key: "role", header: "Role", hideOnNarrow: true, cell: (row) => <StackedCell primary={row.role.name} secondary={where(row)} /> },
     { key: "expires", header: "Expires", cell: (row) => formatDate(row.expires_at), sortValue: (row) => row.expires_at, muted: true, hideOnNarrow: true },
     {
       key: "actions",
       header: "",
       align: "end",
-      cell: (row) => (
-        <span className={screen.rowActions}>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={busy !== null}
-            aria-label={`Decline the invite to ${row.org.name}`}
-            onClick={() => act(row, "decline")}
-          >
-            Decline
-          </Button>
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={!verified || busy !== null}
-            aria-label={`Accept the invite to ${row.org.name}`}
-            onClick={() => act(row, "accept")}
-          >
-            Accept
-          </Button>
-        </span>
-      ),
+      hideOnNarrow: true,
+      cell: actions,
     },
   ]
 
   return (
-    <Section id="invitations" title="Invitations" description="Organizations that asked you to join. Nothing changes until you accept.">
+    <Section id="invitations" title="Invitations" description="Nothing changes until you accept.">
       <div className={styles.invitations}>
         {verified ? null : (
           <Notice tone="warning" title="Verify your email address to accept">

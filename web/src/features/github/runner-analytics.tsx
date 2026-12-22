@@ -64,7 +64,7 @@ export function RunnerAnalyticsScreen() {
       />
       <SettingsBody>
         {!canView && !orgsLoading && !permissions.loading ? (
-          <Notice title="CI analytics unavailable">You need permission to view this organization’s settings.</Notice>
+          <Notice title="CI analytics unavailable">Ask an organization admin for permission to see this organization.</Notice>
         ) : error ? (
           <LoadError error={error} onRetry={reload} what="CI analytics" />
         ) : !data ? (
@@ -109,8 +109,8 @@ function Activity({ data }: { data: GithubRunnerAnalytics }) {
       <dl className={styles.metrics}>
         <div><dt>Jobs</dt><dd>{summary.total.toLocaleString()}</dd></div>
         <div><dt>Success rate</dt><dd>{successRate(summary.success_rate)}</dd></div>
-        <div><dt>Avg. queue time</dt><dd>{duration(summary.avg_queue_seconds)}</dd></div>
-        <div><dt>Avg. run time</dt><dd>{duration(summary.avg_duration_seconds)}</dd></div>
+        <div><dt>Average queue time</dt><dd>{duration(summary.avg_queue_seconds)}</dd></div>
+        <div><dt>Average run time</dt><dd>{duration(summary.avg_duration_seconds)}</dd></div>
       </dl>
       <div className={styles.outcomes}>
         <Status tone="pending" label={`${summary.queued} queued`} />
@@ -240,8 +240,8 @@ function StatsTable({ label, column, rows }: {
         { key: "jobs", header: "Jobs", align: "end", cell: (row) => row.stats.total, sortValue: (row) => row.stats.total },
         { key: "failed", header: "Failed", align: "end", hideOnNarrow: true, cell: (row) => row.stats.failed, sortValue: (row) => row.stats.failed },
         { key: "success", header: "Success rate", align: "end", cell: (row) => successRate(row.stats.success_rate), sortValue: (row) => row.stats.success_rate ?? -1 },
-        { key: "queue", header: "Avg. queue time", align: "end", hideOnNarrow: true, cell: (row) => duration(row.stats.avg_queue_seconds), sortValue: (row) => row.stats.avg_queue_seconds ?? -1 },
-        { key: "time", header: "Avg. run time", align: "end", hideOnNarrow: true, cell: (row) => duration(row.stats.avg_duration_seconds), sortValue: (row) => row.stats.avg_duration_seconds ?? -1 },
+        { key: "queue", header: "Average queue time", align: "end", hideOnNarrow: true, cell: (row) => duration(row.stats.avg_queue_seconds), sortValue: (row) => row.stats.avg_queue_seconds ?? -1 },
+        { key: "time", header: "Average run time", align: "end", hideOnNarrow: true, cell: (row) => duration(row.stats.avg_duration_seconds), sortValue: (row) => row.stats.avg_duration_seconds ?? -1 },
       ]}
     />
   )

@@ -5,7 +5,7 @@ import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { Button } from "@/components/ui/button"
-import { CodeField, FormField, TextInput } from "@/components/ui/forms"
+import { CodeField, FormField, TextInput, FieldGroup } from "@/components/ui/forms"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -125,7 +125,7 @@ export function MfaScreen() {
         </Button>
       ) : (
         <form onSubmit={submit}>
-          <div className={styles.fields}>
+          <FieldGroup>
             {method === "totp" ? (
               <CodeField
                 label="Authentication code"
@@ -152,8 +152,8 @@ export function MfaScreen() {
                 />
               </FormField>
             )}
-          </div>
-          <Button variant="primary" type="submit" size="lg" block className={styles.submit} disabled={pending} aria-busy={pending || undefined}>
+          </FieldGroup>
+          <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={pending}>
             Verify
             <BarTrail enter />
           </Button>

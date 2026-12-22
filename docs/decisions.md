@@ -5228,3 +5228,37 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     tokens; approval for CLI deploys; build-only runs in parallel with a
     resource's deploys (a CLI build occupies the resource's deployment
     slot like any deploy).
+
+- <a id="n89"></a>**2026-12-22, spec §12 (dashboard): one control language for the
+  whole product, square corners, a pending bar, a save row that appears when
+  needed, and plain-language copy; carries on [n74](#n74).** The owner found
+  buttons and inputs in the app looked like library defaults next to the
+  sign-in pages' ruled controls. (1) *Ruled controls everywhere*: the
+  `data-controls="ruled"` scope is deleted and the n74 cell is the only field
+  style, from the kit's tokens and stylesheets (no per-screen patches). A
+  field in a form is one 1px cell with its label inside at the top and its
+  value under it; the whole cell is the click target; hint and error sit under
+  the cell, so cells side by side keep equal heights. Select, combobox,
+  number, labels, reference, one-time code and a new `CodeEditor` share the
+  same cell and the same states (hover, a 2px ink focus drawn inside the cell,
+  filled, invalid, disabled, read-only); a control with no label (a filter) is
+  the same frame on one line. `FieldGroup` joins cells (sign-in, host and port),
+  `FieldRow` lines an action up with the cells' bottom edge. (2) *Square
+  corners*: `--radius-xs/sm/md/lg` are 0; only dots, avatars and meters stay
+  round. (3) *Buttons*: square, 32px, ink hover for secondary, no translate when
+  pressed, disabled by its own colors instead of opacity. A new `pending` prop
+  keeps the button's colors, width and focus, blocks presses and submits, and
+  draws a 2px bar along the bottom edge (the deploy stage bar's motif; static
+  with reduced motion); "Saving…" label swaps are gone. (4) *Save row*: a
+  settings form's Save appears with a ghost Discard only once something in the
+  section changed (`SaveBar`), instead of a disabled Save in every section; a
+  settings row is 24px above and below with a rule between, whatever wraps it.
+  (5) *Plain-language copy*: every string answers "would someone who has never
+  written code understand what this does?"; the rules and the glossary (copy,
+  not replica; update, not rollout; the main Kubeify server, not the control
+  plane; Variables, not Environment; Apps, not Workloads; deploy stages Waiting,
+  Build, Upload, Start, Healthy) are in docs/design.md under Words. The kit and
+  lib strings are done; each screen's wording follows with its own phase.
+  Rejected: keeping the boxed library controls inside the app and the ruled ones
+  only on sign-in (two languages in one product), and a Save that stays disabled
+  (it said nothing about whether anything changed).

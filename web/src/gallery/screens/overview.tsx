@@ -42,7 +42,7 @@ function samples(now: number) {
   ]
   const deploys: OverviewDeploy[] = [
     { id: "d-1", tone: "progress", text: <>tomasz started a deploy of <b translate="no">ledger</b> (#212) in staging</>, project: "billing", at: iso(2 * MIN) },
-    { id: "d-2", tone: "danger", text: <>Kubeify’s deploy of <b translate="no">worker</b> (#1483) failed at roll out</>, project: "larchwood", at: iso(42 * MIN) },
+    { id: "d-2", tone: "danger", text: <>Kubeify’s deploy of <b translate="no">worker</b> (#1483) failed while starting</>, project: "larchwood", at: iso(42 * MIN) },
     { id: "d-3", text: <>mira deployed <b translate="no">api</b> (#1482) in production</>, project: "larchwood", at: iso(48 * MIN) },
     { id: "d-4", text: <>ade deployed <b translate="no">gateway</b> (#88) in production</>, project: "harbor-api", at: iso(3 * HOUR) },
     { id: "d-5", text: <>tomasz deployed <b translate="no">docs</b> (#31) in production</>, project: "atlas-docs", at: iso(6 * DAY) },

@@ -1,10 +1,12 @@
 "use client"
 
+import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import Link from "next/link"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { ConfirmDialog, DestructiveConfirm } from "@/components/ui/dialog"
+import { Disclosure } from "@/components/ui/disclosure"
 import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
 import { DetailList } from "@/components/ui/detail-list"
 import { Notice } from "@/components/ui/notice"
@@ -19,23 +21,26 @@ import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { OriginFindings } from "@/features/shared/origin-findings"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
+import { sentenceStart } from "@/features/cloudflare/text"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { InstanceOrigin, PanelCheck, RoutingSettings } from "@/lib/api/types"
 import { invalidate, setCached, useApi } from "@/lib/data"
 import styles from "@/features/shared/screens.module.css"
+import { DnsRecord } from "./dns-record"
 
 const trail = [{ label: "Settings", href: "/settings" as Route }]
 const KEY = "/instance/routing"
 
 const certTone: Record<string, Tone> = { valid: "success", expiring: "warning", issuing: "progress", pending: "pending", failed: "danger", none: "idle" }
 const dnsTone: Record<string, Tone> = { ok: "success", proxied: "success", mismatch: "warning", unresolved: "warning", unknown: "idle" }
-const dnsLabel: Record<string, string> = { ok: "Points at the control plane", proxied: "Proxied to the control plane", mismatch: "Not pointing at the control plane", unresolved: "Not resolving", unknown: "Address unknown" }
+const dnsLabel: Record<string, string> = { ok: "Points at the main Kubeify server", proxied: "Reaches the main Kubeify server through a proxy", mismatch: "Not pointing at the main Kubeify server", unresolved: "No record found yet", unknown: "Address unknown" }
+const certLabel: Record<string, string> = { valid: "Valid", expiring: "Expiring soon", issuing: "Being issued", pending: "Waiting", failed: "Failed", none: "None yet" }
 
 export function RoutingScreen() {
   return (
     <>
-      <PageHeader title="Domains" trail={trail} />
+      <PageHeader title="Addresses" trail={trail} />
       <SettingsBody>
         <RequireInstanceAdmin>
           <RoutingSettingsPanel />
@@ -47,8 +52,8 @@ export function RoutingScreen() {
 
 function RoutingSettingsPanel() {
   const settings = useApi<RoutingSettings>(KEY)
-  if (settings.error) return <LoadError error={settings.error} onRetry={() => settings.reload()} what="domain settings" />
-  if (!settings.data) return <SkeletonLines lines={8} label="Loading domain settings…" />
+  if (settings.error) return <LoadError error={settings.error} onRetry={() => settings.reload()} what="address settings" />
+  if (!settings.data) return <SkeletonLines lines={8} label="Loading address settings…" />
   return (
     <div>
       <PanelDomain
@@ -82,13 +87,13 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
       setCheck(await api.post<PanelCheck>(`${KEY}/panel-check`))
     } catch (caught) {
       setCheck(null)
-      notify.error("Check failed", { description: errorMessage(caught) })
+      notify.error("Couldn’t run the check", { description: errorMessage(caught) })
     }
   }
 
   const ready = check !== "checking" && check?.ready === true
   return (
-    <Section id="panel-domain" title="Panel domain" layout="aside" description="The dashboard and API on port 443 under your own name, with a trusted certificate.">
+    <Section id="panel-domain" title="Dashboard address" layout="aside" description="Open the dashboard at your own address, with a trusted HTTPS certificate.">
       <form
         className={styles.form}
         onSubmit={async (event) => {
@@ -98,13 +103,13 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
           try {
             await save({ panel_domain: panel.trim() })
             setCheck(null)
-            notify.success(panel.trim() ? `Panel domain set to ${panel.trim().toLowerCase()}` : "Panel domain removed", {
-              description: panel.trim() ? "Control-plane hosts route it within seconds; the certificate follows once DNS points at them." : "The bootstrap port serves the dashboard again.",
+            notify.success(panel.trim() ? `Dashboard address set to ${panel.trim().toLowerCase()}` : "Dashboard address removed", {
+              description: panel.trim() ? "The main Kubeify server picks it up within seconds. The certificate follows once DNS points at it." : "The installer’s address serves the dashboard again.",
             })
           } catch (caught) {
             if (caught instanceof ApiError && caught.status === 412 && data.bootstrap_disabled) {
               // Kept as the pending name; the current one keeps serving.
-              notify.warning("The panel domain stays for now", { description: errorMessage(caught) })
+              notify.warning("The dashboard address stays for now", { description: errorMessage(caught) })
               onPending()
               return
             }
@@ -116,19 +121,17 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
           }
         }}
       >
-        <FormField label="Domain" error={error} description="Point an A or AAAA record at the control-plane host first. Leave empty to use only the bootstrap port.">
+        <FormField label="Address" error={error} description="Create the DNS record first. Leave empty to use only the installer’s address.">
           <TextInput mono value={panel} onValueChange={(next: string) => setPanel(next)} spellCheck={false} autoCapitalize="off" placeholder="kubeify.example.com" name="panel-domain" />
         </FormField>
-        <div className={styles.formActions}>
-          <Button type="submit" variant="primary" disabled={!changed || saving}>
-            Save panel domain
-          </Button>
+        {panel.trim() ? <DnsRecord type="A or AAAA" name={panel.trim().toLowerCase()} value={check && check !== "checking" && check.dns.expected.length > 0 ? check.dns.expected.join(", ") : <span>The IP address of the main Kubeify server</span>} /> : null}
+        <SaveBar dirty={changed} pending={saving} primary saveLabel="Save dashboard address">
           {data.panel_domain ? (
             <Button onClick={() => void runCheck()} disabled={check === "checking" || changed}>
-              Check panel domain
+              Check address
             </Button>
           ) : null}
-        </div>
+        </SaveBar>
       </form>
       {data.panel_domain_pending ? (
         <Notice
@@ -142,7 +145,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
                 onClick={async () => {
                   try {
                     await save({ panel_domain: data.panel_domain_pending })
-                    notify.success(`Panel domain set to ${data.panel_domain_pending}`)
+                    notify.success(`Dashboard address set to ${data.panel_domain_pending}`)
                   } catch (caught) {
                     notify.warning("Not ready yet", { description: errorMessage(caught) })
                   }
@@ -155,7 +158,7 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
                 onClick={async () => {
                   try {
                     await save({ panel_domain: data.panel_domain ?? "" })
-                    notify.success("Pending panel domain cancelled")
+                    notify.success("Switch cancelled")
                   } catch (caught) {
                     notify.error("Couldn’t cancel", { description: errorMessage(caught) })
                   }
@@ -166,16 +169,15 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
             </div>
           }
         >
-          The bootstrap port is closed, so the dashboard stays at {data.panel_domain} until {data.panel_domain_pending} answers over HTTPS with a trusted certificate. Both names are served meanwhile; the certificate is ordered
-          once DNS points at the control plane.
+          The installer’s address is closed, so the dashboard stays at {data.panel_domain} until {data.panel_domain_pending} answers over HTTPS with a trusted certificate. Both addresses work meanwhile. The certificate is ordered once DNS points at the main Kubeify server.
         </Notice>
       ) : null}
-      {check === "checking" ? <Status tone="progress" label="Checking DNS, certificate and HTTPS…" live /> : null}
+      {check === "checking" ? <Status tone="progress" label="Checking the DNS record, certificate and HTTPS…" live /> : null}
       {check && check !== "checking" ? (
         <DetailList
           items={[
-            { term: "DNS", value: <Status tone={check.dns.status === "proxied" && !check.instance_ok ? "idle" : (dnsTone[check.dns.status] ?? "idle")} label={check.dns.status === "proxied" && !check.instance_ok ? "Behind Cloudflare" : (dnsLabel[check.dns.status] ?? check.dns.status)} detail={check.dns.message} /> },
-            { term: "Certificate", value: <Status tone={certTone[check.certificate] ?? "idle"} label={check.certificate === "valid" ? "Valid" : check.certificate} /> },
+            { term: "DNS record", value: <Status tone={check.dns.status === "proxied" && !check.instance_ok ? "idle" : (dnsTone[check.dns.status] ?? "idle")} label={check.dns.status === "proxied" && !check.instance_ok ? "Behind Cloudflare" : (dnsLabel[check.dns.status] ?? check.dns.status)} detail={check.dns.message} /> },
+            { term: "Certificate", value: <Status tone={certTone[check.certificate] ?? "idle"} label={certLabel[check.certificate] ?? check.certificate.replace(/_/g, " ")} /> },
             {
               term: "HTTPS",
               value: (
@@ -190,57 +192,62 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
         />
       ) : null}
       {data.panel_domain ? (
-        <div className={styles.subBlock}>
+        <div className={styles.form}>
+        <Disclosure title="Installer’s address" summary={data.bootstrap_disabled ? "Dashboard turned off" : "Dashboard still served"} defaultOpen={data.bootstrap_disabled}>
           <p className={styles.muted}>
             {data.bootstrap_disabled
-              ? "The bootstrap port no longer serves the dashboard. It still carries the agents’ join endpoint."
-              : "The bootstrap port still serves the dashboard with the installer’s self-signed certificate."}
+              ? "The installer’s address no longer serves the dashboard. Servers still use it to join."
+              : "The installer’s address still serves the dashboard with its self-signed certificate."}
           </p>
-          {data.bootstrap_disabled ? (
-            <Button
-              size="sm"
-              onClick={async () => {
-                try {
-                  await save({ bootstrap_disabled: false })
-                  notify.success("The bootstrap port serves the dashboard again")
-                } catch (caught) {
-                  notify.error("Couldn’t enable the bootstrap port", { description: errorMessage(caught) })
-                }
-              }}
-            >
-              Enable bootstrap port
-            </Button>
-          ) : (
-            <DestructiveConfirm
-              resourceName={data.panel_domain}
-              resourceKind="panel domain"
-              actionLabel="Disable bootstrap port"
-              triggerSize="sm"
-              disabledReason={ready ? undefined : "Run the panel domain check first; it must pass."}
-              description="Only the panel domain will serve the dashboard. Kubeify checks the domain once more before closing the port:"
-              consequences={[
-                `The dashboard and API answer only at https://${data.panel_domain}.`,
-                "The bootstrap port answers 403 for the dashboard; agents still join through it.",
-                "If the domain stops working, run kubeify-server admin open-bootstrap in the server container on the control-plane host.",
-              ]}
-              onConfirm={async () => {
-                try {
-                  await save({ bootstrap_disabled: true, confirm: data.panel_domain })
-                  notify.success("Bootstrap port disabled for the dashboard")
-                } catch (caught) {
-                  notify.error("The bootstrap port stays open", { description: errorMessage(caught) })
-                }
-              }}
-            />
-          )}
+          <div>
+            {data.bootstrap_disabled ? (
+              <Button
+                size="sm"
+                onClick={async () => {
+                  try {
+                    await save({ bootstrap_disabled: false })
+                    notify.success("The installer’s address serves the dashboard again")
+                  } catch (caught) {
+                    notify.error("Couldn’t turn the installer’s address back on", { description: errorMessage(caught) })
+                  }
+                }}
+              >
+                Turn on installer’s address
+              </Button>
+            ) : (
+              <DestructiveConfirm
+                resourceName={data.panel_domain}
+                resourceKind="dashboard address"
+                actionLabel="Turn off installer’s address"
+                triggerSize="sm"
+                disabledReason={ready ? undefined : "Check the dashboard address first; it must pass."}
+                description="Only the dashboard address will serve the dashboard. Kubeify checks it once more before closing the installer’s address:"
+                consequences={[
+                  `The dashboard and API answer only at https://${data.panel_domain}.`,
+                  "The installer’s address refuses the dashboard. Servers can still join through it.",
+                  "If the dashboard address stops working, run kubeify-server admin open-bootstrap in the server container on the main Kubeify server.",
+                ]}
+                onConfirm={async () => {
+                  try {
+                    await save({ bootstrap_disabled: true, confirm: data.panel_domain })
+                    notify.success("The installer’s address no longer serves the dashboard")
+                  } catch (caught) {
+                    notify.error("The installer’s address stays open", { description: errorMessage(caught) })
+                  }
+                }}
+              />
+            )}
+          </div>
+        </Disclosure>
         </div>
       ) : null}
     </Section>
   )
 }
 
-// Route from any server (decision n60): every server's edge answers every domain and forwards it over the mesh to
-// the server running the app, so DNS can point at any of them — typically one ingress name every domain CNAMEs to.
+// Answer from any server (decision n60): every server's web router answers every domain and forwards it over the private
+// network to the server running the app, so DNS can point at any of them: typically one shared address every domain
+// CNAMEs to.
 function Ingress({ data }: { data: RoutingSettings }) {
   const [anyServer, setAnyServer] = useState(data.route_from_any_server)
   const [ingress, setIngress] = useState(data.ingress_hostname ?? "")
@@ -250,9 +257,9 @@ function Ingress({ data }: { data: RoutingSettings }) {
   return (
     <Section
       id="ingress"
-      title="Ingress"
+      title="Shared address"
       layout="aside"
-      description="Where DNS points. With routing from any server, a request for any domain can reach any Kubeify server: it is passed over the private mesh to the server that runs the app."
+      description="One address your apps’ domains can point at, so any server can answer for any app."
     >
       <form
         className={styles.form}
@@ -261,7 +268,7 @@ function Ingress({ data }: { data: RoutingSettings }) {
           setError(undefined)
           try {
             await save({ route_from_any_server: anyServer, ingress_hostname: ingress.trim() })
-            notify.success("Saved ingress settings", { description: "Every server’s edge router is updated within seconds." })
+            notify.success("Shared address saved", { description: "Every server’s web router is updated within seconds." })
             await invalidate(KEY)
           } catch (caught) {
             const byField = fieldErrors(caught)
@@ -271,34 +278,46 @@ function Ingress({ data }: { data: RoutingSettings }) {
         }}
       >
         <SwitchField
-          label="Route from any server"
-          description="Every server answers every domain and forwards it to the app’s server over the mesh (TLS passes through untouched; certificates stay on the app’s server). Needs the private mesh. Off: a domain works only on its own server’s address."
+          label="Answer from any server"
+          description="Every server accepts every domain and passes it to the server running the app, over the private network. Off: a domain works only at its own server’s address."
           checked={anyServer}
           onCheckedChange={(checked: boolean) => setAnyServer(checked)}
         />
         <FormField
-          label="Ingress host name"
+          label="Shared address"
           error={error}
-          description="A name whose A/AAAA records list one or more of your servers, e.g. prod.example.com. Domain setup then says to CNAME to it, and DNS checks accept it. Kubeify doesn’t manage its records."
+          description="A name whose A or AAAA records list your servers, like prod.example.com. Kubeify doesn’t manage its records."
         >
           <TextInput mono value={ingress} onValueChange={(value: string) => setIngress(value)} spellCheck={false} autoCapitalize="off" placeholder="prod.example.com" name="ingress-hostname" />
         </FormField>
-        {next && !anyServer ? <Notice title="Only the servers it points at serve everything">With routing from any server off, a domain works only where its own server is.</Notice> : null}
-        <div className={styles.formActions}>
-          <Button type="submit" variant="primary" disabled={!changed}>
-            Save ingress
-          </Button>
-        </div>
+        {next ? <DnsRecord type="CNAME" name={<span>The app’s own domain</span>} value={next} /> : null}
+        {next && !anyServer ? <Notice title="Answering from any server is off">A domain works only at its own server’s address, whatever the shared address says.</Notice> : null}
+        <SaveBar dirty={changed} primary saveLabel="Save shared address" />
       </form>
     </Section>
   )
 }
 
-// Origin protection behind Cloudflare (decision n77): with the instance behind Cloudflare (automatically once a record
-// Kubeify manages is proxied, n78; the switch is the override for DNS kept at Cloudflare by hand), edges and the panel read
-// visitors from Cloudflare's headers, and servers set to Auto let only Cloudflare reach ports 80 and 443 once every
-// name they answer is proxied. The exposure list says what still reveals an address.
+// Origin protection behind Cloudflare (decision n77): with Kubeify behind Cloudflare (automatically once a record
+// Kubeify manages is proxied, n78; the switch is the override for DNS kept at Cloudflare by hand), web routers and the
+// dashboard read visitors from Cloudflare's headers, and servers set to Auto let only Cloudflare reach ports 80 and 443
+// once every name they answer is proxied. The exposure list says what still reveals an address.
 const ORIGIN_KEY = "/instance/origin"
+
+// Why a server's Cloudflare-only firewall isn't on. The API sends a kind with each reason: the known ones are said in
+// plain words (crates/core/src/routing/origin.rs), any other keeps the API's own text.
+const blockerWords: Record<string, string> = {
+  turned_off: "The Cloudflare-only firewall is turned off for this server.",
+  not_behind_cloudflare: "Kubeify isn’t marked as behind Cloudflare yet.",
+  unproxied_name: "Some addresses this server answers don’t go through Cloudflare (listed below).",
+  no_names: "This server doesn’t serve any web addresses.",
+  no_ranges: "Kubeify has no usable list of Cloudflare’s address ranges.",
+  agent_too_old: "This server’s Kubeify agent is too old to set up the firewall. Update it.",
+}
+
+function blockerText(blocker: { kind: string; message: string }): string {
+  return blockerWords[blocker.kind] ?? sentenceStart(blocker.message)
+}
 
 function Cloudflare({ data }: { data: RoutingSettings }) {
   const [behind, setBehind] = useState(data.behind_cloudflare)
@@ -306,11 +325,11 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
   return (
     <Section
       id="cloudflare"
-      title="Cloudflare"
+      title="Cloudflare proxy"
       layout="aside"
       description={
         <>
-          Hide your servers’ addresses behind Cloudflare’s proxy (orange cloud), and let only Cloudflare reach ports 80 and 443. API tokens for your zones are under{" "}
+          Hide your servers’ addresses behind Cloudflare’s proxy (orange cloud) and let only Cloudflare reach ports 80 and 443. Connect your account under{" "}
           <Link className="link" href={"/settings/instance/cloudflare" as Route}>
             Cloudflare
           </Link>
@@ -324,7 +343,7 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
           event.preventDefault()
           try {
             await save({ behind_cloudflare: behind })
-            notify.success(behind ? "Behind Cloudflare" : "Not behind Cloudflare", { description: "Every server’s edge router restarts once, within seconds." })
+            notify.success(behind ? "Behind Cloudflare" : "Not behind Cloudflare", { description: "Every server’s web router restarts once, within seconds." })
             await invalidate(KEY)
             await invalidate(ORIGIN_KEY)
           } catch (caught) {
@@ -333,24 +352,28 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
         }}
       >
         {origin.data?.managed_proxied ? (
-          <Status tone="success" label="Behind Cloudflare" detail="Names whose records Kubeify manages at Cloudflare are proxied: this turned on by itself." />
+          <Status tone="success" label="Behind Cloudflare" detail="Addresses whose records Kubeify manages at Cloudflare go through Cloudflare, so this turned on by itself." />
         ) : null}
         <SwitchField
-          label={origin.data?.managed_proxied ? "Also treat names Kubeify doesn’t manage as proxied" : "Behind Cloudflare"}
-          description="Turns on by itself once a record Kubeify manages through a Cloudflare connection is proxied. Turn it on yourself when you keep your names’ DNS at Cloudflare by hand: every name but sslip.io-style ones then counts as proxied. Servers believe Cloudflare’s X-Forwarded-For, so IP allowlists, rate limits and your apps see the visitor (anyone else still can’t claim an address), and the panel reads CF-Connecting-IP. Servers whose Cloudflare-only firewall is Auto let only Cloudflare reach ports 80 and 443 once every name they answer is proxied."
+          label={origin.data?.managed_proxied ? "Also treat addresses Kubeify doesn’t manage as going through Cloudflare" : "Behind Cloudflare"}
+          description="Turns on by itself once a record Kubeify manages goes through Cloudflare. Turn it on yourself if you keep your DNS at Cloudflare by hand: every address except instant ones (sslip.io) then counts as going through Cloudflare."
           checked={behind}
           onCheckedChange={(checked: boolean) => setBehind(checked)}
         />
-        <div className={styles.formActions}>
-          <Button type="submit" variant="primary" disabled={behind === data.behind_cloudflare}>
-            Save
-          </Button>
-        </div>
+        <Disclosure title="What this changes">
+          <p className={styles.muted}>
+            Servers trust Cloudflare’s <span className="mono">X-Forwarded-For</span> header, so allowed IP addresses, request limits and your apps see the real visitor (anyone else still can’t fake an address). The dashboard reads{" "}
+            <span className="mono">CF-Connecting-IP</span>. Servers whose Cloudflare-only firewall is on Automatic let only Cloudflare reach ports 80 and 443 once every address they answer is proxied.
+          </p>
+        </Disclosure>
+        <SaveBar dirty={behind !== data.behind_cloudflare} primary onDiscard={() => setBehind(data.behind_cloudflare)} />
       </form>
       {origin.error ? (
-        <LoadError error={origin.error} onRetry={() => origin.reload()} what="origin exposure" />
+        <LoadError error={origin.error} onRetry={() => origin.reload()} what="the server address check" />
       ) : origin.data ? (
+        origin.data.servers.length === 0 && origin.data.exposures.length === 0 ? null : (
         <div className={styles.subBlock}>
+          {origin.data.servers.length > 0 ? (
           <DetailList
             label="Cloudflare-only firewall per server"
             items={origin.data.servers.map((s) => ({
@@ -358,18 +381,20 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
               value: (
                 <WrappingStatus
                   tone={s.cloudflare_only_active ? "success" : "idle"}
-                  label={s.cloudflare_only_active ? "Only Cloudflare on 80/443" : "Open to everyone"}
-                  detail={s.cloudflare_only_active ? undefined : s.blockers[0]?.message}
+                  label={s.cloudflare_only_active ? "Only Cloudflare can reach it" : "Open to everyone"}
+                  detail={s.cloudflare_only_active ? undefined : s.blockers[0] ? blockerText(s.blockers[0]) : undefined}
                 />
               ),
             }))}
           />
+          ) : null}
           {origin.data.exposures.length ? (
-            <OriginFindings findings={origin.data.exposures} label="What reveals the instance" actions={{ ingress_unproxied: <ProxyIngressButton /> }} />
+            <OriginFindings findings={origin.data.exposures} label="What still shows your server addresses" actions={{ ingress_unproxied: <ProxyIngressButton /> }} />
           ) : null}
         </div>
+        )
       ) : (
-        <SkeletonLines lines={3} label="Loading origin exposure…" />
+        <SkeletonLines lines={3} label="Checking what shows your server addresses…" />
       )}
     </Section>
   )
@@ -378,7 +403,7 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
 // Setting a base or turning on sslip.io names also names, within seconds, every app already waiting for one
 // (environments that publish every app, pull request previews), in every org. The API counts them (`would_publish`):
 // the copy says how many, and saving asks first when it isn't none.
-// The ingress host name is DNS only by default (names outside Cloudflare may point at it) and so lists the servers'
+// The shared address is DNS only by default (names outside Cloudflare may point at it) and so lists the servers'
 // addresses: one click proxies it (its `cloudflare_proxy`), when Kubeify manages its record.
 function ProxyIngressButton() {
   const dns = useApi<{ ingress: string; names: { kind: string }[] }>("/instance/cloudflare/dns")
@@ -387,19 +412,19 @@ function ProxyIngressButton() {
   return (
     <>
       <Button size="sm" onClick={() => setOpen(true)}>
-        Proxy it
+        Send through Cloudflare
       </Button>
       <ConfirmDialog
         open={open}
         onOpenChange={setOpen}
-        title="Proxy the ingress host name?"
-        description="Cloudflare then hides the servers’ addresses behind it, and Kubeify’s proxied names point through it. Names outside your Cloudflare account that CNAME to it stop working (Cloudflare refuses a proxied target in another account)."
-        confirmLabel="Proxy it"
+        title="Send the shared address through Cloudflare?"
+        description="Cloudflare then hides the servers’ addresses behind it, and Kubeify’s addresses point through it. Domains outside your Cloudflare account that CNAME to it stop working (Cloudflare refuses a proxied target in another account)."
+        confirmLabel="Send through Cloudflare"
         onConfirm={async () => {
           await api.put("/instance/cloudflare/dns", { ingress: "on" })
           await invalidate("/instance/cloudflare/dns")
           await invalidate("/instance/origin")
-          notify.success("The ingress host name will be proxied", { description: "Its record turns proxied once its certificate is in place." })
+          notify.success("The shared address will go through Cloudflare", { description: "Its record goes through Cloudflare once its certificate is in place." })
         }}
       />
     </>
@@ -420,10 +445,10 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
     setError(undefined)
     try {
       const next = await save({ preview_base_domain: base.trim(), sslip_enabled: sslip })
-      notify.success("Saved generated names", {
-        description: waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for a name. Names already given out keep their host.` : "Names already given out keep their host.",
+      notify.success("Generated addresses saved", {
+        description: waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for an address. Addresses already given out stay the same.` : "Addresses already given out stay the same.",
       })
-      for (const warning of next.warnings ?? []) notify.warning("Names already under this base", { description: warning })
+      for (const warning of next.warnings ?? []) notify.warning("Addresses already under this domain", { description: warning })
       await invalidate(KEY)
     } catch (caught) {
       const byField = fieldErrors(caught)
@@ -435,7 +460,7 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
   const sslipNow = data.sslip_enabled ? null : publishesNow(data.would_publish?.sslip)
   const baseNow = data.preview_base_domain ? null : publishesNow(data.would_publish?.base)
   return (
-    <Section id="generated-names" title="Generated names" layout="aside" description="Names for apps someone publishes with Generate domain, environments set to publish every app, and pull request previews. Apps stay private until then.">
+    <Section id="generated-names" title="Generated addresses" layout="aside" description="Addresses for apps someone publishes with Generate domain, environments set to publish every app, and pull request previews. Apps stay private until then.">
       <form
         className={styles.form}
         onSubmit={async (event) => {
@@ -445,24 +470,21 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
         }}
       >
         <FormField
-          label="Wildcard base"
+          label="Domain for generated addresses"
           error={error}
-          description={`Needs a *.base DNS record pointing at your servers, e.g. apps.example.com gives web-production-shop.apps.example.com.${baseNow ? ` Setting one ${baseNow}.` : ""}`}
+          description={`Apps get addresses under it: apps.example.com gives web-production-shop.apps.example.com.${baseNow ? ` Setting one ${baseNow}.` : ""}`}
         >
           <TextInput mono value={base} onValueChange={(next: string) => setBase(next)} spellCheck={false} autoCapitalize="off" placeholder="apps.example.com" name="preview-base" />
         </FormField>
+        {base.trim() ? <DnsRecord type="A or AAAA" name={`*.${base.trim().toLowerCase()}`} value={<span>The IP addresses of your servers</span>} /> : null}
         <SwitchField
-          label="sslip.io-style names without a base"
-          description={`Lets apps be published under public names like web-production-shop.203-0-113-7.sslip.io, with no DNS setup. Turning it on ${sslipNow ?? "names only apps already waiting for one"}; any other app gets a name when someone generates one. A third-party DNS service sees every lookup, the names are guessable from the server’s address, and they’re served over plain HTTP too.`}
+          label="Instant addresses (sslip.io)"
+          description={`Publishes apps at public addresses like web-production-shop.203-0-113-7.sslip.io, with no DNS setup, when there’s no domain above. Turning it on ${sslipNow ?? "gives addresses only to apps already waiting for one"}; any other app gets one when someone generates it. A third-party DNS service sees every lookup, anyone can guess the addresses from the server’s IP address, and they’re served over plain HTTP too.`}
           checked={sslip}
           onCheckedChange={(checked: boolean) => setSslip(checked)}
         />
-        {sslip && !base.trim() ? <Notice title="Fine for trying things out">For anything public, set a wildcard base you control.</Notice> : null}
-        <div className={styles.formActions}>
-          <Button type="submit" variant="primary" disabled={!changed}>
-            Save generated names
-          </Button>
-        </div>
+        {sslip && !base.trim() ? <Notice title="Fine for trying things out">For anything public, set a domain you control above.</Notice> : null}
+        <SaveBar dirty={changed} primary saveLabel="Save generated addresses" />
       </form>
       {waiting?.resources ? <PublishConfirm value={waiting} open={confirming} onOpenChange={setConfirming} confirmLabel="Save and publish" onConfirm={submit} /> : null}
     </Section>

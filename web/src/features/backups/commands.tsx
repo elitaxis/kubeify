@@ -13,12 +13,12 @@ export function useBackupCommands({ canAddDestination, instanceAdmin }: { canAdd
       label: "Backups",
       order: 16,
       commands: [
-        { kind: "link", id: "backups:overview", label: "Backup health", href: backupRoutes.overview, icon: Archive, keywords: ["restore", "history", "failed", "missed"] },
+        { kind: "link", id: "backups:overview", label: "Backups overview", href: backupRoutes.overview, icon: Archive, keywords: ["restore", "history", "failed", "missed"] },
         ...(canAddDestination
           ? [{ kind: "link" as const, id: "backups:add-destination", label: "Add backup destination", href: `${backupRoutes.destinations}?new=1` as Route, icon: HardDrive, keywords: ["s3", "sftp", "r2", "b2", "minio", "storage"] }]
           : []),
         ...(instanceAdmin
-          ? [{ kind: "link" as const, id: "backups:kubeify", label: "Back up Kubeify itself", href: backupRoutes.kubeify, icon: ShieldCheck, keywords: ["self-backup", "recovery key", "disaster recovery", "control plane"] }]
+          ? [{ kind: "link" as const, id: "backups:kubeify", label: "Kubeify’s own backups", href: backupRoutes.kubeify, icon: ShieldCheck, keywords: ["self-backup", "recovery key", "disaster recovery"] }]
           : []),
       ],
     }),

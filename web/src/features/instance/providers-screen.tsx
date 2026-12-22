@@ -1,12 +1,13 @@
 "use client"
 
-import { Plus, X } from "lucide-react"
+import { X } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useState } from "react"
 import { Button, buttonClass } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
+import { Disclosure } from "@/components/ui/disclosure"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -38,6 +39,7 @@ const kinds = Object.entries(providerKindLabels).map(([value, label]) => ({ valu
 function kindLabel(kind: ProviderKind | null): string {
   return kind ? providerKindLabels[kind] : "Unknown"
 }
+const claimLabels = { email: "Email address field", email_verified: "Email verified field", name: "Name field", groups: "Groups field" } as const
 const mappableRoles = [
   { value: "admin", label: "Admin" },
   { value: "maintainer", label: "Maintainer" },
@@ -45,7 +47,7 @@ const mappableRoles = [
   { value: "viewer", label: "Viewer" },
 ]
 
-const UNREADABLE = "Settings unreadable — delete and recreate"
+const UNREADABLE = "Settings can’t be read"
 
 function providerStatus(row: ProviderView) {
   if (row.settings_unreadable) return <Status tone="danger" label={UNREADABLE} />
@@ -57,11 +59,11 @@ function DeleteProvider({ view, onDeleted, triggerSize }: { view: ProviderView; 
   return (
     <DestructiveConfirm
       resourceName={view.slug}
-      resourceKind="provider"
+      resourceKind="sign-in provider"
       actionLabel="Delete provider"
       triggerLabel={triggerSize ? "Delete" : undefined}
       triggerSize={triggerSize}
-      consequences={[`“Continue with ${view.name}” disappears from the sign-in page.`, "Linked identities from it are removed."]}
+      consequences={[`“Continue with ${view.name}” disappears from the sign-in page.`, "People’s links to it are removed. They keep their accounts but must sign in another way."]}
       onConfirm={async () => {
         await api.delete(`/instance/auth/providers/${view.id}`, { confirm: view.slug })
         notify.success(`Deleted ${view.name}`)
@@ -99,7 +101,6 @@ export function ProvidersScreen() {
         actions={
           list.length > 0 ? (
             <Link href={"/settings/instance/providers/new" as Route} className={buttonClass({ variant: "primary" })}>
-              <Plus aria-hidden="true" />
               Add provider
             </Link>
           ) : undefined
@@ -131,7 +132,7 @@ function ProvidersEmpty() {
   const router = useRouter()
   return (
     <EmptyState id="providers-empty" title="No sign-in providers" action={{ label: "Add provider", onAction: () => router.push("/settings/instance/providers/new" as Route) }}>
-      Let people continue with GitHub, Google, GitLab, Microsoft, Discord or any OpenID Connect issuer.
+      Let people sign in with GitHub, Google, GitLab, Microsoft, Discord or any OpenID Connect service.
     </EmptyState>
   )
 }
@@ -244,7 +245,7 @@ function UnreadableProvider({ view }: { view: ProviderView }) {
   return (
     <>
       <Notice tone="danger" title={UNREADABLE}>
-        Kubeify can’t read this provider’s stored settings, so it can’t be used or edited. Delete it and add it again.
+        Kubeify can’t read this provider’s saved settings, so it can’t be used or edited. Delete it and add it again.
       </Notice>
       <Section id="delete-provider" title="Delete provider" description="People who signed in with it keep their accounts but must sign in another way." layout="aside">
         <div>
@@ -267,6 +268,9 @@ function ProviderForm({ view }: { view: ProviderView | null }) {
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft((current) => ({ ...current, [key]: value }))
   const oidc = OIDC_KINDS.includes(draft.kind)
   const nextId = Math.max(-1, ...draft.group_roles.map((item) => item.id)) + 1
+  // Customized scopes or fields stay open, as does any of them that has an error.
+  const advancedSet = Boolean(draft.scopes.trim() || Object.values(draft.claims).some((value) => value.trim()) || draft.assume_email_verified)
+  const advancedInvalid = Boolean(errors.scopes || Object.keys(errors).some((key) => key.startsWith("claims")))
 
   const save = async () => {
     setSaving(true)
@@ -324,17 +328,17 @@ function ProviderForm({ view }: { view: ProviderView | null }) {
         <Section
           id="redirect"
           title="Redirect URI"
-          description="Register this at the provider as the callback URL. It uses the panel domain once one is set, so update it at the provider when you set or change the panel domain."
+          description="Add this at the provider as the callback URL. It uses the dashboard address once one is set, so update it at the provider when that changes."
           layout="aside"
         >
           <Copyable variant="block" label="redirect URI" value={view.redirect_uri} />
         </Section>
       ) : creating ? (
-        <Section id="redirect" title="Redirect URI" description="Register it at the provider as the callback URL." layout="aside">
+        <Section id="redirect" title="Redirect URI" description="Add it at the provider as the callback URL." layout="aside">
           <p className={styles.muted}>It appears here once you save. You can save the provider disabled first.</p>
         </Section>
       ) : null}
-      <Section id="provider" title="Provider" layout="aside" description={creating ? "Pick the kind first; the fields below follow it." : undefined}>
+      <Section id="provider" title="Provider" layout="aside">
         <div className={styles.form}>
           {creating ? (
             <FormField label="Type">
@@ -344,7 +348,7 @@ function ProviderForm({ view }: { view: ProviderView | null }) {
           <FormField label="Name" description="Shown on the sign-in button: “Continue with …”." error={errors.name}>
             <TextInput name="provider-name" placeholder={providerKindLabels[draft.kind]} value={draft.name} onValueChange={(value: string) => set("name", value)} />
           </FormField>
-          <FormField label="Slug" description="Part of the redirect URI." error={errors.slug}>
+          <FormField label="Short name" description="Part of the redirect URI." error={errors.slug}>
             <TextInput name="provider-slug" mono spellCheck={false} autoCapitalize="off" placeholder={slugify(draft.name || draft.kind)} value={draft.slug} onValueChange={(value: string) => set("slug", value)} />
           </FormField>
           <SwitchField label="Enabled" description="Show it on the sign-in page." checked={draft.enabled} onCheckedChange={(checked: boolean) => set("enabled", checked)} />
@@ -390,40 +394,41 @@ function ProviderForm({ view }: { view: ProviderView | null }) {
               <TextInput name="tenant" mono spellCheck={false} required value={draft.tenant} onValueChange={(value: string) => set("tenant", value)} />
             </FormField>
           ) : null}
+        {oidc ? (
+          <Disclosure title="Advanced" summary={advancedSet ? "Customized" : "Standard"} defaultOpen={advancedSet || advancedInvalid}>
+            <div className={styles.form}>
+              <FormField label="Permissions to request (scopes)" description="Separate with spaces. Default: openid email profile." error={errors.scopes}>
+                <TextInput name="scopes" mono spellCheck={false} autoCapitalize="off" placeholder="openid email profile" value={draft.scopes} onValueChange={(value: string) => set("scopes", value)} />
+              </FormField>
+              <p className={styles.muted}>Which fields (OpenID Connect calls them claims) of the sign-in token hold the person’s details. Leave empty for the standard ones.</p>
+              <div className={styles.split}>
+                {(["email", "email_verified", "name", "groups"] as const).map((claim) => (
+                  <FormField key={claim} label={claimLabels[claim]} error={errors[`claims/${claim}`]}>
+                    <TextInput
+                      name={`claim-${claim}`}
+                      mono
+                      spellCheck={false}
+                      autoCapitalize="off"
+                      placeholder={claim}
+                      value={draft.claims[claim]}
+                      onValueChange={(value: string) => set("claims", { ...draft.claims, [claim]: value })}
+                    />
+                  </FormField>
+                ))}
+              </div>
+              <SwitchField
+                label="Trust emails as verified"
+                description="Only for providers that check every address but don’t send the email_verified field."
+                checked={draft.assume_email_verified}
+                onCheckedChange={(checked: boolean) => set("assume_email_verified", checked)}
+              />
+            </div>
+          </Disclosure>
+        ) : null}
         </div>
       </Section>
       {oidc ? (
-        <Section id="claims" title="Claims" description="Which ID token claims hold the person’s details. Leave empty for the standard ones." layout="aside">
-          <div className={styles.form}>
-            <FormField label="Scopes" description="Space-separated. Default: openid email profile." error={errors.scopes}>
-              <TextInput name="scopes" mono spellCheck={false} autoCapitalize="off" placeholder="openid email profile" value={draft.scopes} onValueChange={(value: string) => set("scopes", value)} />
-            </FormField>
-            <div className={styles.split}>
-              {(["email", "email_verified", "name", "groups"] as const).map((claim) => (
-                <FormField key={claim} label={claim === "email_verified" ? "Email verified claim" : `${claim.charAt(0).toUpperCase()}${claim.slice(1)} claim`}>
-                  <TextInput
-                    name={`claim-${claim}`}
-                    mono
-                    spellCheck={false}
-                    autoCapitalize="off"
-                    placeholder={claim}
-                    value={draft.claims[claim]}
-                    onValueChange={(value: string) => set("claims", { ...draft.claims, [claim]: value })}
-                  />
-                </FormField>
-              ))}
-            </div>
-            <SwitchField
-              label="Trust emails as verified"
-              description="Only for issuers that verify every address but don’t send email_verified."
-              checked={draft.assume_email_verified}
-              onCheckedChange={(checked: boolean) => set("assume_email_verified", checked)}
-            />
-          </div>
-        </Section>
-      ) : null}
-      {oidc ? (
-        <Section id="group-roles" title="Group to role" description="Members of these groups get the role in the default organization when they sign in. Owner can’t be granted this way." layout="aside">
+        <Section id="group-roles" title="Roles from groups" description="People in these groups get the role in the default organization when they sign in. Owner can’t be granted this way." layout="aside">
           <div className={styles.form}>
             {draft.group_roles.length > 0 ? (
               <ul className={providerStyles.mappings} aria-label="Group to role rules">
@@ -461,7 +466,6 @@ function ProviderForm({ view }: { view: ProviderView | null }) {
             ) : null}
             <div>
               <Button size="sm" onClick={() => set("group_roles", [...draft.group_roles, { id: nextId, group: "", role: "viewer" }])}>
-                <Plus aria-hidden="true" />
                 Add rule
               </Button>
             </div>
@@ -469,7 +473,7 @@ function ProviderForm({ view }: { view: ProviderView | null }) {
         </Section>
       ) : null}
       <div className={providerStyles.saveRow}>
-        <Button type="submit" variant="primary" disabled={saving} aria-busy={saving || undefined}>
+        <Button type="submit" variant="primary" pending={saving}>
           {creating ? "Add provider" : "Save"}
         </Button>
         {error ? (

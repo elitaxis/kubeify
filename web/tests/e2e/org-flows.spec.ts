@@ -19,7 +19,7 @@ test("create a project, then an environment in it", async ({ page }) => {
   await page.goto("/projects")
   await settledPage(page)
   await page.getByRole("button", { name: "New project" }).first().click()
-  await dialog(page).getByLabel("Name").fill(project)
+  await dialog(page).getByLabel("Name", { exact: true }).fill(project)
   await dialog(page).getByLabel("Environments").fill("production, staging")
   await dialog(page).getByRole("button", { name: "Create project" }).click()
 
@@ -45,7 +45,7 @@ test("create a project, then an environment in it", async ({ page }) => {
   await expect(table.getByRole("row")).toHaveCount(3)
 
   await page.getByRole("button", { name: "New environment" }).click()
-  await dialog(page).getByLabel("Name").fill(environment)
+  await dialog(page).getByLabel("Name", { exact: true }).fill(environment)
   await dialog(page).getByRole("button", { name: "Create environment" }).click()
   await expect(dialog(page)).toBeHidden()
   await expect(table.getByRole("rowheader", { name: environment, exact: true })).toBeVisible()
@@ -95,7 +95,7 @@ test("invite someone while mail isn't set up", async ({ page }) => {
 
   await expect(dialog(page).getByRole("heading", { name: "Invite sent" })).toBeVisible()
   await expect(dialog(page).getByText("Not emailed")).toBeVisible()
-  await expect(dialog(page).getByText("Mail isn’t set up on this instance, so the invite wasn’t emailed.")).toBeVisible()
+  await expect(dialog(page).getByText("Email isn’t set up in Kubeify, so the invite wasn’t emailed.")).toBeVisible()
   await expect(dialog(page).getByRole("button", { name: "Copy invite link" })).toBeVisible()
   await expect(dialog(page).locator("code")).toContainText("/invite#token=kbi_")
   await review(page, "members-invite-created")
@@ -121,51 +121,55 @@ test("create a custom role from the permission checklist", async ({ page }) => {
   await settledPage(page)
   await page.getByLabel("Name", { exact: true }).fill(role)
   await page.getByLabel("Description").fill("Deploys and approves releases")
-  await page.getByLabel("deploy:create").check()
-  await page.getByLabel("deploy:approve").check()
-  await page.getByRole("group", { name: "Logs" }).getByLabel("Logs").check()
+  await page.getByLabel("Deploy and redeploy").check()
+  await page.getByLabel("Approve deploys to protected environments").check()
+  await page.getByRole("group", { name: "Logs" }).getByLabel("Logs", { exact: true }).check()
   await review(page, "role-new")
   await page.getByRole("button", { name: "Create role" }).click()
 
   await expect(page).toHaveURL(/\/settings\/roles\/[0-9a-f-]{36}$/)
   await expect(page.getByRole("heading", { level: 1, name: role })).toBeVisible()
-  await expect(page.getByLabel("deploy:create")).toBeChecked()
-  await expect(page.getByLabel("deploy:rollback")).not.toBeChecked()
+  await expect(page.getByLabel("Deploy and redeploy")).toBeChecked()
+  await expect(page.getByLabel("Roll back to an earlier deploy")).not.toBeChecked()
   await page.goto("/settings/roles")
   await expect(page.getByRole("table", { name: "Roles", exact: true }).getByRole("row", { name: new RegExp(role) })).toContainText("Custom")
 })
 
-test("the audit log shows those actions, with a diff for each", async ({ page }) => {
+test("the audit log shows those actions in words, with what changed for each", async ({ page }) => {
   await page.goto("/settings/audit")
   await settledPage(page)
   const log = page.getByRole("table", { name: "Audit log", exact: true })
-  for (const [action, target] of [
-    ["project.create", project],
-    ["environment.create", environment],
-    ["environment.delete", environment],
-    ["environment.restore", environment],
-    ["invite.create", invitee],
+  for (const sentence of [
+    `Created the project ${project}`,
+    `Created the environment ${environment}`,
+    `Deleted the environment ${environment}`,
+    `Restored the environment ${environment}`,
+    `Invited ${invitee}`,
     // Roles are labeled by their key in the log.
-    ["role.create", role.toLowerCase().replace(/\s+/g, "-")],
-  ] as const) {
-    await expect(log.getByRole("row").filter({ hasText: action }).filter({ hasText: target }).first()).toBeVisible()
+    `Created the role ${role.toLowerCase().replace(/\s+/g, "-")}`,
+  ]) {
+    await expect(log.getByRole("row").filter({ hasText: sentence }).first()).toBeVisible()
   }
+  // No raw action names or target types in the list.
+  await expect(log).not.toContainText("environment.create")
 
-  // Filters narrow it down; a trailing * matches a prefix.
-  await page.getByRole("searchbox", { name: "Filter by action" }).fill("environment.*")
-  await expect(log.getByRole("row").filter({ hasText: "project.create" })).toHaveCount(0)
-  await expect(log.getByRole("row").filter({ hasText: "environment.protection.update" }).first()).toBeVisible()
+  // Pick a group of actions to narrow it down (the same prefix match as environment.*).
+  await page.getByRole("combobox", { name: "Filter by what happened" }).click()
+  await page.getByRole("option", { name: "Environments: everything" }).click()
+  await expect(log.getByRole("row").filter({ hasText: "Created the project" })).toHaveCount(0)
+  await expect(log.getByRole("row").filter({ hasText: "Changed the protection of" }).first()).toBeVisible()
   await review(page, "audit-log")
 
-  await log.getByRole("row").filter({ hasText: "environment.protection.update" }).first().getByRole("button").click()
+  await log.getByRole("row").filter({ hasText: "Changed the protection of" }).first().getByRole("button").click()
   const panel = page.getByRole("dialog")
-  await expect(panel.getByRole("heading", { name: "environment.protection.update" })).toBeVisible()
-  const diff = panel.getByRole("list", { name: /Changes to environment/ })
-  await expect(diff.getByText('"protected": false')).toBeVisible()
-  await expect(diff.getByText('"protected": true')).toBeVisible()
+  await expect(panel.getByRole("heading", { name: new RegExp(`Changed the protection of ${environment}`) })).toBeVisible()
+  const diff = panel.getByRole("table", { name: /Changes to / })
+  await expect(diff.getByRole("row", { name: /Protected/ })).toContainText("no")
+  await expect(diff.getByRole("row", { name: /Protected/ })).toContainText("yes")
+  // The raw action stays in the details, for people who need to quote it.
+  await expect(panel.getByRole("region", { name: "Details" })).toContainText("environment.protection.update")
   await review(page, "audit-entry")
   await page.keyboard.press("Escape")
-
 })
 
 async function exportAudit(page: Page, format: "CSV" | "NDJSON"): Promise<{ url: string; name: string; text: string }> {
@@ -173,7 +177,8 @@ async function exportAudit(page: Page, format: "CSV" | "NDJSON"): Promise<{ url:
   await settledPage(page)
   // The filter applies after a short debounce; export once the list has reloaded with it.
   const filtered = page.waitForResponse((response) => /\/audit\?.*action=environment/.test(response.url()))
-  await page.getByRole("searchbox", { name: "Filter by action" }).fill("environment.*")
+  await page.getByRole("combobox", { name: "Filter by what happened" }).click()
+  await page.getByRole("option", { name: "Environments: everything" }).click()
   await filtered
   await page.getByRole("button", { name: "Export" }).click()
   const download = page.waitForEvent("download", { timeout: 10_000 })

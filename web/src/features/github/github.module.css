@@ -21,10 +21,6 @@
   line-height: var(--leading-xs);
 }
 
-.code {
-  composes: codeEditor from "../../components/ui/forms.module.css";
-  --editor-height: 8rem;
-}
 
 .payload {
   max-height: 28rem;
@@ -39,10 +35,6 @@
   white-space: pre;
 }
 
-.file {
-  display: grid;
-  gap: var(--space-1);
-}
 
 .fileLabel {
   font-weight: var(--weight-medium);
@@ -109,7 +101,22 @@
   text-decoration-color: currentColor;
 }
 
+.linkButton:active {
+  color: var(--color-text-2);
+}
+
 .linkButton:focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: 2px;
+}
+
+/* The delivery log under the webhook help text: 24px apart, with its own heading. */
+.deliveries {
+  margin-top: var(--space-5);
+}
+
+.subhead {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
 }

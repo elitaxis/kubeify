@@ -1,6 +1,6 @@
 "use client"
 
-import { Lock, Plus, UserPlus } from "lucide-react"
+import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
@@ -22,6 +22,7 @@ import { isPreviewEnvironment } from "@/features/github/previews"
 import { projectNotificationsHref } from "@/features/notifications/model"
 import { InviteDialog, MembershipTable } from "@/features/settings/members-screen"
 import { LoadError } from "@/features/shared/load-error"
+import { repeatsName } from "@/features/shared/short-name"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { Environment, ItemList, Membership, Project, ProjectDetail, Resource, Role } from "@/lib/api/types"
@@ -50,6 +51,8 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
   const environments = detail.data?.environments ?? []
   const recentlyDeleted = (deletedEnvs.data?.items ?? []).filter((env) => env.deleted_at)
 
+  // A short name column only earns its place when some environment's differs from its name.
+  const showShortName = environments.some((env) => !repeatsName(env.name, env.slug))
   const columns = useMemo<Column<Environment>[]>(
     () => [
       {
@@ -59,16 +62,13 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
           <span className={styles.inlineName}>
             <span translate="no">{env.name}</span>
             {env.protected ? (
-              <>
-                <Lock aria-hidden="true" className={styles.lock} />
-                <Tag>Protected</Tag>
-              </>
+              <Tag>Protected</Tag>
             ) : null}
           </span>
         ),
         sortValue: (env) => env.name,
       },
-      { key: "slug", header: "Slug", cell: (env) => env.slug, mono: true, muted: true, hideOnNarrow: true },
+      ...(showShortName ? [{ key: "slug", header: "Short name", cell: (env: Environment) => (repeatsName(env.name, env.slug) ? "" : env.slug), mono: true, muted: true, hideOnNarrow: true }] : []),
       { key: "created", header: "Created", cell: (env) => formatRelative(env.created_at), align: "end", muted: true, hideOnNarrow: true, sortValue: (env) => env.created_at },
       {
         key: "actions",
@@ -90,7 +90,7 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
         ),
       },
     ],
-    [perms, router, projectId],
+    [perms, router, projectId, showShortName],
   )
 
   if (detail.error && !detail.data) {
@@ -132,7 +132,6 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
         meta={
           <>
             <span>{plural(environments.length, "environment")}</span>
-            <span className="mono">{project.slug}</span>
             <span className="hide-narrow">Created {formatDate(project.created_at)}</span>
           </>
         }
@@ -141,11 +140,9 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
       <Section
         id="environments"
         title="Environments"
-        description={environments.length ? String(environments.length) : undefined}
         actions={
           canCreateEnv && environments.length > 0 ? (
             <Button size="sm" onClick={() => setAction({ kind: "create" })}>
-              <Plus aria-hidden="true" />
               New environment
             </Button>
           ) : undefined
@@ -154,33 +151,33 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
         {environments.length === 0 ? (
           <EmptyState
             id="environments-empty"
-            title="No environments yet"
+            label="No environments yet"
             action={canCreateEnv ? { label: "New environment", onAction: () => setAction({ kind: "create" }) } : { label: "New environment", unavailableReason: "You can’t add environments to this project." }}
           >
-            Environments like production and staging keep each stage’s apps and settings apart.
+            Environments like production and staging keep the apps and settings of each stage separate.
           </EmptyState>
         ) : (
           <DataTable label="Environments" columns={columns} rows={longLived} rowKey={(env) => env.id} defaultSort={{ key: "created", direction: "ascending" }} />
         )}
       </Section>
       {previews.length > 0 ? (
-        <Section id="preview-environments" title="Previews" description={String(previews.length)}>
+        <Section id="preview-environments" title="Previews">
           <DataTable label="Preview environments" columns={columns} rows={previews} rowKey={(env) => env.id} dense defaultSort={{ key: "created", direction: "descending" }} />
         </Section>
       ) : null}
       <Section
         id="project-policy"
-        title="Runtime policy and quota"
+        title="Safety rules and limits"
         layout="aside"
-        description="Rules every workload must follow and limits on what this project may use."
+        description="What every app in this project must follow, and how much it may use."
       >
         <div>
           <Link href={projectPolicyHref(project.id)} className="link">
-            {perms.can("settings:manage") ? "Edit runtime policy and quota" : "View runtime policy and quota"}
+            {perms.can("settings:manage") ? "Edit rules and limits" : "View rules and limits"}
           </Link>
         </div>
       </Section>
-      <Section id="project-notifications" title="Notifications" layout="aside" description="Which of this project’s events reach the organization’s channels.">
+      <Section id="project-notifications" title="Notifications" layout="aside" description="Which of this project’s events go to the organization’s channels.">
         <div>
           <Link href={projectNotificationsHref(project.id)} className="link">
             {perms.can("project:update") || perms.can("notification:manage") ? "Edit notifications" : "View notifications"}
@@ -188,7 +185,7 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
         </div>
       </Section>
       {recentlyDeleted.length > 0 ? (
-        <Section id="deleted-environments" title="Recently deleted" description={String(recentlyDeleted.length)}>
+        <Section id="deleted-environments" title="Recently deleted">
           <DataTable
             label="Recently deleted environments"
             dense
@@ -265,11 +262,9 @@ function ProjectMembers({ project }: { project: Project }) {
     <Section
       id="project-members"
       title="Members"
-      description={rows?.length ? String(rows.length) : undefined}
       actions={
         canManage ? (
           <Button size="sm" onClick={() => setInviting(true)}>
-            <UserPlus aria-hidden="true" />
             Invite to project
           </Button>
         ) : undefined
@@ -323,7 +318,7 @@ function ProjectSettings({
 
   return (
     <div>
-      <Section id="project-details" title="Project details" description={canUpdate ? "Name, slug and description." : "Only maintainers and admins can change these."} layout="aside">
+      <Section id="project-details" title="Project details" description={canUpdate ? undefined : "Ask a project maintainer or an organization admin to change these."} layout="aside">
         <form
           className={styles.form}
           onSubmit={async (event) => {
@@ -343,19 +338,13 @@ function ProjectSettings({
           <FormField label="Name" error={errors.name} disabled={!canUpdate}>
             <TextInput name="name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!canUpdate} />
           </FormField>
-          <FormField label="Slug" description="Changing it changes URLs and API paths that use it." error={errors.slug} disabled={!canUpdate}>
+          <FormField label="Short name" description="Used in web addresses and commands. Changing it changes those addresses." error={errors.slug} disabled={!canUpdate}>
             <TextInput name="slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} disabled={!canUpdate} />
           </FormField>
           <FormField label="Description" error={errors.description} disabled={!canUpdate}>
             <TextInput name="description" value={description} onValueChange={(value: string) => setDescription(value)} disabled={!canUpdate} />
           </FormField>
-          {canUpdate ? (
-            <div className={styles.formActions}>
-              <Button type="submit" disabled={!dirty}>
-                Save
-              </Button>
-            </div>
-          ) : null}
+          <SaveBar canEdit={canUpdate} dirty={dirty} />
         </form>
       </Section>
       {canDelete ? (
@@ -365,7 +354,7 @@ function ProjectSettings({
               resourceName={project.slug}
               resourceKind="project"
               actionLabel="Delete project"
-              description="It stays restorable for the recovery window (7 days by default), then it’s removed for good."
+              description="You can restore it during the recovery period (7 days by default). After that it’s removed for good."
               consequences={[
                 `The project and its ${plural(environmentCount, "environment")} disappear from Projects right away.`,
                 "Members with access only to this project lose it.",
@@ -407,7 +396,7 @@ function EnvironmentDialogs({
       await onChanged()
     } catch (caught) {
       const byField = fieldErrors(caught)
-      if (caught instanceof ApiError && caught.code === "already_exists") byField.slug ??= "An environment with this slug already exists in this project."
+      if (caught instanceof ApiError && caught.code === "already_exists") byField.slug ??= "An environment with this short name already exists in this project."
       setErrors(byField)
       if (Object.keys(byField).length > 0) return false
       throw caught
@@ -429,7 +418,7 @@ function EnvironmentDialogs({
         <FormField label="Name" error={errors.name}>
           <TextInput name="environment-name" required value={name} onValueChange={(value: string) => setName(value)} autoFocus />
         </FormField>
-        <FormField label="Slug" error={errors.slug}>
+        <FormField label="Short name" error={errors.slug}>
           <TextInput name="environment-slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} />
         </FormField>
       </TaskDialog>
@@ -441,7 +430,7 @@ function EnvironmentDialogs({
           resourceName={action.env.slug}
           resourceKind="environment"
           actionLabel="Delete environment"
-          description="It stays restorable for the recovery window (7 days by default), then it’s removed for good."
+          description="You can restore it during the recovery period (7 days by default). After that it’s removed for good."
           consequences={["The environment disappears from this project right away.", "Members with access only to this environment lose it."]}
           onConfirm={async () => {
             await api.delete(`/environments/${action.env.id}`, { confirm: action.env.slug })
@@ -474,7 +463,7 @@ function DeletedInEnvironment({ project, environment }: { project: Project; envi
   const removed = (deleted.data?.items ?? []).filter((item) => item.deleted_at)
   if (removed.length === 0) return null
   return (
-    <Section id={`deleted-resources-${environment.slug}`} title={`Recently deleted in ${environment.name}`} description={String(removed.length)}>
+    <Section id={`deleted-resources-${environment.slug}`} title={`Recently deleted in ${environment.name}`}>
       <DataTable
         label={`Recently deleted resources in ${environment.name}`}
         dense

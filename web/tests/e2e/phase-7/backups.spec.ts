@@ -59,7 +59,7 @@ test("Backups starts with one action: add a destination", async ({ page }) => {
   const empty = page.getByRole("region", { name: "No destinations yet" })
   await expect(empty).toBeVisible()
   await expect(empty.getByRole("button", { name: "Add destination" })).toBeEnabled()
-  await expect(page.getByRole("tab", { name: "Kubeify itself" })).toBeVisible()
+  await expect(page.getByRole("tab", { name: "Kubeify", exact: true })).toBeVisible()
   await review(page, "backups-empty", shots)
 
   // A resource's backups ask for the same first step, and offer nothing that would fail without it.
@@ -90,13 +90,14 @@ test("an S3 destination is validated, created with a write-only secret, edited a
   await dialog.getByLabel("Access key ID").fill("AKIAEXAMPLE")
   await dialog.getByLabel("Secret access key").fill("s3cr3t-value")
   await dialog.getByRole("button", { name: "Add destination" }).click()
-  await expect(dialog.getByText(/Scheme, host and port only/)).toBeVisible()
+  await expect(dialog.getByText(/Use the storage address only/)).toBeVisible()
 
   // The server's own checks land on the same fields.
   await dialog.getByLabel("Endpoint").fill("https://s3.eu-central-1.amazonaws.com")
   await dialog.getByRole("button", { name: "Add destination" }).click()
   await expect(dialog.getByText(/Letters, digits and '-'/)).toBeVisible()
   await dialog.getByLabel("Region").fill("eu-central-1")
+  await dialog.getByText("More options").click()
   await dialog.getByRole("switch", { name: "Path-style requests" }).click()
   await dialog.getByRole("button", { name: "Add destination" }).click()
 
@@ -179,8 +180,8 @@ test("a schedule checks cron, time zone, destinations and retention before savin
 
   await dialog.getByLabel("Name", { exact: true }).fill("")
   await dialog.getByLabel("Schedule", { exact: true }).fill("61 3 * * *")
-  for (const label of ["Keep last", "Daily", "Weekly", "Monthly"]) {
-    const field = dialog.getByRole("group", { name: "Retention" }).getByLabel(label, { exact: true })
+  for (const label of ["Most recent", "Daily", "Weekly", "Monthly"]) {
+    const field = dialog.getByRole("group", { name: "How many to keep" }).getByLabel(label, { exact: true })
     await field.fill("0")
     await field.blur()
   }
@@ -199,10 +200,11 @@ test("a schedule checks cron, time zone, destinations and retention before savin
   const time = dialog.getByRole("combobox", { name: "Time zone" })
   await time.fill("Europe/Ber")
   await page.getByRole("option", { name: "Europe/Berlin" }).click()
-  const keep = dialog.getByRole("group", { name: "Retention" }).getByLabel("Keep last", { exact: true })
+  const keep = dialog.getByRole("group", { name: "How many to keep" }).getByLabel("Most recent", { exact: true })
   await keep.fill("14")
   await keep.blur()
   await dialog.getByRole("checkbox", { name: new RegExp("disk-") }).click()
+  await dialog.getByText("More options").click()
   await dialog.getByRole("switch", { name: "Test every backup" }).click()
   await review(page, "schedule-form", shots)
   await dialog.getByRole("button", { name: "Create schedule" }).click()
@@ -212,8 +214,8 @@ test("a schedule checks cron, time zone, destinations and retention before savin
   const row = schedules.getByRole("row", { name: /nightly/ })
   await expect(row).toContainText("Weekdays at 02:30")
   await expect(row).toContainText("Europe/Berlin")
-  await expect(row).toContainText("Keep the last 14")
-  await expect(row).toContainText("Database dump")
+  await expect(row).toContainText("The latest 14")
+  await expect(row).toContainText("Database export")
   await settledPage(page)
   await review(page, "resource-backups", shots)
 })
@@ -242,7 +244,7 @@ test("restoring over live data needs the target's name typed; the safety backup 
   await expect(submit).toBeDisabled()
   await dialog.getByRole("radio", { name: "Replace this resource’s data" }).click()
   await expect(dialog.getByText(/current data is replaced/)).toBeVisible()
-  await expect(dialog.getByText(/checksums and encryption tags check out/)).toBeVisible()
+  await expect(dialog.getByText(/checked that the backup is intact/)).toBeVisible()
   await expect(dialog.getByRole("checkbox", { name: "Back up the current data first" })).toBeChecked()
   await expect(dialog.getByRole("button", { name: "Restore and replace data" })).toBeDisabled()
   await dialog.getByLabel(`Type ${databaseSlug} to confirm`).fill("ledger")
@@ -261,12 +263,12 @@ test("restoring over live data needs the target's name typed; the safety backup 
 test("the overview shows health by resource; the resource's Settings link to its backups", async ({ page }) => {
   await open(page, "/backups")
   await expect(page.getByRole("group", { name: "Backup health" })).toContainText(/resources? backed up/)
-  await expect(page.getByRole("table", { name: "Backup health by resource" }).getByRole("row", { name: new RegExp(databaseSlug) })).toContainText("Last backup 3 hours ago")
+  await expect(page.getByRole("table", { name: "Backups by resource" }).getByRole("row", { name: new RegExp(databaseSlug) })).toContainText("Last backup 3 hours ago")
   await review(page, "backups-overview", shots)
 
   // Not settledPage: the Settings tab's file browser waits on an agent this suite doesn't have.
   await page.goto(`/resources/${databaseId}/settings`)
-  const section = page.getByRole("region", { name: "Backups" })
+  const section = page.getByRole("region", { name: "Backup schedules" })
   await expect(section).toContainText("1 schedule, 1 running on a schedule.")
   await section.getByRole("link", { name: `Manage backups of ${databaseSlug}` }).click()
   await expect(page).toHaveURL(new RegExp(`/backups/resources/${databaseId}$`))

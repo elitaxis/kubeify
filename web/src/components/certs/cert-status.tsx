@@ -32,13 +32,13 @@ export function certStateLabel(state: string, notAfter?: string | null): string 
     case "expiring":
       return notAfter ? `Expires ${formatRelative(notAfter)}` : "Expiring"
     case "issuing":
-      return "Issuing"
+      return "Getting a certificate"
     case "failed":
-      return "Issuing failed"
+      return "Couldn’t get a certificate"
     case "expired":
       return "Expired"
     case "pending":
-      return "Waiting to be issued"
+      return "Waiting for a certificate"
     default:
       return "No certificate"
   }
@@ -62,7 +62,7 @@ export function CertStatus({ hostname, orgId, compact = false }: { hostname: str
   const base = orgId ? `/orgs/${orgId}/certificates/status` : "/instance/certificates/status"
   const { data, error } = useApi<{ items: HostCertStatus[] }>(hostname ? `${base}?hostnames=${encodeURIComponent(hostname)}` : null)
   const status = data?.items[0]
-  if (error && !data) return <Status tone="idle" label="Certificate status unavailable" />
-  if (!status) return <Status tone="pending" label="Checking certificate…" />
+  if (error && !data) return <Status tone="idle" label="Can’t check the HTTPS certificate" />
+  if (!status) return <Status tone="pending" label="Checking the HTTPS certificate…" />
   return <CertStatusView status={status} compact={compact} />
 }

@@ -1,8 +1,8 @@
 "use client"
 
+import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import { useState } from "react"
-import { Button } from "@/components/ui/button"
 import { CheckboxField, FormField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
@@ -40,7 +40,7 @@ export function PersonalNotificationsScreen() {
             <Section id="security-alerts" title="Security alerts" layout="aside" description="About your own account.">
               <p className={styles.summary}>New sign-ins, two-factor changes, new API tokens and repeated failed sign-ins are always emailed to you.</p>
             </Section>
-            <DeliveryLog path="/me/notification-deliveries" title="Emails sent to you" description="Newest first." showChannel={false} />
+            <DeliveryLog path="/me/notification-deliveries" title="Emails sent to you" showChannel={false} />
           </>
         )}
       </AccountBody>
@@ -80,13 +80,13 @@ function PersonalForm({ data, catalogue }: { data: PersonalNotificationSettings;
       <Section id="email" title="Email" layout="aside" description={<>Sent to {data.email}. Only about things you can see.</>}>
         <div className={styles.form}>
           {!data.mail_configured ? (
-            <Notice tone="warning" title="Email isn’t set up on this instance">
-              Nothing is sent until an instance admin sets up mail.
+            <Notice tone="warning" title="Email isn’t set up on this Kubeify">
+              Nothing is sent until a Kubeify admin sets up email.
             </Notice>
           ) : null}
-          {data.defaults ? <p className={styles.note}>You haven’t changed these yet: approvals you can decide and channels that were turned off are emailed by default.</p> : null}
+          {data.defaults ? <p className={styles.note}>You haven’t changed these yet. By default you get an email for approvals you can decide and for channels that were turned off.</p> : null}
           <EventPicker catalogue={catalogue} value={kinds} onChange={setKinds} available={personal} label="Email me about" />
-          <FormField label="Severity">
+          <FormField label="Minimum severity" description="Less serious events are left out.">
             <SelectInput name="personal-severity" options={severityOptions} value={severity} onValueChange={(value) => setSeverity((value ?? "info") as NotificationSeverity)} />
           </FormField>
         </div>
@@ -112,11 +112,7 @@ function PersonalForm({ data, catalogue }: { data: PersonalNotificationSettings;
           </div>
         )}
       </Section>
-      <div className={styles.actions}>
-        <Button type="submit" variant="primary" disabled={!dirty || pending} aria-busy={pending || undefined}>
-          Save notification settings
-        </Button>
-      </div>
+      <SaveBar dirty={dirty} pending={pending} primary saveLabel="Save notification settings" />
     </form>
   )
 }

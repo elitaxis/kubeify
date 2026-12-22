@@ -1,6 +1,5 @@
 "use client"
 
-import { RefreshCw } from "lucide-react"
 import type { Route } from "next"
 import { useRouter } from "next/navigation"
 import { useState } from "react"
@@ -20,7 +19,7 @@ import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import { invalidate, useApi, usePolling } from "@/lib/data"
-import { formatDateTime, formatRelative } from "@/lib/format"
+import { formatDateTime, formatRelative, plural } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "./certs.module.css"
 import { certSourceLabel, type Certificate } from "./types"
@@ -69,8 +68,7 @@ export function CertificateScreen({ id }: { id: string }) {
         }
         actions={
           c && canManage && (c.source === "acme" || c.source === "origin_ca") ? (
-            <Button onClick={() => void renew()} disabled={renewing || c.state === "issuing"}>
-              <RefreshCw aria-hidden="true" />
+            <Button onClick={() => void renew()} pending={renewing} disabled={c.state === "issuing"}>
               {c.chain_pem ? "Renew now" : "Retry now"}
             </Button>
           ) : undefined
@@ -99,24 +97,24 @@ export function CertificateScreen({ id }: { id: string }) {
                 termWidth="11rem"
                 items={[
                   { term: "Serves", value: <span className="mono">{c.domains.join(", ")}</span> },
-                  { term: "Names in the certificate", value: c.sans.length ? <span className="mono">{c.sans.join(", ")}</span> : "—" },
+                  { term: "Names it covers", value: c.sans.length ? <span className="mono">{c.sans.join(", ")}</span> : "—" },
                   { term: "Valid from", value: formatDateTime(c.not_before) || "—" },
                   { term: "Expires", value: formatDateTime(c.not_after) || "—" },
                   ...(c.source === "acme" || c.source === "origin_ca"
                     ? [
                         { term: "Renewal", value: c.renew_after ? `Due ${formatRelative(c.renew_after)}` : "After the first issue" },
-                        { term: "Validation", value: c.source === "origin_ca" ? "Cloudflare Origin CA (trusted by Cloudflare only)" : c.challenge === "dns-01" ? "DNS-01" : "HTTP-01" },
+                        { term: "Ownership proved", value: c.source === "origin_ca" ? "Cloudflare Origin CA (trusted by Cloudflare only)" : c.challenge === "dns-01" ? "By DNS record" : "By web request" },
                         { term: "Key", value: c.key_type.replace("ecdsa_p", "ECDSA P-").replace("rsa", "RSA ") },
                       ]
                     : []),
                   { term: "Serial", value: c.serial ? <span className="mono">{c.serial}</span> : "—" },
-                  { term: "SHA-256", value: c.fingerprint_sha256 ? <Copyable value={c.fingerprint_sha256} label="SHA-256 fingerprint" /> : "—" },
+                  { term: "Fingerprint (SHA-256)", value: c.fingerprint_sha256 ? <Copyable value={c.fingerprint_sha256} label="SHA-256 fingerprint" /> : "—" },
                 ]}
               />
             </Section>
             {c.chain_pem ? (
-              <Section id="chain" title="Chain" description="Leaf first. The private key is never shown.">
-                <Copyable value={c.chain_pem} label="Certificate chain" variant="block" display={`${c.chain_pem.split("BEGIN CERTIFICATE").length - 1} certificates, ${c.chain_pem.length} bytes`} />
+              <Section id="chain" title="Certificate chain" description="The certificate first, then the ones that vouch for it. The private key is never shown.">
+                <Copyable value={c.chain_pem} label="Certificate chain" variant="block" display={plural(c.chain_pem.split("BEGIN CERTIFICATE").length - 1, "certificate")} />
               </Section>
             ) : null}
             {canManage ? (
@@ -127,13 +125,13 @@ export function CertificateScreen({ id }: { id: string }) {
                   actionLabel="Delete certificate"
                   triggerLabel="Delete certificate"
                   consequences={[
-                    "Traefik stops serving it on every server.",
+                    "Kubeify’s web router stops using it on every server.",
                     ...(c.source === "origin_ca"
                       ? [
                           "Kubeify orders a replacement for names that still need an Origin CA certificate.",
                           "Cloudflare revocation waits for affected servers to confirm the change. An offline server can delay it.",
                         ]
-                      : ["Routed names it covered get a new one if automatic issuance is on; otherwise they fall back to Traefik’s default certificate."]),
+                      : ["Routed names it covered get a new one if automatic certificates are on. Otherwise they use the web router’s default certificate, which browsers don’t trust."]),
                   ]}
                   onConfirm={async () => {
                     await api.delete(`/certificates/${id}`, { confirm: c.name })

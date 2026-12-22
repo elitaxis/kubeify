@@ -138,7 +138,7 @@ test.describe("signed in", () => {
     await settledPage(page)
     await page.getByRole("button", { name: "Sync from GitHub" }).click()
     const installations = page.getByRole("table", { name: "Installations" })
-    await expect(installations.getByRole("row", { name: /acme/ })).toContainText("Selected · 1")
+    await expect(installations.getByRole("row", { name: /acme/ })).toContainText("1 chosen repository")
     await settledPage(page)
     await expectAccessibleInBothThemes(page)
     await installations.getByRole("button", { name: /acme/ }).click()
@@ -201,8 +201,9 @@ test.describe("signed in", () => {
     await page.getByLabel("Image").fill(WHOAMI)
     await page.getByRole("combobox", { name: "Server" }).click()
     await page.getByRole("option", { name: serverName }).click()
+    await page.getByText("Ports and health check", { exact: true }).click()
     await page.getByRole("button", { name: "Add port" }).click()
-    await page.getByLabel("Container port").fill("80")
+    await page.getByLabel("Port in the app").fill("80")
     await page.getByRole("button", { name: "Create app" }).click()
     await expect(page).toHaveURL(/\/resources\/[0-9a-f-]+$/)
     appId = page.url().split("/").pop()!
@@ -221,6 +222,7 @@ test.describe("signed in", () => {
     const domain = page.getByRole("dialog", { name: "Add domain" })
     await domain.getByLabel("Domain").fill(appHost)
     // No certificate can be issued in a test (no public DNS, no real CA): serve plain HTTP.
+    await domain.getByText("HTTPS and Cloudflare", { exact: true }).click()
     const redirect = domain.getByRole("switch", { name: "Redirect HTTP to HTTPS" })
     if (await redirect.isChecked()) await redirect.click()
     await domain.getByRole("button", { name: "Add domain" }).click()

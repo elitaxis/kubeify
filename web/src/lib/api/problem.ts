@@ -77,7 +77,7 @@ export class ApiError extends Error {
 
 export class NetworkError extends Error {
   constructor(cause: unknown) {
-    super("Couldn't reach the Kubeify API. Check your connection and try again.", { cause })
+    super("Couldn’t reach Kubeify. Check your connection and try again.", { cause })
     this.name = "NetworkError"
   }
 }

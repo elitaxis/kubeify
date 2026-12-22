@@ -49,6 +49,10 @@
   overflow-wrap: anywhere;
 }
 
+.ref {
+  color: var(--color-text-3);
+}
+
 .reason {
   margin-top: var(--space-1);
   color: var(--color-text);
@@ -79,12 +83,6 @@
   line-height: var(--leading-xs);
 }
 
-.foot svg {
-  width: 0.875rem;
-  height: 0.875rem;
-  flex: none;
-}
-
 .policy {
   display: inline-flex;
   flex: 1;
@@ -103,6 +101,14 @@
   text-decoration-color: var(--color-border-strong);
   text-underline-offset: 3px;
   cursor: pointer;
+}
+
+.linkButton:hover {
+  text-decoration-color: var(--color-ink);
+}
+
+.linkButton:active {
+  background: var(--color-fill-current);
 }
 
 .linkButton:focus-visible {

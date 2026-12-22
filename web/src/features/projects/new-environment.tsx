@@ -51,7 +51,7 @@ export function NewEnvironmentDialog({
           await onCreated(created)
         } catch (caught) {
           const byField = fieldErrors(caught)
-          if (caught instanceof ApiError && caught.code === "already_exists") byField.slug ??= "An environment with this slug already exists in this project."
+          if (caught instanceof ApiError && caught.code === "already_exists") byField.slug ??= "An environment with this short name already exists in this project."
           setErrors(byField)
           if (Object.keys(byField).length > 0) return false
           throw caught
@@ -61,12 +61,12 @@ export function NewEnvironmentDialog({
       <FormField label="Name" error={errors.name}>
         <TextInput name="environment-name" required value={name} onValueChange={(value: string) => setName(value)} autoFocus />
       </FormField>
-      <FormField label="Slug" description="Leave empty to use the name." error={errors.slug}>
+      <FormField label="Short name" description="Used in web addresses and commands. Leave empty to use the name." error={errors.slug}>
         <TextInput name="environment-slug" mono spellCheck={false} autoCapitalize="off" placeholder={slugify(name) || "staging"} value={slug} onValueChange={(value: string) => setSlug(value)} />
       </FormField>
       <SwitchField
         label="Protected"
-        description="Deploys and rollbacks wait for approval. Choose approvers in the environment’s deploy controls."
+        description="Deploys and rollbacks wait for approval. Choose who approves in the environment’s deploy controls."
         checked={isProtected}
         onCheckedChange={(checked: boolean) => setProtected(checked)}
       />

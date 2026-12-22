@@ -52,7 +52,7 @@ export function LeaveAtCloudflareConfirm({
       description={description}
       consequences={[
         ...(left.groups.length ? left.groups.map((g) => groupLine(g)) : ["Kubeify’s DNS records, SSL rules or certificates stay at Cloudflare."]),
-        "They stay there as they are (listed with their Cloudflare IDs in the audit log); remove them in Cloudflare’s dashboard when you no longer need them.",
+        "They stay as they are, listed with their Cloudflare IDs in the audit log. Remove them in Cloudflare’s dashboard when you no longer need them.",
         ...(left.billed ? ["Customer domains left there keep being billed by Cloudflare and keep sending their visitors to your servers until removed."] : []),
       ]}
       onConfirm={onConfirm}

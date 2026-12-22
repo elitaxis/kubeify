@@ -57,8 +57,18 @@
   border-top: 1px solid var(--color-border);
 }
 
+/* What a settings row holds (facts, then a form) stacks 16px apart, like fields. */
+.section[data-layout="aside"] > .body > * + * {
+  margin-top: var(--space-4);
+}
+
 .section[data-layout="aside"] + .section[data-layout="aside"] {
   margin-top: 0;
+}
+
+/* Settings rows own their spacing (24px above and below, a rule between): whatever holds them adds none. */
+*:has(> .section[data-layout="aside"]) {
+  row-gap: 0;
 }
 
 /* The first settings row sits under a tab strip or page head that already separates it: no rule of its own. */

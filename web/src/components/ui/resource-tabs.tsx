@@ -19,12 +19,19 @@ export interface ResourceTab {
   count?: number
 }
 
-export const RESOURCE_TABS = ["Overview", "Deployments", "Logs", "Terminal", "Environment", "Domains", "Security", "Settings"] as const
-export const SERVER_TABS = ["Overview", "Workloads", "Updates", "Terminal", "Settings"] as const
+export const RESOURCE_TABS = ["Overview", "Deployments", "Logs", "Terminal", "Variables", "Domains", "Security", "Settings"] as const
+export const SERVER_TABS = ["Overview", "Apps", "Updates", "Terminal", "Settings"] as const
+
+// The address of a tab whose name isn't its address (Variables lives at /environment, Apps at /workloads).
+const TAB_VALUES: Record<string, string> = { Variables: "environment", Apps: "workloads" }
+
+export function tabValue(label: string): string {
+  return TAB_VALUES[label] ?? label.toLowerCase()
+}
 
 export function tabsFrom(labels: readonly string[], base?: string): ResourceTab[] {
   return labels.map((label) => {
-    const value = label.toLowerCase()
+    const value = tabValue(label)
     return base ? { value, label, href: `${base}/${value === "overview" ? "" : value}`.replace(/\/$/, "") as Route } : { value, label }
   })
 }

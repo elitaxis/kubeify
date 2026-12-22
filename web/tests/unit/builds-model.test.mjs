@@ -68,7 +68,7 @@ test("labels", () => {
   assert.equal(stepState(step({ state: "weird" })).label, "Unfinished")
   assert.equal(buildState("running").label, "Building")
   assert.equal(buildState("failed").tone, "danger")
-  assert.equal(backendLabel("registry"), "Shared (registry)")
+  assert.equal(backendLabel("registry"), "Shared (image registry)")
   assert.equal(backendLabel("none"), "Off")
   assert.equal(branchName("refs/heads/dev"), "dev")
   assert.equal(branchName("main"), "main")

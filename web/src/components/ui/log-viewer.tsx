@@ -1,14 +1,14 @@
 "use client"
 
 import { createStickToBottom, createVirtualizer } from "@ui-sdk/core"
-import { Input } from "@ui-sdk/react/input"
 import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
-import { Check, ChevronDown, ChevronUp, Copy, Download, Search } from "lucide-react"
+import { Check, ChevronDown, ChevronUp, Copy, Download } from "lucide-react"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
 import { Button } from "./button"
 import { useCopy } from "./copyable"
 import { StatusDot } from "./status"
 import forms from "./forms.module.css"
+import { SearchInput } from "./forms"
 import styles from "./log-viewer.module.css"
 
 export type LogLevel = "info" | "warn" | "error" | "debug"
@@ -180,29 +180,24 @@ export function LogViewer({ label, lines, height, status, live = false, fileName
         {toolbar ? <div className={styles.custom}>{toolbar}</div> : null}
         {search ? (
           <>
-            <label className={styles.search}>
-              <span className="visually-hidden">Search {label}</span>
-              <Search aria-hidden="true" />
-              <Input
-                className={styles.searchInput}
-                type="search"
-                value={query}
-                onValueChange={(value: string) => {
-                  setQuery(value)
-                  setCurrent(0)
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault()
-                    jump(event.shiftKey ? -1 : 1)
-                  }
-                }}
-                placeholder="Search log"
-                spellCheck={false}
-                autoComplete="off"
-                name="log-search"
-              />
-            </label>
+            <SearchInput
+              className={styles.search}
+              aria-label={`Search ${label}`}
+              value={query}
+              onValueChange={(value: string) => {
+                setQuery(value)
+                setCurrent(0)
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault()
+                  jump(event.shiftKey ? -1 : 1)
+                }
+              }}
+              placeholder="Search log"
+              spellCheck={false}
+              name="log-search"
+            />
             <span className={styles.matches} aria-live="polite">
               {needle ? (matches.length ? `${active + 1} of ${matches.length}` : "No matches") : ""}
             </span>

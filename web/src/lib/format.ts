@@ -25,6 +25,13 @@ export function formatTimestamp(value: string | null | undefined): string {
   return `${date.toISOString().slice(0, 19).replace("T", " ")} UTC`
 }
 
+// Attributes for a <time> that shows the local, readable time and keeps the exact UTC time on hover:
+// <time {...timeAttrs(value)}>{formatDateTime(value)}</time>
+export function timeAttrs(value: string | null | undefined): { dateTime?: string; title?: string } {
+  const date = parse(value)
+  return date ? { dateTime: date.toISOString(), title: formatTimestamp(value) } : {}
+}
+
 export function formatRelative(value: string | null | undefined, now = Date.now()): string {
   const date = parse(value)
   if (!date) return "—"

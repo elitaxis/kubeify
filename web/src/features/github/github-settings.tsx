@@ -1,6 +1,6 @@
 "use client"
 
-import { ExternalLink, Plus, RefreshCw } from "lucide-react"
+import { ExternalLink } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
@@ -11,9 +11,10 @@ import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm, DialogDone, TaskDialog } from "@/components/ui/dialog"
 import { DetailList } from "@/components/ui/detail-list"
+import { Disclosure } from "@/components/ui/disclosure"
 import { Tag } from "@/components/ui/tag"
 import { EmptyState } from "@/components/ui/empty-state"
-import { CheckboxField, FormField, TextInput } from "@/components/ui/forms"
+import { CheckboxField, FormField, TextInput, CodeEditor, FilePicker } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -27,7 +28,7 @@ import { api, apiFetch, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { GithubApp, GithubDelivery, GithubDeliveryList, GithubInstallation, GithubRepositoryView, ItemList, ManifestFlow } from "@/lib/api/types"
 import { apiKey, invalidate, setCached, useApi } from "@/lib/data"
-import { formatDateTime, formatRelative } from "@/lib/format"
+import { formatDateTime, formatRelative, plural } from "@/lib/format"
 import { useLocationParams } from "@/lib/location"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "./github.module.css"
@@ -44,7 +45,7 @@ export function githubAppHref(id: string): Route {
 export function PublicUrlHint() {
   return (
     <p className={styles.note}>
-      GitHub must reach this panel: it needs a public URL and a TLS certificate GitHub trusts on port 443.{" "}
+      GitHub must be able to reach Kubeify: it needs a public web address with an HTTPS certificate GitHub trusts, on port 443.{" "}
       <a className="link" href={INSTALL_GUIDE} target="_blank" rel="noreferrer">
         Install guide
       </a>
@@ -52,17 +53,17 @@ export function PublicUrlHint() {
   )
 }
 
-// What to do when the server has no public URL yet (the manifest flow answers 409): instance admins get the
-// place to set the panel domain, everyone else whom to ask.
+// What to do when Kubeify has no public web address yet (the manifest flow answers 409): Kubeify admins get the
+// place to set the dashboard address, everyone else whom to ask.
 export function PublicAddressFix() {
   const { instanceAdmin } = useWorkspace()
   return instanceAdmin ? (
     <>
-      Set the panel domain in <Link className="link" href={"/settings/instance/domains" as Route}>Settings → Instance → Domains</Link>, re-run <span className="mono">kubeify install --public-url https://&lt;panel domain&gt;</span>,
+      Set the dashboard address in <Link className="link" href={"/settings/instance/domains" as Route}>Settings → Kubeify → Addresses</Link>, re-run <span className="mono">kubeify install --public-url https://&lt;dashboard address&gt;</span>,
       then try again.
     </>
   ) : (
-    <>Ask an instance admin to set the panel’s public address, then try again.</>
+    <>Ask a Kubeify admin to set the public web address, then try again.</>
   )
 }
 
@@ -102,7 +103,6 @@ export function GithubAppsScreen() {
         actions={
           canManage && items.length > 0 ? (
             <Button variant="primary" onClick={() => setDialog("connect")}>
-              <Plus aria-hidden="true" />
               Connect GitHub
             </Button>
           ) : undefined
@@ -118,9 +118,9 @@ export function GithubAppsScreen() {
             <EmptyState
               id="github-empty"
               title="Connect GitHub"
-              action={canManage ? { label: "Connect GitHub", onAction: () => setDialog("connect") } : { label: "Connect GitHub", unavailableReason: "Ask an owner or admin to connect it." }}
+              action={canManage ? { label: "Connect GitHub", onAction: () => setDialog("connect") } : { label: "Connect GitHub", unavailableReason: "Ask an organization admin to connect it." }}
             >
-              Kubeify creates a GitHub App for this organization in one step; you then install it on the repositories to deploy.
+              Kubeify creates a GitHub App for this organization, then you install it on the repositories you want to deploy.
             </EmptyState>
           ) : (
             <DataTable<GithubApp>
@@ -224,7 +224,7 @@ function ConnectDialog({ orgId, open, onOpenChange }: { orgId: string; open: boo
       {needsPublicUrl ? (
         <Notice
           tone="warning"
-          title="This panel has no public URL yet."
+          title="Kubeify has no public web address yet."
           action={
             <a className="link" href={INSTALL_GUIDE} target="_blank" rel="noreferrer">
               Install guide
@@ -242,16 +242,15 @@ function ConnectDialog({ orgId, open, onOpenChange }: { orgId: string; open: boo
       </FormField>
       <CheckboxField
         label="Request self-hosted runner permissions"
-        description="Grants the app write access to repository administration and read access to Actions, and subscribes it to workflow job events. Enable runners separately in each server’s settings."
+        description="Lets the app manage repository administration (write), read Actions and receive workflow job events. Turn runners on separately in each server’s settings."
         checked={runners}
         onCheckedChange={setRunners}
       />
-      <details className={styles.disclosure}>
-        <summary>GitHub Enterprise Server</summary>
+      <Disclosure title="GitHub Enterprise Server" defaultOpen={Boolean(errors.web_url)}>
         <FormField label="Server URL" error={errors.web_url}>
           <TextInput mono value={webUrl} onValueChange={(value: string) => setWebUrl(value)} placeholder="https://github.example.com" spellCheck={false} />
         </FormField>
-      </details>
+      </Disclosure>
       <PublicUrlHint />
     </TaskDialog>
   )
@@ -261,19 +260,11 @@ function PemField({ label, value, onChange, error, description }: { label: strin
   return (
     <>
       <FormField label={label} description={description} error={error}>
-        <textarea className={styles.code} value={value} onChange={(event) => onChange(event.target.value)} spellCheck={false} placeholder="-----BEGIN RSA PRIVATE KEY-----" name="private-key" />
+        <CodeEditor rows={5} value={value} onChange={(event) => onChange(event.target.value)} spellCheck={false} placeholder="-----BEGIN RSA PRIVATE KEY-----" name="private-key" />
       </FormField>
-      <label className={styles.file}>
-        <span className={styles.fileLabel}>Or choose the .pem file</span>
-        <input
-          type="file"
-          accept=".pem,application/x-pem-file,text/plain"
-          onChange={async (event) => {
-            const file = event.target.files?.[0]
-            if (file) onChange(await file.text())
-          }}
-        />
-      </label>
+      <div>
+        <FilePicker label="Or choose the .pem file" accept=".pem,application/x-pem-file,text/plain" onText={onChange} />
+      </div>
     </>
   )
 }
@@ -322,7 +313,7 @@ function ImportDialog({ orgId, open, onOpenChange }: { orgId: string; open: bool
         created.webhook_url ? (
           <Copyable value={created.webhook_url} label="Webhook URL" variant="block" />
         ) : (
-          <Notice tone="warning" title="No webhook URL yet">Set the panel’s public URL first; GitHub can’t deliver pushes without it.</Notice>
+          <Notice tone="warning" title="No webhook URL yet">Set Kubeify’s public web address first. GitHub can’t deliver pushes without it.</Notice>
         )
       ) : (
         <>
@@ -391,7 +382,7 @@ export function GithubCallbackScreen() {
               </div>
             </>
           ) : expired ? (
-            <Notice tone="warning" title="This link expired; start again." action={<Link href={githubHref} className="link">Back to GitHub settings</Link>}>
+            <Notice tone="warning" title="This link has expired. Start again." action={<Link href={githubHref} className="link">Back to GitHub settings</Link>}>
               A GitHub connection link works once, for one hour.
             </Notice>
           ) : (
@@ -461,7 +452,7 @@ export function GithubAppScreen({ appId }: { appId: string }) {
           <Webhook app={data} canManage={canManage} permsLoading={perms.loading} />
           {canManage ? <Credentials app={data} /> : null}
           {canManage ? (
-            <Section id="remove" title="Remove" layout="aside" description="Resources built from this app’s repositories stop deploying until they use another source.">
+            <Section id="remove" title="Remove" layout="aside" description="Apps built from this GitHub app’s repositories stop deploying until they use another source.">
               <div>
                 <DestructiveConfirm
                   resourceName={data.slug ?? data.name}
@@ -469,7 +460,7 @@ export function GithubAppScreen({ appId }: { appId: string }) {
                   actionLabel="Remove app"
                   consequences={[
                     "Kubeify forgets the app’s credentials, installations and webhook deliveries.",
-                    "Pushes no longer deploy; resources using its repositories can’t build.",
+                    "Pushes no longer deploy, and apps using its repositories can’t build.",
                     "The app itself stays on GitHub: delete it there too if you no longer need it.",
                   ]}
                   onConfirm={async () => {
@@ -498,13 +489,11 @@ function Installations({ app, orgId, canManage }: { app: GithubApp; orgId: strin
     <Section
       id="installations"
       title="Installations"
-      description={list.data ? String(rows.length) : undefined}
       actions={
         canManage && app.state === "active" ? (
           <Button
             size="sm"
-            disabled={syncing}
-            aria-busy={syncing || undefined}
+            pending={syncing}
             onClick={async () => {
               setSyncing(true)
               try {
@@ -518,7 +507,6 @@ function Installations({ app, orgId, canManage }: { app: GithubApp; orgId: strin
               }
             }}
           >
-            <RefreshCw aria-hidden="true" />
             Sync from GitHub
           </Button>
         ) : undefined
@@ -549,7 +537,7 @@ function Installations({ app, orgId, canManage }: { app: GithubApp; orgId: strin
             {
               key: "repos",
               header: "Repositories",
-              cell: (row) => `${row.repository_selection === "all" ? "All" : "Selected"} · ${row.repository_count}`,
+              cell: (row) => (row.repository_selection === "all" ? `All repositories (${row.repository_count})` : plural(row.repository_count, "chosen repository", "chosen repositories")),
               muted: true,
               sortValue: (row) => row.repository_count,
             },
@@ -573,8 +561,7 @@ function RepositoriesPanel({ installation, canManage, onClose }: { installation:
           <div>
             <Button
               size="sm"
-              disabled={syncing}
-              aria-busy={syncing || undefined}
+              pending={syncing}
               onClick={async () => {
                 setSyncing(true)
                 try {
@@ -588,7 +575,6 @@ function RepositoriesPanel({ installation, canManage, onClose }: { installation:
                 }
               }}
             >
-              <RefreshCw aria-hidden="true" />
               Sync repositories
             </Button>
           </div>
@@ -615,6 +601,51 @@ function RepositoriesPanel({ installation, canManage, onClose }: { installation:
 }
 
 const deliveryTones: Record<string, Tone> = { processed: "success", ignored: "idle", failed: "danger", queued: "pending" }
+// What GitHub calls an event, in words: "workflow_job.in_progress" is an Actions job starting. The raw name stays in
+// the delivery's details.
+const eventNames: Record<string, string> = {
+  push: "Push",
+  ping: "Connection test",
+  pull_request: "Pull request",
+  installation: "App installation",
+  installation_repositories: "Repositories changed",
+  workflow_job: "Actions job",
+  workflow_run: "Actions run",
+  check_run: "Check run",
+  check_suite: "Check suite",
+}
+const eventActions: Record<string, string> = {
+  "installation.created": "App installed",
+  "installation.deleted": "App uninstalled",
+  "installation.suspend": "App suspended",
+  "installation.unsuspend": "App resumed",
+  "installation.new_permissions_accepted": "App permissions accepted",
+  "installation_repositories.added": "Repositories added",
+  "installation_repositories.removed": "Repositories removed",
+  "pull_request.opened": "Pull request opened",
+  "pull_request.synchronize": "Pull request updated",
+  "pull_request.reopened": "Pull request reopened",
+  "pull_request.closed": "Pull request closed",
+  "workflow_job.queued": "Actions job queued",
+  "workflow_job.in_progress": "Actions job started",
+  "workflow_job.completed": "Actions job finished",
+}
+
+function words(identifier: string): string {
+  const text = identifier.replace(/[._]+/g, " ").trim()
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+
+export function eventLabel(event: string, action?: string | null): string {
+  if (action) return eventActions[`${event}.${action}`] ?? `${eventNames[event] ?? words(event)} ${words(action).toLowerCase()}`
+  return eventNames[event] ?? words(event)
+}
+
+const deliveryLabels: Record<string, string> = { processed: "Processed", ignored: "Ignored", failed: "Failed", queued: "Waiting" }
+
+function deliveryLabel(state: string): string {
+  return deliveryLabels[state] ?? `${state.charAt(0).toUpperCase()}${state.slice(1).replace(/_/g, " ")}`
+}
 
 function Webhook({ app, canManage, permsLoading }: { app: GithubApp; canManage: boolean; permsLoading: boolean }) {
   const [updating, setUpdating] = useState(false)
@@ -634,7 +665,7 @@ function Webhook({ app, canManage, permsLoading }: { app: GithubApp; canManage: 
     }
   }
   return (
-    <Section id="webhook" title="Webhook" description={app.webhook_url ? undefined : "needs a public URL"}>
+    <Section id="webhook" title="Webhook" description={app.webhook_url ? undefined : "Needs a public web address."}>
       <div className={styles.stack}>
         {sync && webhookOff(app) ? (
           <Notice
@@ -642,21 +673,20 @@ function Webhook({ app, canManage, permsLoading }: { app: GithubApp; canManage: 
             title={sync.outcome === "failed" ? "GitHub may still deliver to an old webhook URL" : "GitHub delivers this app’s webhooks elsewhere"}
             action={
               canManage ? (
-                <Button size="sm" disabled={updating} aria-busy={updating || undefined} onClick={() => void update()}>
-                  <RefreshCw aria-hidden="true" />
+                <Button size="sm" pending={updating} onClick={() => void update()}>
                   Update webhook URL
                 </Button>
               ) : undefined
             }
           >
-            {sentence(sync.message ?? "Pushes may not reach Kubeify.")} {canManage ? null : "Ask an owner or admin to update it. "}
+            {sentence(sync.message ?? "Pushes may not reach Kubeify.")} {canManage ? null : "Ask an organization admin to update it. "}
             Last checked: {formatRelative(sync.checked_at)}.
           </Notice>
         ) : null}
-        {app.webhook_url ? <Copyable value={app.webhook_url} label="Webhook URL" variant="block" /> : <Notice tone="warning" title="No webhook URL">Set the panel’s public URL so GitHub can deliver events.</Notice>}
+        {app.webhook_url ? <Copyable value={app.webhook_url} label="Webhook URL" variant="block" /> : <Notice tone="warning" title="No webhook URL">Set Kubeify’s public web address so GitHub can deliver events.</Notice>}
         <PublicUrlHint />
       </div>
-      {canManage ? <Deliveries app={app} /> : permsLoading ? null : <p className={styles.muted}>Recent deliveries are visible to owners and admins.</p>}
+      {canManage ? <div className={styles.deliveries}><Deliveries app={app} /></div> : permsLoading ? null : <p className={styles.muted}>Only organization admins can see recent deliveries.</p>}
     </Section>
   )
 }
@@ -671,7 +701,7 @@ function Deliveries({ app }: { app: GithubApp }) {
   const rows = [...(first.data?.items ?? []), ...older]
   return (
     <>
-      <h3 className="visually-hidden">Recent deliveries</h3>
+      <h3 className={styles.subhead}>Recent deliveries</h3>
       {first.error ? (
         <LoadError error={first.error} onRetry={() => first.reload()} what="deliveries" />
       ) : (
@@ -701,8 +731,8 @@ function Deliveries({ app }: { app: GithubApp }) {
             ) : undefined
           }
           columns={[
-            { key: "event", header: "Event", cell: (row) => <StackedCell primary={row.action ? `${row.event}.${row.action}` : row.event} secondary={row.repository ?? undefined} mono hideSecondaryOnNarrow /> },
-            { key: "state", header: "State", cell: (row) => <Status tone={deliveryTones[row.state] ?? "idle"} label={row.state.charAt(0).toUpperCase() + row.state.slice(1)} /> },
+            { key: "event", header: "Event", cell: (row) => <StackedCell primary={eventLabel(row.event, row.action)} secondary={row.repository ?? undefined} hideSecondaryOnNarrow /> },
+            { key: "state", header: "Status", cell: (row) => <Status tone={deliveryTones[row.state] ?? "idle"} label={deliveryLabel(row.state)} /> },
             { key: "result", header: "Result", cell: (row) => row.result || "—", muted: true, hideOnNarrow: true },
             { key: "received", header: "Received", cell: (row) => formatRelative(row.received_at), muted: true, align: "end" },
           ]}
@@ -718,12 +748,13 @@ function DeliveryPanel({ delivery, onClose, onRedelivered }: { delivery: GithubD
   const data = detail.data ?? delivery
   const [pending, setPending] = useState(false)
   return (
-    <SidePanel open onOpenChange={(next) => (next ? undefined : onClose())} title={data.action ? `${data.event}.${data.action}` : data.event} description={formatDateTime(data.received_at)}>
+    <SidePanel open onOpenChange={(next) => (next ? undefined : onClose())} title={eventLabel(data.event, data.action)} description={formatDateTime(data.received_at)}>
       <div className={styles.stack}>
         <DetailList
           termWidth="8rem"
           items={[
-            { term: "State", value: <Status tone={deliveryTones[data.state] ?? "idle"} label={data.state} /> },
+            { term: "Event", value: <span className="mono">{data.action ? `${data.event}.${data.action}` : data.event}</span> },
+            { term: "Status", value: <Status tone={deliveryTones[data.state] ?? "idle"} label={deliveryLabel(data.state)} /> },
             { term: "Result", value: data.result || "—" },
             { term: "Delivery ID", value: <span className="mono">{data.delivery_id}</span> },
             { term: "Repository", value: data.repository ?? "—" },
@@ -733,8 +764,7 @@ function DeliveryPanel({ delivery, onClose, onRedelivered }: { delivery: GithubD
         />
         <div>
           <Button
-            disabled={pending}
-            aria-busy={pending || undefined}
+            pending={pending}
             onClick={async () => {
               setPending(true)
               try {
@@ -751,15 +781,15 @@ function DeliveryPanel({ delivery, onClose, onRedelivered }: { delivery: GithubD
             Process again
           </Button>
         </div>
-        <h3 className={styles.fileLabel}>Payload</h3>
+        <h3 className={styles.fileLabel}>Contents</h3>
         {detail.error ? (
-          <LoadError error={detail.error} onRetry={() => detail.reload()} what="the payload" />
+          <LoadError error={detail.error} onRetry={() => detail.reload()} what="the contents" />
         ) : detail.data ? (
-          <pre className={styles.payload} tabIndex={0} aria-label="Payload">
+          <pre className={styles.payload} tabIndex={0} aria-label="Contents">
             {JSON.stringify(detail.data.payload ?? null, null, 2)}
           </pre>
         ) : (
-          <SkeletonLines lines={6} label="Loading the payload…" />
+          <SkeletonLines lines={6} label="Loading the contents…" />
         )}
       </div>
     </SidePanel>
@@ -786,7 +816,7 @@ function Credentials({ app }: { app: GithubApp }) {
     }
   }
   return (
-    <Section id="credentials" title="Credentials" layout="aside" description="Write-only: Kubeify never shows them again. Generate the new value on GitHub first.">
+    <Section id="credentials" title="Credentials" layout="aside" description="Kubeify never shows them again. Generate the new value on GitHub first.">
       <div className={styles.actions}>
         <Button onClick={() => setDialog("key")}>Replace private key…</Button>
         <Button onClick={() => setDialog("secret")}>Replace webhook secret…</Button>

@@ -214,7 +214,7 @@ test("a disconnect refused while customer domains use the connection links the r
 
   // The dialog stays open with the resources, each linked to its Domains tab; no "anyway" step.
   const alert = dialog.getByRole("alert")
-  await expect(alert).toContainText("Customer domains use this connection. Turn them off in these resources first:")
+  await expect(alert).toContainText("Customer domains use this connection. Turn them off in these apps first:")
   for (const r of IN_USE) await expect(alert.getByRole("link", { name: r.name })).toHaveAttribute("href", new RegExp(`/resources/${r.id}/domains/?$`))
   await expect(alert).not.toContainText("Turn customer domains off there first")
   await expect(page.getByRole("alertdialog", { name: `Disconnect ${NAME} anyway?` })).toHaveCount(0)

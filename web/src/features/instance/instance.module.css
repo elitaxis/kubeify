@@ -75,3 +75,60 @@
 .interval > :last-child {
   align-self: flex-end;
 }
+
+/* A DNS record to create: Type, Name and Value on one ruled line (stacked on phones). */
+.record {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.recordTitle {
+  margin: 0;
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+}
+
+.recordGrid {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1.7fr) minmax(0, 1fr);
+  gap: var(--space-4);
+  margin: 0;
+}
+
+.recordGrid > div {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.recordGrid dt {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+}
+
+.recordGrid dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+}
+
+@media (max-width: 47.99rem) {
+  .recordGrid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+}
+
+/* Record names and values are read in full: they wrap instead of ending in an ellipsis. */
+.recordGrid dd code {
+  overflow: visible;
+  white-space: normal;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+}

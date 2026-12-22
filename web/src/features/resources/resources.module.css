@@ -97,6 +97,7 @@
 }
 
 .formRow {
+  --number-cell-width: 100%;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
   gap: var(--space-3) var(--space-4);
@@ -123,6 +124,7 @@
 }
 
 .listRow {
+  --number-cell-width: 100%;
   display: grid;
   grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr)) auto;
   gap: var(--space-2);
@@ -132,23 +134,11 @@
 
 /* Two-column form fields without a trailing remove button. */
 .formPair {
+  --number-cell-width: 100%;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3);
   align-items: start;
-}
-
-/* Text input + trailing inline button (e.g. Domain + Check DNS) on one aligned row. */
-.inputRow {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.inputRow > :first-child {
-  flex: 1;
-  min-width: 0;
 }
 
 /* Ruled sub-heading inside long dialogs (Domains) so groups of fields scan easily. */
@@ -185,19 +175,24 @@
   margin-left: auto;
 }
 
-/* The remove button lines up with the inputs, below their labels. */
+/* The remove button sits level with the first cell of its row, centred on it. */
 .listRow > button {
-  margin-top: 1.75rem;
+  margin-top: calc((var(--cell-height) - 1.75rem) / 2);
+}
+
+/* A command and its time limit. */
+.hookRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(10rem, 13rem);
+  gap: var(--space-4);
+  align-items: start;
+  max-width: 40rem;
 }
 
 .nowrap {
   white-space: nowrap;
 }
 
-.code {
-  composes: codeEditor from "../../components/ui/forms.module.css";
-  --editor-height: 14rem;
-}
 
 .errors {
   display: grid;
@@ -295,8 +290,27 @@
   padding-inline: 0;
   border: 0;
   background: none;
+  color: inherit;
   font: inherit;
   cursor: pointer;
+}
+
+.linkButton:hover:not(:disabled) {
+  color: var(--color-text);
+}
+
+.linkButton:active:not(:disabled) {
+  color: var(--color-ink);
+}
+
+.linkButton:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.linkButton:disabled {
+  color: var(--color-text-3);
+  cursor: not-allowed;
 }
 
 .reorder {
@@ -315,10 +329,25 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
+  /* The first cell and the remove button share the top line; the other cells fill the rows under it. */
   .listRow {
-    grid-template-columns: minmax(0, 1fr);
-    padding-bottom: var(--space-3);
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: var(--space-4) var(--space-2);
+    padding-bottom: var(--space-4);
     border-bottom: 1px solid var(--color-border);
+  }
+
+  .listRow > button {
+    grid-row: 1;
+    grid-column: 2;
+  }
+
+  .listRow > :nth-child(n + 2):not(button) {
+    grid-column: 1 / -1;
+  }
+
+  .hookRow {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .formPair {
@@ -326,9 +355,6 @@
   }
 }
 
-.codeShort {
-  min-height: 5rem;
-}
 
 .bare {
   min-width: 0;
@@ -585,7 +611,19 @@
 .panelDeployments {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-5);
+  gap: var(--space-6);
+}
+
+/* A page of stacked parts 32px apart (the approval card, then the table). */
+.stack32 {
+  display: grid;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+/* A note under a table or list keeps clear of the rule above it. */
+.note.after {
+  margin-top: var(--space-3);
 }
 
 .deployHead {
@@ -917,3 +955,220 @@
   min-width: 0;
   margin: 0;
 }
+
+/* Disclosures stacked as one list: the rule between two is shared. */
+.folds {
+  display: grid;
+  min-width: 0;
+  max-width: 40rem;
+}
+
+.folds > * + * {
+  margin-top: -1px;
+}
+
+/* The action of a settings group whose heading is the group's own (New job). */
+.groupActions {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: var(--space-3);
+}
+
+/* ---- Settings: a list of the page's groups beside the groups themselves ---- */
+.settings {
+  display: grid;
+  grid-template-columns: 11rem minmax(0, 1fr);
+  gap: var(--space-7);
+  align-items: start;
+  min-width: 0;
+}
+
+.settingsNav {
+  position: sticky;
+  top: var(--space-4);
+}
+
+.settingsNav ul {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.settingsNav a {
+  display: block;
+  padding: var(--space-1) var(--space-3);
+  border-left: 2px solid var(--color-border);
+  color: var(--color-text-2);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  text-decoration: none;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease,
+    border-color var(--duration-fast) ease;
+}
+
+.settingsNav a:hover {
+  background: var(--color-fill-hover);
+  color: var(--color-text);
+}
+
+.settingsNav a[aria-current="true"] {
+  border-left-color: var(--color-ink);
+  color: var(--color-text);
+  font-weight: var(--weight-medium);
+}
+
+.settingsNav a:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.settingsBody {
+  display: grid;
+  gap: var(--space-7);
+  min-width: 0;
+}
+
+.settingsNote {
+  margin: 0;
+  color: var(--color-text-2);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+}
+
+.settingsGroup {
+  min-width: 0;
+  scroll-margin-top: var(--space-4);
+}
+
+/* Smaller than the page title (--text-lg), larger than a row's title (--text-sm). */
+.groupTitle {
+  margin: 0 0 var(--space-4);
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+  letter-spacing: var(--tracking-title);
+  line-height: var(--leading-md);
+}
+
+/* The rows of a group sit in one wrapper so the first has no rule under the group's heading. */
+.groupRows {
+  min-width: 0;
+}
+
+.groupRows:not(:has(> *)) {
+  display: none;
+}
+
+#repository {
+  scroll-margin-top: var(--space-4);
+}
+
+/* Narrow screens and the panel beside the canvas: the list becomes a row of links above the groups. */
+@media (max-width: 56.25rem) {
+  .settings {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-5);
+  }
+
+  .settingsNav {
+    position: static;
+  }
+
+  /* One line that scrolls sideways, like the tab strip; the current group is scrolled into view. */
+  .settingsNav ul {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: var(--space-5);
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .settingsNav ul::-webkit-scrollbar {
+    display: none;
+  }
+
+  .settingsNav li {
+    flex: none;
+  }
+
+  .settingsNav a {
+    min-height: 2.5rem;
+    display: inline-flex;
+    align-items: center;
+    padding: 0;
+    border-left: 0;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -1px;
+    white-space: nowrap;
+  }
+
+  .settingsNav a[aria-current="true"] {
+    border-bottom-color: var(--color-ink);
+  }
+}
+
+@container resource-panel (max-width: 48rem) {
+  .settings {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-5);
+  }
+
+  .settingsNav {
+    position: static;
+  }
+
+  /* One line that scrolls sideways, like the tab strip; the current group is scrolled into view. */
+  .settingsNav ul {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: var(--space-5);
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .settingsNav ul::-webkit-scrollbar {
+    display: none;
+  }
+
+  .settingsNav li {
+    flex: none;
+  }
+
+  .settingsNav a {
+    min-height: 2.5rem;
+    display: inline-flex;
+    align-items: center;
+    padding: 0;
+    border-left: 0;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -1px;
+    white-space: nowrap;
+  }
+
+  .settingsNav a[aria-current="true"] {
+    border-bottom-color: var(--color-ink);
+  }
+}
+
+/* The title of a group of fields that are cells themselves (a list of users), where a framed label would nest frames. */
+.fieldTitle {
+  margin: 0;
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-xs);
+}
+
+@media (pointer: coarse) {
+  .settingsNav a {
+    min-width: var(--control-height);
+    min-height: var(--control-height);
+    justify-content: center;
+  }
+}
+
+

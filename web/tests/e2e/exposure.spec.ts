@@ -27,7 +27,7 @@ test("the server's answer wins, compose services included", () => {
   expect(needsDomainsForExposure(stack)).toBe(false)
   const value = exposure(stack)
   expect(value).toEqual({ kind: "public-host-network", services: ["agent"] })
-  expect(exposureLabel(value as NoDomain)).toBe("Public (host network)")
+  expect(exposureLabel(value as NoDomain)).toBe("Public (uses the server’s network)")
   expect(servicesPhrase(["agent"])).toBe("the agent service")
   expect(servicesPhrase(["web", "admin", "api"])).toBe("the web, admin and api services")
   expect(servicesPhrase([])).toBeNull()
@@ -84,5 +84,5 @@ test("fallback: a published port is public at the server's address", () => {
 test("fallback: the host's network is public", () => {
   const value = exposure(app({ host_network: true }), none)
   expect(value).toEqual({ kind: "public-host-network", services: [] })
-  expect(exposureLabel(value as NoDomain)).toBe("Public (host network)")
+  expect(exposureLabel(value as NoDomain)).toBe("Public (uses the server’s network)")
 })

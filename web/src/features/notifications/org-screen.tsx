@@ -31,11 +31,11 @@ import type {
   NotificationTestResult,
 } from "@/lib/api/types"
 import { apiKey, invalidate, useApi } from "@/lib/data"
-import { formatRelative, formatTimestamp } from "@/lib/format"
+import { formatDateTime, formatRelative, timeAttrs } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import { ChannelDialog } from "./channel-dialog"
 import { EventPicker } from "./event-picker"
-import { CATALOG_KEY, channelStatus, compress, destination, expand, kindLabels, severityLabel, severityOptions, summarize } from "./model"
+import { CATALOG_KEY, channelStatus, compress, deliveryError, destination, expand, kindLabels, severityLabel, severityOptions, summarize } from "./model"
 import styles from "./notifications.module.css"
 
 const trail = [{ label: "Settings", href: "/settings" as Route }]
@@ -69,17 +69,17 @@ export function OrgNotificationsScreen() {
               {channels.data.channels.length === 0 ? (
                 <EmptyState
                   id="no-channels"
-                  title="No channels yet"
-                  action={canManage ? { label: "Add channel", onAction: () => setAdding(true) } : { label: "Add channel", unavailableReason: "Ask an admin to add a channel." }}
+                  label="No channels yet"
+                  action={canManage ? { label: "Add channel", onAction: () => setAdding(true) } : { label: "Add channel", unavailableReason: "Ask an organization admin to add a channel." }}
                 >
-                  Send deploys, approvals, backups and alerts to email, Slack, Discord, Telegram or a signed webhook.
+                  Send deploy, backup and alert messages to email, Slack, Discord, Telegram or a webhook.
                 </EmptyState>
               ) : (
                 <ChannelTable channels={channels.data.channels} canManage={canManage} onChanged={reload} />
               )}
             </Section>
             {channels.data.channels.length > 0 ? (
-              <Section id="rules" title="What goes where" description="Defaults for every project; a project can choose differently for its own events.">
+              <Section id="rules" title="Events by channel" description="Applies to every project unless a project chooses differently.">
                 {rules.error && !rules.data ? (
                   <LoadError error={rules.error} onRetry={() => rules.reload()} what="notification rules" />
                 ) : !rules.data || !catalogue.data ? (
@@ -163,7 +163,7 @@ function ChannelTable({ channels, canManage, onChanged }: { channels: ChannelVie
               { id: "test", label: "Send test", onSelect: () => void test(c) },
               { id: "edit", label: "Edit", onSelect: () => setAction({ kind: "edit", channel: c }) },
               { id: "toggle", label: c.enabled ? "Turn off" : "Turn on", onSelect: () => void toggle(c) },
-              ...(c.kind === "webhook" ? [{ id: "rotate", label: "Rotate signing secret", onSelect: () => setAction({ kind: "rotate", channel: c }) }] : []),
+              ...(c.kind === "webhook" ? [{ id: "rotate", label: "Make a new signing secret", onSelect: () => setAction({ kind: "rotate", channel: c }) }] : []),
               { id: "delete", label: "Delete", danger: true, separated: true, onSelect: () => setAction({ kind: "delete", channel: c }) },
             ]}
           />
@@ -176,7 +176,7 @@ function ChannelTable({ channels, canManage, onChanged }: { channels: ChannelVie
       <DataTable label="Notification channels" columns={columns} rows={channels} rowKey={(c) => c.id} defaultSort={{ key: "name", direction: "ascending" }} />
       {channels.some((c) => !c.enabled && c.disabled_reason && c.last_error) ? (
         <p className={styles.note}>
-          Kubeify retries each message for about two hours, then turns a channel off after 5 failed deliveries in a row. Fix it, send a test, then turn it back on. Missed messages aren’t re-sent; the delivery log lists them.
+          Kubeify retries a message for about two hours and turns a channel off after 5 failed deliveries in a row. Fix the problem, send a test, then turn the channel back on. Messages missed meanwhile aren’t re-sent; the sent messages list shows them.
         </p>
       ) : null}
       {action?.kind === "edit" ? (
@@ -190,7 +190,7 @@ function ChannelTable({ channels, canManage, onChanged }: { channels: ChannelVie
           resourceName={action.channel.name}
           resourceKind="channel"
           actionLabel="Delete channel"
-          consequences={["Its rules in every project are removed.", "Its delivery log is deleted.", "Stored credentials are deleted."]}
+          consequences={["Its rules in every project are removed.", "Its message history is deleted.", "Saved credentials are deleted."]}
           onConfirm={async () => {
             await api.delete(`/notification-channels/${action.channel.id}`)
             notify.success(`${action.channel.name} deleted`)
@@ -208,9 +208,9 @@ function ChannelTable({ channels, canManage, onChanged }: { channels: ChannelVie
               setRotated(null)
             }
           }}
-          title={rotated ? "New signing secret" : `Rotate the signing secret of ${action.channel.name}?`}
-          description={rotated ? "Store it now; it isn’t shown again." : "Messages are signed with the new secret right away; update the receiver too."}
-          submitLabel="Rotate"
+          title={rotated ? "New signing secret" : `Make a new signing secret for ${action.channel.name}?`}
+          description={rotated ? "Copy it now. It isn’t shown again." : "Messages are signed with the new secret straight away."}
+          submitLabel="Make new secret"
           footer={rotated ? <DialogDone /> : undefined}
           onSubmit={async () => {
             const saved = await api.patch<ChannelSaved>(`/notification-channels/${action.channel.id}`, { rotate_signing_secret: true })
@@ -219,7 +219,7 @@ function ChannelTable({ channels, canManage, onChanged }: { channels: ChannelVie
             return false
           }}
         >
-          {rotated ? <Copyable value={rotated} label="signing secret" variant="block" /> : <p className={styles.note}>The old secret stops working at once.</p>}
+          {rotated ? <Copyable value={rotated} label="signing secret" variant="block" /> : <p className={styles.note}>The old secret stops working at once. Update the receiver with the new one, or it will refuse every message.</p>}
         </TaskDialog>
       ) : null}
     </>
@@ -246,7 +246,7 @@ function RulesTable({
   const columns: Column<(typeof rows)[number]>[] = [
     { key: "channel", header: "Channel", cell: (r) => <StackedCell primary={r.channel.name} secondary={kindLabels[r.channel.kind]} />, sortValue: (r) => r.channel.name.toLowerCase() },
     { key: "events", header: "Events", cell: (r) => <span className={styles.summary}>{summarize(r.rule?.events ?? [], catalogue)}</span> },
-    { key: "severity", header: "Severity", hideOnNarrow: true, muted: true, cell: (r) => (r.rule ? severityLabel(r.rule.min_severity) : "—") },
+    { key: "severity", header: "Sends", hideOnNarrow: true, muted: true, cell: (r) => (r.rule ? severityLabel(r.rule.min_severity) : "—") },
     {
       key: "actions",
       header: "",
@@ -262,8 +262,8 @@ function RulesTable({
 
   return (
     <>
-      <DataTable label="What goes where" columns={columns} rows={rows} rowKey={(r) => r.channel.id} defaultSort={{ key: "channel", direction: "ascending" }} />
-      {!canEdit ? <p className={styles.note}>Only admins can change these.</p> : null}
+      <DataTable label="Events by channel" columns={columns} rows={rows} rowKey={(r) => r.channel.id} defaultSort={{ key: "channel", direction: "ascending" }} />
+      {!canEdit ? <p className={styles.note}>Ask an organization admin to change these.</p> : null}
       {editing ? (
         <RuleDialog
           key={editing.id}
@@ -277,7 +277,7 @@ function RulesTable({
               .map((r) => ({ channel_id: r.channel_id, events: r.events, min_severity: r.min_severity }))
             if (events.length > 0) next.push({ channel_id: editing.id, events, min_severity: minSeverity })
             await api.put(path, { rules: next })
-            notify.success(`Saved what goes to ${editing.name}`)
+            notify.success(`Saved the events for ${editing.name}`)
             await invalidate(path, (key) => key.endsWith("/notification-rules"))
           }}
         />
@@ -318,7 +318,7 @@ export function RuleDialog({
       }}
     >
       <EventPicker catalogue={catalogue} value={kinds} onChange={setKinds} />
-      <FormField label="Severity">
+      <FormField label="Minimum severity" description="Less serious events are left out.">
         <SelectInput name="rule-severity" options={severityOptions} value={severity} onValueChange={(value) => setSeverity((value ?? "info") as NotificationSeverity)} />
       </FormField>
     </TaskDialog>
@@ -339,16 +339,16 @@ function deliveryLabel(d: NotificationDelivery): string {
     case "pending":
       return d.attempts > 0 ? `Retrying, ${d.attempts} attempts so far` : "Sending"
     case "suppressed":
-      return d.last_error === EMAIL_HELD_NOTE ? "Held back (rate limit)" : "Held back (repeat)"
+      return d.last_error === EMAIL_HELD_NOTE ? "Not sent: too many emails in a minute" : "Not sent: repeat of an earlier message"
     default:
-      return "Skipped, channel off"
+      return "Not sent: channel is off"
   }
 }
 
 export function DeliveryLog({
   path,
-  title = "Delivery log",
-  description = "Every message and held-back repeat, newest first.",
+  title = "Sent messages",
+  description = "Newest first, including messages that were held back.",
   showChannel = true,
 }: {
   path: string
@@ -364,14 +364,19 @@ export function DeliveryLog({
   const cursor = pages.length > 0 ? next : (first.data?.next_before ?? null)
 
   const columns: Column<NotificationDelivery>[] = [
-    { key: "time", header: "Time", mono: true, muted: true, cell: (d) => formatTimestamp(d.created_at), sortValue: (d) => d.created_at },
+    { key: "time", header: "Time", muted: true, hideOnNarrow: true, cell: (d) => <time className={styles.nowrap} {...timeAttrs(d.created_at)}>{formatDateTime(d.created_at)}</time>, sortValue: (d) => d.created_at },
     {
       key: "event",
       header: "Event",
-      cell: (d) => <StackedCell primary={d.link ? <Link href={d.link as Route} className="link">{d.title}</Link> : d.title} secondary={d.last_error ? <span className={styles.error}>{d.last_error}</span> : undefined} />,
+      cell: (d) => (
+        <>
+          <StackedCell primary={d.link ? <Link href={d.link as Route} className="link">{d.title}</Link> : d.title} secondary={d.last_error && d.status !== "suppressed" ? <span className={styles.error}>{deliveryError(d.last_error)}</span> : undefined} />
+          <time className={styles.narrowTime} {...timeAttrs(d.created_at)}>{formatDateTime(d.created_at)}</time>
+        </>
+      ),
     },
     ...(showChannel ? [{ key: "channel", header: "Channel", hideOnNarrow: true, cell: (d: NotificationDelivery) => d.channel_name ?? "Email" }] : []),
-    { key: "status", header: "Status", cell: (d) => <Status tone={deliveryTone[d.status] ?? "idle"} label={deliveryLabel(d)} /> },
+    { key: "status", header: "Status", cell: (d) => <Status className={styles.wrapStatus} tone={deliveryTone[d.status] ?? "idle"} label={deliveryLabel(d)} /> },
   ]
 
   return (
@@ -392,7 +397,7 @@ export function DeliveryLog({
         />
       </div>
       {first.error && !first.data ? (
-        <LoadError error={first.error} onRetry={() => first.reload()} what="the delivery log" />
+        <LoadError error={first.error} onRetry={() => first.reload()} what="the sent messages" />
       ) : (
         <DataTable
           label={title}
@@ -400,7 +405,7 @@ export function DeliveryLog({
           rows={rows}
           rowKey={(d) => d.id}
           loading={!first.data}
-          empty={filter === "failed" ? "No failed deliveries." : "Nothing sent yet."}
+          empty={filter === "failed" ? "No failed messages." : "Nothing sent yet."}
           defaultSort={{ key: "time", direction: "descending" }}
           dense
         />

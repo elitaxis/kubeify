@@ -39,7 +39,7 @@ export function ProjectNotificationsScreen({ projectId }: { projectId: string })
   }
   return (
     <>
-      <PageHeader title="Notifications" trail={trail} description={project ? `What ${project.name}’s deploys, approvals and backups send, and where.` : undefined} />
+      <PageHeader title="Notifications" trail={trail} />
       <Section
         id="project-channels"
         title="Channels"
@@ -58,7 +58,7 @@ export function ProjectNotificationsScreen({ projectId }: { projectId: string })
         ) : !rules.data || !channels.data || !catalogue.data ? (
           <SkeletonLines lines={4} label="Loading notification rules…" />
         ) : channels.data.channels.length === 0 ? (
-          <p className={styles.summary}>The organization has no notification channels yet.</p>
+          <p className={styles.summary}>The organization has no channels yet. Add one in <Link href={notificationsHref} className="link">Settings</Link>.</p>
         ) : (
           <ProjectRules projectId={projectId} rules={rules.data} channels={channels.data.channels} catalogue={catalogue.data} />
         )}
@@ -109,7 +109,7 @@ function ProjectRules({ projectId, rules, channels, catalogue }: { projectId: st
   return (
     <>
       <DataTable label="Channels for this project" columns={columns} rows={rows} rowKey={(r) => r.channel.id} defaultSort={{ key: "channel", direction: "ascending" }} />
-      {!rules.can_edit ? <p className={styles.note}>Ask an admin to change these.</p> : null}
+      {!rules.can_edit ? <p className={styles.note}>Ask an organization admin to change these.</p> : null}
       {editing ? (
         <ProjectRuleDialog
           key={editing.id}
@@ -156,7 +156,7 @@ function ProjectRuleDialog({
       open
       onOpenChange={(open) => (open ? null : onClose())}
       size="lg"
-      title={`This project and ${channel.name}`}
+      title={`Events from this project to ${channel.name}`}
       submitLabel="Save"
       submitDisabled={choice === "custom" && kinds.size === 0}
       onSubmit={async () => {
@@ -164,7 +164,7 @@ function ProjectRuleDialog({
       }}
     >
       <RadioField
-        label="Send"
+        label="What this project sends"
         name="project-rule-choice"
         value={choice}
         onValueChange={(value) => setChoice(value as Choice)}
@@ -177,7 +177,7 @@ function ProjectRuleDialog({
       {choice === "custom" ? (
         <>
           <EventPicker catalogue={catalogue} value={kinds} onChange={setKinds} available={projectKinds} label="Events from this project" />
-          <FormField label="Severity">
+          <FormField label="Minimum severity" description="Less serious events are left out.">
             <SelectInput name="project-rule-severity" options={severityOptions} value={severity} onValueChange={(value) => setSeverity((value ?? "info") as NotificationSeverity)} />
           </FormField>
         </>

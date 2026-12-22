@@ -18,7 +18,7 @@ import { DetailList } from "@/components/ui/detail-list"
 import { ChangeList, DiffView } from "@/components/ui/diff-view"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Tag } from "@/components/ui/tag"
-import { CheckboxField, CodeField, FormField, LabelsInput, NumberField, RadioField, ReferenceInput, SearchInput, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { CheckboxField, CodeField, FieldRow, FormField, LabelsInput, NumberField, RadioField, ReferenceInput, SearchInput, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
 import { LogViewer } from "@/components/ui/log-viewer"
 import { UsageMeter } from "@/components/ui/meter"
 import { Sparkline } from "@/components/ui/sparkline"
@@ -35,6 +35,7 @@ import { notify } from "@/components/ui/toast"
 import { Hint } from "@/components/ui/tooltip"
 import { activity, deployments, envAfter, envBefore, mockRoutes, pendingChanges, references, resources, sampleLog, SAMPLE_NOTE, type SampleResource } from "./fixtures"
 import { SampleTag } from "./sample-tag"
+import { ButtonStates, ChoiceStates, FieldStates } from "./states"
 import styles from "./gallery.module.css"
 
 const sections = [
@@ -147,7 +148,7 @@ const mocks: { href: string; title: string; note: string }[] = [
   { href: "/_gallery/screens/backups-sample", title: "Backups (Phase 7)", note: "Health by resource, missed schedules, history, destinations" },
   { href: "/_gallery/screens/backup-sample", title: "Backup (Phase 7)", note: "Copies, checksums, restore test, restores" },
   { href: "/_gallery/screens/resource-backups-sample", title: "Resource backups (Phase 7)", note: "Schedules and the point-in-time list" },
-  { href: "/_gallery/screens/self-backup-sample", title: "Kubeify itself (Phase 7)", note: "Recovery key, schedule, history, disaster recovery" },
+  { href: "/_gallery/screens/self-backup-sample", title: "Kubeify’s own backups (Phase 7)", note: "Recovery key, schedule, history, disaster recovery" },
 ]
 
 const sparkStart = Date.UTC(2026, 11, 1, 12)
@@ -212,7 +213,7 @@ export function KitGallery() {
               </div>
             </div>
           </Specimen>
-          <Specimen name="Space and radius" note="8px grid with a 4px half step; radius 4 for controls, 6 for frames, 8 for popups">
+          <Specimen name="Space and radius" note="8px grid with a 4px half step; every corner is square">
             <div className={styles.spaceScale}>
               {space.map(([token, px]) => (
                 <div key={token} className={styles.spaceRow}>
@@ -222,9 +223,6 @@ export function KitGallery() {
               ))}
             </div>
             <div className={styles.row}>
-              <span className={styles.radius} style={{ borderRadius: "var(--radius-sm)" }}>4</span>
-              <span className={styles.radius} style={{ borderRadius: "var(--radius-md)" }}>6</span>
-              <span className={styles.radius} style={{ borderRadius: "var(--radius-lg)" }}>8</span>
               <BrandMark />
             </div>
           </Specimen>
@@ -273,6 +271,9 @@ export function KitGallery() {
               </span>
             </div>
           </Specimen>
+          <Specimen name="Button states" note="Rest, hover, pressed, focus, disabled and pending for every variant, plus sizes">
+            <ButtonStates />
+          </Specimen>
           <Specimen name="Hint" note="A tooltip with the action’s shortcut">
             <div className={styles.row}>
               <Hint hint="Redeploy the current image" shortcut="mod+shift+d" className={buttonClass()}>
@@ -296,6 +297,20 @@ export function KitGallery() {
             <FormField label="Replicas">
               <NumberField value={replicas} onValueChange={(value: number | null) => setReplicas(value)} min={0} max={20} name="replicas" />
             </FormField>
+            <FormField label="Deleted projects and environments" description="They can be restored until then.">
+              <NumberField defaultValue={30} min={1} unit="days" name="soft-delete-days" />
+            </FormField>
+            <FormField label="Backup must be newer than">
+              <NumberField defaultValue={36} min={1} unit="hours" name="backup-age" />
+            </FormField>
+            <FieldRow>
+              <FormField label="Keep backups for">
+                <NumberField defaultValue={7} min={1} unit="days" name="keep-days" />
+              </FormField>
+              <FormField label="Time limit">
+                <NumberField defaultValue={600} min={1} unit="seconds" name="limit-seconds" />
+              </FormField>
+            </FieldRow>
             <FormField label="Region">
               <SelectInput
                 name="region"
@@ -352,6 +367,14 @@ export function KitGallery() {
             <CheckboxField label="deploy:approve" mono description="Approve deploys to protected environments." checked={false} onCheckedChange={() => notify("Sample only")} disabled />
           </div>
         </div>
+        <div className={styles.specimens}>
+          <Specimen name="Field states" note="Every field type in every state; hover and focus are forced on this page">
+            <FieldStates />
+          </Specimen>
+          <Specimen name="Choice states" note="Switch, checkbox, radio and segmented control">
+            <ChoiceStates />
+          </Specimen>
+        </div>
       </Section>
 
       <Section id="data" title="Data" description="Ruled tables and key-value lists on one left edge">
@@ -405,10 +428,10 @@ export function KitGallery() {
             <DeployStages
               label="Deploy #1483 stages"
               stages={[
-                { name: "Queued", tone: "success", duration: "0:04" },
+                { name: "Waiting", tone: "success", duration: "0:04" },
                 { name: "Build", tone: "progress", duration: "1:12" },
-                { name: "Push", tone: "idle" },
-                { name: "Roll out", tone: "idle" },
+                { name: "Upload", tone: "idle" },
+                { name: "Start", tone: "idle" },
                 { name: "Healthy", tone: "idle" },
               ]}
             />
@@ -418,10 +441,10 @@ export function KitGallery() {
               label="Deploy #1482 stages"
               layout="proportional"
               stages={[
-                { name: "Queued", tone: "success", duration: "0:02" },
+                { name: "Waiting", tone: "success", duration: "0:02" },
                 { name: "Build", tone: "success", duration: "1:48" },
-                { name: "Push", tone: "success", duration: "0:21" },
-                { name: "Roll out", tone: "success", duration: "1:12" },
+                { name: "Upload", tone: "success", duration: "0:21" },
+                { name: "Start", tone: "success", duration: "1:12" },
                 { name: "Healthy", tone: "success", duration: "0:30" },
               ]}
             />
@@ -432,10 +455,10 @@ export function KitGallery() {
                 label="Deploy #1484 stages"
                 layout="proportional"
                 stages={[
-                  { name: "Queued", tone: "success", duration: "0:01" },
+                  { name: "Waiting", tone: "success", duration: "0:01" },
                   { name: "Build", tone: "idle", duration: "Skipped", skipped: true },
-                  { name: "Push", tone: "idle", duration: "Skipped", skipped: true },
-                  { name: "Roll out", tone: "success", duration: "0:48" },
+                  { name: "Upload", tone: "idle", duration: "Skipped", skipped: true },
+                  { name: "Start", tone: "success", duration: "0:48" },
                   { name: "Healthy", tone: "success", duration: "0:20" },
                 ]}
               />
@@ -443,10 +466,10 @@ export function KitGallery() {
                 label="Deploy #1485 stages"
                 layout="proportional"
                 stages={[
-                  { name: "Queued", tone: "success", duration: "0:02" },
+                  { name: "Waiting", tone: "success", duration: "0:02" },
                   { name: "Build", tone: "danger", duration: "0:54" },
-                  { name: "Push", tone: "idle" },
-                  { name: "Roll out", tone: "idle" },
+                  { name: "Upload", tone: "idle" },
+                  { name: "Start", tone: "idle" },
                   { name: "Healthy", tone: "idle" },
                 ]}
               />

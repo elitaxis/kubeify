@@ -24,7 +24,7 @@ function formatBuildDate(value: string) {
 function UpdatesValue({ updates }: { updates: UpdatesOverview }) {
   if (updates.active_run) return <Status tone="progress" label="Updating now" />
   if (updates.available) return <Status tone="warning" label={`${updates.available.version} available`} />
-  if (!updates.discovery_enabled) return <span>Not checking for releases</span>
+  if (!updates.discovery_enabled) return <span>Not checking for new versions</span>
   return <span>Up to date</span>
 }
 
@@ -36,29 +36,29 @@ function About() {
     return (
       <Notice
         tone="danger"
-        title="Couldn’t reach the Kubeify API"
+        title="Couldn’t reach Kubeify"
         action={
           <Button size="sm" onClick={() => void version.reload()}>
             Try again
           </Button>
         }
       >
-        The server may be restarting. Check that <code>kubeify-server</code> is running, then try again.
+        Kubeify may be restarting. Check that <code>kubeify-server</code> is running, then try again.
       </Notice>
     )
   }
-  if (!version.data) return <SkeletonLines lines={5} label="Loading instance details…" />
+  if (!version.data) return <SkeletonLines lines={5} label="Loading details…" />
   const data = version.data
   return (
     <DetailList
-      label="Instance details"
+      label="This Kubeify"
       items={[
-        { term: "Server version", value: <span className="mono">{data.version}</span> },
+        { term: "Version", value: <span className="mono">{data.version}</span> },
         {
           term: "Updates",
           value: updates.data ? <UpdatesValue updates={updates.data} /> : updates.error ? <span>Couldn’t load</span> : <Skeleton width="8rem" />,
         },
-        { term: "API", value: <span className="mono">{data.api_version}</span> },
+        { term: "API version", value: <span className="mono">{data.api_version}</span> },
         { term: "Commit", value: <Copyable value={data.git_commit} display={data.git_commit.slice(0, 12)} label="commit" /> },
         { term: "Built", value: formatBuildDate(data.build_date) },
       ]}
@@ -69,10 +69,10 @@ function About() {
 export function InstanceOverviewScreen() {
   return (
     <>
-      <PageHeader title="Instance" trail={[{ label: "Settings", href: "/settings" as Route }]} />
+      <PageHeader title="Overview" trail={[{ label: "Settings", href: "/settings" as Route }]} />
       <SettingsBody>
         <RequireInstanceAdmin>
-          <Section id="about" title="About" description="The Kubeify server this dashboard talks to." layout="aside">
+          <Section id="about" title="This Kubeify" layout="aside">
             <About />
           </Section>
         </RequireInstanceAdmin>

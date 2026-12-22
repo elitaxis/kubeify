@@ -100,10 +100,10 @@
   --space-8: 3rem;
   --space-9: 4rem;
 
-  --radius-xs: 3px;
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
+  --radius-xs: 0;
+  --radius-sm: 0;
+  --radius-md: 0;
+  --radius-lg: 0;
   --radius-full: 999px;
 
   --duration-fast: 120ms;
@@ -118,6 +118,8 @@
   --topbar-height: 3rem;
   --page-max: 83rem;
   --control-height: 2rem;
+  /* A labelled field cell: 1 + 7 + 16 + 27 + 1 (see forms.module.css). */
+  --cell-height: 3.25rem;
   --aside-width: 22.5rem;
 }
 
@@ -133,5 +135,6 @@
 @media (max-width: 56.25rem), (pointer: coarse) {
   :root {
     --control-height: 2.75rem;
+    --cell-height: 3.5rem;
   }
 }

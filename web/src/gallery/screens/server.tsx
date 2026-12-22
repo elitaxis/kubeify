@@ -49,13 +49,13 @@ interface Update {
 }
 
 const updates: Update[] = [
-  { id: "u1", name: "openssl", from: "3.5.1", to: "3.5.4", tone: "danger", impact: "Security, no restart" },
-  { id: "u2", name: "docker-ce", from: "29.9.3", to: "29.10.0", tone: "warning", impact: "Restarts Docker, drains first" },
+  { id: "u1", name: "openssl", from: "3.5.1", to: "3.5.4", tone: "danger", impact: "Security fix, no restart" },
+  { id: "u2", name: "docker-ce", from: "29.9.3", to: "29.10.0", tone: "warning", impact: "Restarts Docker, moves apps off first" },
 ]
 
 const updateColumns: Column<Update>[] = [
-  { key: "name", header: "Package", cell: (row) => row.name, mono: true },
-  { key: "version", header: "Version", cell: (row) => `${row.from} → ${row.to}`, mono: true, muted: true },
+  { key: "name", header: "Software", cell: (row) => row.name, mono: true },
+  { key: "version", header: "Update", cell: (row) => `${row.from} → ${row.to}`, mono: true, muted: true },
   { key: "impact", header: "Impact", cell: (row) => <Status tone={row.tone} label={row.impact} /> },
 ]
 
@@ -83,22 +83,22 @@ export function ServerMock() {
             <p className={styles.panelNote}>This tab arrives in a later phase.</p>
           ) : (
             <div className={styles.panelStack}>
-              <Notice tone="warning" title="Disk is 88% full" action={<Button size="sm">Prune images</Button>}>
+              <Notice tone="warning" title="Disk is 88% full" action={<Button size="sm">Free up disk space</Button>}>
                 Unused images take 9.2 GB.
               </Notice>
               <div className={styles.split}>
                 <div className={styles.stack}>
-                  <Section id="workloads" title="Workloads" description="4">
-                    <DataTable label="Workloads on fra-1" columns={workloadColumns} rows={workloads} rowKey={(row) => row.id} />
+                  <Section id="workloads" title="Apps">
+                    <DataTable label="Apps on fra-1" columns={workloadColumns} rows={workloads} rowKey={(row) => row.id} />
                   </Section>
-                  <Section id="updates" title="Updates" description="2 available">
+                  <Section id="updates" title="Updates">
                     <DataTable label="Updates for fra-1" columns={updateColumns} rows={updates} rowKey={(row) => row.id} dense />
                   </Section>
                 </div>
                 <div className={styles.stack}>
                   <Section id="usage" title="Usage" description="last 5 min">
                     <div className={styles.usage}>
-                      <UsageMeter label="CPU" value={12} max={100} capacity="2 vCPU" />
+                      <UsageMeter label="CPU" value={12} max={100} capacity="2 cores" />
                       <UsageMeter label="Memory" value={1.4} max={4} unit="GB" />
                       <UsageMeter label="Disk" value={35.2} max={40} unit="GB" />
                     </div>
@@ -110,7 +110,7 @@ export function ServerMock() {
                         { term: "Server ID", value: <Copyable value="srv_6tq0pe" label="server ID" /> },
                         { term: "Address", value: <Copyable value="198.51.100.7" label="address" /> },
                         { term: "Kernel", value: <span className="mono">6.12.9-amd64</span> },
-                        { term: "Agent", value: <Status tone="success" label="0.4.0, connected" /> },
+                        { term: "Kubeify agent", value: <Status tone="success" label="0.4.0, connected" /> },
                         { term: "Enrolled", value: "Nov 2, 2026 by mira" },
                       ]}
                     />

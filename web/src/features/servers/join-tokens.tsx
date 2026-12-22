@@ -39,7 +39,7 @@ function RevokeButton({ token }: { token: JoinToken }) {
         onOpenChange={setOpen}
         tone="danger"
         title={token.server_name ? `Revoke the join command for ${token.server_name}?` : "Revoke this join command?"}
-        description="Whoever still has it can no longer join a server with it. Servers that already joined are not affected; you can create a new command any time."
+        description="Anyone who still has it can no longer join a server with it. Servers that already joined are not affected. You can create a new command any time."
         confirmLabel="Revoke"
         onConfirm={async () => {
           await api.delete(`/join-tokens/${token.id}`)
@@ -72,10 +72,10 @@ export function JoinTokensSection() {
     () => [
       {
         key: "name",
-        header: "Server name",
+        header: "Server",
         cell: (row) => (
           <StackedCell
-            primary={row.server_name ? <span translate="no">{row.server_name}</span> : <span className={styles.muted}>Its host name</span>}
+            primary={row.server_name ? <span translate="no">{row.server_name}</span> : <span className={styles.muted}>Its own name</span>}
             secondary={row.purpose === "builds" ? "Build server" : undefined}
           />
         ),
@@ -104,7 +104,7 @@ export function JoinTokensSection() {
   }
   if (active.length === 0) return null
   return (
-    <Section id="join-tokens" title="Unused join commands" description={String(active.length)}>
+    <Section id="join-tokens" title="Unused join commands">
       <DataTable label="Unused join commands" columns={columns} rows={active} rowKey={(row) => row.id} defaultSort={{ key: "expires", direction: "ascending" }} dense />
     </Section>
   )

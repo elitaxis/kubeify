@@ -20,13 +20,13 @@ test("first run: setup, TOTP enrollment, sign out, sign in with TOTP", async ({ 
   await page.getByLabel("Email").fill(owner.email)
   await page.getByLabel("Password").fill(owner.password)
   await page.getByRole("button", { name: "Create owner account" }).click()
-  await expect(page.getByText("The setup token is incorrect.")).toBeVisible()
+  await expect(page.locator("[data-slot=field-error]").filter({ hasText: "The setup token is incorrect." })).toBeVisible()
 
   await page.getByLabel("Setup token").fill(setupToken)
   await page.getByRole("button", { name: "Create owner account" }).click()
 
   // Step 2: the second factor is recommended, not forced.
-  await expect(page.getByRole("heading", { level: 1, name: "Add a second factor" })).toBeVisible()
+  await expect(page.getByRole("heading", { level: 1, name: "Add a second sign-in step" })).toBeVisible()
   await expect(page.getByRole("button", { name: "Skip for now" })).toBeVisible()
   await review(page, "setup-second-factor")
 

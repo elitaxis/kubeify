@@ -47,14 +47,13 @@ export function PublishConfirm({
     <ConfirmDialog
       open={open}
       onOpenChange={onOpenChange}
-      title={`Publish ${plural(value.resources, "app", "apps")} now?`}
+      title={`Make ${plural(value.resources, "app", "apps")} public now?`}
       description={`This ${publishesNow(value)}: ${publishList(value)}.`}
       confirmLabel={confirmLabel}
       onConfirm={onConfirm}
     >
       <p>
-        They wait for a name because their environment publishes every app, or they belong to a pull request preview. Each gets a public name within
-        seconds; removing a name makes that app private again.
+        They’re waiting for an address because their environment makes every app public, or they belong to a pull request preview. Each gets a public address within seconds. Removing an address makes that app private again.
       </p>
     </ConfirmDialog>
   )

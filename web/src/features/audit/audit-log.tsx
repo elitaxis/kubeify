@@ -1,21 +1,25 @@
 "use client"
 
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@ui-sdk/react/menu"
-import { ChevronDown, Download } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 import { Button, buttonClass } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, type Column } from "@/components/ui/data-table"
 import { DetailList } from "@/components/ui/detail-list"
-import { DiffView } from "@/components/ui/diff-view"
-import { SearchInput, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
+import { ComboInput } from "@/components/ui/combobox"
+import { ChangeList, type VariableChange } from "@/components/ui/diff-view"
+import { Segmented, SelectInput } from "@/components/ui/forms"
 import { SidePanel } from "@/components/ui/side-panel"
+import { actionPhrase, auditActionChoices, auditSentence, targetName, targetNames, wordsFrom } from "@/features/activity/actions"
 import { LoadError } from "@/features/shared/load-error"
 import { apiFetch, apiUrl } from "@/lib/api"
 import type { AuditEvent, AuditPage } from "@/lib/api/types"
-import { describeUserAgent, formatTimestamp } from "@/lib/format"
+import { describeUserAgent, formatDateTime, formatTimestamp } from "@/lib/format"
 import styles from "./audit.module.css"
 import menuStyles from "@/components/ui/action-menu.module.css"
+
+// Events nobody signed in for (a failed sign-in, say) carry the label "anonymous".
+const actorName = (label: string) => (label === "anonymous" ? "Not signed in" : label)
 
 export interface AuditActor {
   id: string
@@ -48,14 +52,16 @@ function query(filters: Filters, now: number): Record<string, string | undefined
   }
 }
 
-function useDebounced<T>(value: T, ms: number): T {
-  const [debounced, setDebounced] = useState(value)
-  useEffect(() => {
-    const timer = window.setTimeout(() => setDebounced(value), ms)
-    return () => window.clearTimeout(timer)
-  }, [value, ms])
-  return debounced
-}
+// What the pick lists offer, built once: whole groups of actions, each action by name, and the kinds of thing.
+const actionChoices = auditActionChoices()
+const ANYTHING = "__anything"
+const actionOptions = [{ value: ANYTHING, label: "Any activity" }, ...actionChoices]
+const aboutOptions = [
+  { value: "", label: "About anything" },
+  ...Object.entries(targetNames)
+    .map(([value, label]) => ({ value, label }))
+    .sort((a, b) => a.label.localeCompare(b.label)),
+]
 
 const PAGE_SIZE = 50
 
@@ -72,13 +78,12 @@ function download(href: string) {
 // The audit log of an org (`/orgs/{id}/audit`) or of the instance (`/instance/audit`).
 export function AuditLog({ basePath, actors }: { basePath: string; actors?: readonly AuditActor[] }) {
   const [filters, setFilters] = useState<Filters>({ actor: null, action: "", targetType: "", range: "7d" })
-  const debounced = useDebounced(filters, 300)
   const [page, setPage] = useState<{ key: string; items: AuditEvent[]; cursor: string | null; error: unknown }>({ key: "", items: [], cursor: null, error: null })
   const [loadingMore, setLoadingMore] = useState(false)
   const [selected, setSelected] = useState<AuditEvent | null>(null)
   const [now] = useState(() => Date.now())
 
-  const params = useMemo(() => query(debounced, now), [debounced, now])
+  const params = useMemo(() => query(filters, now), [filters, now])
   const key = `${basePath}?${JSON.stringify(params)}`
   const [attempt, setAttempt] = useState(0)
 
@@ -115,19 +120,19 @@ export function AuditLog({ basePath, actors }: { basePath: string; actors?: read
   }
 
   const columns: Column<AuditEvent>[] = [
-    { key: "time", header: "Time", cell: (row) => formatTimestamp(row.occurred_at), mono: true, muted: true, width: "13rem" },
-    { key: "action", header: "Action", cell: (row) => <span className="mono">{row.action}</span> },
-    { key: "actor", header: "Actor", cell: (row) => row.actor.label, hideOnNarrow: true },
     {
-      key: "target",
-      header: "Target",
+      key: "time",
+      header: "When",
       cell: (row) => (
-        <span className={styles.target}>
-          <span className={styles.targetType}>{row.target.type}</span> <span translate="no">{row.target.label}</span>
-        </span>
+        <time dateTime={row.occurred_at} title={formatTimestamp(row.occurred_at)}>
+          {formatDateTime(row.occurred_at)}
+        </time>
       ),
-      hideOnNarrow: true,
+      muted: true,
+      width: "13rem",
     },
+    { key: "what", header: "What happened", cell: (row) => <span translate="no">{auditSentence(row.action, row.target.label, row.target.type)}</span> },
+    { key: "actor", header: "Done by", cell: (row) => actorName(row.actor.label), hideOnNarrow: true },
   ]
 
   const exportHref = (format: "ndjson" | "csv") => apiUrl(`${basePath}/export`, { ...params, format })
@@ -135,16 +140,16 @@ export function AuditLog({ basePath, actors }: { basePath: string; actors?: read
   return (
     <div>
       <div className={styles.filters}>
-        <SearchInput
-          className={styles.actionFilter}
-          aria-label="Filter by action"
-          placeholder="Action, like member.* or project.create"
-          name="audit-action"
-          value={filters.action}
-          onValueChange={(value: string) => setFilters((current) => ({ ...current, action: value }))}
-          spellCheck={false}
-          autoCapitalize="off"
-        />
+        <span className={styles.actionFilter}>
+          <ComboInput
+            aria-label="Filter by what happened"
+            options={actionOptions}
+            value={filters.action || ANYTHING}
+            onValueChange={(value) => setFilters((current) => ({ ...current, action: !value || value === ANYTHING ? "" : value }))}
+            placeholder="What happened"
+            empty="Nothing by that name."
+          />
+        </span>
         {actors && actors.length > 0 ? (
           <span className={styles.actor}>
             <SelectInput
@@ -152,20 +157,19 @@ export function AuditLog({ basePath, actors }: { basePath: string; actors?: read
               value={filters.actor ?? ""}
               onValueChange={(value) => setFilters((current) => ({ ...current, actor: value || null }))}
               name="audit-actor"
-              aria-label="Filter by actor"
+              aria-label="Filter by who did it"
             />
           </span>
         ) : null}
-        <TextInput
-          className={styles.typeFilter}
-          aria-label="Filter by target type"
-          placeholder="Target type"
-          name="audit-target"
-          value={filters.targetType}
-          onValueChange={(value: string) => setFilters((current) => ({ ...current, targetType: value }))}
-          spellCheck={false}
-          autoCapitalize="off"
-        />
+        <span className={styles.typeFilter}>
+          <SelectInput
+            options={aboutOptions}
+            value={filters.targetType}
+            onValueChange={(value) => setFilters((current) => ({ ...current, targetType: value ?? "" }))}
+            name="audit-target"
+            aria-label="Filter by what it’s about"
+          />
+        </span>
         <Segmented
           aria-label="Time range"
           value={filters.range}
@@ -173,17 +177,13 @@ export function AuditLog({ basePath, actors }: { basePath: string; actors?: read
           options={ranges.map((item) => ({ value: item.value, label: item.label }))}
         />
         <Menu onAction={(value) => (value === "csv" || value === "ndjson" ? download(exportHref(value)) : undefined)}>
-          <MenuTrigger className={`${buttonClass({ variant: "secondary" })} ${styles.export}`}>
-            <Download aria-hidden="true" />
-            Export
-            <ChevronDown aria-hidden="true" />
-          </MenuTrigger>
+          <MenuTrigger className={`${buttonClass({ variant: "secondary" })} ${styles.export}`}>Export</MenuTrigger>
           <MenuContent className={menuStyles.menu} sideOffset={4} align="end">
             <MenuItem value="csv" className={menuStyles.item}>
-              CSV
+              CSV (spreadsheet)
             </MenuItem>
             <MenuItem value="ndjson" className={menuStyles.item}>
-              NDJSON
+              NDJSON (one entry per line)
             </MenuItem>
           </MenuContent>
         </Menu>
@@ -199,14 +199,14 @@ export function AuditLog({ basePath, actors }: { basePath: string; actors?: read
           loading={loading && items.length === 0}
           onRowSelect={setSelected}
           virtualize={false}
-          empty="No entries match these filters."
+          empty={filters.action || filters.actor || filters.targetType ? "No entries match these filters." : "Nothing was recorded in this time range."}
           footer={
             cursor ? (
-              <Button size="sm" onClick={loadMore} disabled={loadingMore} aria-busy={loadingMore || undefined}>
-                Load more
+              <Button size="sm" onClick={loadMore} pending={loadingMore}>
+                Show older
               </Button>
             ) : items.length > 0 ? (
-              <span className={styles.end}>{items.length === 1 ? "1 entry" : `${items.length} entries`}. That’s all.</span>
+              <span className={styles.end}>{items.length === 1 ? "That’s the only entry." : `That’s all ${items.length} entries.`}</span>
             ) : undefined
           }
         />
@@ -214,8 +214,8 @@ export function AuditLog({ basePath, actors }: { basePath: string; actors?: read
       <SidePanel
         open={selected !== null}
         onOpenChange={(open) => (open ? undefined : setSelected(null))}
-        title={selected ? <span className="mono">{selected.action}</span> : "Entry"}
-        description={selected ? formatTimestamp(selected.occurred_at) : undefined}
+        title={selected ? <span translate="no">{auditSentence(selected.action, selected.target.label, selected.target.type)}</span> : "Entry"}
+        description={selected ? formatDateTime(selected.occurred_at) : undefined}
       >
         {selected ? <AuditDetail event={selected} /> : null}
       </SidePanel>
@@ -230,55 +230,74 @@ function asChanges(value: unknown): Changes | null {
   return value as Changes
 }
 
-function pretty(value: Record<string, unknown>): string {
-  return Object.keys(value).length === 0 ? "" : JSON.stringify(value, null, 2)
+// A value as a person reads it: yes and no for switches, nothing for empty, the text as it is, JSON only for lists and objects.
+function say(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === "") return undefined
+  if (typeof value === "boolean") return value ? "yes" : "no"
+  if (typeof value === "string" || typeof value === "number") return String(value)
+  const json = JSON.stringify(value)
+  return json.length > 160 ? `${json.slice(0, 157)}…` : json
+}
+
+function changeRows(changes: Changes): VariableChange[] {
+  return Object.entries(changes).flatMap(([field, change]) => {
+    if (!change || typeof change !== "object") return []
+    const from = say(change.before)
+    const to = say(change.after)
+    if (from === undefined && to === undefined) return []
+    return [{ key: wordsFrom(field), from, to }]
+  })
+}
+
+function metadataItems(metadata: unknown): { term: string; value: string }[] {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return []
+  return Object.entries(metadata).flatMap(([key, value]) => {
+    const text = say(value)
+    return text === undefined ? [] : [{ term: wordsFrom(key), value: text }]
+  })
 }
 
 function AuditDetail({ event }: { event: AuditEvent }) {
   const changes = asChanges(event.changes)
-  const before: Record<string, unknown> = {}
-  const after: Record<string, unknown> = {}
-  if (changes) {
-    for (const [field, change] of Object.entries(changes)) {
-      if (change && typeof change === "object") {
-        if (change.before !== undefined && change.before !== null) before[field] = change.before
-        if (change.after !== undefined && change.after !== null) after[field] = change.after
-      }
-    }
-  }
-  const hasMetadata = event.metadata && typeof event.metadata === "object" && Object.keys(event.metadata).length > 0
+  const rows = changes ? changeRows(changes) : []
+  const more = metadataItems(event.metadata)
+  const sentence = actionPhrase(event.action)
   return (
     <>
       <DetailList
-        label="Entry details"
+        label="Entry"
         termWidth="7.5rem"
         items={[
-          { term: "Actor", value: `${event.actor.label}${event.actor.type === "api_token" ? " (API token)" : event.actor.type === "system" ? " (system)" : ""}` },
-          { term: "Target", value: <span translate="no">{`${event.target.type} ${event.target.label}`}</span> },
+          { term: "Done by", value: `${actorName(event.actor.label)}${event.actor.type === "api_token" ? " (API token)" : event.actor.type === "system" ? " (Kubeify itself)" : ""}` },
+          { term: "When", value: <time dateTime={event.occurred_at}>{formatTimestamp(event.occurred_at)}</time> },
+          ...(sentence.bare ? [] : [{ term: targetName(event.target.type), value: <span translate="no">{event.target.label || "—"}</span> }]),
           { term: "IP address", value: event.ip ? <span className="mono">{event.ip}</span> : "—" },
-          { term: "Client", value: event.user_agent ? <span title={event.user_agent}>{describeUserAgent(event.user_agent)}</span> : "—" },
-          { term: "Request ID", value: event.request_id ? <Copyable value={event.request_id} display={event.request_id.slice(0, 18)} label="request ID" /> : "—" },
-          { term: "Entry ID", value: <Copyable value={event.id} display={event.id.slice(0, 18)} label="entry ID" /> },
+          { term: "Device", value: event.user_agent ? <span title={event.user_agent}>{describeUserAgent(event.user_agent)}</span> : "—" },
         ]}
       />
-      {changes ? (
+      {rows.length > 0 ? (
         <section className={styles.block} aria-labelledby="audit-changes">
           <h3 id="audit-changes" className={styles.blockTitle}>
-            Changes
+            What changed
           </h3>
-          <DiffView label={`${event.target.type} ${event.target.label}`} before={pretty(before)} after={pretty(after)} />
-        </section>
-      ) : (
-        <p className={styles.end}>No field changes recorded.</p>
-      )}
-      {hasMetadata ? (
-        <section className={styles.block} aria-labelledby="audit-metadata">
-          <h3 id="audit-metadata" className={styles.blockTitle}>
-            Details
-          </h3>
-          <pre className={styles.json}>{JSON.stringify(event.metadata, null, 2)}</pre>
+          <ChangeList label={`Changes to ${event.target.label || targetName(event.target.type).toLowerCase()}`} changes={rows} />
         </section>
       ) : null}
+      <section className={styles.block} aria-labelledby="audit-details">
+        <h3 id="audit-details" className={styles.blockTitle}>
+          Details
+        </h3>
+        <DetailList
+          label="Details"
+          termWidth="7.5rem"
+          items={[
+            { term: "Action", value: <span className="mono">{event.action}</span> },
+            ...more,
+            { term: "Request ID", value: event.request_id ? <Copyable value={event.request_id} display={event.request_id.slice(0, 18)} label="request ID" /> : "—" },
+            { term: "Entry ID", value: <Copyable value={event.id} display={event.id.slice(0, 18)} label="entry ID" /> },
+          ]}
+        />
+      </section>
     </>
   )
 }

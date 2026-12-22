@@ -51,5 +51,5 @@ export async function hydrated(page: Page) {
 }
 
 export function palette(page: Page) {
-  return page.getByRole("dialog", { name: "Command palette" })
+  return page.getByRole("dialog", { name: "Search or jump to" })
 }

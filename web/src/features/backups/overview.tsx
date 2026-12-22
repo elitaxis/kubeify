@@ -22,14 +22,15 @@ import { BackupsFrame } from "./frame"
 import { BackupsTable } from "./history"
 import { EnvironmentPicker, ResourceSelect, type Place } from "./pickers"
 import { describeCron } from "@/features/resources/cron-jobs"
-import { backupRoutes, backupStatus, healthByResource, healthLine, relativeIn, running, type Backup, type BackupList, type Destination, type Policy, type PolicyList, type ResourceHealth } from "./model"
+import { backupRoutes, healthByResource, healthLine, relativeIn, running, sentence, type Backup, type BackupList, type Destination, type Policy, type PolicyList, type ResourceHealth } from "./model"
+import { newestPolicyBackup, summaryLine } from "./policy-backup"
 import { canBackUp } from "./schedules"
 import styles from "./backups.module.css"
 
 const statusFilters = [
   { value: "", label: "Any status" },
   { value: "succeeded", label: "Stored" },
-  { value: "partial", label: "Partly stored" },
+  { value: "partial", label: "Missing a copy" },
   { value: "failed", label: "Failed" },
   { value: "running", label: "Running" },
 ]
@@ -74,10 +75,10 @@ export function BackupsOverviewScreen() {
   const primary = noDestinations
     ? canAddDestination
       ? { label: "Add destination", onAction: () => router.push(`${backupRoutes.destinations}?new=1` as Route) }
-      : { label: "Add destination", unavailableReason: "Ask someone who manages providers in this org to add one." }
+      : { label: "Add destination", unavailableReason: "Ask an organization admin to add one." }
     : canSchedule
       ? { label: "Create schedule", onAction: () => setPicking(true) }
-      : { label: "Create schedule", unavailableReason: "You can see backups here but not schedule them." }
+      : { label: "Create schedule", unavailableReason: "Your role can’t create schedules. Ask an organization admin." }
 
   return (
     <BackupsFrame
@@ -95,8 +96,8 @@ export function BackupsOverviewScreen() {
       ) : noDestinations || noBackups ? (
         <EmptyState id="backups-empty" title={noDestinations ? "No destinations yet" : "No backups yet"} action={primary}>
           {noDestinations
-            ? "Add S3-compatible storage, SFTP, a server’s disk or another server to keep encrypted copies."
-            : "Schedule backups of a database, a volume or an app’s data. They show here as they run."}
+            ? "Add storage for backups: S3-compatible storage, SFTP, a server’s disk or another server."
+            : "Schedule backups of a database or storage. They show here as they run."}
         </EmptyState>
       ) : (
         <BackupsOverviewView
@@ -152,6 +153,44 @@ export interface BackupsOverviewViewProps {
   history: React.ReactNode
 }
 
+// One row per resource: its schedules, when the next backup is due and how its backups are doing.
+interface Row {
+  key: string
+  resourceId: string | null
+  resourceName: string
+  health?: ResourceHealth
+  policies: Policy[]
+}
+
+function rowsFor(health: readonly ResourceHealth[], schedules: readonly Policy[]): Row[] {
+  const rows = new Map<string, Row>()
+  for (const item of health) {
+    const key = item.resourceId ?? `deleted:${item.resourceName}`
+    rows.set(key, { key, resourceId: item.resourceId, resourceName: item.resourceName, health: item, policies: [] })
+  }
+  for (const policy of schedules) {
+    const row = rows.get(policy.resource_id) ?? { key: policy.resource_id, resourceId: policy.resource_id, resourceName: policy.resource_name || "—", policies: [] }
+    row.policies.push(policy)
+    rows.set(policy.resource_id, row)
+  }
+  return [...rows.values()].sort((a, b) => (a.health ? rank(a.health) : 3) - (b.health ? rank(b.health) : 3) || a.resourceName.localeCompare(b.resourceName))
+}
+
+function ScheduleCell({ policies }: { policies: readonly Policy[] }) {
+  if (policies.length === 0) return <span className={styles.faint}>No schedule</span>
+  return (
+    <div className={styles.scheduleList}>
+      {policies.map((policy) => (
+        <StackedCell
+          key={policy.id}
+          primary={policy.schedule ? describeCron(policy.schedule) : "Only when started by hand"}
+          secondary={`${policy.name} · ${!policy.schedule ? "No schedule" : !policy.enabled ? "Paused" : policy.next_run_at ? `Next ${formatDateTime(policy.next_run_at)}` : policy.timezone}`}
+        />
+      ))}
+    </div>
+  )
+}
+
 // The health summary from recent history: what's stored, what failed or was missed, by resource.
 export function BackupsOverviewView({ backups, loading = false, destinations, missed, schedules = [], schedulesLoading = false, now, history }: BackupsOverviewViewProps) {
   const health = useMemo(() => healthByResource(backups), [backups])
@@ -160,109 +199,76 @@ export function BackupsOverviewView({ backups, loading = false, destinations, mi
   const lastSuccess = backups.find((item) => item.status === "succeeded")
   const brokenDestinations = destinations.filter((item) => item.last_test_at && item.last_test_ok === false)
   const missedCount = missed.reduce((total, event) => total + (typeof event.metadata.missed === "number" ? event.metadata.missed : 1), 0)
-  const attention = [...health].sort((a, b) => rank(a) - rank(b) || a.resourceName.localeCompare(b.resourceName))
+  const rows = useMemo(() => rowsFor(health, schedules), [health, schedules])
+  // The figures carry the counts; the line says only what they can't: that all is well, or that nothing is stored.
+  const calm = !failing && !partial && !missedCount && !brokenDestinations.length
 
   return (
     <div className={styles.page}>
       <div className={styles.summary} role="group" aria-label="Backup health">
         <Figure value={String(health.length)} label={health.length === 1 ? "resource backed up" : "resources backed up"} />
-        <Figure value={String(failing)} label={failing === 1 ? "failing now" : "failing now"} />
-        <Figure value={String(partial)} label="partly stored" />
-        <Figure value={String(missedCount)} label="missed this week" />
+        <Figure value={String(failing)} label="failing now" tone={failing ? "bad" : undefined} />
+        <Figure value={String(partial)} label="missing a copy" tone={partial ? "warn" : undefined} />
+        <Figure value={String(missedCount)} label="missed this week" tone={missedCount ? "warn" : undefined} />
       </div>
-      <div className={styles.lines}>
-        <Status
-          tone={failing ? "danger" : partial || missedCount || brokenDestinations.length ? "warning" : "success"}
-          label={
-            failing
-              ? `${plural(failing, "resource")} ${failing === 1 ? "has" : "have"} a failed last backup.`
-              : partial
-                ? `${plural(partial, "resource")} ${partial === 1 ? "is" : "are"} missing a copy.`
-                : missedCount
-                  ? `${plural(missedCount, "scheduled backup")} didn’t run this week.`
-                  : lastSuccess
-                    ? `All good. Last backup stored ${relativeIn(lastSuccess.finished_at ?? lastSuccess.created_at, now)}.`
-                    : "Nothing stored yet."
-          }
-        />
-        {brokenDestinations.length ? (
-          <span>
-            <Status tone="warning" label={`${brokenDestinations.map((item) => item.name).join(", ")} failed ${brokenDestinations.length === 1 ? "its" : "their"} last connection test.`} />{" "}
-            <Link className="link" href={backupRoutes.destinations}>
-              Destinations
-            </Link>
-          </span>
-        ) : null}
-      </div>
-      <Section id="by-resource" title="By resource" description={health.length ? String(health.length) : undefined}>
-        <DataTable<ResourceHealth>
-          label="Backup health by resource"
-          rows={attention}
-          rowKey={(row) => row.resourceId ?? row.resourceName}
-          loading={loading}
-          empty="No backups in the recent history."
-          rowHref={(row) => (row.resourceId ? backupRoutes.resource(row.resourceId) : backupRoutes.backup(row.latest.id))}
+      {calm || brokenDestinations.length ? (
+        <div className={styles.lines}>
+          {calm ? <Status tone={lastSuccess ? "success" : "idle"} label={lastSuccess ? `All good. Last backup stored ${relativeIn(lastSuccess.finished_at ?? lastSuccess.created_at, now)}.` : "Nothing stored yet."} /> : null}
+          {brokenDestinations.length ? (
+            <span>
+              <Status tone="warning" label={`${brokenDestinations.map((item) => item.name).join(", ")} failed ${brokenDestinations.length === 1 ? "its" : "their"} last connection test.`} />{" "}
+              <Link className="link" href={backupRoutes.destinations}>
+                Destinations
+              </Link>
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+      <Section id="by-resource" title="Resources" description={rows.length ? String(rows.length) : undefined}>
+        <DataTable<Row>
+          label="Backups by resource"
+          rows={rows}
+          rowKey={(row) => row.key}
+          loading={loading || schedulesLoading}
+          empty="No backups or schedules yet."
+          rowHref={(row) => (row.resourceId ? backupRoutes.resource(row.resourceId) : backupRoutes.backup(row.health!.latest.id))}
           columns={[
             { key: "resource", header: "Resource", cell: (row) => <StackedCell primary={<span translate="no">{row.resourceName}</span>} secondary={row.resourceId ? undefined : "Deleted"} /> },
+            { key: "schedule", header: "Schedule", hideOnNarrow: true, cell: (row) => <ScheduleCell policies={row.policies} /> },
             {
               key: "status",
-              header: "Status",
-              cell: (row) => {
-                const line = healthLine(row, now)
-                return <Status tone={line.tone} label={line.label} />
-              },
-            },
-            {
-              key: "stored",
-              header: "Last stored",
-              hideOnNarrow: true,
-              muted: true,
-              cell: (row) => (row.lastSuccess ? <time dateTime={row.lastSuccess.created_at}>{formatDateTime(row.lastSuccess.finished_at ?? row.lastSuccess.created_at)}</time> : "Never"),
-            },
-            { key: "failures", header: "Failed since", align: "end", hideOnNarrow: true, cell: (row) => (row.failures ? plural(row.failures, "backup") : <span className={styles.faint}>—</span>) },
-          ]}
-        />
-      </Section>
-      <Section id="schedules" title="Schedules" description={schedules.length ? String(schedules.length) : undefined}>
-        <DataTable<Policy>
-          label="Backup schedules in this organization"
-          rows={schedules}
-          rowKey={(row) => row.id}
-          loading={schedulesLoading}
-          empty="No schedules yet."
-          rowHref={(row) => backupRoutes.resource(row.resource_id)}
-          columns={[
-            { key: "resource", header: "Resource", cell: (row) => <StackedCell primary={<span translate="no">{row.resource_name || "—"}</span>} secondary={row.name} /> },
-            {
-              key: "when",
-              header: "When",
-              cell: (row) => <StackedCell primary={row.schedule ? describeCron(row.schedule) : "On demand only"} secondary={row.schedule ? (row.enabled ? (row.next_run_at ? `Next ${formatDateTime(row.next_run_at)}` : row.timezone) : "Paused") : undefined} />,
-            },
-            {
-              key: "last",
               header: "Last backup",
-              hideOnNarrow: true,
               cell: (row) => {
-                if (!row.last_backup) return <span className={styles.faint}>Never</span>
-                const status = backupStatus({ status: row.last_backup.status, method: row.method, copies: [], kubernetes: null, error: null, pruned_at: null })
-                const label = row.last_backup.status === "succeeded" ? "Stored" : row.last_backup.status === "partial" ? "Partly stored" : status.label
-                return <Status tone={status.tone} label={label} detail={formatRelative(row.last_backup.created_at, now)} />
+                if (!row.health) {
+                  // Its backups aren't among the recent ones loaded here: the schedules still know the newest.
+                  const newest = newestPolicyBackup(row.policies)
+                  if (!newest) return <Status tone="idle" label="Never stored" />
+                  const line = summaryLine(newest, (value) => relativeIn(value, now))
+                  return <Status tone={line.tone} label={line.label} />
+                }
+                const line = healthLine(row.health, now)
+                const stored = row.health.lastSuccess
+                const note = [
+                  stored && line.tone !== "success" && line.tone !== "progress" ? `Last stored ${formatDateTime(stored.finished_at ?? stored.created_at)}` : null,
+                  row.health.failures ? `${plural(row.health.failures, "backup")} failed since` : null,
+                ].filter(Boolean)
+                return <StackedCell primary={<Status tone={line.tone} label={line.label} />} secondary={note.length ? note.join(" · ") : undefined} />
               },
             },
           ]}
         />
       </Section>
       {missed.length ? (
-        <Section id="missed" title="Missed schedules" description="last 7 days">
+        <Section id="missed" title="Missed backups" description="Last 7 days">
           <DataTable<AuditEvent>
-            label="Missed schedules"
+            label="Missed backups"
             dense
             rows={missed}
             rowKey={(row) => row.id}
             columns={[
               { key: "when", header: "When", cell: (row) => <time dateTime={row.occurred_at}>{formatRelative(row.occurred_at, now)}</time> },
               { key: "resource", header: "Resource", cell: (row) => <StackedCell primary={<span translate="no">{row.target.label || "—"}</span>} secondary={typeof row.metadata.policy === "string" ? row.metadata.policy : undefined} /> },
-              { key: "why", header: "Why", muted: true, cell: (row) => (typeof row.metadata.reason === "string" ? row.metadata.reason : "—") },
+              { key: "why", header: "Reason", muted: true, cell: (row) => (typeof row.metadata.reason === "string" ? sentence(row.metadata.reason) : "—") },
             ]}
           />
         </Section>
@@ -286,10 +292,12 @@ function rank(item: ResourceHealth): number {
   }
 }
 
-function Figure({ value, label }: { value: string; label: string }) {
+function Figure({ value, label, tone }: { value: string; label: string; tone?: "bad" | "warn" }) {
   return (
     <div className={styles.figure}>
-      <span className={styles.figureValue}>{value}</span>
+      <span className={styles.figureValue} data-tone={tone}>
+        {value}
+      </span>
       <span className={styles.figureLabel}>{label}</span>
     </div>
   )
@@ -305,7 +313,7 @@ function PickResourceDialog({ onClose }: { onClose: () => void }) {
       open
       onOpenChange={(open) => (open ? undefined : onClose())}
       title="Create schedule"
-      description="Choose what to back up: a database, a volume, or an app or service with volumes."
+      description="Choose what to back up: a database, a storage volume or an app with its own storage."
       submitLabel="Continue"
       submitDisabled={!resource}
       onSubmit={() => {

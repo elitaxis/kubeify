@@ -39,9 +39,9 @@ const TOOL_LABELS: Record<string, string> = {
   list_projects: "Listed projects",
   list_resources: "Listed resources",
   get_resource: "Read a resource",
-  list_deployments: "Listed deployments",
-  get_deployment_log: "Read a deployment log",
-  get_resource_logs: "Read container logs",
+  list_deployments: "Listed deploys",
+  get_deployment_log: "Read a deploy log",
+  get_resource_logs: "Read app logs",
   list_domains: "Listed domains",
   list_backups: "Listed backups",
   list_attention: "Checked what needs attention",
@@ -52,7 +52,7 @@ const TOOL_LABELS: Record<string, string> = {
 
 const STATUS: Record<ChatToolCall["status"], { tone: Tone; label: string }> = {
   ok: { tone: "success", label: "Done" },
-  refused: { tone: "warning", label: "Refused" },
+  refused: { tone: "warning", label: "Not allowed" },
   error: { tone: "danger", label: "Failed" },
 }
 
@@ -69,32 +69,16 @@ function pretty(json: string) {
   }
 }
 
-// Arguments in one line: `resource_id: 0193…, lines: 50`.
-function argSummary(json: string) {
-  try {
-    const value: unknown = JSON.parse(json)
-    if (!value || typeof value !== "object" || Array.isArray(value)) return ""
-    return Object.entries(value)
-      .map(([key, v]) => `${key}: ${typeof v === "string" ? v : JSON.stringify(v)}`)
-      .join(", ")
-  } catch {
-    return ""
-  }
-}
-
 function ToolCall({ call }: { call: ChatToolCall }) {
   const status = STATUS[call.status] ?? STATUS.error
-  const args = argSummary(call.arguments)
   return (
     <li>
       <details className={styles.call}>
         <summary>
           <ChevronRight aria-hidden="true" className={styles.chevron} />
           <span className={styles.callName}>
-            <span>{TOOL_LABELS[call.name] ?? "Called a tool"}</span>
-            <code translate="no">{call.name}</code>
+            <span>{TOOL_LABELS[call.name] ?? "Looked something up"}</span>
           </span>
-          <span className={styles.callArgs} translate="no">{args}</span>
           <span className={styles.callMeta}>
             <StatusDot tone={status.tone} />
             <span>{status.label}</span>
@@ -105,12 +89,15 @@ function ToolCall({ call }: { call: ChatToolCall }) {
         <div className={styles.callBody}>
           {call.arguments ? (
             <>
-              <p className={styles.callLabel}>Arguments</p>
+              <p className={styles.callLabel}>Request</p>
               <pre className={styles.json} tabIndex={0}>{pretty(call.arguments)}</pre>
             </>
           ) : null}
-          <p className={styles.callLabel}>Result{call.truncated ? " (shortened)" : ""}</p>
-          <pre className={styles.json} tabIndex={0}>{call.result || "(not kept)"}</pre>
+          <p className={styles.callLabel}>Response{call.truncated ? " (shortened)" : ""}</p>
+          <pre className={styles.json} tabIndex={0}>{call.result || "Not saved"}</pre>
+          <p className={styles.callLabel}>
+            Tool name <code translate="no">{call.name}</code>
+          </p>
         </div>
       </details>
     </li>
@@ -128,8 +115,8 @@ export function ToolTrace({ calls }: { calls: readonly ChatToolCall[] }) {
         <ChevronRight aria-hidden="true" className={styles.chevron} />
         <span className={styles.disclosureTitle}>{calls.length === 1 ? "Used 1 tool" : `Used ${calls.length} tools`}</span>
         <span className={styles.disclosureMeta}>
-          {problems ? `${problems} refused or failed · ` : ""}
-          {duration(total)}
+          {problems ? `${problems} not allowed or failed · ` : ""}
+          took {duration(total)}
         </span>
       </summary>
       <ol className={styles.calls}>

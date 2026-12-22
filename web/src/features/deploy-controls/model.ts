@@ -3,6 +3,7 @@ import type { Tone } from "@/components/ui/status"
 import { apiFetch, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { Deployment, DeploymentRequest, RuntimePolicy, Weekday } from "@/lib/api/types"
+import { formatQuota, quotaDimensions } from "./quota-units"
 
 export const approvalsHref = "/projects/approvals" as Route
 
@@ -48,7 +49,7 @@ export function controlRefusal(error: unknown): Refusal | null {
       return {
         reason: "frozen",
         detail,
-        window: { name: String(window?.name ?? "A freeze window"), reason: String(window?.reason ?? "") },
+        window: { name: String(window?.name ?? "A deploy freeze"), reason: String(window?.reason ?? "") },
         until: typeof problem.frozen_until === "string" ? problem.frozen_until : null,
       }
     }
@@ -74,28 +75,34 @@ export function controlRefusal(error: unknown): Refusal | null {
 }
 
 export const policyRules: readonly { key: keyof RuntimePolicy; label: string; help: string }[] = [
-  { key: "block_privileged", label: "Block privileged containers", help: "Workloads can’t set privileged: true." },
-  { key: "block_host_network", label: "Block the host network", help: "Workloads can’t share the server’s network namespace." },
-  { key: "block_host_path_mounts", label: "Block host path mounts", help: "Workloads can’t mount directories of the server." },
-  { key: "block_docker_socket_mounts", label: "Block Docker socket mounts", help: "Checked on its own: allowing host paths never allows the socket." },
-  { key: "block_root_user", label: "Require a non-root user", help: "Workloads must set an explicit non-root user. One-click databases are exempt." },
-  { key: "require_pinned_digest", label: "Require pinned image digests", help: "Images in the configuration must use @sha256:…. One-click databases are exempt." },
+  { key: "block_privileged", label: "Block full control of the server (privileged)", help: "An app with full control could take over the whole server." },
+  { key: "block_host_network", label: "Block using the server’s network directly (host network)", help: "Such an app could reach everything on the server’s network." },
+  { key: "block_host_path_mounts", label: "Block reading and writing server folders (host path)", help: "Such an app could read or change files that belong to the server or other apps." },
+  { key: "block_docker_socket_mounts", label: "Block controlling Docker on the server (Docker socket)", help: "Control of Docker is control of the server. Allowing server folders doesn’t allow this." },
+  { key: "block_root_user", label: "Require a non-root user", help: "Apps must run as an ordinary user, which limits the damage if one is compromised. One-click databases are exempt." },
+  { key: "require_pinned_digest", label: "Require exact image versions (digest)", help: "Images must name an exact version, so a changed image never starts by surprise. One-click databases are exempt." },
 ]
 
 export function ruleLabel(rule: string | null | undefined): string {
-  return policyRules.find((item) => item.key === rule)?.label ?? rule ?? "A runtime policy rule"
+  return policyRules.find((item) => item.key === rule)?.label ?? rule ?? "A safety rule"
 }
 
-export const quotaDimensions = [
-  { key: "max_resources", usage: "resources", label: "Resources", unit: "" },
-  { key: "max_replicas", usage: "replicas", label: "Replicas", unit: "" },
-  { key: "max_cpu_millicores", usage: "cpu_millicores", label: "CPU", unit: "millicores" },
-  { key: "max_memory_mb", usage: "memory_mb", label: "Memory", unit: "MiB" },
-  { key: "max_storage_mb", usage: "storage_mb", label: "Storage", unit: "MiB" },
-] as const
+export { formatQuota, fromField, inGigabytes, quotaDimensions, toField, type QuotaKind } from "./quota-units"
 
 export function dimensionLabel(dimension: string): string {
   return quotaDimensions.find((item) => item.usage === dimension)?.label ?? dimension
+}
+
+// One quota dimension as people say it in a sentence: "CPU", "memory", "copies".
+export function dimensionWord(dimension: string): string {
+  const label = dimensionLabel(dimension)
+  return label === "CPU" ? label : label.toLowerCase()
+}
+
+// An amount of a dimension, from the API's value: "0.5 cores", "1.5 GB".
+export function formatDimension(dimension: string, api: number): string {
+  const found = quotaDimensions.find((item) => item.usage === dimension)
+  return found ? formatQuota(found.kind, api, found.noun) : String(api)
 }
 
 const requestStates: Record<string, { tone: Tone; label: string }> = {
@@ -110,16 +117,16 @@ const requestStates: Record<string, { tone: Tone; label: string }> = {
 }
 
 export function requestStatus(request: Pick<DeploymentRequest, "state" | "blocked_code">): { tone: Tone; label: string } {
-  if (request.state === "approved" && request.blocked_code === "frozen") return { tone: "warning", label: "Approved — waiting for the freeze to end" }
-  if (request.state === "approved" && request.blocked_code === "deployment_in_progress") return { tone: "progress", label: "Approved — waiting for the running deploy" }
+  if (request.state === "approved" && request.blocked_code === "frozen") return { tone: "warning", label: "Approved, waiting for the freeze to end" }
+  if (request.state === "approved" && request.blocked_code === "deployment_in_progress") return { tone: "progress", label: "Approved, waiting for the running deploy" }
   return requestStates[request.state] ?? { tone: "idle", label: request.state }
 }
 
 const cannotDecide: Record<string, string> = {
   self_approval: "You requested this deploy, so someone else has to approve it.",
   approval_permission_required: "Your role can’t approve deploys here.",
-  approver_role_required: "Only members with the approver role of this environment can decide.",
-  request_not_pending: "This request is no longer waiting for a decision.",
+  approver_role_required: "Only people with this environment’s approver role can decide.",
+  request_not_pending: "This request isn’t waiting for a decision any more.",
   already_decided: "You already decided on this request.",
   request_expired: "This request expired.",
 }
@@ -131,7 +138,7 @@ export function cannotDecideText(reason: string | null | undefined): string | un
 // Decision errors carry reasons the generic messages don't know.
 export function decisionError(error: unknown): string {
   if (error instanceof ApiError && error.reason && cannotDecide[error.reason]) return cannotDecide[error.reason]!
-  if (error instanceof ApiError && error.reason === "reason_required") return "Say why you reject it."
+  if (error instanceof ApiError && error.reason === "reason_required") return "Say why you’re rejecting it."
   return errorMessage(error)
 }
 

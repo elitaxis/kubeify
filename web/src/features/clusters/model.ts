@@ -17,21 +17,21 @@ export function clusterStatus(cluster: Cluster): ClusterStatus {
   const detail = cluster.status_message || undefined
   switch (cluster.status) {
     case "ready":
-      return { tone: "success", label: `Ready, ${cluster.ready_nodes} of ${cluster.node_count} nodes`, detail }
+      return { tone: "success", label: `Ready, ${cluster.ready_nodes} of ${cluster.node_count} servers`, detail }
     case "degraded":
-      return { tone: "warning", label: `Degraded, ${cluster.ready_nodes} of ${cluster.node_count} nodes ready`, detail }
+      return { tone: "warning", label: `Degraded, ${cluster.ready_nodes} of ${cluster.node_count} servers ready`, detail }
     case "unreachable":
-      return { tone: "danger", label: "Unreachable", detail }
+      return { tone: "danger", label: "Can’t be reached", detail }
     case "provisioning":
-      return { tone: "progress", label: "Provisioning", detail }
+      return { tone: "progress", label: "Setting up", detail }
     case "upgrading":
       return { tone: "progress", label: "Upgrading", detail }
     case "deleting":
       return { tone: "progress", label: "Removing", detail }
     case "failed":
-      return { tone: "danger", label: "Provisioning failed", detail }
+      return { tone: "danger", label: "Setup failed", detail }
     default:
-      return { tone: "idle", label: cluster.status, detail }
+      return { tone: "idle", label: cluster.status.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()), detail }
   }
 }
 
@@ -41,6 +41,25 @@ export function nodeTone(node: ClusterNode): Tone {
   if (node.status.health === "healthy") return "success"
   if (node.status.health === "warning") return "warning"
   return "danger"
+}
+
+// The API's node label ("Not ready, Memory pressure", "Ready, cordoned") in everyday words.
+const nodeParts: Record<string, string> = {
+  "Ready": "Ready",
+  "Not ready": "Not ready",
+  "Not reporting": "Not reporting",
+  "Memory pressure": "low on memory",
+  "Disk pressure": "low on disk space",
+  "Too many processes": "too many processes",
+  "Network unavailable": "network unavailable",
+  "cordoned": "new apps paused",
+}
+
+export function nodeStatusText(label: string): string {
+  return label
+    .split(", ")
+    .map((part) => nodeParts[part] ?? part)
+    .join(", ")
 }
 
 export function nodeLabel(node: ClusterNode): string {
@@ -54,30 +73,30 @@ export function nodeLabel(node: ClusterNode): string {
     case "pending":
       return "Waiting to install"
     case "failed":
-      return node.observed_at ? node.status.label : "Install failed"
+      return node.observed_at ? nodeStatusText(node.status.label) : "Install failed"
     default:
-      return node.status.label
+      return nodeStatusText(node.status.label)
   }
 }
 
-export const kindLabel = (cluster: Cluster) => (cluster.kind === "k3s" ? "k3s by Kubeify" : "Imported")
+export const kindLabel = (cluster: Cluster) => (cluster.kind === "k3s" ? "Created by Kubeify (k3s)" : "Imported")
 
 export function version(cluster: Cluster): string | undefined {
   return cluster.kubernetes_version ?? cluster.k3s_version ?? undefined
 }
 
 const opNames: Record<string, string> = {
-  provision: "Provisioning",
-  add_nodes: "Adding nodes",
-  remove_node: "Removing a node",
-  drain: "Draining a node",
-  upgrade: "Upgrade",
+  provision: "Setting up the cluster",
+  add_nodes: "Adding servers",
+  remove_node: "Removing a server",
+  drain: "Moving apps off a server",
+  upgrade: "Upgrading the cluster",
   addons: "Installing Kubeify’s components",
-  reconfigure: "Updating the nodes’ registry settings",
-  uninstall: "Uninstalling",
+  reconfigure: "Updating the servers’ image registry settings",
+  uninstall: "Removing the cluster",
 }
 
-export const operationName = (op: ClusterOperation) => opNames[op.kind] ?? op.kind
+export const operationName = (op: ClusterOperation) => opNames[op.kind] ?? op.kind.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase())
 
 export function operationTone(op: ClusterOperation): Tone {
   switch (op.state) {
@@ -92,6 +111,28 @@ export function operationTone(op: ClusterOperation): Tone {
     default:
       return "progress"
   }
+}
+
+// What each operation is called in the cluster's event messages ("Provisioning finished", "Upgrade failed: …"),
+// as the event reads in words. Other messages come from the cluster itself and are shown as they are.
+const eventOperations: { names: string[]; noun: string; done: string; failed: string }[] = [
+  { names: ["Provisioning", "provision"], noun: "Setup", done: "Setup finished", failed: "Setup failed" },
+  { names: ["Adding nodes", "add_nodes"], noun: "Adding servers", done: "Servers added", failed: "Adding servers failed" },
+  { names: ["Removing a node", "remove_node"], noun: "Removing a server", done: "Server removed", failed: "Removing the server failed" },
+  { names: ["Draining a node", "drain"], noun: "Moving apps off a server", done: "Apps moved off the server", failed: "Moving apps off the server failed" },
+  { names: ["Upgrade", "upgrade"], noun: "Upgrade", done: "Upgrade finished", failed: "Upgrade failed" },
+  { names: ["Installing Kubeify's components", "addons"], noun: "Installing Kubeify’s components", done: "Kubeify’s components installed", failed: "Installing Kubeify’s components failed" },
+  { names: ["Reconfiguring the nodes", "reconfigure"], noun: "Updating server settings", done: "Server settings updated", failed: "Updating server settings failed" },
+  { names: ["Uninstall", "uninstall"], noun: "Removal", done: "Removal finished", failed: "Removal failed" },
+]
+
+export function eventText(message: string): string {
+  const match = /^(.+?) (finished|failed|cancelled)(?:: (.*))?$/s.exec(message)
+  const op = match ? eventOperations.find((candidate) => candidate.names.includes(match[1] ?? "")) : undefined
+  if (!match || !op) return message.replace(/^./, (c) => c.toUpperCase())
+  const [, , state, rest] = match
+  const text = state === "finished" ? op.done : state === "failed" ? op.failed : `${op.noun} was cancelled`
+  return rest ? `${text}: ${rest}` : text
 }
 
 export interface Step {

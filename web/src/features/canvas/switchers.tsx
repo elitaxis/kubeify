@@ -12,7 +12,7 @@ export interface EnvironmentChoice {
   name: string
   protected: boolean
   tone: Tone
-  // "1 of 5 degraded", "Frozen until 18:00", "Deploying"
+  // "1 of 5 running", "Deploy freeze until 18:00", "Deploying"
   summary: string
   count?: number
 }

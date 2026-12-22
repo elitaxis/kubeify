@@ -1,6 +1,5 @@
 "use client"
 
-import { FolderGit2, GitBranch, KeyRound } from "lucide-react"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { FormField, Segmented, SwitchField, TextInput } from "@/components/ui/forms"
 import { errorAt } from "@/features/resources/spec-fields"
@@ -106,14 +105,14 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
       : !draft.branch.trim()
         ? "Enter a branch to deploy."
         : mode === "git" && gitUrlKind(draft.url) === "unknown"
-          ? "Enter the repository’s URL: https://… or git@host:owner/repo.git."
+          ? "Enter the repository’s address: https://… or git@host:owner/repo.git."
           : ssh
             ? null
             : detectionBlock(detection, what)
 
   const action = ssh
-    ? { label: `Create ${draft.name.trim() || "it"}`, icon: "create" as const, blocked, summary: "Creates it without deploying and opens its Settings, where Generate deploy key makes the key to add to the repository." }
-    : { label: names.label, icon: "deploy" as const, blocked, summary: names.summary }
+    ? { label: `Create ${draft.name.trim() || "it"}`, blocked, summary: "Creates it without deploying, then opens its settings so you can generate the deploy key." }
+    : { label: names.label, blocked, summary: names.summary }
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
@@ -166,11 +165,11 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
     server: draft.server === "auto" ? null : draft.server,
     auto_deploy: mode === "github" ? String(draft.autoDeploy) : null,
     },
-    { note: variables ? "Pasted variables don’t carry over: add them in Environment after creating." : null },
+    { note: variables ? "Pasted variables don’t carry over. Add them on the Variables tab after creating." : null },
   )
 
   const rootField = (
-    <FormField label="Root directory" description="The folder with the app, from the repository root." error={errorAt(flow.state.fieldErrors, "source/context")}>
+    <FormField label="Folder to build from" description="The folder with the app, starting from the top of the repository. Leave empty for the whole repository." error={errorAt(flow.state.fieldErrors, "source/context")}>
       <TextInput mono value={draft.root} onValueChange={(value: string) => set({ root: value })} placeholder="/" spellCheck={false} autoCapitalize="off" name="root-directory" />
     </FormField>
   )
@@ -184,7 +183,6 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
         <fieldset className={styles.group} disabled={created}>
         <legend className="visually-hidden">{mode === "github" ? `Deploy ${repo?.full_name ?? "a repository"}` : "Deploy from a Git URL"}</legend>
         <StepHead
-          icon={mode === "github" ? FolderGit2 : GitBranch}
           name={draft.name}
           onName={(value) => {
             setNameTouched(true)
@@ -193,21 +191,14 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
           nameError={nameError}
           placeholder={mode === "github" ? "docs" : "api"}
         >
-          {mode === "github" && repo ? (
-            <span className={`${styles.source} mono`} translate="no">
-              <FolderGit2 aria-hidden="true" />
-              {repo.full_name}
-            </span>
-          ) : null}
-          <span className={styles.branch}>
-            <GitBranch aria-hidden="true" />
-            <TextInput mono aria-label="Branch" value={draft.branch} onValueChange={(value: string) => set({ branch: value })} spellCheck={false} autoCapitalize="off" name="branch" />
-          </span>
+          <FormField label="Branch">
+            <TextInput mono value={draft.branch} onValueChange={(value: string) => set({ branch: value })} spellCheck={false} autoCapitalize="off" name="branch" />
+          </FormField>
           <EnvironmentSelect environments={ctx.environments} current={environment} onSelect={ctx.switchEnvironment} />
         </StepHead>
 
         {mode === "git" ? (
-          <FormField label="Repository URL" description="HTTPS repositories are read right away. SSH ones need a deploy key, generated in its Settings after creating it." error={errorAt(flow.state.fieldErrors, "source/url")}>
+          <FormField label="Repository URL" description="HTTPS addresses are read right away. SSH ones need a deploy key, which you generate in the app’s settings after creating it." error={errorAt(flow.state.fieldErrors, "source/url")}>
             <TextInput
               mono
               value={draft.url}
@@ -231,12 +222,10 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
             </div>
             <div className={styles.detectBox}>
               <p className={styles.detectLead}>
-                <KeyRound aria-hidden="true" />
-                <span>SSH repository: detected once it can be read</span>
+                <span>Build details appear once Kubeify can read the repository</span>
               </p>
               <p className={styles.detectText}>
-                Kubeify reads SSH repositories with the resource’s own deploy key. Create it here; its Settings open on Repository access, where Generate deploy key makes the
-                key to add to the repository. Then deploy. A private HTTPS repository with a token works from More options.
+                SSH repositories are read with a deploy key that belongs to the app. Create the app here and its settings open on Repository access. Generate the deploy key there, add it to the repository, then deploy. For a private HTTPS repository, use More options and add a token.
               </p>
             </div>
           </section>
@@ -247,31 +236,31 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
 
         <div className={styles.folds}>
         <fieldset className={styles.group} disabled={created}>
-        <Fold title="Build and run" summary={<BuildSummary root={draft.root} builder={draft.builder} />}>
+        <Fold title="Build and start" summary={<BuildSummary root={draft.root} builder={draft.builder} />}>
           {rootField}
-          <FormField label="Build with" description="Auto: the Dockerfile when there is one, else Railpack." error={errorAt(flow.state.fieldErrors, "source/builder")}>
+          <FormField label="Build with" description="Automatic uses the Dockerfile when there is one, otherwise Railpack." error={errorAt(flow.state.fieldErrors, "source/builder")}>
             <Segmented
               aria-label="Build with"
               value={draft.builder}
               onValueChange={(next: string | null) => next && set({ builder: next as Builder })}
               options={[
-                { value: "auto", label: "Auto" },
+                { value: "auto", label: "Automatic" },
                 { value: "dockerfile", label: "Dockerfile" },
                 { value: "railpack", label: "Railpack" },
               ]}
             />
           </FormField>
           {draft.builder !== "railpack" ? (
-            <FormField label="Dockerfile" description="Path from the root directory." error={errorAt(flow.state.fieldErrors, "source/dockerfile")}>
+            <FormField label="Dockerfile" description="Its path, starting from the folder to build from." error={errorAt(flow.state.fieldErrors, "source/dockerfile")}>
               <TextInput mono value={draft.dockerfile} onValueChange={(value: string) => set({ dockerfile: value })} spellCheck={false} autoCapitalize="off" name="dockerfile" />
             </FormField>
           ) : null}
           {draft.builder !== "dockerfile" ? (
             <div className={styles.pair}>
-              <FormField label="Build command" description="Railpack only. Empty: detected.">
+              <FormField label="Build command" description="Railpack only. Leave empty to detect it.">
                 <TextInput mono value={draft.buildCommand} onValueChange={(value: string) => set({ buildCommand: value })} placeholder="pnpm build" spellCheck={false} autoCapitalize="off" name="build-command" />
               </FormField>
-              <FormField label="Start command" description="Railpack only. Empty: detected.">
+              <FormField label="Start command" description="Railpack only. Leave empty to detect it.">
                 <TextInput mono value={draft.startCommand} onValueChange={(value: string) => set({ startCommand: value })} placeholder="pnpm start" spellCheck={false} autoCapitalize="off" name="start-command" />
               </FormField>
             </div>
@@ -290,7 +279,7 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
           <div className={styles.switchRow}>
             <SwitchField
               label={`Deploy on every push to ${draft.branch.trim() || "the branch"}`}
-              description="Commits with [skip deploy] in the message are skipped."
+              description="Commits with [skip deploy] in the message don’t deploy."
               checked={draft.autoDeploy}
               onCheckedChange={(checked: boolean) => set({ autoDeploy: checked })}
             />

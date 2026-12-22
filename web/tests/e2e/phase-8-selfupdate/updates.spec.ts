@@ -41,10 +41,10 @@ test.afterAll(() => {
 test("Updates shows the running release and that it is current", async ({ page }) => {
   await open(page)
   await expect(page.getByRole("heading", { name: "Updates", level: 1 })).toBeVisible()
-  const current = page.getByRole("region", { name: "Kubeify" })
-  await expect(current.getByText("Development (verifies only with a development key)")).toBeVisible()
-  await expect(page.getByText(/is the newest release on this channel/)).toBeVisible()
-  await expect(page.getByText("Release checks are turned off")).toBeVisible()
+  const current = page.getByRole("region", { name: "Running version" })
+  await expect(current.getByText("Development build (accepts only updates signed with a development key)")).toBeVisible()
+  await expect(page.getByText(/is the newest version on this channel/)).toBeVisible()
+  await expect(page.getByText("Checking for new versions is turned off")).toBeVisible()
   await review(page, "updates", shots)
 })
 
@@ -61,24 +61,27 @@ test("a tampered manifest is refused and the signed one becomes the available re
   await dialog.getByRole("textbox", { name: "manifest.json", exact: true }).fill(manifest)
   await dialog.getByRole("button", { name: "Verify and add" }).click()
   await expect(dialog).toBeHidden()
-  const available = page.getByRole("region", { name: "Available release" })
+  const available = page.getByRole("region", { name: "New version" })
   await expect(available.getByText(releaseVersion(), { exact: true })).toBeVisible()
   await expect(available.getByText("Verified (uploaded)")).toBeVisible()
   await review(page, "updates-available", shots)
 })
 
-test("the plan lists digests, migrations by phase and what blocks the update", async ({ page }) => {
+test("the plan leads with the summary and keeps images and database changes in its details", async ({ page }) => {
   await open(page)
   await page.getByRole("button", { name: `Update to ${releaseVersion()}` }).click()
   const dialog = page.getByRole("dialog", { name: `Update to ${releaseVersion()}` })
-  // Every pending migration is a row labelled with its phase (a release usually has several expand
-  // migrations), so check the phase on the fixture's own rows.
-  const migrations = dialog.getByRole("table", { name: "Migrations" })
-  await expect(migrations.getByRole("row", { name: /add update probe/ }).getByText("Expand, while the current release serves")).toBeVisible()
-  await expect(migrations.getByRole("row", { name: /drop legacy column/ }).getByText("Contract, after every instance is updated")).toBeVisible()
-  await expect(dialog.getByText(/ghcr\.io\/elitaxis\/kubeify-server@sha256:a{64}/)).toBeVisible()
+  // The summary comes first; images and database changes are in the details.
+  await expect(dialog.getByRole("term").filter({ hasText: "Backup of Kubeify" })).toBeVisible()
+  await dialog.getByText("Update details", { exact: true }).click()
+  // Every pending database change is a row labelled with when it runs (a release usually has several that run
+  // before the update), so check the timing on the fixture's own rows.
+  const migrations = dialog.getByRole("table", { name: "Database changes" })
+  await expect(migrations.getByRole("row", { name: /add update probe/ }).getByText("Before the update, while the current version runs")).toBeVisible()
+  await expect(migrations.getByRole("row", { name: /drop legacy column/ }).getByText("After every server is updated")).toBeVisible()
+  await expect(dialog.getByText(/ghcr\.io\/elitaxis\/kubeify-server@sha256:a{12}/)).toBeVisible()
   // The suite has no control-plane host: the update can't start, and says why.
-  await expect(dialog.getByText(/no control-plane host is enrolled/)).toBeVisible()
+  await expect(dialog.getByText(/No main Kubeify server is connected/)).toBeVisible()
   await expect(dialog.getByRole("button", { name: "Start update" })).toBeDisabled()
   await review(page, "update-plan", shots)
   await dialog.getByRole("button", { name: "Cancel" }).click()

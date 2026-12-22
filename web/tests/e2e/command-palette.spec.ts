@@ -10,7 +10,7 @@ test.beforeEach(async ({ page }) => {
 test("Ctrl+K opens the palette with the search focused", async ({ page }) => {
   await page.keyboard.press("Control+k")
   await expect(palette(page)).toBeVisible()
-  await expect(page.getByRole("combobox", { name: "Search commands" })).toBeFocused()
+  await expect(page.getByRole("combobox", { name: "Search or jump to" })).toBeFocused()
 })
 
 test("the trigger shows its shortcut", async ({ page }) => {
@@ -52,7 +52,7 @@ test("keywords find sections by other names", async ({ page }) => {
 test("no matches says so", async ({ page }) => {
   await page.keyboard.press("Control+k")
   await page.keyboard.type("zzzzqqq")
-  await expect(palette(page).getByText("No matching commands.")).toBeVisible()
+  await expect(palette(page).getByText("Nothing matches.")).toBeVisible()
 })
 
 test("the theme page switches the theme from the keyboard", async ({ page }) => {
@@ -72,7 +72,7 @@ test("Escape goes back a page, clears the search, then closes and returns focus 
   await page.keyboard.type("theme")
   await page.keyboard.press("Enter")
   await expect(palette(page).getByRole("option", { name: /Use light theme/ })).toBeVisible()
-  const search = page.getByRole("combobox", { name: "Search commands" })
+  const search = page.getByRole("combobox", { name: "Search or jump to" })
   await page.keyboard.press("Escape")
   await expect(palette(page).getByRole("option", { name: "Change theme…" })).toBeVisible()
   await expect(search).toHaveValue("theme")
@@ -93,7 +93,7 @@ test("reopening while the palette is still fading out starts with an empty searc
   await page.keyboard.press("Enter")
   await expect(page).toHaveURL(/\/servers$/)
   await page.keyboard.press("Control+k")
-  const search = page.getByRole("combobox", { name: "Search commands" })
+  const search = page.getByRole("combobox", { name: "Search or jump to" })
   await expect(search).toBeFocused()
   await expect(search).toHaveValue("")
   await page.keyboard.type("backups")

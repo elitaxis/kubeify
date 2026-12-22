@@ -8,7 +8,7 @@ export interface ServerAccess {
   loading: boolean
 }
 
-export const MANAGE_REASON = "Only instance admins can change servers."
+export const MANAGE_REASON = "Only Kubeify admins can change servers."
 
 // The effective permission from /me/permissions, never the session's admin flag: what the API
 // allows is what the page offers. Nothing is offered until the permissions have loaded.

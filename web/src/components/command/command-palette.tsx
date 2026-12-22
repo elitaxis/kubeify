@@ -292,7 +292,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
           return target && target.isConnected && target.getClientRects().length > 0 && !target.closest("[inert]") ? target : undefined
         }}
       >
-        <DialogTitle className="visually-hidden">Command palette</DialogTitle>
+        <DialogTitle className="visually-hidden">Search or jump to</DialogTitle>
         <Command
           className={styles.command}
           pages={pages}
@@ -329,13 +329,13 @@ export function CommandPalette({ children }: { children: ReactNode }) {
             {currentPageLabel ? <span className={styles.pageChip}>{currentPageLabel}</span> : null}
             <CommandInput
               className={styles.input}
-              aria-label="Search commands"
-              placeholder={currentPageLabel ? "Filter" : "Search projects, servers, or actions"}
+              aria-label="Search or jump to"
+              placeholder={currentPageLabel ? "Filter" : "Search projects, servers and actions"}
               autoComplete="off"
               spellCheck={false}
             />
           </div>
-          <CommandEmpty className={styles.empty}>No matching commands.</CommandEmpty>
+          <CommandEmpty className={styles.empty}>Nothing matches.</CommandEmpty>
           <CommandList className={styles.list}>
             <CommandPage>
               {shown.map((group) => (

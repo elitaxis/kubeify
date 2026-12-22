@@ -64,7 +64,7 @@ export function useGenerateDomain(resource: Pick<Resource, "id" | "org_id" | "en
     try {
       const domain = await api.post<Domain>(`/resources/${resource.id}/domains/generate`)
       notify.success(`Published at ${domain.hostname}`, {
-        description: "The edge router picks it up within seconds.",
+        description: "It starts working within seconds.",
         action: { label: "Undo", onAction: () => void undo(domain) },
       })
       await refresh()

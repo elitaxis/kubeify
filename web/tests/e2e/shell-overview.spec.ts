@@ -54,7 +54,7 @@ test.describe("collapsible sidebar", () => {
     await expect(page.locator("html")).toHaveAttribute("data-sidebar", "expanded")
     await expect.poll(async () => (await aside.boundingBox())!.width).toBeGreaterThan(200)
     await page.keyboard.press("Control+k")
-    const palette = page.getByRole("dialog", { name: "Command palette" })
+    const palette = page.getByRole("dialog", { name: "Search or jump to" })
     await page.keyboard.type("collapse sidebar")
     await expect(palette.getByRole("option", { name: /Collapse sidebar/ }).locator("kbd")).toHaveText("[")
     await page.keyboard.press("Enter")
@@ -98,27 +98,27 @@ test.describe("attention indicators", () => {
     await expect(page.getByRole("tooltip")).toContainText("Settings — 2 items need attention")
     await sidebar(page).getByRole("button", { name: "Expand sidebar" }).click()
 
-    // Settings: the instance's Mail and Updates items in the one list, and the overview's Instance row.
+    // Settings: Kubeify's Email and Updates items in the one list, and the overview's Kubeify row.
     await page.goto("/settings")
     await hydrated(page)
     const settings = page.getByRole("navigation", { name: "Settings" })
-    const instance = settings.getByRole("list", { name: "Instance" })
-    await expect(instance.getByRole("link", { name: "Mail — 1 item needs attention" })).toBeVisible()
+    const instance = settings.getByRole("list", { name: "Kubeify" })
+    await expect(instance.getByRole("link", { name: "Email — 1 item needs attention" })).toBeVisible()
     await expect(instance.getByRole("link", { name: "Updates — 1 item needs attention" })).toBeVisible()
     await expect(instance.getByRole("link", { name: "Encryption keys", exact: true })).toBeVisible()
     await expect(settings.getByRole("link", { name: /Members/ })).not.toHaveAccessibleName(/attention/)
     const rows = page.getByRole("list", { name: "Organization settings" })
-    await expect(rows.getByRole("link", { name: /^Instance\b.* — 2 items need attention$/ })).toBeVisible()
+    await expect(rows.getByRole("link", { name: /^Kubeify\b.* — 2 items need attention$/ })).toBeVisible()
     await expect(rows.getByRole("link", { name: /^Members/ })).not.toHaveAccessibleName(/attention/)
     await page.goto("/settings/instance/mail")
     await hydrated(page)
-    await expect(page.getByRole("navigation", { name: "Settings" }).getByRole("list", { name: "Instance" }).getByRole("link", { name: "Mail — 1 item needs attention" })).toHaveAttribute("aria-current", "page")
+    await expect(page.getByRole("navigation", { name: "Settings" }).getByRole("list", { name: "Kubeify" }).getByRole("link", { name: "Email — 1 item needs attention" })).toHaveAttribute("aria-current", "page")
 
-    // Backups: the Kubeify itself tab, not Overview.
+    // Backups: the Kubeify tab, not Overview.
     await page.goto("/backups")
     await hydrated(page)
     const tabs = page.getByRole("tablist", { name: "Backups" })
-    await expect(tabs.getByRole("tab", { name: /Kubeify itself/ })).toHaveAccessibleName(/needs attention/)
+    await expect(tabs.getByRole("tab", { name: "Kubeify" })).toHaveAccessibleName(/needs attention/)
     await expect(tabs.getByRole("tab", { name: /Overview/ })).not.toHaveAccessibleName(/needs attention/)
   })
 
@@ -189,14 +189,14 @@ test("security findings link to the resource's Security and Settings tabs and th
   const vulnerable = list.getByRole("link", { name: /3 fixable vulnerabilities in api/ })
   await expect(vulnerable).toHaveAttribute("href", `/resources/${sampleIds.res.api}/security`)
   await expect(vulnerable).toHaveAttribute("data-tone", "danger")
-  await expect(vulnerable).toContainText("larchwood · production, worst is critical")
-  await expect(list.getByRole("link", { name: /Image updates of api failed/ })).toHaveAttribute("href", `/resources/${sampleIds.res.api}/settings`)
+  await expect(vulnerable).toContainText("larchwood · production, the worst is critical")
+  await expect(list.getByRole("link", { name: /Checking api for a newer image failed/ })).toHaveAttribute("href", `/resources/${sampleIds.res.api}/settings`)
   const automatic = list.getByRole("link", { name: /The automatic security update of fra-1 failed/ })
   await expect(automatic).toHaveAttribute("href", `/servers/${sampleIds.servers.fra1}/updates`)
   // Also among the host updates, not "nothing pending".
-  const maintenance = page.getByRole("list", { name: "Updates and certificates" })
+  const maintenance = page.getByRole("list", { name: "Updates and HTTPS certificates" })
   await expect(maintenance).toContainText("The automatic security update of fra-1 failed")
-  await expect(maintenance).not.toContainText("No security updates or reboots pending")
+  await expect(maintenance).not.toContainText("No security updates waiting or restarts needed")
   await expect(mainNav(page).getByRole("link", { name: "Projects — 2 items need attention" })).toBeVisible()
 
   await page.goto(`/resources/${sampleIds.res.api}/security`)

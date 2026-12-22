@@ -1,5 +1,6 @@
 "use client"
 
+import { SaveBar } from "@/components/ui/save-bar"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { FormField, TextInput } from "@/components/ui/forms"
@@ -23,7 +24,7 @@ export function ProfileScreen() {
   const account = useApi<AccountView>("/me")
   return (
     <>
-      <PageHeader title="Account" />
+      <PageHeader title="Account" meta={account.data ? <span>Member since {formatDate(account.data.created_at)}</span> : undefined} />
       <AccountBody>
         {account.error ? (
           <LoadError error={account.error} onRetry={() => account.reload()} what="your account" />
@@ -42,6 +43,7 @@ function Profile({ account }: { account: AccountView }) {
   const [name, setName] = useState(account.user.display_name)
   const [error, setError] = useState<string | undefined>()
   const [sent, setSent] = useState(false)
+  const [saving, setSaving] = useState(false)
 
   return (
     <div>
@@ -52,23 +54,22 @@ function Profile({ account }: { account: AccountView }) {
           onSubmit={async (event) => {
             event.preventDefault()
             setError(undefined)
+            setSaving(true)
             try {
               setCached("/me", await api.patch<AccountView>("/me", { display_name: name.trim() }))
               await refresh()
               notify.success("Profile saved")
             } catch (caught) {
               setError(fieldErrors(caught).display_name ?? errorMessage(caught))
+            } finally {
+              setSaving(false)
             }
           }}
         >
           <FormField label="Name" error={error}>
             <TextInput name="name" autoComplete="name" required value={name} onValueChange={(value: string) => setName(value)} />
           </FormField>
-          <div className={styles.formActions}>
-            <Button type="submit" variant="primary" disabled={name.trim() === account.user.display_name}>
-              Save
-            </Button>
-          </div>
+          <SaveBar dirty={name.trim() !== account.user.display_name} pending={saving} primary onDiscard={() => setName(account.user.display_name)} />
         </form>
       </Section>
       <Section id="email" title="Email" description="For sign-in, password resets and alerts." layout="aside">
@@ -103,9 +104,6 @@ function Profile({ account }: { account: AccountView }) {
             )}
           </div>
         </div>
-      </Section>
-      <Section id="member-since" title="Member since" layout="aside">
-        <p>{formatDate(account.created_at)}</p>
       </Section>
     </div>
   )

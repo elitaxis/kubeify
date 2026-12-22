@@ -72,7 +72,7 @@ function fallback(resource: Reachable, domains: Pick<DomainList, "domains"> | un
 export function exposureLabel(value: Exclude<Exposure, { kind: "public-domain" }>): string {
   switch (value.kind) {
     case "public-host-network":
-      return "Public (host network)"
+      return "Public (uses the server’s network)"
     case "public-port":
       if (value.ports.length === 0) return "Public on a published port"
       return value.ports.length === 1 ? `Public on port ${value.ports[0]}` : `Public on ports ${value.ports.join(", ")}`

@@ -1,6 +1,6 @@
 "use client"
 
-import { ArrowDown, ArrowUp, Plus } from "lucide-react"
+import { ArrowDown, ArrowUp } from "lucide-react"
 import { useMemo, useState } from "react"
 import type { TokenInputValue } from "@ui-sdk/react/token-input"
 import { ActionMenu } from "@/components/ui/action-menu"
@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import { DataTable, type Column } from "@/components/ui/data-table"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
 import { ChangeList } from "@/components/ui/diff-view"
-import { CheckboxField, FormField, ReferenceInput, referenceCodec, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { CheckboxField, FormField, ReferenceInput, referenceCodec, SelectInput, SwitchField, TextInput, CodeEditor } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SecretValue } from "@/components/ui/secret-value"
@@ -37,8 +37,9 @@ import styles from "./resources.module.css"
 
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 
+// When a variable is available: while the app is built, while it runs, or both.
 function flags(variable: Pick<Variable, "build" | "runtime">): string {
-  return [variable.build ? "Build" : null, variable.runtime ? "Runtime" : null].filter(Boolean).join(" · ") || "Neither"
+  return variable.build && variable.runtime ? "During build and while running" : variable.build ? "During build" : variable.runtime ? "While running" : "Not available"
 }
 
 function tokensToText(value: TokenInputValue): string {
@@ -49,8 +50,8 @@ const revealVariable = async (id: string) => (await api.post<RevealedVariable>(`
 
 export function EnvironmentTab() {
   const { resource, perms } = useResource()
-  if (resource.kind === "volume") return <p className={styles.later}>Volumes have no variables.</p>
-  if (!perms.can("env:read")) return <p className={styles.later}>You don’t have access to this resource’s variables. Ask an admin for it.</p>
+  if (resource.kind === "volume") return <p className={styles.later}>Storage has no variables.</p>
+  if (!perms.can("env:read")) return <p className={styles.later}>You don’t have permission to see this resource’s variables. Ask an organization admin.</p>
   return <EnvironmentPanel />
 }
 
@@ -92,7 +93,7 @@ function EnvironmentPanel() {
           </span>
         ),
     },
-    { key: "flags", header: "Used at", cell: (row) => `${flags(row)}${row.secret ? " · Secret" : ""}`, muted: true, hideOnNarrow: true },
+    { key: "flags", header: "Available", cell: (row) => `${flags(row)}${row.secret ? ", secret" : ""}`, muted: true, hideOnNarrow: true },
     { key: "updated", header: "Updated", cell: (row) => formatRelative(row.updated_at), muted: true, align: "end", hideOnNarrow: true, sortValue: (row) => row.updated_at },
     ...(canWrite
       ? [
@@ -129,19 +130,17 @@ function EnvironmentPanel() {
         </Notice>
       ) : null}
       {resolved.data?.errors.length ? (
-        <Notice tone="danger" title={resolved.data.errors.length === 1 ? "1 variable doesn’t resolve" : `${resolved.data.errors.length} variables don’t resolve`}>
+        <Notice tone="danger" title={resolved.data.errors.length === 1 ? "1 variable points to something that doesn’t exist" : `${resolved.data.errors.length} variables point to something that doesn’t exist`}>
           {resolved.data.errors.map((problem) => problem.message).join(" ")}
         </Notice>
       ) : null}
       <Section
         id="variables"
-        title="Variables"
-        description={own.data ? String(own.data.items.length) : undefined}
+        title="Set on this app"
         actions={
           <span className={styles.inline}>
             {canWrite ? (
               <Button size="sm" onClick={() => setEditing("new")}>
-                <Plus aria-hidden="true" />
                 Add variable
               </Button>
             ) : null}
@@ -158,15 +157,15 @@ function EnvironmentPanel() {
             rows={own.data?.items ?? []}
             rowKey={(row) => row.id}
             loading={own.loading && !own.data}
-            empty="No variables of its own. Inherited ones are below."
+            empty="No variables set on this app yet. Variables from shared groups and the environment are listed below."
           />
         )}
         <p className={styles.tableNote}>
-          Reference other values with <span className="mono">{"${{ api.NAME }}"}</span>; type $ in a value to pick one. Saving doesn’t redeploy.
+          To use another app’s variable, type <span className="mono">{"${{ api.NAME }}"}</span> in a value, or type $ to pick one. Changes apply with the next deploy.
         </p>
         {inheritsNothing ? (
           <p className={styles.tableNote}>
-            Nothing inherited: no shared groups or environment variables apply here.
+            No shared groups or environment variables apply here.
             {groups.canAttach ? (
               <>
                 {" "}
@@ -196,7 +195,7 @@ function EnvironmentPanel() {
           open
           onOpenChange={(open) => (open ? undefined : setDeleting(null))}
           title={`Delete ${deleting.name}?`}
-          description="It disappears from the next deploy. Variables that reference it stop resolving, and the change history keeps the old value (except for secrets)."
+          description="It is removed from the next deploy. Variables that point to it stop working, and the change history keeps its old value (except for secrets)."
           confirmLabel="Delete variable"
           tone="danger"
           onConfirm={async () => {
@@ -256,7 +255,7 @@ function VariableDialog({
   const references = useMemo(() => referenceItems(resolved, siblings.data?.items ?? [], resource.slug), [resolved, siblings.data, resource.slug])
 
   const trimmed = name.trim()
-  const nameError = trimmed && !NAME_RE.test(trimmed) ? "Letters, digits and _ only, not starting with a digit." : trimmed.startsWith("KUBEIFY_") ? "KUBEIFY_ is reserved." : undefined
+  const nameError = trimmed && !NAME_RE.test(trimmed) ? "Use letters, digits and _ only, and don’t start with a digit." : trimmed.startsWith("KUBEIFY_") ? "Names starting with KUBEIFY_ are reserved." : undefined
   const duplicate = !variable && existing.some((item) => item.name === trimmed) ? "A variable with this name already exists here." : undefined
   const keepSecret = Boolean(variable?.secret && secret && value === "")
   const changes = variable
@@ -265,7 +264,7 @@ function VariableDialog({
         ...(!keepSecret && (variable.secret || secret ? value !== "" || secret !== variable.secret : value !== (variable.value ?? ""))
           ? [{ key: trimmed || variable.name, from: variable.secret ? "secret" : (variable.value ?? ""), to: secret ? "new secret value" : value }]
           : []),
-        ...(flags({ build, runtime }) !== flags(variable) ? [{ key: "used at", from: flags(variable), to: flags({ build, runtime }) }] : []),
+        ...(flags({ build, runtime }) !== flags(variable) ? [{ key: "available", from: flags(variable), to: flags({ build, runtime }) }] : []),
         ...(secret !== variable.secret ? [{ key: "secret", from: variable.secret ? "yes" : "no", to: secret ? "yes" : "no" }] : []),
       ]
     : []
@@ -276,7 +275,7 @@ function VariableDialog({
       onOpenChange={(open) => (open ? undefined : onClose())}
       size="lg"
       title={variable ? `Edit ${variable.name}` : "Add variable"}
-      description={variable?.secret ? "Secret values are write-only here: leave the value empty to keep it." : undefined}
+      description={variable?.secret ? "Leave the value empty to keep the saved secret." : undefined}
       submitLabel={variable ? "Save variable" : "Add variable"}
       submitDisabled={!trimmed || Boolean(nameError || duplicate) || (Boolean(variable) && changes.length === 0)}
       onSubmit={async () => {
@@ -318,17 +317,16 @@ function VariableDialog({
           error={errors.value}
           description={
             <>
-              Type $ to reference another value: <span className="mono">{"${{ NAME }}"}</span>, <span className="mono">{"${{ environment.NAME }}"}</span>,{" "}
-              <span className="mono">{"${{ shared.GROUP.NAME }}"}</span> or <span className="mono">{"${{ other-resource.NAME }}"}</span>.
+              Type $ to use another variable’s value, for example <span className="mono">{"${{ other-app.NAME }}"}</span>.
             </>
           }
         >
           <ReferenceInput references={references} defaultValue={referenceCodec.parse(value)} onValueChange={(next) => setValue(tokensToText(next))} placeholder="Value" />
         </FormField>
       )}
-      <SwitchField label="Secret" description="Encrypted, masked everywhere, never logged. Revealing it is audited." checked={secret} onCheckedChange={(checked: boolean) => setSecret(checked)} />
-      <CheckboxField label="Available at build time" checked={build} onCheckedChange={(checked) => setBuild(checked === true)} description="Secret build variables become BuildKit secrets, not build arguments." />
-      <CheckboxField label="Available at runtime" checked={runtime} onCheckedChange={(checked) => setRuntime(checked === true)} />
+      <SwitchField label="Secret" description="Stored encrypted and hidden everywhere, including logs. Revealing it is recorded in the audit log." checked={secret} onCheckedChange={(checked: boolean) => setSecret(checked)} />
+      <CheckboxField label="Available during the build" checked={build} onCheckedChange={(checked) => setBuild(checked === true)} description="A secret is passed to the build as a build secret." />
+      <CheckboxField label="Available while the app runs" checked={runtime} onCheckedChange={(checked) => setRuntime(checked === true)} />
       {changes.length > 0 ? (
         <div>
           <p className={styles.note}>What changes with the next deploy</p>
@@ -355,7 +353,7 @@ function ImportDialog({ open, onOpenChange, onImported }: { open: boolean; onOpe
       }}
       size="lg"
       title="Import .env"
-      description="NAME=value lines; quotes, export and comments are fine."
+      description="One NAME=value per line. Quotes, “export” and comments are fine."
       submitLabel={lines ? `Import ${lines} ${lines === 1 ? "variable" : "variables"}` : "Import"}
       submitDisabled={lines === 0}
       onSubmit={async () => {
@@ -365,10 +363,10 @@ function ImportDialog({ open, onOpenChange, onImported }: { open: boolean; onOpe
       }}
     >
       <FormField label="Contents">
-        <textarea className={styles.code} value={text} onChange={(event) => setText(event.target.value)} spellCheck={false} name="dotenv" placeholder={"DATABASE_URL=postgres://…\nLOG_LEVEL=info"} />
+        <CodeEditor rows={10} value={text} onChange={(event) => setText(event.target.value)} spellCheck={false} name="dotenv" placeholder={"DATABASE_URL=postgres://…\nLOG_LEVEL=info"} />
       </FormField>
       <CheckboxField label="Store new variables as secrets" checked={secret} onCheckedChange={(checked) => setSecret(checked === true)} />
-      <CheckboxField label="Also available at build time" checked={build} onCheckedChange={(checked) => setBuild(checked === true)} />
+      <CheckboxField label="Also available during the build" checked={build} onCheckedChange={(checked) => setBuild(checked === true)} />
       <CheckboxField label="Replace variables that already exist" description="Otherwise they are skipped." checked={overwrite} onCheckedChange={(checked) => setOverwrite(checked === true)} />
     </TaskDialog>
   )
@@ -382,7 +380,7 @@ function ExportDialog({ open, onOpenChange, canReveal }: { open: boolean; onOpen
       open={open}
       onOpenChange={onOpenChange}
       title="Export .env"
-      description="Downloads this resource’s own variables."
+      description="Downloads the variables set on this app."
       submitLabel="Download"
       onSubmit={async () => {
         const result = await api.get<ExportResult>(`/resources/${resource.id}/variables/export`, { query: { reveal: reveal || undefined } })
@@ -397,7 +395,7 @@ function ExportDialog({ open, onOpenChange, canReveal }: { open: boolean; onOpen
       {canReveal ? (
         <CheckboxField label="Include secret values" description="Recorded in the audit log. Otherwise secrets are left empty." checked={reveal} onCheckedChange={(checked) => setReveal(checked === true)} />
       ) : (
-        <p className={styles.muted}>Secret values are left empty: your role can’t read secrets.</p>
+        <p className={styles.muted}>Secret values are left empty because your role can’t reveal secrets.</p>
       )}
     </TaskDialog>
   )
@@ -436,7 +434,7 @@ function HistoryPanel({ open, onOpenChange }: { open: boolean; onOpenChange: (op
                 </span>
               ),
             },
-            { key: "who", header: "By", cell: (row) => row.actor_label, muted: true },
+            { key: "who", header: "Changed by", cell: (row) => row.actor_label, muted: true },
             { key: "when", header: "When", cell: (row) => formatRelative(row.at), muted: true, align: "end" },
           ]}
         />
@@ -483,7 +481,7 @@ function AttachedGroups({ groups: state, visible }: { groups: ReturnType<typeof 
       open={picking}
       onOpenChange={setPicking}
       title="Attach a shared group"
-      description="Its variables apply to this resource, after the environment’s and before its own."
+      description="Its variables apply to this app. They override the environment’s and are overridden by the app’s own."
       submitLabel="Attach"
       submitDisabled={!choice}
       onSubmit={() => (choice ? save([...groups.map((group) => group.id), choice], "Group attached") : undefined)}
@@ -498,7 +496,6 @@ function AttachedGroups({ groups: state, visible }: { groups: ReturnType<typeof 
     <Section
       id="shared-groups"
       title="Shared groups"
-      description={groups.length ? String(groups.length) : undefined}
       actions={
         canWrite && available.length > 0 ? (
           <Button size="sm" onClick={() => {
@@ -516,11 +513,11 @@ function AttachedGroups({ groups: state, visible }: { groups: ReturnType<typeof 
         rows={groups}
         rowKey={(row) => row.id}
         loading={attached.loading && !attached.data}
-        empty={(all.data?.items.length ?? 0) === 0 ? "This organization has no shared variable groups." : "No groups attached. Later groups win when names clash; the resource’s own variables win over all."}
+        empty={(all.data?.items.length ?? 0) === 0 ? "This organization has no shared variable groups." : "No shared groups attached. If names clash, later groups win, and this app’s own variables win over all."}
         columns={[
           { key: "name", header: "Group", cell: (row) => row.name },
           { key: "slug", header: "Reference", cell: (row) => `shared.${row.slug}.NAME`, mono: true, muted: true, hideOnNarrow: true },
-          { key: "level", header: "Level", cell: (row) => (row.project_id ? "Project" : "Organization"), muted: true, hideOnNarrow: true },
+          { key: "level", header: "Shared with", cell: (row) => (row.project_id ? "This project" : "The organization"), muted: true, hideOnNarrow: true },
           ...(canWrite
             ? [
                 {
@@ -557,7 +554,7 @@ function Inherited({ vars }: { vars: ReturnType<typeof useApi<ItemList<Variable>
   const { perms } = useResource()
   const canReveal = perms.can("env:read_secret")
   return (
-    <Section id="inherited" title="From the environment" description={vars.data ? `${vars.data.items.length} · read-only here` : undefined}>
+    <Section id="inherited" title="Set for the environment" description="Shared by every app in this environment. You can’t edit them here.">
       {vars.error ? (
         <LoadError error={vars.error} onRetry={() => vars.reload()} what="environment variables" />
       ) : (
@@ -580,7 +577,7 @@ function Inherited({ vars }: { vars: ReturnType<typeof useApi<ItemList<Variable>
                   <span className="mono">{row.value}</span>
                 ),
             },
-            { key: "flags", header: "Used at", cell: (row) => flags(row), muted: true, hideOnNarrow: true },
+            { key: "flags", header: "Available", cell: (row) => flags(row), muted: true, hideOnNarrow: true },
           ]}
         />
       )}
@@ -589,12 +586,12 @@ function Inherited({ vars }: { vars: ReturnType<typeof useApi<ItemList<Variable>
 }
 
 const sourceLabel = (item: ResolvedVariable) =>
-  item.source.kind === "group" ? `Group ${item.source.slug}` : item.source.kind === "environment" ? "Environment" : item.source.kind === "builtin" ? "Kubeify" : "This resource"
+  item.source.kind === "group" ? `Shared group ${item.source.slug}` : item.source.kind === "environment" ? "Environment" : item.source.kind === "builtin" ? "Kubeify" : "This app"
 
 function Effective({ resolved, loading, error, onRetry }: { resolved?: ResolvedVariable[]; loading: boolean; error: unknown; onRetry: () => void }) {
   const { resource } = useResource()
   return (
-    <Section id="effective" title="Effective variables" description="what the next deploy gets">
+    <Section id="effective" title="What the next deploy uses" description="All sources combined. If names clash, this app’s own value wins, then shared groups, then the environment.">
       {error ? (
         <LoadError error={error} onRetry={onRetry} what="the effective variables" />
       ) : (
@@ -608,7 +605,7 @@ function Effective({ resolved, loading, error, onRetry }: { resolved?: ResolvedV
             { key: "name", header: "Name", cell: (row) => row.name, mono: true, sortValue: (row) => row.name },
             { key: "value", header: "Value", cell: (row) => (row.secret ? <span className={styles.faint}>Secret</span> : <span className="mono">{row.value}</span>) },
             { key: "source", header: "From", cell: sourceLabel, muted: true, sortValue: sourceLabel },
-            { key: "flags", header: "Used at", cell: (row) => flags(row), muted: true, hideOnNarrow: true },
+            { key: "flags", header: "Available", cell: (row) => flags(row), muted: true, hideOnNarrow: true },
           ]}
         />
       )}

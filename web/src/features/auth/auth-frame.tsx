@@ -8,7 +8,7 @@ import styles from "./auth.module.css"
 
 const noSubscription = () => () => {}
 
-// The address this instance is reached at; empty while rendering on the server.
+// The address this Kubeify is reached at; empty while rendering on the server.
 export function useInstanceHost(): string {
   return useSyncExternalStore(
     noSubscription,
@@ -50,7 +50,7 @@ type AuthFrameViewProps = {
 
 export function AuthFrameView({ host, secure, version, badge, children }: AuthFrameViewProps) {
   return (
-    <div className={styles.page} data-controls="ruled">
+    <div className={styles.page}>
       <header className={styles.top}>
         <span className={styles.brand} translate="no">
           <BrandMark />
@@ -65,7 +65,7 @@ export function AuthFrameView({ host, secure, version, badge, children }: AuthFr
         {host ? (
           <div className={styles.plate}>
             <p className={styles.instance}>
-              <span className={styles.instanceLabel}>Instance</span>
+              <span className={styles.instanceLabel}>This Kubeify</span>
               <span className={styles.plateHost} translate="no" style={{ "--chars": host.length } as CSSProperties}>
                 {host}
               </span>
@@ -80,19 +80,14 @@ export function AuthFrameView({ host, secure, version, badge, children }: AuthFr
               {secure === null ? null : (
                 <div>
                   <dt>Connection</dt>
-                  <dd>{secure ? "HTTPS" : "HTTP, not encrypted"}</dd>
+                  <dd>{secure ? "Encrypted (HTTPS)" : "Not encrypted (HTTP)"}</dd>
                 </div>
               )}
-              <div>
-                <dt>Hosting</dt>
-                <dd>Self-hosted</dd>
-              </div>
             </dl>
           </div>
         ) : null}
         <p className={styles.footMeta}>
           <span translate="no">{version ? `Kubeify ${version}` : "Kubeify"}</span>
-          <span>Self-hosted</span>
         </p>
       </footer>
     </div>

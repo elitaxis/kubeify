@@ -1,9 +1,9 @@
 "use client"
 
+import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import Link from "next/link"
 import { useState } from "react"
-import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { FormField, NumberField, SwitchField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -82,14 +82,14 @@ function PreviewForm({ data, path, canEdit, canReadSecrets }: { data: PreviewSet
         }
       }}
     >
-      {!canEdit ? <p className={styles.note}>Ask an admin to change previews.</p> : null}
+      {!canEdit ? <p className={styles.note}>Ask an organization admin to change previews.</p> : null}
       <SwitchField label="Preview pull requests" checked={draft.enabled} onCheckedChange={(checked: boolean) => set({ enabled: checked })} disabled={!canEdit} />
       <div className={styles.pickerRow}>
-        <FormField label="Most previews at once" description="1–50." error={errors.max_previews} disabled={off}>
+        <FormField label="Most previews at once" description="Between 1 and 50." error={errors.max_previews} disabled={off}>
           <NumberField value={draft.max_previews} onValueChange={(value: number | null) => set({ max_previews: value ?? 1 })} min={1} max={50} disabled={off} />
         </FormField>
-        <FormField label="Remove after (hours)" description="Without new commits. 1–720." error={errors.ttl_hours} disabled={off}>
-          <NumberField value={draft.ttl_hours} onValueChange={(value: number | null) => set({ ttl_hours: value ?? 1 })} min={1} max={720} disabled={off} />
+        <FormField label="Remove after" description="If there are no new commits. Between 1 and 720 hours." error={errors.ttl_hours} disabled={off}>
+          <NumberField value={draft.ttl_hours} onValueChange={(value: number | null) => set({ ttl_hours: value ?? 1 })} min={1} max={720} unit="hours" disabled={off} />
         </FormField>
       </div>
       <SwitchField
@@ -112,13 +112,7 @@ function PreviewForm({ data, path, canEdit, canReadSecrets }: { data: PreviewSet
           {draft.enabled ? "Previews of pull requests from forks are removed with their environments." : "Every preview of this environment is removed with its environment."}
         </Notice>
       ) : null}
-      {canEdit ? (
-        <div className={styles.actions}>
-          <Button type="submit" variant="primary" disabled={!dirty || pending} aria-busy={pending || undefined}>
-            Save previews
-          </Button>
-        </div>
-      ) : null}
+      <SaveBar canEdit={canEdit} dirty={dirty} pending={pending} primary saveLabel="Save previews" />
     </form>
   )
 }
@@ -158,7 +152,7 @@ function PreviewList({ environment }: { environment: Environment }) {
             },
             {
               key: "state",
-              header: "State",
+              header: "Status",
               cell: (row) => <Status tone={previewTones[row.state] ?? "idle"} label={row.state.charAt(0).toUpperCase() + row.state.slice(1)} detail={row.note || undefined} />,
             },
             { key: "commit", header: "Commit", cell: (row) => row.head_sha.slice(0, 7), mono: true, muted: true, hideOnNarrow: true },

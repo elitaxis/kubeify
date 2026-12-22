@@ -62,7 +62,7 @@ export function NewProjectDialog({
           onCreated(detail.project)
         } catch (caught) {
           const byField = fieldErrors(caught)
-          if (caught instanceof ApiError && caught.code === "already_exists") byField.slug ??= "A project with this slug already exists."
+          if (caught instanceof ApiError && caught.code === "already_exists") byField.slug ??= "A project with this short name already exists."
           setErrors(byField)
           if (Object.keys(byField).length > 0) return false
           throw caught
@@ -72,13 +72,13 @@ export function NewProjectDialog({
       <FormField label="Name" error={errors.name}>
         <TextInput name="project-name" required value={name} onValueChange={(value: string) => setName(value)} autoFocus />
       </FormField>
-      <FormField label="Slug" description="Used in URLs and the API. Leave empty to use the name." error={errors.slug}>
+      <FormField label="Short name" description="Used in web addresses and commands. Leave empty to use the name." error={errors.slug}>
         <TextInput name="project-slug" mono spellCheck={false} autoCapitalize="off" placeholder={slugify(name) || "my-project"} value={slug} onValueChange={(value: string) => setSlug(value)} />
       </FormField>
       <FormField label="Description" error={errors.description}>
         <TextInput name="project-description" value={description} onValueChange={(value: string) => setDescription(value)} />
       </FormField>
-      <FormField label="Environments" description="Comma-separated. You can add more later." error={errors.environments}>
+      <FormField label="Environments" description="Separate names with commas. You can add more later." error={errors.environments}>
         <TextInput name="project-environments" spellCheck={false} autoCapitalize="off" value={environments} onValueChange={(value: string) => setEnvironments(value)} />
       </FormField>
     </TaskDialog>

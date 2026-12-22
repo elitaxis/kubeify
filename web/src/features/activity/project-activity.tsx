@@ -65,7 +65,7 @@ export function ActivityPreview({
       ) : !page.data ? (
         <SkeletonLines lines={5} label="Loading activity…" />
       ) : days.length === 0 ? (
-        <p className={styles.quiet}>Nothing has happened here yet.</p>
+        <p className={styles.quiet}>Deploys, approvals and changes will show up here.</p>
       ) : (
         <ActivityFeed days={days} />
       )}
@@ -161,8 +161,7 @@ export function ProjectActivityScreen({ projectId }: { projectId: string }) {
       <PageHeader
         title="Activity"
         trail={trail}
-        meta={project ? <span>Deploys, approvals, configuration, domains and backups in {project.name}</span> : undefined}
-        actions={
+                actions={
           project && orgPerms.can("audit:read") ? (
             <Link href={"/settings/audit" as Route} className="link muted">
               Audit log
@@ -211,14 +210,14 @@ export function ProjectActivityScreen({ projectId }: { projectId: string }) {
       ) : !first.data ? (
         <SkeletonLines lines={8} label="Loading activity…" />
       ) : days.length === 0 ? (
-        <p className={styles.quiet}>{filtered ? "Nothing matches these filters." : "Nothing has happened in this project yet."}</p>
+        <p className={styles.quiet}>{filtered ? "Nothing matches these filters." : "Deploys, approvals and changes will show up here."}</p>
       ) : (
         <div className={styles.page}>
           <ActivityFeed days={days} headingLevel={2} />
           {cursor ? (
             <div className={styles.more}>
-              <Button onClick={showOlder} disabled={loadingOlder}>
-                {loadingOlder ? "Loading…" : "Show older"}
+              <Button onClick={showOlder} pending={loadingOlder}>
+                Show older
               </Button>
             </div>
           ) : items.length > PAGE_SIZE / 2 ? (

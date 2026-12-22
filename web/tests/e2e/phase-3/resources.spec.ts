@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { expect, test, type Browser, type Page } from "@playwright/test"
+import { expect, test, type Browser, type Locator, type Page } from "@playwright/test"
 import { Api, defaultOrg, ownerStatePath, sql, unique } from "../support/backend"
 import { phaseThreeShots, review, settledPage } from "../support/ui"
 
@@ -73,8 +73,9 @@ test("an empty environment offers New resource; creating an image app lands on i
   await page.getByLabel("Image").fill("mirror.gcr.io/library/nginx:1.27")
   await page.getByRole("combobox", { name: "Server" }).click()
   await page.getByRole("option", { name: serverName }).click()
+  await page.getByText("Ports and health check", { exact: true }).click()
   await page.getByRole("button", { name: "Add port" }).click()
-  await page.getByLabel("Container port").fill("80")
+  await page.getByLabel("Port in the app").fill("80")
   await page.getByRole("button", { name: "Create app" }).click()
 
   await expect(page).toHaveURL(/\/resources\/[0-9a-f-]+$/)
@@ -83,7 +84,7 @@ test("an empty environment offers New resource; creating an image app lands on i
   await expect(page.getByRole("heading", { level: 1, name: "web" })).toBeVisible()
   await expect(page.getByText("Not deployed yet").first()).toBeVisible()
   const tabs = page.getByRole("tablist", { name: "web" })
-  for (const tab of ["Overview", "Deployments", "Logs", "Terminal", "Environment", "Domains", "Security", "Settings"]) await expect(tabs.getByRole("tab", { name: tab })).toBeVisible()
+  for (const tab of ["Overview", "Deployments", "Logs", "Terminal", "Variables", "Domains", "Security", "Settings"]) await expect(tabs.getByRole("tab", { name: tab })).toBeVisible()
   await expect(page.getByRole("region", { name: "Networking" }).getByText("web:80")).toBeVisible()
   await review(page, "resource-overview-new", phaseThreeShots)
 
@@ -102,14 +103,14 @@ test("deploying shows the dry run first, then the deploy's honest state without 
   await signedIn(page, `/resources/${appId}`)
   await page.getByRole("button", { name: "Deploy", exact: true }).click()
   const dialog = page.getByRole("dialog", { name: "Deploy web" })
-  await expect(dialog.getByText("Starts the first release")).toBeVisible()
+  await expect(dialog.getByText("Starts the first version")).toBeVisible()
   await dialog.getByRole("button", { name: "Deploy" }).click()
 
   await expect(page).toHaveURL(/\/deployments\/[0-9a-f-]+$/)
   await expect(page.getByRole("heading", { level: 1, name: "Deploy #1" })).toBeVisible()
   // No agent can pick it up: it waits in the queue, or fails saying the agent is unavailable.
   await expect(page.getByRole("list", { name: "Deploy #1 stages" }).or(page.getByRole("list", { name: /Deploy #1 stages/ })).first()).toBeVisible()
-  await expect(page.locator("main")).toContainText(/Queued|Rolling out|Failed/)
+  await expect(page.locator("main")).toContainText(/Waiting|Starting|Failed/)
   await settledPage(page)
   await review(page, "deployment-pending", phaseThreeShots)
 
@@ -173,22 +174,22 @@ test("Settings → Updates: how deploys replace replicas, and opt-in image updat
   await owner.dispose()
 
   await signedIn(page, `/resources/${watcher.id}/settings`)
-  const updates = page.getByRole("region", { name: "Updates" })
-  await expect(updates.getByText("Rolling update: new replicas pass the health gate before the old ones stop.")).toBeVisible()
+  const updates = page.getByRole("region", { name: "How updates happen" })
+  await expect(updates.getByText("Rolling update: new copies pass the health check before the old ones stop.")).toBeVisible()
   await expect(updates.getByText(image, { exact: true })).toBeVisible()
   await expect(updates.getByText(`running sha256:${"d".repeat(12)}`)).toBeVisible()
-  const toggle = updates.getByRole("switch", { name: "Roll out new image digests" })
+  const toggle = updates.getByRole("switch", { name: "Deploy new versions of the image automatically" })
   await expect(toggle).not.toBeChecked()
   await toggle.click()
-  await expect(page.getByText("Image updates on")).toBeVisible()
+  await expect(page.getByText("Automatic image updates on")).toBeVisible()
   await expect(toggle).toBeChecked()
   await expect(updates.getByText("Next check")).toBeVisible()
   await review(page, "resource-settings-updates", phaseThreeShots)
 
   // A built app rolls the same way but has no tag to watch.
   await signedIn(page, `/resources/${gitAppId}/settings`)
-  await expect(page.getByRole("region", { name: "Updates" })).toContainText("Rolling update")
-  await expect(page.getByRole("region", { name: "Updates" }).getByRole("switch")).toHaveCount(0)
+  await expect(page.getByRole("region", { name: "How updates happen" })).toContainText("Rolling update")
+  await expect(page.getByRole("region", { name: "How updates happen" }).getByRole("switch")).toHaveCount(0)
 })
 
 test("variables: add, mask a secret and reveal it, edit with a preview, import .env, delete", async ({ page }) => {
@@ -249,7 +250,8 @@ test("compose validation shows problems inline and the parsed services", async (
   await editor.fill("services:\n  web:\n    privileged: true\n")
   const problems = page.getByRole("list", { name: "Problems in the compose file" })
   await expect(problems).toBeVisible()
-  await expect(problems.getByRole("listitem").first()).toContainText("services/web")
+  await expect(problems).toContainText("web, image: The image is empty.")
+  await expect(problems).toContainText("web, privileged: Full control of the server (privileged) is blocked by the safety rules.")
   await review(page, "new-resource-compose-errors", phaseThreeShots)
 
   await editor.fill('services:\n  web:\n    image: nginx:1.27\n    ports:\n      - "80"\n    depends_on: [cache]\n  cache:\n    image: valkey/valkey:8\n')
@@ -287,7 +289,7 @@ test("the scheduled job form checks the schedule before saving", async ({ page }
   await dialog.getByLabel("Schedule").fill("0 25 * * *")
   await expect(dialog.getByText("Hours go from 0 to 23.")).toBeVisible()
   await dialog.getByLabel("Schedule").fill("0 2 * * *")
-  await expect(dialog.getByText("Every day at 02:00")).toBeVisible()
+  await expect(dialog.getByText("Runs every day at 02:00")).toBeVisible()
   await dialog.getByLabel("Command").fill('sh -c "echo report"')
   await review(page, "cron-form", phaseThreeShots)
   await dialog.getByRole("button", { name: "Create job" }).click()
@@ -322,9 +324,9 @@ test("the remaining tabs: logs, terminal and domains", async ({ page }) => {
   // No domains: the app is private (the default, decision n56), at the address other resources use. Without a
   // wildcard base it is published under your own name.
   const domains = page.getByRole("region", { name: "Domains" })
-  await expect(domains.getByText(/^Private\. Only resources in production can reach web/)).toBeVisible()
+  await expect(domains.getByText(/^Private\. Only other apps in production can reach web/)).toBeVisible()
   await expect(domains.getByText("web:80", { exact: true })).toBeVisible()
-  await expect(domains.getByText(/^Generated names need a wildcard base/)).toBeVisible()
+  await expect(domains.getByText(/^Generated addresses aren’t set up yet/)).toBeVisible()
   await expect(domains.getByRole("button", { name: "Generate domain" })).toHaveCount(0)
   await expect(domains.getByRole("button", { name: "Add custom domain" })).toBeVisible()
   await review(page, "resource-domains", phaseThreeShots)
@@ -346,11 +348,11 @@ test("server Workloads and Terminal, and the new settings pages", async ({ page 
   await review(page, "server-workloads", phaseThreeShots)
 
   await signedIn(page, `/servers/${serverId}/terminal`)
-  await expect(page.getByText(`Root shell on ${serverName}. Everything is audited.`)).toBeVisible()
+  await expect(page.getByText(`Full administrator access to ${serverName}. Everything is recorded in the audit log.`)).toBeVisible()
   await review(page, "server-terminal", phaseThreeShots)
 
   for (const [path, heading, shot] of [
-    ["/settings/registry", "Registry and Git", "settings-registry-git"],
+    ["/settings/registry", "Image registry and Git", "settings-registry-git"],
     ["/settings/terminal-sessions", "Security", "settings-terminal-sessions"],
     ["/settings/instance/registry", "Registry", "settings-instance-registry"],
     ["/settings/instance/operations", "Terminals and logs", "settings-instance-operations"],
@@ -359,6 +361,101 @@ test("server Workloads and Terminal, and the new settings pages", async ({ page 
     await expect(page.getByRole("heading", { level: 1, name: heading })).toBeVisible()
     await review(page, shot, phaseThreeShots)
   }
+})
+
+// The + and − buttons sit beside their input in the same group.
+const stepper = (field: Locator, name: "Increase" | "Decrease") => field.locator(`xpath=../button[@aria-label='${name}']`)
+
+test("a resource's CPU and memory limits keep what is typed, and step by useful amounts", async ({ page }) => {
+  await signedIn(page, `/resources/${gitAppId}/settings`)
+  const cpu = page.getByLabel("CPU", { exact: true })
+  const memory = page.getByLabel("Memory", { exact: true })
+  // Typed values are never snapped on blur.
+  await cpu.fill("0.25")
+  await cpu.blur()
+  await expect(cpu).toHaveValue("0.25")
+  await cpu.focus()
+  await cpu.blur()
+  await expect(cpu).toHaveValue("0.25")
+  await cpu.fill("0.33")
+  await cpu.blur()
+  await expect(cpu).toHaveValue("0.33")
+  await memory.fill("100")
+  await memory.blur()
+  await expect(memory).toHaveValue("100")
+  // One press moves by 0.25 cores and 64 MB, from the current value.
+  await cpu.fill("0.25")
+  await cpu.blur()
+  await stepper(cpu, "Increase").click()
+  await expect(cpu).toHaveValue("0.5")
+  await stepper(cpu, "Decrease").click()
+  await expect(cpu).toHaveValue("0.25")
+  await stepper(memory, "Increase").click()
+  await expect(memory).toHaveValue("164")
+  // Arrow keys step the same way; no floating-point noise.
+  await cpu.fill("0.1")
+  await cpu.press("ArrowUp")
+  await expect(cpu).toHaveValue("0.35")
+  await memory.focus()
+  await memory.press("ArrowDown")
+  await expect(memory).toHaveValue("100")
+  // Bounds: the lowest value is the minimum, and the button is off there.
+  await memory.fill("20")
+  await memory.blur()
+  await stepper(memory, "Decrease").click()
+  await expect(memory).toHaveValue("16")
+  await expect(stepper(memory, "Decrease")).toBeDisabled()
+  // Empty starts at the first useful value; there is nothing to step down from.
+  await memory.fill("")
+  await memory.blur()
+  await expect(stepper(memory, "Decrease")).toBeDisabled()
+  await stepper(memory, "Increase").click()
+  await expect(memory).toHaveValue("64")
+  // Holding the button repeats.
+  const box = (await stepper(memory, "Increase").boundingBox())!
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+  await page.mouse.down()
+  await page.waitForTimeout(1200)
+  await page.mouse.up()
+  const held = Number(await memory.inputValue())
+  expect(held).toBeGreaterThanOrEqual(64 + 64 * 4)
+  expect(held % 64).toBe(0)
+  await page.waitForTimeout(300)
+  expect(Number(await memory.inputValue())).toBe(held)
+})
+
+test("a build server's CPU and memory limits keep what is typed, and step by useful amounts", async ({ page }) => {
+  await signedIn(page, `/servers/${serverId}/settings`)
+  const cpu = page.getByLabel("CPU limit")
+  const memory = page.getByLabel("Memory limit")
+  for (const typed of ["0.25", "1.2"]) {
+    await cpu.fill(typed)
+    await cpu.blur()
+    await expect(cpu).toHaveValue(typed)
+    await cpu.focus()
+    await cpu.blur()
+    await expect(cpu).toHaveValue(typed)
+  }
+  await memory.fill("1000")
+  await memory.blur()
+  await expect(memory).toHaveValue("1000")
+  await stepper(cpu, "Increase").click()
+  await expect(cpu).toHaveValue("1.7")
+  await stepper(memory, "Increase").click()
+  await expect(memory).toHaveValue("1512")
+  // Empty: the first press gives half a core (and 512 MB), then it goes down to the minimum and stops.
+  await cpu.fill("")
+  await cpu.blur()
+  await stepper(cpu, "Increase").click()
+  await expect(cpu).toHaveValue("0.5")
+  await stepper(cpu, "Decrease").click()
+  await expect(cpu).toHaveValue("0.1")
+  await expect(stepper(cpu, "Decrease")).toBeDisabled()
+  await memory.fill("600")
+  await memory.blur()
+  await stepper(memory, "Decrease").click()
+  await expect(memory).toHaveValue("512")
+  await expect(stepper(memory, "Decrease")).toBeDisabled()
 })
 
 async function asViewer(browser: Browser): Promise<Page> {
@@ -399,7 +496,7 @@ test("populated states from the gallery: release timeline, deploy log, logs and 
   await page.goto("/_gallery/screens/resource-sample")
   await settledPage(page)
   await expect(page.getByRole("list", { name: /Deploy #1482 stages/ })).toBeVisible()
-  await expect(page.getByRole("table", { name: "Replicas" }).getByRole("row")).toHaveCount(4)
+  await expect(page.getByRole("table", { name: "Copies" }).getByRole("row")).toHaveCount(4)
   await review(page, "sample-resource-overview", phaseThreeShots)
 
   await page.getByRole("tab", { name: "Deployments" }).click()

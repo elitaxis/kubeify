@@ -156,31 +156,30 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
         <Figure value={sum ? String(sum.running) : "—"} label="running" tone={sum && sum.running > 0 ? "success" : undefined} href={"/projects" as Route} />
         <Figure
           value={sum ? String(sum.failing + sum.degraded) : "—"}
-          label={sum && sum.deploying ? `failing or degraded, ${sum.deploying} deploying` : "failing or degraded"}
+          label={sum && sum.deploying ? `not working, ${sum.deploying} deploying` : "not working"}
           tone={sum ? (sum.failing ? "danger" : sum.degraded ? "warning" : undefined) : undefined}
           href={"/projects" as Route}
         />
         {servers !== null ? (
           <Figure value={servers ? `${online}/${servers.length}` : "—"} label="servers online" tone={servers && servers.length > online ? "danger" : undefined} href={"/servers" as Route} />
         ) : null}
-        <Figure value={attentionLoading ? "—" : String(attention.length)} label={problems ? `need attention, ${problems} broken` : "need attention"} tone={problems ? "danger" : attention.length ? "warning" : undefined} />
+        <Figure value={attentionLoading ? "—" : String(attention.length)} label={problems ? `need attention, ${problems} failing` : "need attention"} tone={problems ? "danger" : attention.length ? "warning" : undefined} />
       </div>
 
       {fresh ? (
-        <EmptyState id="overview-empty" title="Nothing here yet" action={newProjectHref ? { label: "Create a project", href: newProjectHref } : addServerHref ? { label: "Add a server", href: addServerHref } : undefined}>
-          {servers !== null ? "Add a server, then create a project and deploy to it." : "Projects you can see show up here."}
+        <EmptyState id="overview-empty" title="Nothing to show yet" action={newProjectHref ? { label: "Create a project", href: newProjectHref } : addServerHref ? { label: "Add a server", href: addServerHref } : undefined}>
+          {servers !== null ? "Add a server, then create a project to deploy on it." : "Projects you can open will appear here."}
         </EmptyState>
       ) : null}
 
       <div className={styles.columns}>
-        <Section id="attention" title="Needs attention" description={attention.length ? String(attention.length) : undefined}>
+        <Section id="attention" title="Needs attention">
           <AttentionList entries={attention} now={now} loading={attentionLoading} />
         </Section>
 
         <Section
           id="projects"
           title="Projects"
-          description={projects?.length ? String(projects.length) : undefined}
           actions={
             <Link href={"/projects" as Route} className="link muted">
               All projects
@@ -194,7 +193,7 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
             rowKey={(row) => row.id}
             rowHref={(row) => `/projects/${row.id}` as Route}
             loading={projects === undefined}
-            empty="No projects yet."
+            empty="Projects will appear here once one is created."
             dense
           />
         </Section>
@@ -205,7 +204,7 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
           {deploys === undefined ? (
             <SkeletonLines lines={4} label="Loading deploys…" />
           ) : deploys.length === 0 ? (
-            <p className={styles.quiet}>No deploys yet.</p>
+            <p className={styles.quiet}>Deploys will appear here after the first one.</p>
           ) : (
             <ul className={styles.list} aria-label="Recent deploys">
               {deploys.slice(0, LIST_ROWS).map((deploy) => (
@@ -239,7 +238,7 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
           {backups === undefined ? (
             <SkeletonLines lines={4} label="Loading backups…" />
           ) : backups.length === 0 ? (
-            <p className={styles.quiet}>No backups yet.</p>
+            <p className={styles.quiet}>Backups will appear here once a backup has run.</p>
           ) : (
             <ul className={styles.list} aria-label="Backups">
               {backups.slice(0, LIST_ROWS).map((backup) => {
@@ -262,19 +261,18 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
         <Section
           id="servers"
           title="Servers"
-          description={servers?.length ? String(servers.length) : undefined}
           actions={
             <Link href={"/servers" as Route} className="link muted">
               All servers
             </Link>
           }
         >
-          <ServersTable servers={servers ?? []} loading={servers === undefined} now={now} empty={addServerHref ? "No servers yet. Add one from Servers." : "No servers yet."} hrefFor={serverHref} />
+          <ServersTable servers={servers ?? []} loading={servers === undefined} now={now} empty={addServerHref ? "No servers yet. Add the first one on the Servers page." : "Servers will appear here once one is added."} hrefFor={serverHref} />
         </Section>
       ) : null}
 
-      <Section id="maintenance" title="Updates and certificates">
-        <ul className={styles.list} aria-label="Updates and certificates">
+      <Section id="maintenance" title="Updates and HTTPS certificates">
+        <ul className={styles.list} aria-label="Updates and HTTPS certificates">
           {version ? (
             <Line tone={release ? "warning" : "success"} href={instanceUpdates ? ("/settings/instance/updates" as Route) : undefined}>
               <span className={styles.rowTitle}>
@@ -285,7 +283,7 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
           ) : null}
           {servers === null ? null : hostUpdates.length === 0 ? (
             <Line tone="success" href={"/servers" as Route}>
-              <span className={styles.rowTitle}>No security updates or reboots pending</span>
+              <span className={styles.rowTitle}>No security updates waiting or restarts needed</span>
             </Line>
           ) : (
             hostUpdates.map((entry) => (
@@ -297,7 +295,7 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
           )}
           {certificates.length === 0 ? (
             <Line tone="success" href={"/settings/certificates" as Route}>
-              <span className={styles.rowTitle}>No certificates expiring or failing</span>
+              <span className={styles.rowTitle}>No HTTPS certificates expiring or failing</span>
             </Line>
           ) : (
             certificates.map((entry) => (

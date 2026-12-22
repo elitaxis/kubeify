@@ -6,7 +6,7 @@
 // target), lists each customer domain with Cloudflare's status, gives the exact records to hand to the customer,
 // and mints a token limited to this app so the app can manage them itself.
 
-import { ExternalLink, Plus } from "lucide-react"
+import { ExternalLink } from "lucide-react"
 import { useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
@@ -32,11 +32,11 @@ import styles from "./resources.module.css"
 
 const stateTone: Record<string, Tone> = { pending: "progress", active: "success", failed: "danger", deleting: "idle", conflict: "danger" }
 const stateLabel: Record<string, string> = {
-  pending: "Validating",
+  pending: "Being checked",
   active: "Active",
   failed: "Failed",
   deleting: "Removing",
-  conflict: "Taken at Cloudflare",
+  conflict: "Already at Cloudflare",
 }
 const setupTone: Record<string, Tone> = {
   ready: "success",
@@ -96,7 +96,7 @@ export function CustomerDomains() {
       await api.post(`${settingsKey(resource.id)}/check`)
       await refresh()
     } catch (caught) {
-      notify.error("Check failed", { description: errorMessage(caught) })
+      notify.error("Couldn’t check the setup", { description: errorMessage(caught) })
     } finally {
       setChecking(false)
     }
@@ -107,7 +107,7 @@ export function CustomerDomains() {
       await api.post(`/custom-hostnames/${h.id}/check`)
       await refresh()
     } catch (caught) {
-      notify.error(`Checking ${h.hostname} failed`, { description: errorMessage(caught) })
+      notify.error(`Couldn’t check ${h.hostname}`, { description: errorMessage(caught) })
     }
   }
 
@@ -156,10 +156,10 @@ export function CustomerDomains() {
               ? [{ id: "not-ours", label: "Not ours…", onSelect: () => setResolving({ h: row, decision: "not_ours" as const }) }]
               : []),
             ...(row.ssl_exception === "on" && canManage
-              ? [{ id: "strict", label: "Remove SSL Full exception…", onSelect: () => setException({ h: row, allow: false }) }]
+              ? [{ id: "strict", label: "Check the certificate again…", onSelect: () => setException({ h: row, allow: false }) }]
               : []),
             ...(row.ssl_exception === "declined" && canSwitch
-              ? [{ id: "full", label: "Allow SSL Full again…", onSelect: () => setException({ h: row, allow: true }) }]
+              ? [{ id: "full", label: "Skip the certificate check again…", onSelect: () => setException({ h: row, allow: true }) }]
               : []),
             ...(canManage && row.state !== "deleting"
               ? [
@@ -177,14 +177,13 @@ export function CustomerDomains() {
     <Section
       id="customer-domains"
       title="Customer domains"
-      description={s?.enabled ? `${s.count} of ${s.max_per_resource}` : undefined}
+      description={s?.enabled ? `${s.count} of ${s.max_per_resource} used` : undefined}
       actions={
         s?.enabled ? (
           <span className={styles.inline}>
             <Status tone={setupTone[s.status] ?? "idle"} label={setupLabel[s.status] ?? s.status} />
             {canManage ? (
               <Button size="sm" onClick={() => setAdding(true)} disabled={s.count >= s.max_per_resource}>
-                <Plus aria-hidden="true" />
                 Add customer domain
               </Button>
             ) : null}
@@ -209,8 +208,8 @@ export function CustomerDomains() {
       ) : (
         <>
           <p className={styles.later}>
-            Customers point a CNAME at <Copyable value={s.cname_target ?? ""} label="CNAME target" />. Cloudflare issues their certificate; requests
-            reach this app with their name as <span className="mono">Host</span>.
+            Customers add a CNAME record pointing to <Copyable value={s.cname_target ?? ""} label="CNAME target" /> at their domain provider. Cloudflare issues their
+            HTTPS certificate, and requests reach this app under their domain name.
           </p>
           {s.problems.map((p) => (
             <Notice
@@ -340,13 +339,13 @@ export function CustomerDomains() {
         <ConfirmDialog
           open
           onOpenChange={(open) => (open ? undefined : setException(null))}
-          title={exception.allow ? `Allow SSL Full for ${exception.h.hostname}?` : `Remove the SSL Full exception of ${exception.h.hostname}?`}
+          title={exception.allow ? `Skip the certificate check for ${exception.h.hostname}?` : `Check the certificate for ${exception.h.hostname} again?`}
           description={
             exception.allow
-              ? "Kubeify sets SSL Full (not strict) for this customer domain only, with its own configuration rule. Cloudflare then stops checking the origin certificate for it."
-              : "Cloudflare checks the origin certificate for it under Full (strict) again. If Cloudflare still refuses it (its 526), the customer domain fails until the cause is fixed; Kubeify does not add the exception again by itself."
+              ? "Cloudflare stops checking this app’s certificate for this customer domain only. Traffic stays encrypted."
+              : "Cloudflare checks this app’s certificate for this domain again. If Cloudflare still refuses it (its error 526), the customer domain fails until the cause is fixed. Kubeify doesn’t skip the check again by itself."
           }
-          confirmLabel={exception.allow ? "Allow SSL Full" : "Remove exception"}
+          confirmLabel={exception.allow ? "Skip the check" : "Check the certificate"}
           tone={exception.allow ? "default" : "danger"}
           onConfirm={async () => {
             const { h, allow } = exception
@@ -372,12 +371,12 @@ function TurnOn({ settings, canSwitch, onDone }: { settings: CustomHostnameSetti
   const [choice, setChoice] = useState<string | null>(options[0]?.value ?? null)
   const chosen = settings.candidates.find((c) => `${c.connection_id}|${c.origin_hostname}` === choice)
   const [busy, setBusy] = useState(false)
-  const intro = "Let this app’s customers use their own domains: they add a CNAME, Cloudflare for SaaS issues the certificate, and Kubeify routes the requests here."
-  if (!canSwitch) return <p className={styles.later}>{intro} Someone who manages this app’s domains can turn it on.</p>
+  const intro = "Let your own customers use their domain name for this app. They add a CNAME record, Cloudflare issues the HTTPS certificate, and Kubeify sends the requests here."
+  if (!canSwitch) return <p className={styles.later}>{intro} Ask someone who manages this app’s domains to turn it on.</p>
   if (options.length === 0) {
     return (
       <p className={styles.later}>
-        {intro} It needs one of this app’s domains (routed at /) in a zone of a Cloudflare connection: connect Cloudflare in Settings, then add such a
+        {intro} It needs one of this app’s domains (using the whole site, path /) on a domain managed through a Cloudflare connection. Connect Cloudflare in Settings, then add that
         domain above.
       </p>
     )
@@ -385,18 +384,18 @@ function TurnOn({ settings, canSwitch, onDone }: { settings: CustomHostnameSetti
   return (
     <div className={styles.usage}>
       <p className={styles.later}>{intro}</p>
-      <FormField label="Customers point their CNAME at" description="The app’s own domain is Cloudflare’s custom origin, so its certificate keeps working.">
+      <FormField label="Customers point their CNAME record at" description="Cloudflare sends their traffic to this domain, so its certificate keeps working.">
         <SelectInput options={options} value={choice} onValueChange={setChoice} />
       </FormField>
       {chosen?.ip_restricted ? (
-        <Notice tone="warning" title="IP allowlist or rate limit on this domain">
+        <Notice tone="warning" title="This domain has allowed IP addresses or a request limit">
           {chosen.ip_restriction_warning}
         </Notice>
       ) : null}
       <span className={styles.inline}>
         <Button
           size="sm"
-          disabled={!choice || busy}
+          disabled={!choice} pending={busy}
           onClick={async () => {
             if (!choice) return
             const [connection_id, origin_hostname] = choice.split("|")
@@ -406,13 +405,13 @@ function TurnOn({ settings, canSwitch, onDone }: { settings: CustomHostnameSetti
               notify.success("Customer domains turned on")
               await onDone()
             } catch (caught) {
-              notify.error("Could not turn customer domains on", { description: errorMessage(caught) })
+              notify.error("Couldn’t turn customer domains on", { description: errorMessage(caught) })
             } finally {
               setBusy(false)
             }
           }}
         >
-          {busy ? "Setting up Cloudflare…" : "Turn on"}
+          Turn on customer domains
         </Button>
       </span>
     </div>
@@ -447,13 +446,13 @@ function AddDialog({ resourceId, onClose, onAdded }: { resourceId: string; onClo
         }
       }}
     >
-      <FormField label="Customer’s domain" error={errors.hostname}>
+      <FormField label="Customer’s domain name" error={errors.hostname}>
         <TextInput value={hostname} onChange={(e) => setHostname(e.target.value)} placeholder="store.customer.com" spellCheck={false} autoComplete="off" />
       </FormField>
       <FormField
-        label="Certificate"
+        label="HTTPS certificate"
         error={errors.certificate_validation}
-        description="Automatic needs no extra record but the name has no certificate for a few minutes after the CNAME switch. A TXT record gets it ready before."
+        description="“Automatic” needs no extra record, but the name has no certificate for a few minutes after the customer switches the CNAME. A TXT record gets it ready first."
       >
         <SelectInput
           value={validation}
@@ -503,7 +502,7 @@ function InstructionsDialog({ hostname, onClose }: { hostname: CustomHostname; o
       size="lg"
       onOpenChange={(open) => (open ? undefined : onClose())}
       title={`Records for ${current.hostname}`}
-      description="The customer adds these at their DNS provider. The CNAME is what sends the traffic; Cloudflare validates the name and issues the certificate within minutes of it."
+      description="The customer adds these at their domain provider. The CNAME record sends the traffic. Cloudflare then checks the name and issues the certificate within minutes."
       submitLabel="Done"
       footer={<DialogDone />}
     >
@@ -530,7 +529,7 @@ function AppTokenDialog({ resourceId, resourceName, onClose }: { resourceId: str
         onOpenChange={(open) => (open ? undefined : onClose())}
         title={created ? "Token created" : "Create a token for the app"}
         description={
-          created ? undefined : `It can only list, add and remove ${resourceName}’s customer domains, nothing else, and never more than you hold.`
+          created ? undefined : `It can only list, add and remove ${resourceName}’s customer domains, nothing else, and never gives more access than you have.`
         }
         submitLabel="Create token"
         footer={created ? <DialogDone /> : undefined}

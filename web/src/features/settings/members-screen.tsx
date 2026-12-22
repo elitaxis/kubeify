@@ -1,6 +1,5 @@
 "use client"
 
-import { UserPlus } from "lucide-react"
 import { useMemo, useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
@@ -28,7 +27,7 @@ import { SettingsBody } from "./settings-body"
 type MemberDialog = { kind: "role"; membership: Membership } | { kind: "remove"; membership: Membership } | null
 
 const skippedReasons: Record<string, string> = {
-  "mail is not configured": "Mail isn’t set up on this instance, so the invite wasn’t emailed.",
+  "mail is not configured": "Email isn’t set up in Kubeify, so the invite wasn’t emailed.",
   "send_email was false": "You chose not to email it.",
 }
 
@@ -48,7 +47,7 @@ export function MembersScreen() {
   const inviteColumns: Column<Invite>[] = [
     { key: "email", header: "Email", cell: (row) => row.email, sortValue: (row) => row.email },
     { key: "role", header: "Role", cell: (row) => roleName(row.role_id) },
-    { key: "scope", header: "Scope", cell: (row) => <ScopeLabel scope={row.scope} />, muted: true, hideOnNarrow: true },
+    { key: "scope", header: "Applies to", cell: (row) => <ScopeLabel scope={row.scope} />, muted: true, hideOnNarrow: true },
     { key: "expires", header: "Expires", cell: (row) => formatRelative(row.expires_at), muted: true, hideOnNarrow: true },
     {
       key: "revoke",
@@ -91,7 +90,6 @@ export function MembersScreen() {
         actions={
           canManage ? (
             <Button variant="primary" onClick={() => setInviting(true)}>
-              <UserPlus aria-hidden="true" />
               Invite member
             </Button>
           ) : undefined
@@ -104,7 +102,7 @@ export function MembersScreen() {
           <MembershipTable label="Members" orgId={orgId} memberships={members.data?.items} roles={roles.data?.items ?? []} />
         ) : null}
         {canManage ? (
-          <Section id="invites" title="Pending invites" description={pending.length ? String(pending.length) : undefined}>
+          <Section id="invites" title="Pending invites">
             {invites.error ? (
               <LoadError error={invites.error} onRetry={() => invites.reload()} what="invites" />
             ) : (
@@ -184,11 +182,11 @@ export function MembershipTable({
         sortValue: (row) => row.user.display_name || row.user.email,
       },
       { key: "role", header: "Role", cell: (row) => row.role_name, sortValue: (row) => row.role_name },
-      { key: "scope", header: "Scope", cell: (row) => <ScopeLabel scope={row.scope} />, sortValue: (row) => scopeSortKey(row.scope), muted: true, hideOnNarrow: true },
+      { key: "scope", header: "Applies to", cell: (row) => <ScopeLabel scope={row.scope} />, sortValue: (row) => scopeSortKey(row.scope), muted: true, hideOnNarrow: true },
       {
         key: "status",
         header: "Status",
-        cell: (row) => (row.user.status === "active" ? <Status tone="success" label="Active" /> : <Status tone="idle" label={row.user.status === "disabled" ? "Disabled" : row.user.status} />),
+        cell: (row) => (row.user.status === "active" ? <Status tone="success" label="Active" /> : <Status tone="idle" label={row.user.status === "disabled" ? "Disabled" : row.user.status.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase())} />),
         hideOnNarrow: true,
       },
       {
@@ -336,7 +334,7 @@ export function InviteDialog({
       {created ? (
         <>
         <p className={styles.muted}>
-          Nobody joins without accepting. If {created.invite.email} already has an account, the invite waits under Account → Invitations; otherwise the link signs them up.
+          {created.invite.email} has to accept first. With an account, the invite waits under Account → Invitations. Without one, the link lets them sign up.
         </p>
         {created.email_queued ? (
           <Notice tone="success" title={`Emailed to ${created.invite.email}.`} />
@@ -350,8 +348,8 @@ export function InviteDialog({
             <Copyable variant="block" label="invite link" value={created.accept_url} />
           </FormField>
         ) : (
-          <FormField label="Invite token" description="No public URL is configured, so there’s no link. The person can use this token when signing up.">
-            <Copyable variant="block" label="invite token" value={created.token} />
+          <FormField label="Invite code" description="Kubeify has no public web address set, so there’s no link. The person can enter this code when signing up.">
+            <Copyable variant="block" label="invite code" value={created.token} />
           </FormField>
         )}
         </>

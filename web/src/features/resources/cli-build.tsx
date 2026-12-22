@@ -22,11 +22,11 @@ export function CliBuildTokenDialog({ resourceId, resourceName, onClose }: { res
       <TaskDialog
         open
         onOpenChange={(open) => (open ? undefined : onClose())}
-        title={created ? "Token created" : "Build from your machine or CI"}
+        title={created ? "Token created" : "Build from the command line"}
         description={
           created
             ? undefined
-            : `kubeify build uploads a local directory and builds it on your build servers. This token can only build and deploy ${resourceName} and read its build logs, never more than you hold.`
+            : `The kubeify build command uploads a folder from your computer and builds it on your build servers. This token can only build and deploy ${resourceName} and read its build logs, and never gives more access than you have.`
         }
         submitLabel="Create token"
         footer={created ? <DialogDone /> : undefined}
@@ -53,10 +53,10 @@ export function CliBuildTokenDialog({ resourceId, resourceName, onClose }: { res
           <>
             <Notice tone="warning" title="Copy it now. You won’t see it again." />
             <Copyable value={created.token} label="token" variant="block" />
-            <FormField label="On your machine">
+            <FormField label="On your computer">
               <Copyable variant="block" label="commands" value={commands.local} />
             </FormField>
-            <FormField label="In GitHub Actions" description="Store the token as the repository secret KUBEIFY_TOKEN.">
+            <FormField label="In GitHub Actions" description="Save the token as a repository secret named KUBEIFY_TOKEN.">
               <Copyable variant="block" label="workflow step" value={commands.workflow} />
             </FormField>
           </>

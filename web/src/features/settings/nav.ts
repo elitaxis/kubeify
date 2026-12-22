@@ -53,7 +53,7 @@ export const orgSettings: SubnavGroup = {
       label: "Security",
       keywords: ["security"],
       tabs: [
-        { href: r("/settings/runtime-policy"), label: "Runtime policy", keywords: ["privileged", "host network", "docker socket", "root", "digest", "deploy controls"] },
+        { href: r("/settings/runtime-policy"), label: "Safety rules", keywords: ["runtime policy", "privileged", "host network", "docker socket", "root", "digest", "deploy controls"] },
         { href: r("/settings/audit"), label: "Audit log", keywords: ["history", "events", "export"], permission: "audit:read" },
         { href: r("/settings/terminal-sessions"), label: "Terminal sessions", keywords: ["shell", "recordings", "exec"], permission: "audit:read" },
       ],
@@ -69,37 +69,45 @@ export const orgSettings: SubnavGroup = {
       keywords: ["cloudflare", "api token", "dns", "proxy", "origin certificate", "zones", "connect cloudflare"],
       permission: "provider:manage",
     },
-    { href: r("/settings/registry"), label: "Registry and Git", keywords: ["docker registry", "git host keys", "known hosts", "ssh"], permission: "provider:manage" },
+    { href: r("/settings/registry"), label: "Image registry and Git", keywords: ["docker registry", "git host keys", "known hosts", "ssh"], permission: "provider:manage" },
   ],
 }
 
-// Where the instance's own settings start: the Settings overview's "Instance" row, and on phones their list.
+// Where Kubeify's own settings start: the Settings overview's "Kubeify" row, and on phones their list.
 export const instanceHome = r("/settings/instance/overview")
 
-// Instance settings (instance admins): a group of their own below the organization's, in the same list.
+// Kubeify-wide settings (Kubeify admins): a group of their own below the organization's, in the same list, ordered by
+// how often people need them.
 export const instanceSettings: SubnavGroup = {
-  label: "Instance",
+  label: "Kubeify",
   phoneIndex: instanceHome,
   items: [
     { href: instanceHome, label: "Overview", keywords: ["version", "about", "commit", "build"] },
-    { href: r("/settings/instance"), label: "Sign-in and registration", keywords: ["registration", "2fa", "two-factor", "passkeys"] },
+    { href: r("/settings/instance"), label: "Sign-in and sign-up", keywords: ["registration", "sign up", "2fa", "two-factor", "passkeys"] },
     { href: r("/settings/instance/providers"), label: "Sign-in providers", keywords: ["oauth", "oidc", "sso", "github", "google"] },
     { href: r("/settings/instance/orgs"), label: "Organizations", keywords: ["orgs", "default organization", "tenants"] },
-    { href: r("/settings/instance/network"), label: "Private network", keywords: ["mesh", "wireguard", "tailscale", "headscale", "overlay", "key rotation"] },
-    { href: r("/settings/instance/domains"), label: "Panel and generated domains", keywords: ["panel domain", "bootstrap port", "preview domains", "wildcard", "sslip", "traefik", "behind cloudflare", "origin protection", "cloudflare-only firewall", "hide server address"] },
+    { href: r("/settings/instance/mail"), label: "Email", keywords: ["mail", "smtp", "resend"] },
+    { href: r("/settings/instance/domains"), label: "Addresses", keywords: ["panel domain", "domains", "bootstrap port", "preview domains", "generated domains", "wildcard", "sslip", "traefik", "behind cloudflare", "origin protection", "cloudflare-only firewall", "hide server address"] },
+    { href: r("/settings/instance/certificates"), label: "Certificates", keywords: ["acme", "lets encrypt", "zerossl", "eab", "tls", "https", "panel certificate", "dns providers"] },
     { href: r("/settings/instance/cloudflare"), label: "Cloudflare", keywords: ["cloudflare", "api token", "panel domain", "zones", "ip ranges"] },
-    { href: r("/settings/instance/certificates"), label: "Certificates and ACME", keywords: ["acme", "lets encrypt", "zerossl", "eab", "tls", "panel certificate", "dns providers"] },
-    { href: r("/settings/instance/registry"), label: "Registry", keywords: ["images", "garbage collection", "gc"] },
-    { href: r("/settings/instance/operations"), label: "Terminals and logs", keywords: ["host shell", "recording", "log retention"] },
-    { href: r("/settings/instance/mail"), label: "Mail", keywords: ["smtp", "resend", "email"] },
+    { href: r("/settings/instance/registry"), label: "Image registry", keywords: ["registry", "images", "garbage collection", "gc", "clean up"] },
+    { href: r("/settings/instance/network"), label: "Private network", keywords: ["mesh", "wireguard", "tailscale", "headscale", "overlay", "key rotation"] },
+    { href: r("/settings/instance/operations"), label: "Terminals and logs", keywords: ["host shell", "server terminal", "recording", "log retention"] },
     { href: r("/settings/instance/keys"), label: "Encryption keys", keywords: ["rotate", "secrets", "master key"] },
     {
-      href: r("/settings/instance/security-updates"),
-      label: "Security updates",
-      keywords: ["patches", "unattended upgrades", "security patches", "cve", "vulnerabilities", "image scanning", "trivy", "maintenance policy"],
+      href: r("/settings/instance/updates"),
+      label: "Updates",
+      keywords: ["kubeify version", "upgrade", "self-update", "release", "channel", "beta", "rollback", "agents", "auto-update"],
+      tabs: [
+        { href: r("/settings/instance/updates"), label: "Kubeify", keywords: ["kubeify version", "upgrade", "self-update", "release", "channel", "beta", "rollback", "agents", "auto-update"] },
+        {
+          href: r("/settings/instance/security-updates"),
+          label: "Security updates",
+          keywords: ["patches", "unattended upgrades", "security patches", "cve", "vulnerabilities", "image scanning", "trivy", "maintenance policy"],
+        },
+      ],
     },
-    { href: r("/settings/instance/updates"), label: "Updates", keywords: ["kubeify version", "upgrade", "self-update", "release", "channel", "beta", "rollback", "agents", "auto-update"] },
-    { href: r("/settings/instance/audit"), label: "Audit log", keywords: ["history", "events", "instance audit log"] },
+    { href: r("/settings/instance/audit"), label: "Audit log", keywords: ["history", "events", "kubeify audit log"] },
   ],
 }
 
@@ -122,7 +130,7 @@ function matches(pathname: string, href: string): boolean {
 }
 
 // The item (or tab) a path belongs to: the longest matching href or `also` path wins, so
-// /settings/instance/mail is Mail, not Sign-in and registration.
+// /settings/instance/mail is Email, not Sign-in and sign-up.
 export function currentItem<T extends SubnavItem>(items: readonly T[], pathname: string): T | undefined {
   let best: { item: T; length: number } | undefined
   for (const item of items) {

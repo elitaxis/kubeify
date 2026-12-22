@@ -1,6 +1,5 @@
 "use client"
 
-import { Archive } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useSearchParams } from "next/navigation"
@@ -48,7 +47,7 @@ import styles from "./backups.module.css"
 const statusFilters = [
   { value: "", label: "Any status" },
   { value: "succeeded", label: "Stored" },
-  { value: "partial", label: "Partly stored" },
+  { value: "partial", label: "Missing a copy" },
   { value: "failed", label: "Failed" },
   { value: "running", label: "Running" },
 ]
@@ -114,21 +113,20 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
             <Link className="link" href={resourceHref(r.id)}>
               Open {r.name}
             </Link>
-            {k8s.kubernetes ? <span className="hide-narrow">Kubernetes{k8s.status?.namespace ? ` · ${k8s.status.namespace}` : ""}</span> : null}
+            {k8s.kubernetes ? <span className="hide-narrow">Kubernetes</span> : null}
           </>
         }
         actions={
           perms.can("backup:create") && backupable && !needsDestination ? (
-            <Button variant="primary" onClick={() => setBackingUp(true)} disabled={busy}>
-              <Archive aria-hidden="true" />
-              {busy ? "Backing up…" : "Back up now"}
+            <Button variant="primary" onClick={() => setBackingUp(true)} pending={busy}>
+              Back up now
             </Button>
           ) : undefined
         }
       />
       <div className={styles.page}>
         {!backupable ? (
-          <Notice title="Nothing to back up here.">This resource has no volumes of its own. Back up shared volumes from their volume resource, and databases from the database.</Notice>
+          <Notice title="Nothing to back up here.">This app has no storage of its own. Back up shared storage from its own page.</Notice>
         ) : needsDestination ? (
           <EmptyState
             id="needs-destination"
@@ -136,7 +134,7 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
             action={
               perms.can("provider:manage")
                 ? { label: "Add destination", href: `${backupRoutes.destinations}?new=1` as Route }
-                : { label: "Add destination", unavailableReason: "Ask an org admin to add one: it needs permission to manage providers." }
+                : { label: "Add destination", unavailableReason: "Ask an organization admin to add one." }
             }
           >
             Backups of {r.name} need somewhere to go: S3-compatible storage, an SFTP server or a local folder.
@@ -164,9 +162,9 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
         <Section
           id="history"
           title="Backups"
-          description="Newest first. Pick one to restore it."
+          description="Newest first. Open one to restore it."
           actions={
-            <div className={styles.toolbar}>
+            <div className={styles.filters}>
               <SelectInput aria-label="Status" options={statusFilters} value={status} onValueChange={(value) => { setStatus(value ?? ""); setPages([]) }} />
               {policies.data && policies.data.items.length > 0 ? (
                 <SelectInput
@@ -205,13 +203,6 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
             {restores.error ? <LoadError error={restores.error} onRetry={() => restores.reload()} what="restores" /> : <RestoresTable rows={restores.data?.items ?? []} loading={restores.loading && !restores.data} now={now || undefined} empty="Nothing restored into it yet." showBackup />}
           </Section>
         )}
-        <p className={styles.note}>
-          Settings for {r.name} are on its{" "}
-          <Link className="link" href={resourceHref(r.id, "settings") as Route}>
-            Settings tab
-          </Link>
-          .
-        </p>
       </div>
       {backingUp ? <BackUpNowDialog resource={r} destinations={orgDestinations} policies={policies.data?.items ?? []} kubernetes={k8s.kubernetes} onClose={() => setBackingUp(false)} /> : null}
     </>
@@ -233,7 +224,7 @@ export function BackUpNowDialog({ resource, destinations, policies, kubernetes, 
       open
       onOpenChange={(open) => (open ? undefined : onClose())}
       title={`Back up ${resource.name} now`}
-      description="A manual backup outside any schedule. Retention never removes it; delete it when you no longer need it."
+      description="Not part of a schedule, so nothing deletes it automatically. Delete it when you no longer need it."
       submitLabel="Back up now"
       onSubmit={async () => {
         if (!snapshot && chosen.length === 0) {
@@ -259,19 +250,19 @@ export function BackUpNowDialog({ resource, destinations, policies, kubernetes, 
       }}
     >
       {resource.kind === "database" ? (
-        <FormField label="What">
+        <FormField label="What to back up">
           <Segmented
-            aria-label="What"
+            aria-label="What to back up"
             value={source}
             onValueChange={(value) => setSource(value as SourceKind)}
             options={[
-              { value: "database", label: "Database dump" },
-              { value: "volume", label: "Data volume" },
+              { value: "database", label: "Database export" },
+              { value: "volume", label: "Copy of the files" },
             ]}
           />
         </FormField>
       ) : resource.kind !== "volume" ? (
-        <FormField label="Volume" error={errors.volume}>
+        <FormField label="Storage volume" error={errors.volume}>
           <SelectInput options={volumes.map((name) => ({ value: name, label: name }))} value={volume} onValueChange={setVolume} />
         </FormField>
       ) : null}
@@ -282,8 +273,8 @@ export function BackUpNowDialog({ resource, destinations, policies, kubernetes, 
             value={method}
             onValueChange={(value) => setMethod(value as BackupMethod)}
             options={[
-              { value: "archive", label: "Archive" },
-              { value: "snapshot", label: "CSI snapshot" },
+              { value: "archive", label: "Copy of the files" },
+              { value: "snapshot", label: "Cluster snapshot" },
             ]}
           />
         </FormField>
@@ -312,7 +303,7 @@ export function BackUpNowDialog({ resource, destinations, policies, kubernetes, 
           ) : null}
         </fieldset>
       )}
-      {snapshot ? null : <SwitchField label="Test it afterwards" description="Restores it into a throwaway container and checks that it opens." checked={restoreTest} onCheckedChange={(checked: boolean) => setRestoreTest(checked)} />}
+      {snapshot ? null : <SwitchField label="Test it afterwards" description="Restores it into a temporary copy to check that it opens." checked={restoreTest} onCheckedChange={(checked: boolean) => setRestoreTest(checked)} />}
     </TaskDialog>
   )
 }

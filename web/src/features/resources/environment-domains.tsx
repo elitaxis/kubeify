@@ -24,7 +24,7 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
       id="generated-domains"
       title="Generated domains"
       layout="aside"
-      description="Apps are private by default: only resources in this environment reach them. Each one can get a domain from its Domains tab."
+      description="Apps are private by default: only other apps in this environment can reach them. Each one can get an address from its Domains tab."
     >
       {routing.error ? (
         <LoadError error={routing.error} onRetry={() => routing.reload()} what="domain settings" />
@@ -35,7 +35,7 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
             description={
               canEdit
                 ? "Every app with a port in this environment, now and later, becomes reachable from the internet. Names stay if you turn this off."
-                : "Ask an admin to change this."
+                : "Ask an organization admin to change this."
             }
             checked={routing.data?.auto_domains ?? false}
             disabled={!canEdit || !routing.data}
@@ -50,17 +50,17 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
             }}
           />
           {routing.data && !routing.data.base_available ? (
-            <p className={styles.note}>No base for generated names is set up yet, so this names nothing until one is.</p>
+            <p className={styles.note}>No domain for generated addresses is set up yet, so nothing is named until there is one.</p>
           ) : null}
           <p className={styles.note}>
-            Pull request previews always get a generated name. Names go under the organization’s wildcard base (
-            <Link href={"/settings/certificates#generated-domains" as Route}>Settings → Domains and certificates</Link>)
+            Pull request previews always get a generated name. Names go under your organization’s domain for generated addresses (
+            <Link href={"/settings/certificates#generated-domains" as Route}>Settings, Domains and certificates</Link>)
             {instanceAdmin ? (
               <>
-                , else the instance’s base or sslip.io names (<Link href={"/settings/instance/domains" as Route}>Settings → Instance → Panel and generated domains</Link>).
+                , otherwise under this Kubeify’s, or instant addresses (sslip.io) (<Link href={"/settings/instance/domains" as Route}>Settings, Kubeify, Domains</Link>).
               </>
             ) : (
-              ", else the instance’s, which an instance admin sets."
+              ", otherwise under this Kubeify’s, which a Kubeify admin sets."
             )}
           </p>
         </div>

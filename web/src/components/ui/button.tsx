@@ -12,10 +12,22 @@ export interface ButtonProps extends Omit<ComponentProps<typeof BaseButton>, "cl
   size?: ButtonSize
   iconOnly?: boolean
   block?: boolean
+  // The action is running (a save, a submit). The button keeps its colors, width and focus, shows a 2px bar along
+  // its bottom edge, and ignores presses and form submits until it clears. Prefer it to a "Saving…" label.
+  pending?: boolean
 }
 
 // One solid primary per view: the action the screen exists for. Everything else is secondary or ghost.
-export function Button({ variant = "secondary", size = "md", iconOnly = false, block = false, className, ...props }: ButtonProps) {
-  return <BaseButton {...props} className={buttonClass({ variant, size, iconOnly, block, className })} />
+export function Button({ variant = "secondary", size = "md", iconOnly = false, block = false, pending = false, className, disabled, focusableWhenDisabled, ...props }: ButtonProps) {
+  // Pending is aria-disabled, not natively disabled, so the button keeps focus and presses do nothing.
+  const busy = pending ? { "aria-busy": true, "data-pending": "" } : null
+  return (
+    <BaseButton
+      {...props}
+      {...busy}
+      disabled={disabled || pending}
+      focusableWhenDisabled={focusableWhenDisabled || pending}
+      className={buttonClass({ variant, size, iconOnly, block, className })}
+    />
+  )
 }
-

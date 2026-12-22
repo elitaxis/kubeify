@@ -1,5 +1,6 @@
 "use client"
 
+import { SaveBar } from "@/components/ui/save-bar"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { FormField, NumberField } from "@/components/ui/forms"
@@ -12,7 +13,7 @@ import { api } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { QuotaLimits, QuotaView } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
-import { quotaDimensions } from "./model"
+import { formatQuota, fromField, inGigabytes, quotaDimensions, toField } from "./model"
 import styles from "./controls.module.css"
 
 type Draft = Record<(typeof quotaDimensions)[number]["key"], number | null>
@@ -27,20 +28,21 @@ function draftFrom(limits: QuotaLimits): Draft {
   }
 }
 
-// Limits per dimension (empty: unlimited) with what's used now; one PUT saves them all.
+// Limits per dimension (empty: no limit) with what's used now; one PUT saves them all. The fields speak cores, MB and
+// counts; the draft keeps the API's own values (millicores, MiB) so nothing is rounded unless it's edited.
 export function QuotaSection({ path, scopeLabel, canEdit, id = "quota" }: { path: string; scopeLabel: string; canEdit: boolean; id?: string }) {
   const quota = useApi<QuotaView>(path)
   return (
     <Section
       id={id}
-      title="Quota"
+      title="Limits"
       layout="aside"
-      description={`Limits for everything in this ${scopeLabel}. Empty means unlimited; CPU and memory count limits × replicas of running workloads.`}
+      description={`How much everything in this ${scopeLabel} may use. Leave empty for no limit.`}
     >
       {quota.error && !quota.data ? (
-        <LoadError error={quota.error} onRetry={() => quota.reload()} what="the quota" />
+        <LoadError error={quota.error} onRetry={() => quota.reload()} what="the limits" />
       ) : !quota.data ? (
-        <SkeletonLines lines={5} label="Loading the quota…" />
+        <SkeletonLines lines={5} label="Loading the limits…" />
       ) : (
         <QuotaForm key={JSON.stringify(quota.data.limits)} data={quota.data} path={path} canEdit={canEdit} scopeLabel={scopeLabel} />
       )}
@@ -66,7 +68,7 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
     } catch (caught) {
       const byField = fieldErrors(caught)
       setErrors(byField)
-      if (Object.keys(byField).length === 0) notify.error("Couldn’t save the quota", { description: errorMessage(caught) })
+      if (Object.keys(byField).length === 0) notify.error("Couldn’t save the limits", { description: errorMessage(caught) })
     } finally {
       setPending(false)
     }
@@ -75,57 +77,62 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
   return (
     <form
       className={styles.form}
-      aria-label={`Quota of this ${scopeLabel}`}
+      aria-label={`Limits of this ${scopeLabel}`}
       onSubmit={(event) => {
         event.preventDefault()
-        void save(draft, "Quota saved")
+        void save(draft, "Limits saved")
       }}
     >
       <div className={styles.meters}>
         {quotaDimensions.map((dimension) => {
           const used = Number(data.usage[dimension.usage] ?? 0)
-          const limit = draft[dimension.key]
-          const label = dimension.unit ? `${dimension.label} (${dimension.unit})` : dimension.label
+          const saved = initial[dimension.key]
+          const unit = dimension.kind === "cores" ? "cores" : dimension.kind === "mb" ? "MB" : undefined
+          // Memory and storage read in GB where that is exact (see inGigabytes), so the numbers agree with the field.
+          const inGb = dimension.kind === "mb" && saved !== null && inGigabytes(saved)
+          const shown = (value: number) => (dimension.kind === "cores" ? value / 1000 : inGb ? Math.round((value / 1024) * 100) / 100 : value)
+          const shownUnit = dimension.kind === "cores" ? "cores" : dimension.kind === "mb" ? (inGb ? "GB" : "MB") : dimension.noun[1]
           return (
             <div key={dimension.key} className={styles.quotaRow}>
-              <FormField label={`${label} limit`} error={errors[dimension.key]} disabled={!canEdit}>
+              <FormField label={dimension.label} error={errors[dimension.key]} disabled={!canEdit}>
                 <NumberField
-                  value={limit}
-                  onValueChange={(value: number | null) => setDraft((current) => ({ ...current, [dimension.key]: value }))}
+                  value={toField(dimension.kind, draft[dimension.key])}
+                  onValueChange={(value: number | null) => setDraft((current) => ({ ...current, [dimension.key]: fromField(dimension.kind, value) }))}
                   min={0}
+                  // Typed values keep the API's own unit (one millicore, one MB): 0.25 cores stays 0.25 and any whole MB
+                  // stays as typed. The buttons and arrow keys move by half a core or 256 MB.
+                  step={dimension.kind === "cores" ? 0.001 : 1}
+                  buttonStep={dimension.kind === "cores" ? 0.5 : dimension.kind === "mb" ? 256 : undefined}
+                  format={{ useGrouping: false, maximumFractionDigits: dimension.kind === "cores" ? 3 : 0 }}
+                  unit={unit}
                   disabled={!canEdit}
                 />
               </FormField>
-              {initial[dimension.key] !== null ? (
-                <UsageMeter label={`${dimension.label} used`} value={used} max={initial[dimension.key] ?? 0} unit={dimension.unit || (dimension.usage === "resources" ? "resources" : "replicas")} />
+              {saved !== null ? (
+                <UsageMeter label={`${dimension.label} in use`} value={shown(used)} max={shown(saved)} unit={shownUnit} />
               ) : (
-                <p className={styles.muted}>
-                  {used} {dimension.unit || (dimension.usage === "resources" ? (used === 1 ? "resource" : "resources") : used === 1 ? "replica" : "replicas")} used · no limit
-                </p>
+                <p className={styles.muted}>{formatQuota(dimension.kind, used, dimension.noun)} in use, no limit</p>
               )}
             </div>
           )
         })}
       </div>
       {canEdit ? (
-        <div className={styles.actions}>
-          <Button type="submit" variant="primary" disabled={!dirty || pending} aria-busy={pending || undefined}>
-            Save quota
-          </Button>
+        <SaveBar dirty={dirty} pending={pending} primary saveLabel="Save limits">
           {hasQuota ? (
             <Button
               variant="ghost"
               disabled={pending}
               onClick={() =>
-                void save({ max_resources: null, max_replicas: null, max_cpu_millicores: null, max_memory_mb: null, max_storage_mb: null }, "Quota removed")
+                void save({ max_resources: null, max_replicas: null, max_cpu_millicores: null, max_memory_mb: null, max_storage_mb: null }, "Limits removed")
               }
             >
-              Remove quota
+              Remove all limits
             </Button>
           ) : null}
-        </div>
+        </SaveBar>
       ) : (
-        <p className={styles.note}>Ask an admin to change quotas.</p>
+        <p className={styles.note}>Ask an organization admin to change limits.</p>
       )}
     </form>
   )

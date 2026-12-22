@@ -1,6 +1,6 @@
 "use client"
 
-import { ArrowLeft, FolderGit2, GitBranch, Maximize2, Minimize2, X } from "lucide-react"
+import { ArrowLeft, Maximize2, Minimize2, X } from "lucide-react"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { buttonClass } from "@/components/ui/button-class"
 import { FormField, Segmented, SwitchField, TextInput } from "@/components/ui/forms"
@@ -11,13 +11,15 @@ import { DetectCard, detectionBlock, type Detection } from "@/features/create/de
 import type { FlowState } from "@/features/create/flow"
 import type { RepoChoice } from "@/features/create/github"
 import { repoName } from "@/features/create/model"
-import { BuildSummary, FlowFooter, Fold, StepHead, type GhostDraft } from "@/features/create/parts"
-import type { CatalogueEngine, DetectSourceResponse } from "@/lib/api/types"
+import { BuildSummary, EnvironmentSelect, FlowFooter, Fold, StepHead, type GhostDraft } from "@/features/create/parts"
+import type { CatalogueEngine, DetectSourceResponse, Environment } from "@/lib/api/types"
 import { useNow } from "@/lib/data"
 import { readOnlyScroll } from "@/features/create/parts"
 import styles from "@/features/create/create.module.css"
 
 const MIN = 60_000
+
+const sampleEnvironments = [{ id: "e-prod", slug: "production", name: "production", protected: true }] as unknown as Environment[]
 
 function sampleRepos(now: number): RepoChoice[] {
   const repo = (full: string, ago: number | null, index: number): RepoChoice => ({
@@ -56,7 +58,7 @@ const detections: Record<string, DetectSourceResponse> = {
     dockerfile_path: null,
     port: null,
     railpack: null,
-    problems: [{ code: "nothing_to_build", message: "Nothing to build at the repository root.", hint: "There’s no Dockerfile, and Railpack found no package.json, go.mod, Cargo.toml, pyproject.toml or other app files there. If the app lives in a subfolder, set its root directory." }],
+    problems: [{ code: "nothing_to_build", message: "Nothing to build at the repository root.", hint: "There’s no Dockerfile, and Railpack found no package.json, go.mod, Cargo.toml, pyproject.toml or other app files there. If the app lives in a subfolder, set the folder to build from." }],
   },
 }
 
@@ -69,7 +71,7 @@ const resumeFlow = (name: string): FlowState => ({
     { key: "deploy", label: "Start deploy #1", state: "waiting" },
   ],
   failed: "variables",
-  error: "The API didn’t answer within 30 s (504). Nothing was deployed.",
+  error: "Kubeify didn’t answer within 30 seconds. Nothing was deployed.",
   fieldErrors: {},
   outcome: null,
   refusedVariables: null,
@@ -159,7 +161,7 @@ function SampleRepoForm({ repo, onGhost }: { repo: RepoChoice; onGhost: (draft: 
   useEffect(() => () => onGhost(null), [onGhost])
   const submit = (event: FormEvent) => {
     event.preventDefault()
-    if (flow.phase === "failed") notify.success("Resume picks up from “Set 2 variables”", { description: "Sample only." })
+    if (flow.phase === "failed") notify.success("Resume continues from “Set 2 variables”", { description: "Sample only." })
     else if (!blocked) setFlow(resumeFlow(name))
   }
   return (
@@ -167,47 +169,43 @@ function SampleRepoForm({ repo, onGhost }: { repo: RepoChoice; onGhost: (draft: 
       <div className={styles.formScroll} {...readOnlyScroll(Boolean(flow.bound))}>
         <fieldset className={styles.formBody} disabled={Boolean(flow.bound)}>
         <legend className="visually-hidden">Deploy {repo.full_name}</legend>
-        <StepHead icon={FolderGit2} name={name} onName={setName} placeholder="docs">
-          <span className={`${styles.source} mono`}>
-            <FolderGit2 aria-hidden="true" />
-            {repo.full_name}
-          </span>
-          <span className={styles.branch}>
-            <GitBranch aria-hidden="true" />
-            <TextInput mono aria-label="Branch" value={branch} onValueChange={(value: string) => setBranch(value)} />
-          </span>
+        <StepHead name={name} onName={setName} placeholder="docs">
+          <FormField label="Branch">
+            <TextInput mono value={branch} onValueChange={(value: string) => setBranch(value)} />
+          </FormField>
+          <EnvironmentSelect environments={sampleEnvironments} current={sampleEnvironments[0]!} onSelect={() => undefined} />
         </StepHead>
         <DetectCard
           detection={detection}
           branch={branch}
-          onRetry={() => notify.success("Detection runs again", { description: "Sample only." })}
+          onRetry={() => notify.success("Checking again", { description: "Sample only." })}
           fix={
             result.problems.length ? (
-              <FormField label="Root directory" description="The folder with the app, from the repository root.">
+              <FormField label="Folder to build from" description="The folder with the app, starting from the top of the repository. Leave empty for the whole repository.">
                 <TextInput mono placeholder="apps/docs" />
               </FormField>
             ) : undefined
           }
         />
         <div className={styles.folds}>
-        <Fold title="Build and run" summary={<BuildSummary root="" builder="auto" />}>
+        <Fold title="Build and start" summary={<BuildSummary root="" builder="auto" />}>
           <FormField label="Build with">
-            <Segmented aria-label="Build with" defaultValue="auto" options={[{ value: "auto", label: "Auto" }, { value: "dockerfile", label: "Dockerfile" }, { value: "railpack", label: "Railpack" }]} />
+            <Segmented aria-label="Build with" defaultValue="auto" options={[{ value: "auto", label: "Automatic" }, { value: "dockerfile", label: "Dockerfile" }, { value: "railpack", label: "Railpack" }]} />
           </FormField>
         </Fold>
-        <Fold title="Variables" summary="None yet · paste a .env">
-          <p className={styles.note}>Paste KEY=value lines; they’re set before the first deploy.</p>
+        <Fold title="Variables" summary="None">
+          <p className={styles.note}>Paste one NAME=value per line. They’re set before the first deploy.</p>
         </Fold>
-        <Fold title="Server" summary="Automatic, most free memory">
+        <Fold title="Server" summary="Chosen automatically">
           <p className={styles.note}>The server with the most free memory, unless you pick one.</p>
         </Fold>
         </div>
         <div className={styles.switchRow}>
-          <SwitchField label={`Deploy on every push to ${branch}`} description="Commits with [skip deploy] in the message are skipped." defaultChecked />
+          <SwitchField label={`Deploy on every push to ${branch}`} description="Commits with [skip deploy] in the message don’t deploy." defaultChecked />
         </div>
       </fieldset>
       </div>
-      <FlowFooter flow={flow} action={{ label: "Request deploy", blocked, summary: `Creates ${name} in production and asks for approval; production is protected.` }} environment="production" />
+      <FlowFooter flow={flow} action={{ label: "Request deploy", blocked, summary: `Creates ${name} in production. Its deploy waits for approval.` }} environment="production" />
     </form>
   )
 }

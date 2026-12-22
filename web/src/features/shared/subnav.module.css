@@ -64,6 +64,11 @@
   color: var(--color-text);
 }
 
+.link:active:not([aria-current="page"]) {
+  background: var(--color-fill-current);
+  color: var(--color-text);
+}
+
 .link[aria-current="page"] {
   background: var(--color-fill-current);
   color: var(--color-text);
@@ -79,12 +84,12 @@
   min-height: 24rem;
 }
 
-/* Inside a persistent subnav shell, PageHeader sits at the top of the right column with a steady height so
-   switching between sections (with or without meta, or while meta loads) never shifts the tabs or body below. */
+/* Inside a persistent subnav shell, PageHeader sits at the top of the right column. It is exactly as tall as its
+   title (and meta line, when there is one), so the tabs or body are always 24px under what was written, never
+   under reserved empty space. */
 .content > [data-page-head] {
   align-items: flex-start;
   margin-top: 0;
-  min-height: 3.25rem;
   margin-bottom: var(--space-5);
 }
 

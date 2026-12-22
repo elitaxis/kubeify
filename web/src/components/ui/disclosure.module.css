@@ -1,0 +1,72 @@
+.disclosure {
+  min-width: 0;
+  border-top: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.disclosure summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 2.75rem;
+  margin-inline: calc(var(--space-2) * -1);
+  padding-inline: var(--space-2);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  list-style: none;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) ease;
+}
+
+.disclosure summary:hover {
+  background: var(--color-fill-hover);
+}
+
+.disclosure summary::-webkit-details-marker {
+  display: none;
+}
+
+.disclosure summary:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.chevron {
+  flex: none;
+  width: 0.875rem;
+  height: 0.875rem;
+  color: var(--color-text-3);
+  transition: rotate var(--duration-fast) ease;
+}
+
+.disclosure[open] .chevron {
+  rotate: 90deg;
+}
+
+.title {
+  font-weight: var(--weight-medium);
+}
+
+.summary {
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.body {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: var(--space-2) 0 var(--space-5);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .disclosure summary,
+  .chevron {
+    transition: none;
+  }
+}

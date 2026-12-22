@@ -122,20 +122,29 @@ test.afterAll(() => {
 })
 
 test("pending security updates lead the server's Updates tab, and the server picks its own setting", async ({ page }) => {
+  // The notice says what happens to the updates only while the server is connected.
+  await page.route(`**/api/v1/servers/${serverId}`, async (route) => {
+    const response = await route.fetch()
+    await route.fulfill({ response, json: { ...(await response.json()), connected_since: new Date().toISOString() } })
+  })
+  // A connected server is asked for its disk use, which only a live agent could answer.
+  await page.route(`**/api/v1/servers/${serverId}/disk`, (route) =>
+    route.fulfill({ json: { disk_total_bytes: 85_899_345_920, disk_available_bytes: 60_000_000_000, disk_low_percent: 10, low: false, docker: null } }),
+  )
   await page.goto(`/servers/${serverId}/updates`)
   await settledPage(page)
-  const pending = page.getByText("3 security updates pending")
+  const pending = page.getByText("3 security updates waiting")
   await expect(pending).toBeVisible()
   await expect(page.getByText(/turn on automatic security updates below/)).toBeVisible()
   const section = page.getByRole("region", { name: "Automatic security updates" })
-  await expect(section).toContainText("Off (instance default)")
+  await expect(section).toContainText("Off (default for all servers)")
   await section.getByRole("radio", { name: "Automatically" }).click()
-  await expect(section).toContainText("On (this server)")
+  await expect(section).toContainText("On (set for this server)")
   // On, but there's no maintenance window: nothing installs by itself, and the notice says so.
   await expect(page.getByText(/this server has no maintenance window, so they wait for you/)).toBeVisible()
   await review(page, "server-security-updates", shots)
   await section.getByRole("radio", { name: "Default", exact: true }).click()
-  await expect(section).toContainText("Off (instance default)")
+  await expect(section).toContainText("Off (default for all servers)")
 })
 
 test("Settings, Security updates: the instance policies are saved", async ({ page }) => {
@@ -153,8 +162,8 @@ test("Settings, Security updates: the instance policies are saved", async ({ pag
 
   const scanning = page.getByRole("region", { name: "Image scanning" })
   await expect(scanning.getByRole("switch", { name: "Scan deployed images" })).toBeChecked()
-  const interval = scanning.getByLabel("Scan again every (hours)")
-  await expect(scanning.getByRole("button", { name: "Save" })).toBeDisabled()
+  const interval = scanning.getByLabel("Scan again every")
+  await expect(scanning.getByRole("button", { name: "Save" })).toHaveCount(0)
   await interval.fill("12")
   await interval.press("Tab")
   await scanning.getByRole("button", { name: "Save" }).click()
@@ -163,11 +172,11 @@ test("Settings, Security updates: the instance policies are saved", async ({ pag
   await page.reload()
   await settledPage(page)
   await expect(page.getByRole("region", { name: "Server packages" }).getByRole("switch", { name: "Install security updates automatically" })).toBeChecked()
-  await expect(page.getByRole("region", { name: "Image scanning" }).getByLabel("Scan again every (hours)")).toHaveValue("12")
+  await expect(page.getByRole("region", { name: "Image scanning" }).getByLabel("Scan again every")).toHaveValue("12")
   // The server now inherits "on" from the instance.
   await page.goto(`/servers/${serverId}/updates`)
   await settledPage(page)
-  await expect(page.getByRole("region", { name: "Automatic security updates" })).toContainText("On (instance default)")
+  await expect(page.getByRole("region", { name: "Automatic security updates" })).toContainText("On (default for all servers)")
 })
 
 test("a resource's Security tab lists counts, fixable findings and the fix action", async ({ page }) => {
@@ -189,16 +198,16 @@ test("a resource's Security tab lists counts, fixable findings and the fix actio
   await review(page, "resource-security", shots)
 
   // An image source picks up fixes with a deploy that resolves its tag again.
-  await page.getByRole("button", { name: "Redeploy latest image…" }).click()
+  await page.getByRole("button", { name: "Redeploy the latest image…" }).click()
   const dialog = page.getByRole("alertdialog", { name: "Redeploy the latest image?" })
-  await expect(dialog).toContainText("resolved again")
+  await expect(dialog).toContainText("looked up again")
   await dialog.getByRole("button", { name: "Cancel" }).click()
 
   // A rescan is queued for the resource's server. There is no agent here (no scanner capability; the server may
   // also have gone offline), so the scan ends as unavailable at once: a soft state that keeps the last results.
   await page.getByRole("button", { name: "Scan again" }).click()
-  const unavailable = page.getByText("Scanner needs a newer agent").or(page.getByText("Scanning isn’t available on this server right now"))
-  await expect(unavailable.or(page.getByRole("button", { name: "Scanning…" })).first()).toBeVisible()
+  const unavailable = page.getByText("The scanner needs a newer Kubeify agent on the server").or(page.getByText("Scanning isn’t available on this server right now"))
+  await expect(unavailable.or(page.getByRole("button", { name: "Scan again" }).and(page.locator("[aria-busy=true]"))).first()).toBeVisible()
   await expect(unavailable.first()).toBeVisible({ timeout: 30_000 })
   await expect(page.getByText(/The server is offline|needs a newer agent on this server/)).toBeVisible()
   await expect(page.locator('[data-severity="critical"]')).toContainText("1 fixable")

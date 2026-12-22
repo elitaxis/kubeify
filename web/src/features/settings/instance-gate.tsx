@@ -5,14 +5,14 @@ import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { useWorkspace } from "@/lib/workspace"
 
-// Instance settings are for instance admins; others see why instead of a broken page.
+// Kubeify-wide settings are for Kubeify admins; others see why instead of a broken page.
 export function RequireInstanceAdmin({ children }: { children: ReactNode }) {
   const { instanceAdmin } = useWorkspace()
-  if (!instanceAdmin) return <Notice title="Only instance admins can see this.">Instance settings apply to every org on this Kubeify.</Notice>
+  if (!instanceAdmin) return <Notice title="Only Kubeify admins can see this.">These settings apply to every organization on this Kubeify.</Notice>
   return children
 }
 
-// Gates on an instance permission the API grants this person (from /me/permissions), so the page
+// Gates on a Kubeify-wide permission the API grants this person (from /me/permissions), so the page
 // matches what the API allows rather than the session's admin flag.
 export function RequireInstancePermission({ permission, title, reason, children }: { permission: string; title: string; reason: string; children: ReactNode }) {
   const { permissions } = useWorkspace()

@@ -1,6 +1,5 @@
 "use client"
 
-import { ArrowUp, Lock, Plus, Settings2 } from "lucide-react"
 import { type ComponentProps, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -65,7 +64,7 @@ export function ChatScreen() {
       ) : orgsLoading ? (
         <SkeletonLines lines={3} label="Loading organizations…" />
       ) : (
-        <EmptyState id="no-org" title="You’re not in an organization yet">Ask an admin to invite you to an organization.</EmptyState>
+        <EmptyState id="no-org" title="You’re not in an organization yet">Ask an organization admin to invite you.</EmptyState>
       )}
     </>
   )
@@ -192,13 +191,13 @@ function OrganizationChat({ org }: { org: Org }) {
             <SkeletonLines lines={2} label="Loading model settings…" />
           ) : mine && !model ? (
             <EmptyState id="configure-chat" title={settings.data?.model ? "Add an API key to chat" : "Choose a model to start chatting"} action={{ label: "Model settings", onAction: () => setEditing(true) }}>
-              Connect OpenRouter or an OpenAI-compatible endpoint to ask about your resources and servers.
+              Connect OpenRouter or another OpenAI-compatible service to ask about your apps and servers.
             </EmptyState>
           ) : ready ? (
             <>
               {!id && !sending ? (
                 <Section id="new-chat" title={`Ask about ${org.name}`}>
-                  <p className={styles.detail}>Ask about resources, deployments, logs, domains, servers and backups. You’ll review any proposed change before it runs.</p>
+                  <p className={styles.detail}>Ask about apps, deploys, logs, domains, servers and backups. You review any change before it runs.</p>
                 </Section>
               ) : null}
               <div className={styles.dock} ref={dockRef}>
@@ -214,7 +213,7 @@ function OrganizationChat({ org }: { org: Org }) {
                     ref={composer}
                     aria-label="Message"
                     aria-describedby="sharing"
-                    placeholder="Ask about your resources, servers, domains or deployments…"
+                    placeholder="Ask about your apps, servers or domains…"
                     rows={1}
                     maxLength={8000}
                     readOnly={sending}
@@ -228,7 +227,7 @@ function OrganizationChat({ org }: { org: Org }) {
                   />
                   <div className={styles.footer}>
                     <ThinkingPicker value={model.thinking ?? "off"} onChange={(level) => void saveThinking(level)} disabled={sending || savingThinking} />
-                    <Button type="submit" variant="primary" data-agent-confirm="Send this message to your model" disabled={sending || savingThinking || !draft.trim()}><ArrowUp aria-hidden="true" />Send</Button>
+                    <Button type="submit" variant="primary" data-agent-confirm="Send this message to your model" disabled={sending || savingThinking || !draft.trim()}>Send</Button>
                   </div>
                 </form>
                 <p id="sharing" className={styles.sharing}>Members with access can read this chat. Keep secrets out of messages.</p>
@@ -247,8 +246,8 @@ function OrganizationChat({ org }: { org: Org }) {
         meta={mine && model ? <><span>{model.provider === "openrouter" ? "OpenRouter" : "OpenAI-compatible"}</span><span className="mono">{model.model}</span></> : null}
         actions={mine && model ? (
           <>
-            <Button disabled={sending || savingThinking} onClick={() => setEditing(true)}><Settings2 aria-hidden="true" />Model settings</Button>
-            {id ? <Button disabled={sending} onClick={() => selectChat(null)}><Plus aria-hidden="true" />New chat</Button> : null}
+            <Button disabled={sending || savingThinking} onClick={() => setEditing(true)}>Model settings</Button>
+            {id ? <Button disabled={sending} onClick={() => selectChat(null)}>New chat</Button> : null}
           </>
         ) : null}
       />
@@ -327,7 +326,7 @@ function PendingReply() {
     return () => window.clearInterval(timer)
   }, [])
   const label = seconds < 20 ? "Working…" : "Still working…"
-  const detail = seconds >= 20 ? "replies that read a lot of data can take a few minutes" : undefined
+  const detail = seconds >= 20 ? "Replies that read a lot of data can take a few minutes." : undefined
   return (
     <div className={styles.assistant} aria-busy="true">
       <div className={styles.author}>
@@ -400,7 +399,7 @@ const Transcript = memo(function Transcript({ thread, mine, pending }: { thread?
   }, [thread?.chat.id])
   return (
     <>
-      {thread && !writable ? <p className={styles.readOnly}><Lock aria-hidden="true" />Read only · {thread.chat.owner_name}</p> : null}
+      {thread && !writable ? <p className={styles.readOnly}>Read only · {thread.chat.owner_name}</p> : null}
       <div role="log" aria-label="Conversation" className={styles.log} ref={log}>
         {thread?.messages.map((message, index) => message.role === "user" ? (
           <div key={`${thread.chat.id}:${index}`} className={styles.user}>

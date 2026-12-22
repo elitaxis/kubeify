@@ -1,6 +1,5 @@
 "use client"
 
-import { RefreshCw } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useState } from "react"
@@ -45,7 +44,7 @@ export function GithubRepositoryPicker({ value, onChange, errorAt }: { value: Gi
           </Link>
         }
       >
-        {perms.can("provider:manage") ? "Connect GitHub and install the app on your repositories first." : "Ask an owner or admin to connect GitHub and install the app."}
+        {perms.can("provider:manage") ? "Connect GitHub and install the app on your repositories first." : "Ask an organization admin to connect GitHub and install the app."}
       </Notice>
     )
   }
@@ -69,7 +68,7 @@ export function GithubRepositoryPicker({ value, onChange, errorAt }: { value: Gi
           options={installationOptions}
           value={value.installationId || null}
           onValueChange={(next) => onChange({ installationId: next ?? "", repository: "" })}
-          placeholder={installations.data ? "Choose an installation…" : "Loading…"}
+          placeholder={installations.data ? "Choose an account…" : "Loading…"}
         />
       </FormField>
       <div className={styles.pickerRow}>
@@ -90,8 +89,8 @@ export function GithubRepositoryPicker({ value, onChange, errorAt }: { value: Gi
         {perms.can("provider:manage") ? (
           <div>
             <Button
-              disabled={!value.installationId || syncing}
-              aria-busy={syncing || undefined}
+              disabled={!value.installationId}
+              pending={syncing}
               onClick={async () => {
                 setSyncing(true)
                 try {
@@ -104,7 +103,6 @@ export function GithubRepositoryPicker({ value, onChange, errorAt }: { value: Gi
                 }
               }}
             >
-              <RefreshCw aria-hidden="true" />
               Refresh
             </Button>
           </div>

@@ -88,11 +88,11 @@ function refusedContent(error: unknown): boolean {
 function transientMessage(error: unknown, step: StepKey): string {
   const base = errorMessage(error)
   if (!(error instanceof ApiError)) return `The connection dropped. ${base}`
-  if (error.status === 401) return "Your session expired: sign in again in another tab, then Resume."
+  if (error.status === 401) return "Your session expired. Sign in again in another tab, then choose Resume."
   if (error.status === 408) return `The request timed out. ${base}`
-  if (error.status === 429) return "Too many requests right now (rate limited): wait a moment, then Resume."
-  if (error.status === 409 && step === "variables") return "A variable of the same name was being saved at the same moment. Resume tries again."
-  if (error.status >= 500) return `The server had an error (${error.status}). ${base}`
+  if (error.status === 429) return "Too many requests right now. Wait a moment, then choose Resume."
+  if (error.status === 409 && step === "variables") return "A variable with the same name was being saved at the same moment. Resume tries again."
+  if (error.status >= 500) return `Kubeify’s server had an error. ${base}`
   return base
 }
 

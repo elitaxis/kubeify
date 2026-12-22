@@ -112,7 +112,7 @@ export function stepState(step: StepLike): { tone: "success" | "idle" | "danger"
 export function backendLabel(backend: string): string {
   switch (backend) {
     case "registry":
-      return "Shared (registry)"
+      return "Shared (image registry)"
     case "local":
       return "On the build server"
     case "none":
