@@ -5262,3 +5262,32 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   Rejected: keeping the boxed library controls inside the app and the ruled ones
   only on sign-in (two languages in one product), and a Save that stays disabled
   (it said nothing about whether anything changed).
+
+- <a id="n90"></a>**2026-12-22, spec §12 (dashboard): labels above plain fields, one
+  small corner scale, choices raised out of a trough, and toasts that only say
+  what the page doesn't; supersedes [n74](#n74) and [n89](#n89) on controls.**
+  The ruled cells worked for two fields on a sign-in page and failed in bulk: a
+  settings page was a wall of equally loud outlined boxes, the label inside a
+  cell was as quiet as its hint, empty optional fields looked like empty tables,
+  every number carried − and +, and fields, buttons and segmented controls had
+  the same frame. (1) *Fields*: label above in full ink, a 32px box with a 1px
+  3:1 edge, the message and the hint under it, a 2px ring over the edge on focus.
+  Width follows content on one grid (576, half, 160, 112); numbers size
+  themselves and lose their steppers except for counts people step through;
+  "Optional" beside the label; a field that means nothing yet isn't drawn.
+  (2) *Corners*: 3, 4, 6, 8, 10 by role instead of 0. (3) *Kinds look different*:
+  a secondary button has its own ground and a hairline shadow, a segmented
+  control is a sunken trough with the choice raised (its edge at 3:1), a switch
+  is a pill. (4) *Feedback is instant*: colors don't fade; only opacity and
+  transforms move, 100–200ms. Pending is a spinner in the label's place at the
+  same width; the 2px bar read as a drawing error on a rounded button.
+  (5) *Layout*: a settings row is one column, title then fields, instead of a
+  title column with the form far to its right; a group with one section has one
+  title; a create form's action stays in view. (6) *Toasts*: status mark, title,
+  one detail, one action; time by type and length; repeats collapse; they move
+  above any bar marked `data-toast-clear`. Kept: ink as the only accent, color
+  as status, Geist, the sidebar and canvas, the save row, and every word of the
+  plain-language copy except where a layout made it redundant ("Leave empty for
+  no limit" is now the placeholder "No limit"). Rejected: a filled gray field (no
+  3:1 edge without adding one back), softer field edges (they fail 3:1), and a
+  floating save bar (it would cover the fields it saves on phones).

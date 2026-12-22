@@ -60,7 +60,7 @@ export function ButtonStates() {
     cells: [
       <Button key="sm" size="sm">Small, 28</Button>,
       <Button key="md">Medium, 32</Button>,
-      <Button key="lg" size="lg">Large, 44</Button>,
+      <Button key="lg" size="lg">Large, 40</Button>,
       <Button key="icon" iconOnly aria-label="Add">
         <Plus aria-hidden="true" />
       </Button>,
@@ -75,8 +75,8 @@ export function ButtonStates() {
   return <Matrix label="Button states" columns={BUTTON_STATES} rows={rows} />
 }
 
-const FIELD_STATES = ["Rest", "Hover", "Focus", "Filled", "Disabled", "Read-only", "Invalid"] as const
-const force = (state: (typeof FIELD_STATES)[number]) => (state === "Hover" ? "hover" : state === "Focus" ? "focus" : state === "Invalid" ? "invalid" : undefined)
+const FIELD_STATES = ["Rest", "Hover", "Focus", "Filled", "Disabled", "Read-only", "Invalid", "Invalid, focus"] as const
+const force = (state: (typeof FIELD_STATES)[number]) => (state === "Hover" ? "hover" : state === "Focus" ? "focus" : state === "Invalid, focus" ? "invalid-focus" : undefined)
 
 function across(render: (state: (typeof FIELD_STATES)[number]) => ReactNode | null): ReactNode[] {
   return FIELD_STATES.map((state) => (
@@ -98,7 +98,7 @@ export function FieldStates() {
     {
       name: "Text",
       cells: across((state) => (
-        <FormField label="App name" error={state === "Invalid" ? error : undefined} disabled={state === "Disabled"}>
+        <FormField label="App name" error={state.startsWith("Invalid") ? error : undefined} disabled={state === "Disabled"}>
           <TextInput name={`t-${state}`} placeholder="my-app" defaultValue={state === "Filled" || state === "Read-only" || state === "Disabled" ? "api" : undefined} readOnly={state === "Read-only"} />
         </FormField>
       )),
@@ -106,7 +106,7 @@ export function FieldStates() {
     {
       name: "Text, monospace",
       cells: across((state) => (
-        <FormField label="Image" error={state === "Invalid" ? error : undefined} disabled={state === "Disabled"}>
+        <FormField label="Image" error={state.startsWith("Invalid") ? error : undefined} disabled={state === "Disabled"}>
           <TextInput mono name={`m-${state}`} placeholder="ghcr.io/org/app:1.0" defaultValue={state === "Filled" || state === "Read-only" || state === "Disabled" ? "ghcr.io/larchwood/api:4.12.1" : undefined} readOnly={state === "Read-only"} />
         </FormField>
       )),
@@ -115,7 +115,7 @@ export function FieldStates() {
       name: "Select",
       cells: across((state) =>
         state === "Read-only" ? null : (
-          <FormField label="Region" error={state === "Invalid" ? error : undefined} disabled={state === "Disabled"}>
+          <FormField label="Region" error={state.startsWith("Invalid") ? error : undefined} disabled={state === "Disabled"}>
             <SelectInput name={`s-${state}`} options={regions} defaultValue={state === "Filled" || state === "Disabled" ? "ams" : null} />
           </FormField>
         ),
@@ -125,7 +125,7 @@ export function FieldStates() {
       name: "Combobox",
       cells: across((state) =>
         state === "Read-only" ? null : (
-          <FormField label="Repository" error={state === "Invalid" ? error : undefined} disabled={state === "Disabled"}>
+          <FormField label="Repository" error={state.startsWith("Invalid") ? error : undefined} disabled={state === "Disabled"}>
             <ComboInput options={regions} value={state === "Filled" || state === "Disabled" ? "fra" : null} onValueChange={() => {}} placeholder="Search…" />
           </FormField>
         ),
@@ -134,8 +134,16 @@ export function FieldStates() {
     {
       name: "Number",
       cells: across((state) => (
-        <FormField label="Copies" error={state === "Invalid" ? error : undefined} disabled={state === "Disabled"}>
-          <NumberField name={`n-${state}`} defaultValue={state === "Filled" || state === "Read-only" || state === "Disabled" ? 3 : undefined} readOnly={state === "Read-only"} min={0} />
+        <FormField label="Copies" error={state.startsWith("Invalid") ? error : undefined} disabled={state === "Disabled"}>
+          <NumberField stepper name={`n-${state}`} defaultValue={state === "Filled" || state === "Read-only" || state === "Disabled" ? 3 : undefined} readOnly={state === "Read-only"} min={0} />
+        </FormField>
+      )),
+    },
+    {
+      name: "Number, with a unit",
+      cells: across((state) => (
+        <FormField label="Memory" error={state.startsWith("Invalid") ? error : undefined} disabled={state === "Disabled"}>
+          <NumberField unit="MB" placeholder="No limit" name={`u-${state}`} defaultValue={state === "Filled" || state === "Read-only" || state === "Disabled" ? 512 : undefined} readOnly={state === "Read-only"} min={16} format={{ useGrouping: false }} />
         </FormField>
       )),
     },
@@ -143,7 +151,7 @@ export function FieldStates() {
       name: "Labels",
       cells: across((state) =>
         state === "Read-only" ? null : (
-          <FormField label="Labels" error={state === "Invalid" ? error : undefined} disabled={state === "Disabled"}>
+          <FormField label="Labels" error={state.startsWith("Invalid") ? error : undefined} disabled={state === "Disabled"}>
             <LabelsInput defaultValue={state === "Filled" || state === "Disabled" ? ["zone=ams", "tier=edge"] : []} onValueChange={() => {}} placeholder="zone=ams" disabled={state === "Disabled"} />
           </FormField>
         ),
@@ -152,7 +160,7 @@ export function FieldStates() {
     {
       name: "Code editor",
       cells: across((state) => (
-        <FormField label="Variables" error={state === "Invalid" ? error : undefined} disabled={state === "Disabled"}>
+        <FormField label="Variables" error={state.startsWith("Invalid") ? error : undefined} disabled={state === "Disabled"}>
           <CodeEditor rows={3} name={`c-${state}`} placeholder={"KEY=value"} defaultValue={state === "Filled" || state === "Read-only" || state === "Disabled" ? "LOG_LEVEL=info\nPORT=8080" : undefined} readOnly={state === "Read-only"} />
         </FormField>
       )),
@@ -160,14 +168,14 @@ export function FieldStates() {
     {
       name: "One-time code",
       cells: across((state) =>
-        state === "Read-only" ? null : <CodeField label="Code" value={state === "Filled" ? "123456" : ""} onValueChange={() => {}} error={state === "Invalid" ? error : undefined} disabled={state === "Disabled"} />,
+        state === "Read-only" ? null : <CodeField label="Code" value={state === "Filled" ? "123456" : ""} onValueChange={() => {}} error={state.startsWith("Invalid") ? error : undefined} disabled={state === "Disabled"} />,
       ),
     },
     {
       name: "No label (filters)",
       cells: across((state) =>
-        state === "Invalid" ? (
-          <TextInput aria-label="Filter" aria-invalid name="f-invalid" placeholder="Filter" />
+        state.startsWith("Invalid") ? (
+          <TextInput aria-label="Filter" aria-invalid name={`f-${state}`} placeholder="Filter" />
         ) : state === "Read-only" ? (
           <TextInput aria-label="Filter" readOnly defaultValue="api" name="f-ro" />
         ) : (

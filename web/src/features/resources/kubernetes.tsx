@@ -494,10 +494,10 @@ export function AutoscalingSection({ canEdit }: { canEdit: boolean }) {
         {enabled ? (
           <div className={styles.formPair}>
             <FormField label="Fewest copies" error={errors["autoscaling/min_replicas"]}>
-              <NumberField min={1} max={50} value={value.min_replicas} onValueChange={(v) => setValue({ ...value, min_replicas: v ?? 1 })} disabled={!canEdit} />
+              <NumberField stepper min={1} max={50} value={value.min_replicas} onValueChange={(v) => setValue({ ...value, min_replicas: v ?? 1 })} disabled={!canEdit} />
             </FormField>
             <FormField label="Most copies" error={errors["autoscaling/max_replicas"]}>
-              <NumberField min={1} max={50} value={value.max_replicas} onValueChange={(v) => setValue({ ...value, max_replicas: v ?? 1 })} disabled={!canEdit} />
+              <NumberField stepper min={1} max={50} value={value.max_replicas} onValueChange={(v) => setValue({ ...value, max_replicas: v ?? 1 })} disabled={!canEdit} />
             </FormField>
             <FormField label="Target CPU use" error={errors["autoscaling/cpu_percent"] ?? errors["autoscaling"]}>
               <NumberField unit="%" min={1} max={100} value={value.cpu_percent ?? null} onValueChange={(v) => setValue({ ...value, cpu_percent: v })} disabled={!canEdit} />

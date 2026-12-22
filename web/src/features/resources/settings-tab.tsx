@@ -1,11 +1,12 @@
 "use client"
 
+import { Plus } from "lucide-react"
 import type { Route } from "next"
 import { useRouter } from "next/navigation"
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { DestructiveConfirm } from "@/components/ui/dialog"
-import { FormField, NumberField, SelectInput, TextInput } from "@/components/ui/forms"
+import { FieldRow, FormField, NumberField, SelectInput, TextInput } from "@/components/ui/forms"
 import { SaveBar } from "@/components/ui/save-bar"
 import { Section } from "@/components/ui/section"
 import { SecretValue } from "@/components/ui/secret-value"
@@ -60,8 +61,6 @@ function useSpecSave() {
 interface GroupDef {
   id: string
   label: string
-  // The group's one row already carries the heading (Backups): no heading of its own.
-  headless?: boolean
   content: ReactNode
 }
 
@@ -189,14 +188,11 @@ export function SettingsTab() {
             id={`settings-${group.id}`}
             className={styles.settingsGroup}
             data-settings-group={group.id}
-            aria-labelledby={group.headless ? undefined : `settings-${group.id}-title`}
-            aria-label={group.headless ? group.label : undefined}
+            aria-labelledby={`settings-${group.id}-title`}
           >
-            {group.headless ? null : (
-              <h2 id={`settings-${group.id}-title`} className={styles.groupTitle}>
-                {group.label}
-              </h2>
-            )}
+            <h2 id={`settings-${group.id}-title`} className={styles.groupTitle}>
+              {group.label}
+            </h2>
             <div className={styles.groupRows}>{group.content}</div>
           </section>
         ))}
@@ -252,7 +248,7 @@ function GeneralSection({ canEdit }: { canEdit: boolean }) {
   const [pending, setPending] = useState(false)
   const dirty = name !== resource.name || slug !== resource.slug || description !== resource.description
   return (
-    <Section id="general" title="Name and description" layout="aside" level={3}>
+    <Section id="general" title="Name and description" layout="aside" level={3} hideTitle>
       <form
         className={styles.form}
         onSubmit={async (event) => {
@@ -285,7 +281,7 @@ function GeneralSection({ canEdit }: { canEdit: boolean }) {
             <TextInput mono value={slug} onValueChange={(next: string) => setSlug(next)} disabled={!canEdit} spellCheck={false} autoCapitalize="off" />
           </FormField>
         </div>
-        <FormField label="Description" disabled={!canEdit}>
+        <FormField label="Description" optional disabled={!canEdit}>
           <TextInput value={description} onValueChange={(next: string) => setDescription(next)} disabled={!canEdit} />
         </FormField>
         <SaveBar
@@ -311,7 +307,7 @@ function SourceSection({ canEdit }: { canEdit: boolean }) {
   const { save, errors, pending } = useSpecSave()
   const dirty = JSON.stringify(sourceFromDraft(draft)) !== JSON.stringify(sourceFromDraft(initial))
   return (
-    <Section id="source" title="Source" layout="aside" level={3}>
+    <Section id="source" title="Source" layout="aside" level={3} hideTitle>
       <form
         className={styles.form}
         onSubmit={(event) => {
@@ -363,8 +359,8 @@ function BuildSection({ canEdit }: { canEdit: boolean }) {
           void save({ build: { ...build, ...next, cache_mb: build.cache_mb ?? 4096, allow_app_server: build.allow_app_server ?? false } })
         }}
       >
-        <div className={styles.formPair}>
-          <FormField label="Build server" description="Automatic uses a dedicated build server when there is one." error={errorAt(errors, "build/server_id")} disabled={!canEdit}>
+        <FieldRow>
+          <FormField label="Build server" width="md" description="Automatic uses a dedicated build server when there is one." error={errorAt(errors, "build/server_id")} disabled={!canEdit}>
             <SelectInput
               options={[
                 { value: "auto", label: "Automatic" },
@@ -378,9 +374,10 @@ function BuildSection({ canEdit }: { canEdit: boolean }) {
           <FormField label="Time limit" error={errorAt(errors, "build/timeout_seconds")} disabled={!canEdit}>
             <NumberField unit="seconds" value={timeout} onValueChange={(value: number | null) => setTimeoutSeconds(value)} min={60} max={14400} step={60} format={{ useGrouping: false }} disabled={!canEdit} />
           </FormField>
-        </div>
+        </FieldRow>
         <FormField
           label="Platforms"
+          optional
           description="Leave empty to build for the servers it runs on. Each platform builds on a server of that platform if there is one, otherwise by emulation, which is slower."
           error={errorAt(errors, "build/platforms")}
           disabled={!canEdit}
@@ -416,6 +413,9 @@ function RegistrySection({ canEdit }: { canEdit: boolean }) {
   const [username, setUsername] = useState(resource.registry?.username ?? "")
   const [password, setPassword] = useState("")
   const [pending, setPending] = useState(false)
+  // Most images are public: the sign-in is one button until there is one or it's asked for.
+  const [adding, setAdding] = useState(false)
+  if (!resource.registry && !canEdit) return null
   return (
     <Section
       id="registry"
@@ -424,6 +424,12 @@ function RegistrySection({ canEdit }: { canEdit: boolean }) {
       layout="aside"
       level={3}
     >
+      {!resource.registry && !adding ? (
+        <Button size="sm" onClick={() => setAdding(true)}>
+          <Plus aria-hidden="true" />
+          Add sign-in
+        </Button>
+      ) : (
       <form
         className={styles.form}
         onSubmit={async (event) => {
@@ -432,6 +438,7 @@ function RegistrySection({ canEdit }: { canEdit: boolean }) {
           try {
             await api.put(`/resources/${resource.id}/registry-credentials`, { server: server.trim() || null, username: username.trim(), password })
             setPassword("")
+            setAdding(false)
             notify.success("Image registry sign-in saved")
             await reload()
           } catch (caught) {
@@ -443,7 +450,7 @@ function RegistrySection({ canEdit }: { canEdit: boolean }) {
       >
         <div className={styles.formRow}>
           <FormField label="Registry" disabled={!canEdit}>
-            <TextInput mono value={server} onValueChange={(value: string) => setServer(value)} placeholder="ghcr.io" disabled={!canEdit} />
+            <TextInput mono value={server} onValueChange={(value: string) => setServer(value)} placeholder="ghcr.io" disabled={!canEdit} autoFocus={adding} />
           </FormField>
           <FormField label="Username" disabled={!canEdit}>
             <TextInput value={username} onValueChange={(value: string) => setUsername(value)} disabled={!canEdit} />
@@ -453,13 +460,15 @@ function RegistrySection({ canEdit }: { canEdit: boolean }) {
           </FormField>
         </div>
         <SaveBar
-          dirty={Boolean(username.trim() && password)}
+          dirty={adding || Boolean(username.trim() && password)}
+          saveDisabled={!username.trim() || !password}
           pending={pending}
           canEdit={canEdit}
           onDiscard={() => {
             setServer(resource.registry?.server ?? "")
             setUsername(resource.registry?.username ?? "")
             setPassword("")
+            setAdding(false)
           }}
         >
           {resource.registry ? (
@@ -480,6 +489,7 @@ function RegistrySection({ canEdit }: { canEdit: boolean }) {
           ) : null}
         </SaveBar>
       </form>
+      )}
     </Section>
   )
 }
@@ -490,7 +500,7 @@ function PlacementSection({ canEdit }: { canEdit: boolean }) {
   const { save, errors, pending } = useSpecSave()
   const current = servers.find((server) => server.id === resource.server_id)
   return (
-    <Section id="placement" title="Server" description={current ? `Runs on ${current.name}.` : "Not placed on a server yet."} layout="aside" level={3}>
+    <Section id="placement" title="Server" layout="aside" level={3} hideTitle>
       <form
         className={styles.form}
         onSubmit={(event) => {
@@ -500,7 +510,8 @@ function PlacementSection({ canEdit }: { canEdit: boolean }) {
       >
         <FormField
           label="Server"
-          description={`Moving it redeploys it on the new server. Data in storage volumes doesn’t move.${servers.some(isBuildServer) ? " Dedicated build servers only run builds." : ""}`}
+          width="md"
+          description={`${current ? `Runs on ${current.name}.` : "Not placed on a server yet."} Moving it redeploys it on the new server. Data in storage volumes doesn’t move.${servers.some(isBuildServer) ? " Dedicated build servers only run builds." : ""}`}
           error={errorAt(errors, "placement/server_id")}
           disabled={!canEdit}
         >
@@ -623,7 +634,7 @@ function HooksSection({ canEdit }: { canEdit: boolean }) {
   const [post, setPost] = useState(spec.post_deploy ?? null)
   const hooksSave = useSpecSave()
   return (
-    <Section id="hooks" title="Commands" description="If a command fails, the deploy stops and the running version keeps serving." layout="aside" level={3}>
+    <Section id="hooks" title="Commands" description="If a command fails, the deploy stops and the running version keeps serving." layout="aside" level={3} hideTitle>
       <form
         className={styles.form}
         onSubmit={(event) => {
@@ -729,7 +740,7 @@ function DangerZone() {
   const router = useRouter()
   const noun = kindNoun[resource.kind] ?? "resource"
   return (
-    <Section id="delete-resource" title={`Delete this ${noun}`} description="You can restore it from the project page for 7 days." layout="aside" level={3}>
+    <Section id="delete-resource" title={`Delete this ${noun}`} description="You can restore it from the project page for 7 days." layout="aside" level={3} hideTitle>
       <div>
         <DestructiveConfirm
           resourceName={resource.slug}

@@ -18,7 +18,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@ui-sdk/react/dialog"
-import { useId, useState, type ReactNode } from "react"
+import { useId, useRef, useState, type ReactNode } from "react"
 import { errorMessage } from "@/lib/api/messages"
 import { Button, buttonClass, type ButtonVariant } from "./button"
 import { FormField, TextInput } from "./forms"
@@ -112,7 +112,7 @@ export function TaskDialog({
               {error}
             </p>
           ) : null}
-          <div className={styles.footer}>
+          <div className={styles.footer} data-toast-clear="">
             {footer ?? (
               <>
                 <DialogClose className={buttonClass({ variant: "ghost" })} disabled={pending}>
@@ -181,6 +181,8 @@ export function DestructiveConfirm({
 }: DestructiveConfirmProps) {
   const [typed, setTyped] = useState("")
   const armed = typed.trim() === resourceName
+  // Enter in the name field is the button, once the name is right.
+  const confirmRef = useRef<HTMLButtonElement | null>(null)
   const hintId = useId()
   const reasonId = useId()
   const controlled = open === undefined ? {} : { open }
@@ -235,12 +237,18 @@ export function DestructiveConfirm({
             mono
             value={typed}
             onValueChange={(value: string) => setTyped(value)}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || event.nativeEvent.isComposing) return
+              event.preventDefault()
+              if (armed) confirmRef.current?.click()
+            }}
             spellCheck={false}
             autoCapitalize="off"
             name="confirm-name"
           />
         </FormField>
         <AlertDialogClose
+          ref={confirmRef}
           value="confirm"
           className={buttonClass({ variant: "danger" })}
           disabled={!armed}
@@ -259,7 +267,7 @@ export function DestructiveConfirm({
                     {errorMessage(state.error)}
                   </p>
                 ) : null}
-                <div className={styles.footer}>
+                <div className={styles.footer} data-toast-clear="">
                   <AlertDialogClose className={buttonClass({ variant: "ghost" })}>Cancel</AlertDialogClose>
                   <button {...props} aria-busy={state.pending || undefined} data-pending={state.pending ? "" : undefined}>
                     {actionLabel}
@@ -291,7 +299,7 @@ export function ConfirmDialog({ title, description, confirmLabel, onConfirm, ope
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogBackdrop className={styles.backdrop} data-layer="" />
-      <AlertDialogContent className={styles.content} data-layer="">
+      <AlertDialogContent className={styles.content} data-layer="" data-size="sm">
         <div className={styles.header}>
           <AlertDialogTitle className={styles.title}>{title}</AlertDialogTitle>
           <AlertDialogDescription className={styles.description}>{description}</AlertDialogDescription>
@@ -310,7 +318,7 @@ export function ConfirmDialog({ title, description, confirmLabel, onConfirm, ope
                   {errorMessage(state.error)}
                 </p>
               ) : null}
-              <div className={styles.footer}>
+              <div className={styles.footer} data-toast-clear="">
                 <AlertDialogClose className={buttonClass({ variant: "ghost" })}>Cancel</AlertDialogClose>
                 <button {...props} aria-busy={state.pending || undefined} data-pending={state.pending ? "" : undefined}>
                   {confirmLabel}

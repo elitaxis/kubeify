@@ -93,18 +93,17 @@
 .form {
   display: grid;
   gap: var(--space-4);
-  max-width: 40rem;
+  max-width: var(--form-max);
 }
 
 .formRow {
-  --number-cell-width: 100%;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
-  gap: var(--space-3) var(--space-4);
+  gap: var(--space-4);
   align-items: start;
   /* Without it, the auto-fit columns' minimum (three at 40rem) widens the form past a phone screen. */
   min-width: 0;
-  max-width: 40rem;
+  max-width: var(--form-max);
 }
 
 .formActions {
@@ -114,17 +113,53 @@
   gap: var(--space-2) var(--space-3);
 }
 
-.listEditor {
-  display: grid;
+/* What a create form does, in reach however long the form is. */
+.submitBar {
+  position: sticky;
+  z-index: 3;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-2);
+  padding-block: var(--space-3);
+  border-top: 1px solid var(--color-border);
+  background: var(--color-bg);
 }
 
-.fullRow {
-  grid-column: 1 / -1;
+.submitBar > p {
+  margin-left: var(--space-1);
+}
+
+.newForm {
+  min-width: 0;
+  max-width: var(--form-max);
+}
+
+/* Things added one after another (ports, storage, files), each a few fields and what goes with them. */
+.listEditor {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.listItem {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.listItem + .listItem {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--color-border);
+}
+
+.checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
 }
 
 .listRow {
-  --number-cell-width: 100%;
   display: grid;
   grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr)) auto;
   gap: var(--space-2);
@@ -134,10 +169,9 @@
 
 /* Two-column form fields without a trailing remove button. */
 .formPair {
-  --number-cell-width: 100%;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-3);
+  gap: var(--space-4);
   align-items: start;
 }
 
@@ -175,18 +209,9 @@
   margin-left: auto;
 }
 
-/* The remove button sits level with the first cell of its row, centred on it. */
+/* The remove button sits level with the first control of its row, centred on it. */
 .listRow > button {
-  margin-top: calc((var(--cell-height) - 1.75rem) / 2);
-}
-
-/* A command and its time limit. */
-.hookRow {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(10rem, 13rem);
-  gap: var(--space-4);
-  align-items: start;
-  max-width: 40rem;
+  margin-top: calc(var(--field-label) + (var(--control-height) - 1.75rem) / 2);
 }
 
 .nowrap {
@@ -325,6 +350,10 @@
 }
 
 @media (max-width: 56.25rem) {
+  .submitBar {
+    bottom: var(--tabbar-height);
+  }
+
   .browser {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -344,10 +373,6 @@
 
   .listRow > :nth-child(n + 2):not(button) {
     grid-column: 1 / -1;
-  }
-
-  .hookRow {
-    grid-template-columns: minmax(0, 1fr);
   }
 
   .formPair {
@@ -960,18 +985,16 @@
 .folds {
   display: grid;
   min-width: 0;
-  max-width: 40rem;
+  max-width: var(--form-max);
 }
 
 .folds > * + * {
   margin-top: -1px;
 }
 
-/* The action of a settings group whose heading is the group's own (New job). */
+/* Adding one more, under the list it adds to. */
 .groupActions {
-  display: flex;
-  justify-content: flex-end;
-  margin-bottom: var(--space-3);
+  margin-top: var(--space-3);
 }
 
 /* ---- Settings: a list of the page's groups beside the groups themselves ---- */
@@ -1003,10 +1026,6 @@
   font-size: var(--text-sm);
   line-height: var(--leading-sm);
   text-decoration: none;
-  transition:
-    background-color var(--duration-fast) ease,
-    color var(--duration-fast) ease,
-    border-color var(--duration-fast) ease;
 }
 
 .settingsNav a:hover {
@@ -1026,8 +1045,6 @@
 }
 
 .settingsBody {
-  display: grid;
-  gap: var(--space-7);
   min-width: 0;
 }
 
@@ -1038,21 +1055,46 @@
   line-height: var(--leading-sm);
 }
 
+/* A rule between groups, only space between the rows of one. */
 .settingsGroup {
   min-width: 0;
-  scroll-margin-top: var(--space-4);
+  max-width: var(--form-max);
+  margin-top: var(--space-6);
+  padding-top: var(--space-5);
+  scroll-margin-top: 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.settingsGroup:first-of-type {
+  margin-top: var(--space-5);
+  padding-top: 0;
+  border-top: 0;
+}
+
+.settingsGroup:has(table) {
+  max-width: none;
+}
+
+.groupRows section[data-layout="aside"][data-level] {
+  margin: 0;
+  padding: 0;
+  border-top: 0;
+}
+
+.groupRows > * + *,
+.groupRows > section + section[data-layout="aside"][data-level] {
+  margin-top: var(--space-5);
 }
 
 /* Smaller than the page title (--text-lg), larger than a row's title (--text-sm). */
 .groupTitle {
-  margin: 0 0 var(--space-4);
+  margin: 0 0 var(--space-3);
   font-size: var(--text-md);
   font-weight: var(--weight-semibold);
   letter-spacing: var(--tracking-title);
   line-height: var(--leading-md);
 }
 
-/* The rows of a group sit in one wrapper so the first has no rule under the group's heading. */
 .groupRows {
   min-width: 0;
 }
@@ -1157,10 +1199,9 @@
 /* The title of a group of fields that are cells themselves (a list of users), where a framed label would nest frames. */
 .fieldTitle {
   margin: 0;
-  color: var(--color-text-2);
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   font-weight: var(--weight-medium);
-  line-height: var(--leading-xs);
+  line-height: var(--leading-sm);
 }
 
 @media (pointer: coarse) {

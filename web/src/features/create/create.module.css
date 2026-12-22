@@ -221,7 +221,6 @@
   color: var(--color-text);
   font-size: var(--text-sm);
   cursor: pointer;
-  transition: background-color var(--duration-fast) ease;
 }
 
 /* Highlighted: fill, full-strength icon and the ↵ cue, like the palette. No side bar. */
@@ -348,7 +347,7 @@
 .formBody {
   display: grid;
   align-content: start;
-  gap: var(--space-5);
+  gap: 1.25rem;
   min-width: 0;
   margin: 0;
   padding: var(--space-5) var(--panel-gutter) var(--space-6);
@@ -393,13 +392,14 @@
 
 .block {
   display: grid;
-  gap: var(--space-3);
+  gap: var(--space-2);
 }
 
+/* Names what's under it, like a field's label. */
 .blockTitle {
   margin: 0;
   font-size: var(--text-sm);
-  font-weight: var(--weight-semibold);
+  font-weight: var(--weight-medium);
 }
 
 .switchRow {
@@ -435,7 +435,6 @@
   font-size: var(--text-sm);
   list-style: none;
   cursor: pointer;
-  transition: background-color var(--duration-fast) ease;
 }
 
 .fold summary:hover {
@@ -801,18 +800,17 @@
 }
 
 .engine:hover {
-  border-color: var(--color-ink);
+  background: var(--color-fill-hover);
 }
 
 .engine:active {
   background: var(--color-fill-current);
 }
 
-/* The chosen engine: the hover fill and the 2px ink rule along the bottom, like the segmented control. */
+/* The chosen engine: a 2px ink edge, over the 1px one so nothing moves. */
 .engine[data-checked] {
   border-color: var(--color-ink);
-  background: var(--color-fill-hover);
-  box-shadow: inset 0 -2px 0 var(--color-ink);
+  box-shadow: inset 0 0 0 1px var(--color-ink);
 }
 
 .engine:focus-visible {
@@ -846,15 +844,14 @@
   font-size: var(--text-sm);
 }
 
-/* The compose editor is the kit's code field: the same frame and states (ink edge on hover, a 2px ink frame inside
-   the bounds on focus, the failing color when a problem points into it, sunken when it can't be edited). */
+/* The compose editor is the kit's code field with a gutter: the same box and states. */
 .editor {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   height: 17.5rem;
   overflow: hidden;
   border: 1px solid var(--color-control-edge);
-  border-radius: 0;
+  border-radius: var(--radius-md);
   background: var(--color-surface);
 }
 
@@ -864,7 +861,8 @@
 
 .editor:focus-within {
   border-color: var(--color-ink);
-  box-shadow: inset 0 0 0 1px var(--color-ink);
+  outline: 2px solid var(--color-ink);
+  outline-offset: -1px;
 }
 
 .editor:has(textarea[aria-invalid]) {
@@ -872,11 +870,11 @@
 }
 
 .editor:has(textarea[aria-invalid]):focus-within {
-  box-shadow: inset 0 0 0 1px var(--color-bad);
+  outline-color: var(--color-bad);
 }
 
 .editor:has(textarea:disabled) {
-  border-color: var(--color-border-strong);
+  border-color: var(--color-border);
   background: var(--color-bg-sunken);
   cursor: not-allowed;
 }
@@ -884,12 +882,6 @@
 .editor:has(textarea:disabled) .editorText {
   color: var(--color-text-2);
   cursor: not-allowed;
-}
-
-@media (forced-colors: active) {
-  .editor:focus-within {
-    outline: 2px solid Highlight;
-  }
 }
 
 .gutter {

@@ -69,58 +69,8 @@
   color: var(--color-text-2);
 }
 
-.submit,
-.signIn {
-  margin-top: var(--space-4);
-}
-
-/* The bar's trailing hint: the Enter key on a submit (an arrow on touch screens), an arrow elsewhere. */
-.trail {
-  display: inline-flex;
-  align-items: center;
-  margin-left: auto;
-}
-
-.trail > svg {
-  width: 1rem;
-  height: 1rem;
-  transition: translate var(--duration-fast) var(--ease-out);
-}
-
-:is(a, button):hover > .trail > svg:not(.enterKey) {
-  translate: 2px 0;
-}
-
-.trail > .enterKey {
-  opacity: 0.7;
-}
-
-.touchArrow {
-  display: none;
-}
-
-@media (pointer: coarse) {
-  .enterKey {
-    display: none;
-  }
-
-  .touchArrow {
-    display: block;
-  }
-}
-
-.page .signIn,
-.page .alts .alt {
-  padding-inline: calc(var(--space-4) - 1px);
-  font-size: var(--text-md);
-  line-height: var(--leading-md);
-}
-
-.signIn .trail > svg,
-.alt .trail > svg,
-.alt > svg:first-child {
-  width: 1.125rem;
-  height: 1.125rem;
+.submit {
+  margin-top: var(--space-5);
 }
 
 .or {
@@ -129,16 +79,16 @@
   align-items: center;
   gap: var(--space-3);
   margin-block: var(--space-4);
-  color: var(--color-text-2);
-  font-size: var(--text-sm);
-  line-height: var(--leading-sm);
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
 }
 
 .or::before,
 .or::after {
   content: "";
   height: 1px;
-  background: var(--color-border-strong);
+  background: var(--color-border);
 }
 
 .alts {
@@ -148,40 +98,33 @@
 }
 
 /* A configured provider name can take more than one line on a phone. */
-.page .alts .alt {
+.page .alts > button {
   height: auto;
-  min-height: 3rem;
+  min-height: max(2.5rem, var(--control-height));
   padding-block: var(--space-2);
-  text-align: left;
   white-space: normal;
   overflow-wrap: anywhere;
 }
 
-.alt .trail {
-  color: var(--color-text-2);
+/* Caps Lock, said at the end of the password field while it is on. */
+.password {
+  position: relative;
+  display: block;
 }
 
-.alt:is(:hover, :focus-visible) .trail {
-  color: var(--color-text);
-}
-
-/* Caps Lock, said at the end of the password field's value line while it is on. */
 .caps {
   position: absolute;
-  z-index: 2;
-  right: var(--cell-inset);
-  bottom: var(--cell-pad-bottom);
+  inset-block: 0;
+  right: var(--space-3);
   display: flex;
   align-items: center;
-  height: var(--cell-value-h);
   color: var(--color-warn-text);
   font-size: var(--text-xs);
   line-height: var(--leading-xs);
   pointer-events: none;
 }
 
-/* Outranks the cell's own padding in forms.module.css. */
-.page input.capsRoom.capsRoom {
+.page input.capsRoom {
   padding-right: 8.5rem;
 }
 

@@ -43,19 +43,14 @@ import {
 } from "@ui-sdk/react/trigger-menu"
 import { Check, ChevronsUpDown, Minus, Plus, Search, X } from "lucide-react"
 import { Textarea } from "@ui-sdk/react/textarea"
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react"
+import { useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type KeyboardEvent, type ReactNode } from "react"
 import { buttonClass } from "./button-class"
 import styles from "./forms.module.css"
 
-// Inside a FieldGroup a field's hint and error sit in its cell, so the cells can share their borders.
-const GroupContext = createContext(false)
-// Inside a FormField a select's popup sits a 1px gap below the cell, not the control.
-const CellContext = createContext(false)
-
-// Whether the control is inside a FormField's cell (popups then clear the cell's frame).
-export function useIsInCell() {
-  return useContext(CellContext)
-}
+// What goes in the field says how wide it is: a few characters (xs), a short choice (sm), a name or a server (md, half
+// the form's column), or an address or a sentence (the whole column, the default). "full" ignores the column, for a
+// field in something wider. A number sizes itself.
+export type FieldWidth = "xs" | "sm" | "md" | "full"
 
 export interface FormFieldProps {
   label: string
@@ -64,73 +59,39 @@ export interface FormFieldProps {
   labelDetail?: string
   // Sits at the end of the label row, like a "Forgot password?" link.
   labelAside?: ReactNode
-  // Under the cell (inside it, in a FieldGroup).
+  // Says "Optional" beside the label, so the hint doesn't have to.
+  optional?: boolean
   description?: ReactNode
   error?: string
   name?: string
   disabled?: boolean
-  // Takes its own width in a FieldRow or a row FieldGroup instead of sharing the row.
-  fit?: boolean
+  width?: FieldWidth
   children: ReactNode
 }
 
-// One cell: the label inside the frame at the top, the control under it. The hint and the error go under the cell,
-// outside the frame, so cells side by side stay the same height. The whole cell focuses the control.
-export function FormField({ label, labelDetail, labelAside, description, error, name, disabled, fit, children }: FormFieldProps) {
-  const grouped = useContext(GroupContext)
-  const detail = labelDetail ? <span className="visually-hidden"> {labelDetail}</span> : null
-  const hint = description ? <FieldDescription className={styles.description}>{description}</FieldDescription> : null
-  const problem = (
-    <FieldError className={styles.error} match={error ? true : undefined}>
-      {error}
-    </FieldError>
-  )
+// The label above its control; what's wrong, then the hint, under it.
+export function FormField({ label, labelDetail, labelAside, optional = false, description, error, name, disabled, width, children }: FormFieldProps) {
   return (
-    <Field name={name} invalid={error ? true : undefined} disabled={disabled} className={styles.field} data-fit={fit ? "" : undefined} style={{ "--label-ch": label.length } as CSSProperties}>
-      <CellContext.Provider value>
-        <div className={styles.cell}>
-          {labelAside ? (
-            <span className={styles.labelRow}>
-              <FieldLabel className={styles.label}>
-                {label}
-                {detail}
-              </FieldLabel>
-              <span className={styles.labelAside}>{labelAside}</span>
-            </span>
-          ) : (
-            <FieldLabel className={styles.label}>
-              {label}
-              {detail}
-            </FieldLabel>
-          )}
-          {children}
-          {grouped ? (
-            <div className={styles.cellNote}>
-              {hint}
-              {problem}
-            </div>
-          ) : null}
-        </div>
-      </CellContext.Provider>
-      {grouped ? null : hint}
-      {grouped ? null : problem}
+    <Field name={name} invalid={error ? true : undefined} disabled={disabled} className={styles.field} data-width={width}>
+      <div className={styles.head}>
+        <FieldLabel className={styles.label}>
+          {label}
+          {labelDetail ? <span className="visually-hidden"> {labelDetail}</span> : null}
+        </FieldLabel>
+        {optional ? <span className={styles.optional}>Optional</span> : null}
+        {labelAside ? <span className={styles.labelAside}>{labelAside}</span> : null}
+      </div>
+      {children}
+      <FieldError className={styles.error} match={error ? true : undefined}>
+        {error}
+      </FieldError>
+      {description ? <FieldDescription className={styles.description}>{description}</FieldDescription> : null}
     </Field>
   )
 }
 
-// Cells that share their borders: stacked (sign-in), or side by side on desktop (a host and its port).
-export function FieldGroup({ direction = "stack", className, children }: { direction?: "stack" | "row"; className?: string; children: ReactNode }) {
-  return (
-    <GroupContext.Provider value>
-      <div className={className ? `${styles.group} ${className}` : styles.group} data-direction={direction}>
-        {children}
-      </div>
-    </GroupContext.Provider>
-  )
-}
-
-// Fields in one row with their tops and bottoms aligned. A button or other action beside them lines up with the
-// bottom of the cells, not their labels. Wraps on narrow screens.
+// Fields side by side, each as wide as what it holds. A button or other action beside them lines up with the controls,
+// not their labels. Wraps on narrow screens.
 export function FieldRow({ className, children }: { className?: string; children: ReactNode }) {
   return <div className={className ? `${styles.fieldRow} ${className}` : styles.fieldRow}>{children}</div>
 }
@@ -165,138 +126,48 @@ export function SearchInput({ className, ...props }: TextInputProps) {
 }
 
 export type NumberFieldProps = ComponentProps<typeof NumberInput> & {
-  // A quiet unit shown after the value ("MB", "cores", "seconds"), so the label doesn't need "(MB)".
+  // A quiet unit at the end of the box ("MB", "cores", "seconds"), so the label doesn't need "(MB)".
   unit?: string
-  // How far the + and − buttons, ArrowUp/Down and Shift or Page Up/Down move the value. Typed values then keep the
-  // fine `step` (no snapping to a coarse grid), so a limit can be typed to the unit the API takes and still be
-  // nudged by a useful amount. From an empty field the first press gives the first useful value (`buttonStep`, or
-  // `min` when that is higher). Without it the buttons move by `step`, as before.
-  buttonStep?: number
+  // − and + buttons, only where stepping is how people use the number (copies).
+  stepper?: boolean
+  // How far ArrowUp/Down and Page Up/Down move the value. Typed values then keep the fine `step` (no snapping to a
+  // coarse grid), so a limit can be typed to the unit the API takes and still be nudged by a useful amount. From an
+  // empty field the first press gives the first useful value (`arrowStep`, or `min` when that is higher). Without it
+  // the arrows move by `step`.
+  arrowStep?: number
+  placeholder?: string
 }
 
-const REPEAT_DELAY = 400
-const REPEAT_EVERY = 60
-
-// Holding a step button: one step now, then again every 60ms after 400ms, until released.
-class HoldRepeat {
-  private delay: number | undefined
-  private repeat: number | undefined
-  start(step: () => boolean) {
-    this.stop()
-    if (!step()) return
-    this.delay = window.setTimeout(() => {
-      this.repeat = window.setInterval(() => {
-        if (!step()) this.stop()
-      }, REPEAT_EVERY)
-    }, REPEAT_DELAY)
+export function NumberField({ unit, stepper = false, arrowStep, placeholder, ...props }: NumberFieldProps) {
+  const [controller] = useState(() => createNumberInputController())
+  // The input still parses, clamps and formats what's typed; these steps go through its controller as "large" steps of
+  // `arrowStep` (clamped to min and max, rounded to the fine step, so 0.1 + 0.2 is 0.3).
+  const keys = (event: KeyboardEvent<HTMLInputElement>) => {
+    if ((event.key !== "ArrowUp" && event.key !== "ArrowDown") || event.altKey || event.ctrlKey || event.metaKey || props.disabled || props.readOnly) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.key === "ArrowUp") controller.increment({ large: true, reason: "increment-press" })
+    else controller.decrement({ large: true, reason: "decrement-press" })
   }
-  stop() {
-    window.clearTimeout(this.delay)
-    window.clearInterval(this.repeat)
-  }
-}
-
-export function NumberField({ unit, buttonStep, ...props }: NumberFieldProps) {
-  const unitStyle = unit ? ({ "--unit-chars": unit.length } as CSSProperties) : undefined
-  const unitMark = unit ? (
-    <small className={styles.unit} data-len={unit.length <= 3 ? "s" : unit.length <= 7 ? "m" : "l"} aria-hidden="true">
-      {unit}
-    </small>
-  ) : null
-  if (buttonStep === undefined) {
-    return (
-      <NumberInput {...props}>
-        <NumberInputGroup className={styles.numberGroup} style={unitStyle}>
-          {unitMark}
+  return (
+    <NumberInput {...props} {...(arrowStep === undefined ? {} : { controller, largeStep: arrowStep })}>
+      <NumberInputGroup className={styles.numberGroup} style={unit ? ({ "--unit-chars": unit.length } as CSSProperties) : undefined}>
+        {stepper ? (
           <NumberInputDecrement className={styles.stepper} aria-label="Decrease">
             <Minus aria-hidden="true" />
           </NumberInputDecrement>
-          <NumberInputControl className={`${styles.ctl} ${styles.control}`} />
+        ) : null}
+        <NumberInputControl className={`${styles.ctl} ${styles.control}`} placeholder={placeholder} onKeyDownCapture={arrowStep === undefined ? undefined : keys} />
+        {unit ? (
+          <small className={styles.unit} aria-hidden="true">
+            {unit}
+          </small>
+        ) : null}
+        {stepper ? (
           <NumberInputIncrement className={styles.stepper} aria-label="Increase">
             <Plus aria-hidden="true" />
           </NumberInputIncrement>
-        </NumberInputGroup>
-      </NumberInput>
-    )
-  }
-  return (
-    <ButtonStepNumber buttonStep={buttonStep} unitMark={unitMark} unitStyle={unitStyle} {...props} />
-  )
-}
-
-// A number field whose buttons and arrow keys move by `buttonStep`. The input still parses, clamps and formats the
-// typed value; the steps go through its controller as "large" steps of `buttonStep` (clamped to min and max, rounded
-// to the fine step, so 0.1 + 0.2 is 0.3), and the buttons are drawn here with the same names, bounds and targets.
-function ButtonStepNumber({ buttonStep, unitMark, unitStyle, ...props }: ComponentProps<typeof NumberInput> & { buttonStep: number; unitMark: ReactNode; unitStyle?: CSSProperties }) {
-  const [controller] = useState(() => createNumberInputController())
-  const [tracked, setTracked] = useState<number | null>(props.value !== undefined ? props.value : (props.defaultValue ?? null))
-  const current = props.value !== undefined ? props.value : tracked
-  const { onValueChange, ...rest } = props
-  const locked = Boolean(props.disabled || props.readOnly)
-  const atMax = current !== null && props.max !== undefined && current >= props.max
-  const atMin = current === null || (props.min !== undefined && current <= props.min)
-  const [hold] = useState(() => new HoldRepeat())
-  useEffect(() => () => hold.stop(), [hold])
-  const step = (direction: 1 | -1) => (direction > 0 ? controller.increment({ large: true, reason: "increment-press" }) : controller.decrement({ large: true, reason: "decrement-press" }))
-  const press = (direction: 1 | -1) => (event: PointerEvent<HTMLButtonElement>) => {
-    if (locked || event.button !== 0) return
-    event.preventDefault()
-    controller.focus()
-    hold.start(() => step(direction))
-  }
-  const click = (direction: 1 | -1) => (event: MouseEvent<HTMLButtonElement>) => {
-    // Pointer presses already stepped; this is the keyboard or a screen reader.
-    if (event.detail === 0 && !locked) step(direction)
-  }
-  const keys = (event: KeyboardEvent<HTMLInputElement>) => {
-    if ((event.key !== "ArrowUp" && event.key !== "ArrowDown") || event.altKey || event.ctrlKey || event.metaKey || locked) return
-    event.preventDefault()
-    event.stopPropagation()
-    step(event.key === "ArrowUp" ? 1 : -1)
-  }
-  return (
-    <NumberInput
-      {...rest}
-      controller={controller}
-      largeStep={buttonStep}
-      onValueChange={(value, details) => {
-        setTracked(value)
-        onValueChange?.(value, details)
-      }}
-    >
-      <NumberInputGroup className={styles.numberGroup} style={unitStyle}>
-        {unitMark}
-        <button
-          type="button"
-          className={styles.stepper}
-          aria-label="Decrease"
-          disabled={locked || atMin}
-          data-disabled={locked || atMin ? "" : undefined}
-          onPointerDown={press(-1)}
-          onPointerUp={() => hold.stop()}
-          onPointerLeave={() => hold.stop()}
-          onPointerCancel={() => hold.stop()}
-          onBlur={() => hold.stop()}
-          onClick={click(-1)}
-        >
-          <Minus aria-hidden="true" />
-        </button>
-        <NumberInputControl className={`${styles.ctl} ${styles.control}`} onKeyDownCapture={keys} />
-        <button
-          type="button"
-          className={styles.stepper}
-          aria-label="Increase"
-          disabled={locked || atMax}
-          data-disabled={locked || atMax ? "" : undefined}
-          onPointerDown={press(1)}
-          onPointerUp={() => hold.stop()}
-          onPointerLeave={() => hold.stop()}
-          onPointerCancel={() => hold.stop()}
-          onBlur={() => hold.stop()}
-          onClick={click(1)}
-        >
-          <Plus aria-hidden="true" />
-        </button>
+        ) : null}
       </NumberInputGroup>
     </NumberInput>
   )
@@ -322,14 +193,13 @@ export interface SelectInputProps {
 }
 
 export function SelectInput({ options, placeholder = "Choose…", onValueChange, "aria-label": ariaLabel, ...props }: SelectInputProps) {
-  const inCell = useContext(CellContext)
   return (
     <Select<string, false> placeholder={placeholder} {...props} onValueChange={(value) => onValueChange?.(value)}>
       <SelectTrigger className={`${styles.ctl} ${styles.selectTrigger}`} aria-label={ariaLabel}>
         <SelectValue />
         <ChevronsUpDown aria-hidden="true" />
       </SelectTrigger>
-      <SelectContent className={styles.popup} sideOffset={inCell ? 2 : 1} alignOffset={inCell ? -1 : 0}>
+      <SelectContent className={styles.popup} sideOffset={4}>
         {options.map((option) => (
           <SelectItem key={option.value} value={option.value} disabled={option.disabled} className={styles.option}>
             <SelectItemText>{option.label}</SelectItemText>
@@ -351,7 +221,7 @@ export interface SwitchFieldProps extends Omit<ComponentProps<typeof Switch>, "c
 // A setting that takes effect on its own. The label is the whole hit target.
 export function SwitchField({ label, description, disabled, ...props }: SwitchFieldProps) {
   return (
-    <Field disabled={disabled} className={`${styles.field} ${styles.switchField}`}>
+    <Field disabled={disabled} className={styles.switchField}>
       <FieldLabel className={styles.label}>{label}</FieldLabel>
       <Switch {...props} className={styles.switch}>
         <SwitchThumb className={styles.thumb} />
@@ -550,42 +420,40 @@ export interface CodeFieldProps {
 export function CodeField({ label, value, onValueChange, onComplete, description, error, length = 6, autoFocus, disabled }: CodeFieldProps) {
   return (
     <Field invalid={error ? true : undefined} disabled={disabled} className={styles.field}>
-      <div className={styles.cell}>
+      <div className={styles.head}>
         <FieldLabel className={styles.label}>{label}</FieldLabel>
-        <OTPInput
-          value={value}
-          onValueChange={(next) => onValueChange(next)}
-          onValueCommit={(next) => onComplete?.(next)}
-          maxLength={length}
-          pattern="digits"
-          inputMode="numeric"
-          autoComplete="one-time-code"
-          autoFocus={autoFocus}
-          disabled={disabled}
-          textAlign="start"
-          className={styles.code}
-          data-size="lg"
-        >
-          <OTPInputGroup className={styles.codeGroup}>
-            {Array.from({ length }, (_, index) => (
-              <OTPInputSlot key={`slot-${index}`} index={index} className={styles.codeSlot} />
-            ))}
-          </OTPInputGroup>
-        </OTPInput>
       </div>
-      {description ? <FieldDescription className={styles.description}>{description}</FieldDescription> : null}
+      <OTPInput
+        value={value}
+        onValueChange={(next) => onValueChange(next)}
+        onValueCommit={(next) => onComplete?.(next)}
+        maxLength={length}
+        pattern="digits"
+        inputMode="numeric"
+        autoComplete="one-time-code"
+        autoFocus={autoFocus}
+        disabled={disabled}
+        textAlign="start"
+        className={styles.code}
+      >
+        <OTPInputGroup className={styles.codeGroup}>
+          {Array.from({ length }, (_, index) => (
+            <OTPInputSlot key={`slot-${index}`} index={index} className={styles.codeSlot} />
+          ))}
+        </OTPInputGroup>
+      </OTPInput>
       <FieldError className={styles.error} match={error ? true : undefined}>
         {error}
       </FieldError>
+      {description ? <FieldDescription className={styles.description}>{description}</FieldDescription> : null}
     </Field>
   )
 }
 
 export type CodeEditorProps = ComponentProps<typeof Textarea> & { mono?: boolean }
 
-// A multi-line field for code, configuration and pasted text (variables, certificates, headers): the same cell as
-// every field, with the label row on top and a hairline between it and the text. Put it in a FormField, or give it
-// `aria-label`. `rows` sets its starting height; it can be dragged taller.
+// A multi-line field for code, configuration and pasted text (variables, certificates, headers): the same box
+// as every field. Put it in a FormField, or give it `aria-label`. `rows` sets its starting height; it can be dragged taller.
 export function CodeEditor({ mono = true, className, rows = 4, ...props }: CodeEditorProps) {
   return (
     <Textarea
@@ -641,7 +509,9 @@ export interface RadioFieldProps {
 export function RadioField({ label, options, value, onValueChange, disabled, name }: RadioFieldProps) {
   return (
     <Field disabled={disabled} className={styles.field}>
-      <FieldLabel className={styles.label}>{label}</FieldLabel>
+      <div className={styles.head}>
+        <FieldLabel className={styles.label}>{label}</FieldLabel>
+      </div>
       <RadioGroup<string> value={value} onValueChange={(next) => (next ? onValueChange(next) : undefined)} disabled={disabled} name={name} className={styles.radioGroup}>
         {options.map((option) => (
           <Field key={option.value} className={styles.checkField} disabled={option.disabled}>

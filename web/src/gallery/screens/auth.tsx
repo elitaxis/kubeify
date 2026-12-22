@@ -4,8 +4,8 @@ import Link from "next/link"
 import { Fingerprint } from "lucide-react"
 import type { ReactNode } from "react"
 import { Button } from "@/components/ui/button"
-import { FormField, TextInput, FieldGroup } from "@/components/ui/forms"
-import { BarTrail, PasswordInput } from "@/features/auth/auth-controls"
+import { FormField, TextInput, FieldStack } from "@/components/ui/forms"
+import { PasswordInput } from "@/features/auth/auth-controls"
 import { AuthFrameView, AuthHeading, authStyles as styles } from "@/features/auth/auth-frame"
 import { ProviderIcon } from "@/features/auth/provider-button"
 import { mockRoutes } from "../fixtures"
@@ -26,7 +26,7 @@ export function SignInMock() {
     <AuthFrame>
       <form className={styles.form} onSubmit={(event) => event.preventDefault()}>
         <AuthHeading title="Sign in" lead={`to ${host}`} narrowLead />
-        <FieldGroup>
+        <FieldStack>
           <FormField label="Email">
             <TextInput type="email" name="email" autoComplete="username" spellCheck={false} placeholder="you@company.com" inputSize="lg" />
           </FormField>
@@ -40,27 +40,23 @@ export function SignInMock() {
           >
             <PasswordInput name="password" placeholder="Enter your password" autoComplete="current-password" />
           </FormField>
-        </FieldGroup>
-        <Button variant="primary" type="submit" size="lg" block className={styles.signIn}>
+        </FieldStack>
+        <Button variant="primary" type="submit" size="lg" block className={styles.submit}>
           Sign in
-          <BarTrail enter />
         </Button>
         <div className={styles.or}>or</div>
         <div className={styles.alts}>
-          <Button size="lg" block className={styles.alt}>
+          <Button size="lg" block>
             <Fingerprint aria-hidden="true" />
             Sign in with a passkey
-            <BarTrail />
           </Button>
-          <Button size="lg" block className={styles.alt}>
+          <Button size="lg" block>
             <ProviderIcon kind="github" />
             Continue with GitHub
-            <BarTrail />
           </Button>
-          <Button size="lg" block className={styles.alt}>
+          <Button size="lg" block>
             <ProviderIcon kind="oidc" />
             Continue with SSO
-            <BarTrail />
           </Button>
         </div>
       </form>
@@ -73,7 +69,7 @@ export function SetupMock() {
     <AuthFrame>
       <form className={styles.form} onSubmit={(event) => event.preventDefault()}>
         <AuthHeading step="Step 1 of 2" title="Create the owner account" lead="The owner can change every setting." />
-        <FieldGroup>
+        <FieldStack>
           <FormField label="Setup token" description="Printed by the installer. Lost it? Run kubeify install --new-setup-token on the server.">
             <TextInput name="setup-token" mono inputSize="lg" spellCheck={false} autoComplete="off" />
           </FormField>
@@ -89,10 +85,9 @@ export function SetupMock() {
           <FormField label="Password" description="At least 12 characters.">
             <PasswordInput name="new-password" autoComplete="new-password" />
           </FormField>
-        </FieldGroup>
+        </FieldStack>
         <Button variant="primary" type="submit" size="lg" block className={styles.submit}>
           Create owner account
-          <BarTrail enter />
         </Button>
       </form>
     </AuthFrame>

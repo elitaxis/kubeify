@@ -22,7 +22,6 @@
   line-height: var(--leading-md);
 }
 
-.section[data-layout="aside"] .title,
 :global([data-canvas-panel]) .title {
   font-size: var(--text-sm);
   line-height: var(--leading-sm);
@@ -49,12 +48,37 @@
   min-width: 0;
 }
 
+/* ---- A settings row: its title and a line about it, then its fields, in one column at a readable width. Rows are
+   24px above and below with a rule between, whatever wraps them. ---- */
 .section[data-layout="aside"] {
-  display: grid;
-  grid-template-columns: min(32%, 15rem) minmax(0, 1fr);
-  column-gap: var(--space-6);
+  max-width: var(--form-max);
+  margin-top: 0;
   padding: var(--space-5) 0;
   border-top: 1px solid var(--color-border);
+}
+
+/* A table in a row needs more room than a form does. */
+.section[data-layout="aside"]:has(table) {
+  max-width: none;
+}
+
+.section[data-layout="aside"] > .head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px var(--space-4);
+}
+
+.section[data-layout="aside"] > .head > .description {
+  grid-column: 1;
+  max-width: 64ch;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+}
+
+.section[data-layout="aside"] > .head > .actions {
+  grid-row: 1 / span 2;
+  grid-column: 2;
+  align-self: start;
 }
 
 /* What a settings row holds (facts, then a form) stacks 16px apart, like fields. */
@@ -62,19 +86,21 @@
   margin-top: var(--space-4);
 }
 
-.section[data-layout="aside"] + .section[data-layout="aside"] {
-  margin-top: 0;
-}
-
-/* Settings rows own their spacing (24px above and below, a rule between): whatever holds them adds none. */
 *:has(> .section[data-layout="aside"]) {
   row-gap: 0;
 }
 
-/* The first settings row sits under a tab strip or page head that already separates it: no rule of its own. */
+/* The first settings row sits under a tab strip, a page head or a group's title that already separates it. */
 .section[data-layout="aside"]:first-child {
   padding-top: 0;
   border-top: 0;
+}
+
+/* Rows under a heading of their own are a level quieter than it. */
+.section[data-layout="aside"][data-level="3"] > .head > .title {
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  letter-spacing: normal;
 }
 
 /* A notice heading the rows (Mail isn't set up) is set off by space: its frame separates it, so the
@@ -85,60 +111,15 @@
   border-top: 0;
 }
 
-.section[data-layout="aside"]:last-child {
-  border-bottom: 1px solid var(--color-border);
+.titleHidden > .title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
-.section[data-layout="aside"] .head {
-  display: block;
+.titleHidden:not(:has(> .description, > .actions)) {
   margin: 0;
-}
-
-.section[data-layout="aside"] .description {
-  display: block;
-  font-size: var(--text-sm);
-  max-width: 32ch;
-  margin-top: var(--space-1);
-  color: var(--color-text-2);
-  line-height: var(--leading-sm);
-}
-
-.section[data-layout="aside"] .actions {
-  margin: var(--space-3) 0 0;
-}
-
-/* Stacked, the line runs the full width like the controls under it. */
-@media (max-width: 56.25rem) {
-  .section[data-layout="aside"] {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: var(--space-4);
-  }
-
-  .section[data-layout="aside"] .description {
-    max-width: none;
-  }
-}
-
-/* A settings column can be narrow even on a laptop with both navigation lists open. */
-@container settings (max-width: 36rem) {
-  .section[data-layout="aside"] {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: var(--space-4);
-  }
-
-  .section[data-layout="aside"] .description {
-    max-width: none;
-  }
-}
-
-/* Inside the resource panel beside the project canvas, settings rows stack like on a phone. */
-@container resource-panel (max-width: 48rem) {
-  .section[data-layout="aside"] {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: var(--space-4);
-  }
-
-  .section[data-layout="aside"] .description {
-    max-width: none;
-  }
 }

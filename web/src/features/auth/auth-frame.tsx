@@ -27,8 +27,7 @@ function useSecureConnection(): boolean | null {
 
 // The signed-out pages share the app's layout: the dotted canvas on the left sets the instance's address as
 // display type with its facts under it, and the form sits in a docked panel on the right, like a resource
-// panel once you're in. On phones the canvas folds away into a plain top bar and footer. Controls inside use
-// the ruled treatment (n74).
+// panel once you're in. On phones the canvas folds away into a plain top bar and footer.
 export function AuthFrame({ children }: { children: ReactNode }) {
   const { data: version } = useApi<VersionResponse>("/version")
   const host = useInstanceHost()

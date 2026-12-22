@@ -102,7 +102,7 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
                   // Typed values keep the API's own unit (one millicore, one MB): 0.25 cores stays 0.25 and any whole MB
                   // stays as typed. The buttons and arrow keys move by half a core or 256 MB.
                   step={dimension.kind === "cores" ? 0.001 : 1}
-                  buttonStep={dimension.kind === "cores" ? 0.5 : dimension.kind === "mb" ? 256 : undefined}
+                  arrowStep={dimension.kind === "cores" ? 0.5 : dimension.kind === "mb" ? 256 : undefined}
                   format={{ useGrouping: false, maximumFractionDigits: dimension.kind === "cores" ? 3 : 0 }}
                   unit={unit}
                   disabled={!canEdit}

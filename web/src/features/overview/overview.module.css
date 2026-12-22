@@ -30,7 +30,6 @@
 }
 
 a.figure {
-  transition: background-color var(--duration-fast) ease;
 }
 
 a.figure:hover .figureLabel {
@@ -56,7 +55,6 @@ a.figure:hover .figureLabel {
   color: var(--color-text-2);
   font-size: var(--text-xs);
   line-height: var(--leading-xs);
-  transition: color var(--duration-fast) ease;
 }
 
 /* Rows divided by hairlines: a dot, the sentence and its quieter rest, the time at the end. */
@@ -82,7 +80,6 @@ a.figure:hover .figureLabel {
 }
 
 a.row {
-  transition: background-color var(--duration-fast) ease;
 }
 
 a.row:hover {

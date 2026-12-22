@@ -5,7 +5,7 @@ import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { Button } from "@/components/ui/button"
-import { CodeField, FormField, TextInput, FieldGroup } from "@/components/ui/forms"
+import { CodeField, FormField, TextInput, FieldStack } from "@/components/ui/forms"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -13,7 +13,6 @@ import type { MfaMethod, PasskeyOptions, SignInResponse } from "@/lib/api/types"
 import { clearFragment, useLocationParams } from "@/lib/location"
 import { loginRoute, safeReturnTo, useSession } from "@/lib/session"
 import { getPasskey, PasskeyCancelled } from "@/lib/webauthn"
-import { BarTrail } from "./auth-controls"
 import { AuthHeading, FormError, authStyles as styles } from "./auth-frame"
 import { dropMediation } from "./login-screen"
 
@@ -121,11 +120,10 @@ export function MfaScreen() {
         <Button variant="primary" size="lg" block onClick={signInWithPasskey} pendingAnnouncement="Waiting for your passkey">
           <Fingerprint aria-hidden="true" />
           Use passkey
-          <BarTrail />
         </Button>
       ) : (
         <form onSubmit={submit}>
-          <FieldGroup>
+          <FieldStack>
             {method === "totp" ? (
               <CodeField
                 label="Authentication code"
@@ -152,10 +150,9 @@ export function MfaScreen() {
                 />
               </FormField>
             )}
-          </FieldGroup>
+          </FieldStack>
           <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={pending}>
             Verify
-            <BarTrail enter />
           </Button>
         </form>
       )}

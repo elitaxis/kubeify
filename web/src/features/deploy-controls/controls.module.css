@@ -28,20 +28,17 @@
   line-height: var(--leading-xs);
 }
 
-/* The weekday toggles are the kit's Segmented in a multiple choice: one frame, hairlines between, the chosen days
-   on the hover fill with the 2px ink rule along the bottom. */
+/* The weekday toggles are the kit's Segmented in a multiple choice: the same trough, each chosen day raised. */
 .inline {
   display: inline-flex;
   max-width: 100%;
   flex-wrap: wrap;
   align-items: stretch;
-  height: var(--control-height);
-  border: 1px solid var(--color-control-edge);
-  background: var(--color-surface);
-}
-
-.inline:has(.day:hover) {
-  border-color: var(--color-text-2);
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--color-track);
+  box-shadow: inset 0 0 0 1px var(--color-border);
 }
 
 .mono {
@@ -73,22 +70,15 @@
   align-items: center;
   justify-content: center;
   min-width: 3rem;
-  min-height: calc(var(--control-height) - 2px);
+  min-height: calc(var(--control-height) - 4px);
   padding: 0 var(--space-2);
-  border: 0;
-  border-radius: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-2);
   font: inherit;
   font-weight: var(--weight-medium);
   cursor: pointer;
-  transition:
-    background-color var(--duration-fast) ease,
-    color var(--duration-fast) ease;
-}
-
-.day + .day {
-  border-left: 1px solid var(--color-border);
 }
 
 .day:hover,
@@ -97,8 +87,8 @@
 }
 
 .day[data-pressed] {
-  background: var(--color-fill-hover);
-  box-shadow: inset 0 -2px 0 var(--color-ink);
+  border-color: var(--color-control-edge);
+  background: var(--color-raised);
 }
 
 .day:active {
@@ -108,7 +98,7 @@
 .day:focus-visible {
   z-index: 1;
   outline: 2px solid var(--color-focus);
-  outline-offset: -2px;
+  outline-offset: 1px;
 }
 
 .rules {
@@ -131,7 +121,7 @@
   gap: var(--space-4);
 }
 
-/* The limit's cell and what's in use read as one line: the reading is centered on the cell, not on its label. */
+/* The limit's field and what's in use read as one line: the reading is centered on the control, not on its label. */
 .quotaRow {
   display: grid;
   grid-template-columns: minmax(0, 14rem) minmax(0, 1fr);
@@ -142,7 +132,8 @@
 .quotaRow > :last-child {
   display: grid;
   align-content: center;
-  min-height: var(--cell-height);
+  min-height: var(--control-height);
+  margin-top: var(--field-label);
 }
 
 .policyList {

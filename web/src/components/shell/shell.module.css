@@ -64,7 +64,7 @@
   place-items: center;
   width: 1.5rem;
   height: 1.5rem;
-  border-radius: 0;
+  border-radius: var(--radius-sm);
   background: var(--color-ink);
   color: var(--color-ink-text);
 }
@@ -103,7 +103,6 @@
   font-weight: var(--weight-semibold);
   text-align: left;
   cursor: pointer;
-  transition: background-color var(--duration-fast) ease;
 }
 
 .org > :first-child {
@@ -167,9 +166,6 @@
   border-radius: var(--radius-md);
   color: var(--color-text-2);
   font-weight: var(--weight-medium);
-  transition:
-    background-color var(--duration-fast) ease,
-    color var(--duration-fast) ease;
 }
 
 .railIcon {
@@ -349,9 +345,6 @@
   background: none;
   color: var(--color-text-3);
   cursor: pointer;
-  transition:
-    background-color var(--duration-fast) ease,
-    color var(--duration-fast) ease;
 }
 
 .sidebarToggle:hover {
@@ -389,7 +382,6 @@
   color: var(--color-text);
   font: inherit;
   cursor: pointer;
-  transition: background-color var(--duration-fast) ease;
 }
 
 /* In the labeled sidebar the account shows the name and address beside the avatar. */
@@ -612,9 +604,6 @@ button.accountButton:hover,
   color: var(--color-text-2);
   font-weight: var(--weight-medium);
   white-space: nowrap;
-  transition:
-    background-color var(--duration-fast) ease,
-    color var(--duration-fast) ease;
 }
 
 .orgCrumb:hover {
@@ -667,9 +656,6 @@ button.accountButton:hover,
   font-weight: var(--weight-medium);
   white-space: nowrap;
   cursor: pointer;
-  transition:
-    background-color var(--duration-fast) ease,
-    color var(--duration-fast) ease;
 }
 
 .approvals svg {

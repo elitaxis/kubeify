@@ -76,7 +76,6 @@
   font-weight: var(--weight-medium);
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color var(--duration-fast) ease;
 }
 
 .crumbButton > span,
@@ -121,9 +120,6 @@
   font-weight: var(--weight-medium);
   white-space: nowrap;
   cursor: pointer;
-  transition:
-    background-color var(--duration-fast) ease,
-    border-color var(--duration-fast) ease;
 }
 
 .envButton:hover,
@@ -327,9 +323,6 @@
   font: inherit;
   text-align: start;
   cursor: pointer;
-  transition:
-    border-color var(--duration-fast) ease,
-    box-shadow var(--duration-fast) ease;
 }
 
 .tile:hover {
@@ -648,9 +641,6 @@
   background: none;
   color: var(--color-text-2);
   cursor: pointer;
-  transition:
-    background-color var(--duration-fast) ease,
-    color var(--duration-fast) ease;
 }
 
 .zoom button:hover:not(:disabled) {
@@ -811,7 +801,6 @@
   left: 5px;
   width: 2px;
   background: transparent;
-  transition: background-color var(--duration-fast) ease;
 }
 
 /* Quiet centered grip mark that becomes visible on hover/focus/drag so the handle is immediately discoverable. */

@@ -27,6 +27,10 @@
   gap: var(--space-6);
 }
 
+.grid2 + .specimens {
+  margin-top: var(--space-6);
+}
+
 .specimen {
   min-width: 0;
   padding-top: var(--space-3);
@@ -66,6 +70,7 @@
 
 .stack {
   display: grid;
+  align-content: start;
   gap: var(--space-4);
   min-width: 0;
 }
@@ -151,8 +156,8 @@
 .radius {
   display: inline-grid;
   place-items: center;
-  width: 3rem;
   height: 2rem;
+  padding: 0 var(--space-3);
   border: 1px solid var(--color-border-strong);
   background: var(--color-surface);
   color: var(--color-text-3);
@@ -229,6 +234,7 @@
 /* Positioned, so the visually hidden inputs of switches and checkboxes inside it scroll with it. */
 .matrixScroll {
   position: relative;
+  padding-bottom: var(--space-1);
   overflow-x: auto;
 }
 

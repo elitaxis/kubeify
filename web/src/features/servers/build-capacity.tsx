@@ -70,10 +70,10 @@ export function BuildCapacitySection({ server, canManage }: { server: Server; ca
           <NumberField value={draft.concurrency} onValueChange={(value: number | null) => set({ concurrency: value })} min={1} max={MAX_CONCURRENCY} step={1} format={{ useGrouping: false }} disabled={!canManage} />
         </FormField>
         <FormField label="CPU limit" description="For each build engine on this server. Leave empty for no limit." error={errors["build/cpus"] ?? errors.cpus} disabled={!canManage}>
-          <NumberField value={draft.cpus} onValueChange={(value: number | null) => set({ cpus: value })} min={0.1} step={0.001} buttonStep={0.5} unit="cores" format={{ useGrouping: false, maximumFractionDigits: 3 }} disabled={!canManage} />
+          <NumberField value={draft.cpus} onValueChange={(value: number | null) => set({ cpus: value })} min={0.1} step={0.001} arrowStep={0.5} unit="cores" format={{ useGrouping: false, maximumFractionDigits: 3 }} disabled={!canManage} />
         </FormField>
         <FormField label="Memory limit" description="For each build engine on this server. Leave empty for no limit." error={errors["build/memory_mb"] ?? errors.memory_mb} disabled={!canManage}>
-          <NumberField value={draft.memoryMb} onValueChange={(value: number | null) => set({ memoryMb: value })} min={512} step={1} buttonStep={512} unit="MB" format={{ useGrouping: false }} disabled={!canManage} />
+          <NumberField value={draft.memoryMb} onValueChange={(value: number | null) => set({ memoryMb: value })} min={512} step={1} arrowStep={512} unit="MB" format={{ useGrouping: false }} disabled={!canManage} />
         </FormField>
         <SaveBar canEdit={canManage} dirty={!sameDraft(draft, initial)} pending={saving} primary onDiscard={() => setDraft(initial)} />
       </form>

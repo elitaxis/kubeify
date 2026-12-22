@@ -18,7 +18,7 @@ export function ResourceBackupsSettings({ resource, canRead, level }: { resource
   const items = policies.data?.items ?? []
   const active = items.filter((item) => item.enabled && item.schedule).length
   return (
-    <Section id="backups" title="Backup schedules" layout="aside" level={level}>
+    <Section id="backups" title="Backup schedules" layout="aside" level={level} hideTitle={level === 3}>
       <div className={styles.stack}>
         <p className={styles.muted}>{!policies.data ? "Loading…" : items.length === 0 ? "No schedules yet." : `${plural(items.length, "schedule")}, ${active} running on a schedule.`}</p>
         <p>

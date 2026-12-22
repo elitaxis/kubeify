@@ -7,7 +7,7 @@ import styles from "./save-bar.module.css"
 export interface SaveBarProps {
   // Something in the section changed. The Save and Discard buttons appear only then (and while saving).
   dirty: boolean
-  // The save is running: Save shows the pending bar and nothing can be pressed twice.
+  // The save is running: Save shows its spinner and nothing can be pressed twice.
   pending?: boolean
   // Resets the draft to what is saved. Leave it out where a reset isn't trivial: the row shows Save only.
   onDiscard?: () => void
@@ -31,7 +31,7 @@ export function SaveBar({ dirty, pending = false, onDiscard, canEdit = true, sav
   const showing = dirty || pending
   if (!showing && !children) return null
   return (
-    <div className={styles.bar} data-save-bar="">
+    <div className={styles.bar} data-save-bar="" data-toast-clear="">
       {showing ? (
         <>
           <Button type="submit" variant={primary ? "primary" : "secondary"} pending={pending} disabled={saveDisabled}>

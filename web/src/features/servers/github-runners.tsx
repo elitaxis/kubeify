@@ -256,7 +256,7 @@ function RunnerForm({ server, path, settings }: { server: Server; path: string; 
             description={`Each job can use up to 2 CPUs and 4 GiB of memory, so this server can run at most ${maxSlots} ${maxSlots === 1 ? "job" : "jobs"} at once.`}
             error={maxSlots === 0 ? "This server needs at least 4 GiB of memory to run jobs." : slots !== null && slots > maxSlots ? "Lower the job limit to fit this server’s memory." : undefined}
           >
-            <NumberField value={slots} min={1} max={Math.max(1, maxSlots)} step={1} unit="jobs" disabled={saving || maxSlots === 0} onValueChange={setSlots} />
+            <NumberField value={slots} min={1} max={Math.max(1, maxSlots)} step={1} unit="jobs" stepper disabled={saving || maxSlots === 0} onValueChange={setSlots} />
           </FormField>
           <Disclosure title="Caches, Docker builds and service containers" summary={cacheChoices > 0 ? `${cacheChoices} on` : "All off"} defaultOpen={cacheChoices > 0}>
             <CheckboxField

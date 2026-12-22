@@ -4,7 +4,7 @@ import type { Route } from "next"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react"
-import { Button } from "@/components/ui/button"
+import { Button, buttonClass } from "@/components/ui/button"
 import { Disclosure } from "@/components/ui/disclosure"
 import { CheckboxField, FormField, RadioField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -317,7 +317,7 @@ function NewResourceForm({
     <>
       <PageHeader title="New resource" trail={resourceTrail(detail.project, environment)} meta={<span>in {environment.name}</span>} />
       <form
-        className={styles.panel}
+        className={styles.newForm}
         noValidate
         onSubmit={(event) => {
           event.preventDefault()
@@ -337,7 +337,7 @@ function NewResourceForm({
                 { value: "volume", label: "Storage" },
               ]}
             />
-            <div className={styles.formRow}>
+            <div className={styles.formPair}>
               <FormField label="Name" error={errorAt(errors, "name")}>
                 <TextInput name="resource-name" required value={name} onValueChange={(next: string) => setName(next)} autoFocus placeholder={kind === "database" ? "postgres" : "api"} />
               </FormField>
@@ -366,7 +366,7 @@ function NewResourceForm({
                   }}
                   options={engines.map((item) => ({ value: item.engine, label: item.label, description: `Port ${item.port}` }))}
                 />
-                <FormField label="Version" error={errorAt(errors, "version")}>
+                <FormField label="Version" width="sm" error={errorAt(errors, "version")}>
                   <SelectInput options={versions.map((item) => ({ value: item.version, label: item.default ? `${item.version} (default)` : item.version }))} value={chosenVersion} onValueChange={setVersion} />
                 </FormField>
               </div>
@@ -400,9 +400,9 @@ function NewResourceForm({
           </Section>
         ) : null}
 
-        <Section id="placement" title="Where it runs" description="All copies run on the same server." layout="aside">
+        <Section id="placement" title="Where it runs" layout="aside" hideTitle>
           <div className={styles.form}>
-            <FormField label="Server" error={errorAt(errors, "placement/server_id")}>
+            <FormField label="Server" width="md" description="All copies run on the same server." error={errorAt(errors, "placement/server_id")}>
               <SelectInput options={serverOptions} value={serverId} onValueChange={(next) => setServerId(next ?? "auto")} />
             </FormField>
             {onlineServers.length === 0 && servers.data ? <p className={styles.warning}>No servers yet. Add one under Servers before creating anything.</p> : null}
@@ -453,11 +453,11 @@ function NewResourceForm({
           </Section>
         ) : null}
 
-        <div className={styles.formActions}>
+        <div className={styles.submitBar} data-toast-clear="">
           <Button type="submit" variant="primary" disabled={!name.trim()} pending={pending}>
             Create {label}
           </Button>
-          <Link href={`/projects/${projectId}?environment=${encodeURIComponent(environment.slug)}` as Route} className="link muted">
+          <Link href={`/projects/${projectId}?environment=${encodeURIComponent(environment.slug)}` as Route} className={buttonClass({ variant: "ghost" })}>
             Cancel
           </Link>
           {failure ? (
@@ -465,7 +465,7 @@ function NewResourceForm({
               {failure}
             </p>
           ) : (
-            <p className={styles.note}>{kind === "database" ? "It starts right away." : kind === "volume" ? "" : "Nothing runs until you deploy it."}</p>
+            <p className={styles.note}>{!name.trim() ? "Give it a name." : kind === "database" ? "It starts right away." : kind === "volume" ? "" : "Nothing runs until you deploy it."}</p>
           )}
         </div>
       </form>

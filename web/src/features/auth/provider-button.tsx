@@ -4,7 +4,6 @@ import { KeyRound } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "@/lib/api"
 import type { ProviderKind, PublicProvider } from "@/lib/api/types"
-import { BarTrail } from "./auth-controls"
 import styles from "./auth.module.css"
 
 function GitHubMark() {
@@ -44,10 +43,9 @@ export async function startOAuth(
 
 export function ProviderButton({ provider, onStart }: { provider: PublicProvider; onStart: () => Promise<void> }) {
   return (
-    <Button size="lg" block className={styles.alt} onClick={onStart} pendingAnnouncement="Opening the provider">
+    <Button size="lg" block onClick={onStart} pendingAnnouncement="Opening the provider">
       <ProviderIcon kind={provider.kind} />
       Continue with {provider.name}
-      <BarTrail />
     </Button>
   )
 }

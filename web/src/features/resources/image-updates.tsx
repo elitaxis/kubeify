@@ -64,7 +64,7 @@ export function UpdatesSection({ canEdit, kubernetes }: { canEdit: boolean; kube
   const watches = watchesImages(resource)
   if (!watches && !strategy) return null
   return (
-    <Section id="updates" title="How updates happen" description={strategy ?? "Updates follow the strategy set under Cluster options."} layout="aside" level={3}>
+    <Section id="updates" title="How updates happen" description={strategy ?? "Updates follow the strategy set under Cluster options."} layout="aside" level={3} hideTitle>
       {watches ? <ImageUpdatesForm canEdit={canEdit} /> : null}
     </Section>
   )

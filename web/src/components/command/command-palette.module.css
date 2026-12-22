@@ -14,10 +14,6 @@
   font: inherit;
   text-align: start;
   cursor: pointer;
-  transition:
-    border-color var(--duration-fast) ease,
-    background-color var(--duration-fast) ease,
-    color var(--duration-fast) ease;
 }
 
 .trigger:hover {

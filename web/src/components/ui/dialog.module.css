@@ -17,20 +17,20 @@
   z-index: 51;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-5);
+  gap: var(--space-4);
   width: min(30rem, calc(100vw - 2rem));
   /* The UA caps modal dialogs at 100% - 2em; the phone sheet is full width. */
   max-width: none;
   height: fit-content;
   max-height: calc(100dvh - var(--space-8));
   margin: auto;
-  padding: var(--space-5) var(--space-5) 0;
+  padding: 1.25rem 1.25rem 0;
   overflow-wrap: anywhere;
   overflow-y: auto;
   /* Focus that scrolls the dialog stops above the sticky footer, never under it. */
-  scroll-padding-bottom: 5rem;
+  scroll-padding-bottom: 4.5rem;
   border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-xl);
   background: var(--color-surface);
   /* A pinned table column paints over what scrolls under it in this color. */
   --table-bg: var(--color-surface);
@@ -59,9 +59,9 @@
 }
 
 .title {
-  font-size: var(--text-lg);
+  font-size: var(--text-md);
   font-weight: var(--weight-semibold);
-  line-height: var(--leading-lg);
+  line-height: var(--leading-md);
   letter-spacing: var(--tracking-title);
 }
 
@@ -83,8 +83,8 @@
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--space-2);
-  margin: 0 calc(var(--space-5) * -1);
-  padding: var(--space-4) var(--space-5);
+  margin: var(--space-1) -1.25rem 0;
+  padding: var(--space-3) 1.25rem;
   border-top: 1px solid var(--color-border);
   background: var(--color-bg-sunken);
 }
@@ -117,7 +117,7 @@
     width: 100vw;
     height: 100dvh;
     max-height: 100dvh;
-    padding: max(var(--space-5), env(safe-area-inset-top)) var(--space-5) 0;
+    padding: max(1.25rem, env(safe-area-inset-top)) 1.25rem 0;
     border: 0;
     border-radius: 0;
     box-shadow: none;
@@ -136,7 +136,7 @@
 
   .footer {
     margin-top: auto;
-    padding: var(--space-3) var(--space-5) max(var(--space-3), env(safe-area-inset-bottom));
+    padding: var(--space-3) 1.25rem max(var(--space-3), env(safe-area-inset-bottom));
     border-radius: 0;
   }
 
@@ -156,7 +156,12 @@
   }
 }
 
+/* Three widths: 26rem for a question, 30rem for a form, 42rem for a form with a table or code in it. */
 @media (min-width: 48rem) {
+  .content[data-size="sm"] {
+    width: min(26rem, calc(100vw - 2rem));
+  }
+
   .content[data-size="lg"] {
     width: min(42rem, calc(100vw - 2rem));
   }

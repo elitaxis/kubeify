@@ -248,7 +248,7 @@ export function FlowFooter({ flow, action, more, environment, resumeBlocked = nu
   const disabled = running || (resumable ? Boolean(resumeBlocked) : created || Boolean(action.blocked))
   const fieldErrors = flow.phase === "failed" && flow.failed === "create" ? Object.entries(flow.fieldErrors) : []
   return (
-    <footer className={styles.foot}>
+    <footer className={styles.foot} data-toast-clear="">
       {flow.outcome?.kind === "refused" ? <RefusalNotice refusal={flow.outcome.refusal} environment={environment} /> : null}
       {flow.error && flow.phase === "failed" ? (
         <div className={styles.failure} role="alert">
