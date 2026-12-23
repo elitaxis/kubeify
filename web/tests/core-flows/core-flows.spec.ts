@@ -192,7 +192,7 @@ test.describe("signed in", () => {
     await open(page, "/settings/integrations/github")
     await page.getByRole("table", { name: "GitHub apps" }).getByRole("link").first().click()
     await settledPage(page)
-    await expect(page.getByRole("table", { name: "Recent deliveries" }).getByRole("row", { name: /push/ })).toBeVisible()
+    await expect(page.getByRole("table", { name: "Recent deliveries" }).getByRole("row", { name: /^Push / })).toBeVisible()
   })
 
   test("deploy: an image app, its variable and domain, reached through the edge", async ({ page }) => {
