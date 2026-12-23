@@ -29,7 +29,7 @@
 //! cancellation) re-applies the previous release — automatic rollback —
 //! and the deployment fails with "the previous release keeps serving".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -819,6 +819,7 @@ impl Run<'_> {
             &selector,
             &[Kind::ResourceQuota, Kind::LimitRange, Kind::NetworkPolicy],
             &env,
+            &BTreeSet::new(),
         )
         .await
         .map_err(|e| format!("pruning the environment: {e}"))?;
@@ -846,7 +847,7 @@ impl Run<'_> {
         prune: bool,
     ) -> Result<String, String> {
         let mut objects = self.ctx.render(releases, layout)?;
-        apply::hold_renamed_cron_jobs(&self.client, self.ns(), &mut objects)
+        let held = apply::hold_renamed_cron_jobs(&self.client, self.ns(), &mut objects)
             .await
             .map_err(|e| format!("checking renamed cron jobs: {e}"))?;
         // Allowed sources once more on what runs (the rendered images are
@@ -903,6 +904,7 @@ impl Run<'_> {
                 &l::resource_selector(self.ctx.resource.id.as_uuid()),
                 &Kind::PRUNED,
                 &objects,
+                &held,
             )
             .await
             .map_err(|e| format!("pruning: {e}"))?;

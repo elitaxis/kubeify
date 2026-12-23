@@ -1198,6 +1198,7 @@ async fn cron_rename_keeps_a_running_job(
 ) {
     use k8s_openapi::api::batch::v1::{CronJob, Job};
     use kubeify_server::k8s::labels as l;
+    use kubeify_server::k8s::lock::ResourceLock;
     let cron_id: Uuid = cron_id.parse().unwrap();
     let crons: Api<CronJob> = Api::namespaced(kube.clone(), ns);
     let jobs: Api<Job> = Api::namespaced(kube.clone(), ns);
@@ -1279,13 +1280,19 @@ async fn cron_rename_keeps_a_running_job(
         )
         .await
         .unwrap();
+    // Under the resource's lock, like the server's own passes: one of those
+    // running beside it could apply what it read before the run ended.
     let pass = || async {
-        Box::pin(kubeify_server::k8s::reconcile::reconcile_resource(
+        let lock = ResourceLock::acquire(&s.state().pool, res.id.as_uuid())
+            .await
+            .unwrap();
+        let p = Box::pin(kubeify_server::k8s::reconcile::reconcile_resource(
             s.state(),
             res,
         ))
-        .await
-        .unwrap()
+        .await;
+        lock.release().await;
+        p.unwrap()
     };
     let suspended = |c: &CronJob| c.spec.as_ref().and_then(|s| s.suspend) == Some(true);
 
@@ -1309,8 +1316,9 @@ async fn cron_rename_keeps_a_running_job(
         "the old CronJob's run over and pruned",
         Duration::from_secs(120),
         || async {
-            let p = pass().await;
-            p.pruned.iter().any(|k| k == &format!("CronJob/{legacy}"))
+            // The server's own pass may be the one that prunes it.
+            pass().await;
+            crons.get_opt(&legacy).await.unwrap().is_none()
         },
     )
     .await;

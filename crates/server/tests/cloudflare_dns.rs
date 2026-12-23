@@ -1191,13 +1191,18 @@ async fn installations_adoption_bulk_take_over_and_rule_order() {
     );
     // Authenticated Origin Pulls switched off at Cloudflare.
     m.set_setting(&zone, "tls_client_auth", json!("off"));
-    let before: Option<time::OffsetDateTime> = sqlx::query_scalar(
-        "UPDATE cloudflare_zone_state SET refreshed_at = now() - interval '1 hour'
-         RETURNING refreshed_at",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    // The zone was read long ago, so the next pass reads it again. Marked
+    // until the rules move: a pass already under way saves the time it
+    // loaded, which would put the refresh off.
+    let before = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let read_long_ago = || async {
+        sqlx::query("UPDATE cloudflare_zone_state SET refreshed_at = $1")
+            .bind(before)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+    read_long_ago().await;
     wait_for("Kubeify's rules last", || async {
         let r = m.phase_rules(&zone, PHASE);
         let last_other = r
@@ -1206,17 +1211,25 @@ async fn installations_adoption_bulk_take_over_and_rule_order() {
         let first_mine = r
             .iter()
             .position(|x| x["ref"].as_str().unwrap_or_default().starts_with(&prefix))?;
-        (first_mine > last_other).then_some(())
+        if first_mine > last_other {
+            return Some(());
+        }
+        read_long_ago().await;
+        None
     })
     .await;
     // Switched off by someone else: Kubeify turns it on again only while
     // a live name relies on Cloudflare's shared certificate.
-    let after: Option<time::OffsetDateTime> =
-        sqlx::query_scalar("SELECT refreshed_at FROM cloudflare_zone_state")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert!(after > before, "a real read moves refreshed_at");
+    // The pass saves what it read after it wrote the rules.
+    wait_for("a real read moves refreshed_at", || async {
+        let after: Option<time::OffsetDateTime> =
+            sqlx::query_scalar("SELECT refreshed_at FROM cloudflare_zone_state")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        (after > Some(before)).then_some(())
+    })
+    .await;
     let rules = m.phase_rules(&zone, PHASE);
     let theirs_now = rules
         .iter()
