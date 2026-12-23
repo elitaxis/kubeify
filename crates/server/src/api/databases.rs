@@ -233,10 +233,10 @@ pub const PUBLIC_WARNING: &str = "This database now accepts connections from the
 #[must_use]
 pub fn public_warning(engine: Engine) -> String {
     let tls = if engine.public_tls_required() {
-        "Its public port accepts only TLS connections, with a certificate from Kubeify's CA (verify it with the CA certificate shown with the connection details).".to_owned()
+        "Only encrypted connections can use the public port. Verify the server using the Kubeify certificate in the connection details.".to_owned()
     } else {
         format!(
-            "{} offers TLS on its public port with a certificate from Kubeify's CA, but it cannot refuse unencrypted connections there: a client that does not require TLS sends the password and data unencrypted. Use the public connection string (it requires TLS and verifies the certificate) with the CA certificate shown with the connection details.",
+            "{} supports encryption on the public port but also accepts unencrypted connections. Unless the client requires encryption, it sends the password and data in plain text. Use the public connection string and the Kubeify certificate in the connection details to require encryption and verify the server.",
             engine.label()
         )
     };
@@ -434,7 +434,7 @@ pub async fn create_database(
         fields.push(
             "slug",
             "name_reserved",
-            format!("'{s}' is reserved for variable references"),
+            format!("Kubeify reserves “{s}” for variable references. Choose another name."),
         );
     }
     let version = catalogue::lookup(req.engine, req.version.as_deref());
@@ -442,7 +442,7 @@ pub async fn create_database(
         fields.push(
             "version",
             "version_unknown",
-            "not in the catalogue (GET /databases/catalogue)",
+            "Choose a database from the list.",
         );
     }
     if let Err(e) = kubeify_core::node::validate_labels(&req.placement.labels) {
@@ -951,7 +951,7 @@ pub async fn renew_certificate(
     let spec: ResourceSpec = serde_json::from_value(r.spec.clone()).unwrap_or_default();
     if !s.public || !catalogue::tls_enabled(&spec) {
         return Err(crate::auth::with_reason(
-            CoreError::Conflict("the database is not public: it serves no certificate".into()),
+            CoreError::Conflict("A private database doesn’t serve a public certificate.".into()),
             "database_private",
         ));
     }
@@ -962,7 +962,7 @@ pub async fn renew_certificate(
         .is_some_and(|t| now - t < time::Duration::minutes(1))
     {
         return Err(crate::auth::with_reason(
-            CoreError::Conflict("renewed less than a minute ago".into()),
+            CoreError::Conflict("Wait a minute after renewal before trying again.".into()),
             "renewed_recently",
         ));
     }

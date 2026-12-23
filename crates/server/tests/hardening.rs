@@ -580,10 +580,10 @@ async fn linking_an_identity_needs_reauthentication_and_rotates_the_session() {
     );
     let mails = smtp.wait_for(mails_before + 1).await;
     assert!(
-        mails[mails_before..]
-            .iter()
-            .any(|m| m.data.contains("A new sign-in method was added")
-                && m.data.contains("Company SSO")),
+        mails[mails_before..].iter().any(|m| m
+            .data
+            .contains("Your Kubeify account has a new way to sign in")
+            && m.data.contains("Company SSO")),
         "{mails:?}"
     );
     assert_eq!(audit_rows(&db, "auth.identity_link").await.len(), 1);

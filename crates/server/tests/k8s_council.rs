@@ -115,7 +115,7 @@ async fn host_escape_needs_a_dedicated_target() {
         refused["detail"]
             .as_str()
             .unwrap_or_default()
-            .contains("dedicated to the org"),
+            .contains("reserved for it"),
         "{refused}"
     );
 

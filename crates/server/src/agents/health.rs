@@ -104,7 +104,7 @@ async fn sweep_servers(hub: &AgentHub) {
                     pool,
                     id,
                     "offline",
-                    "no heartbeat from the agent (or its control-plane instance stopped)",
+                    "The server stopped checking in or lost its connection to the main Kubeify server.",
                     Some(hub.instance_id()),
                 )
                 .await;
@@ -170,9 +170,7 @@ pub async fn expire_pending(hub: &AgentHub) -> usize {
                 id,
                 "pending_expired",
                 &format!(
-                    "removed: it enrolled but its agent never connected within {} (its mesh \
-                     address is released and its certificate revoked); create a new join \
-                     token to add it again",
+                    "Kubeify removed this server because it didn’t connect within {} of joining. Its private address is free and its certificate was revoked. Create a new join token to add it again.",
                     if hours >= 1 {
                         format!("{hours} h")
                     } else {
@@ -270,8 +268,7 @@ async fn certificates(hub: &AgentHub) {
                     id,
                     "cert_expiring",
                     &format!(
-                        "the agent's certificate expires at {not_after} and was not renewed; \
-                         check that the agent is running and can reach the control plane"
+                        "The Kubeify agent’s certificate expires at {not_after} and hasn’t been renewed. Check that the agent is running and can reach the main Kubeify server."
                     ),
                     Some(hub.instance_id()),
                 )

@@ -371,11 +371,11 @@ pub async fn sync_webhook_url(
     let a = load_app(&state, &caller, app_id).await?;
     caller.authorize(Permission::ProviderManage, &org_target(a.org_id))?;
     if a.state != "active" {
-        return Err(CoreError::Conflict("the app is not registered yet".into()).into());
+        return Err(CoreError::Conflict("Register the GitHub App first.".into()).into());
     }
     if state.config.server.public_base_url.is_none() {
         return Err(CoreError::Conflict(
-            "Kubeify has no public URL yet, so there is no webhook URL to give GitHub".into(),
+            "Set a public web address for Kubeify before connecting GitHub.".into(),
         )
         .into());
     }
@@ -469,7 +469,7 @@ pub async fn start_manifest(
     caller.authorize(Permission::ProviderManage, &org_target(org.id))?;
     let Some(base) = state.config.server.public_base_url.clone() else {
         return Err(CoreError::Conflict(
-            "Kubeify has no public URL yet, and GitHub must reach its webhook URL. An instance admin sets it by re-running kubeify install with --public-url https://<panel domain>".into(),
+            "GitHub needs a public address to send updates to Kubeify. Ask a Kubeify admin to run kubeify install again with --public-url https://<panel domain>.".into(),
         )
         .into());
     };
@@ -485,7 +485,7 @@ pub async fn start_manifest(
         return Err(ApiError::invalid_field(
             "name",
             "name_invalid",
-            "at most 34 characters (GitHub's limit)",
+            "Use up to 34 characters, GitHub’s limit.",
         ));
     }
     let owner = req
@@ -497,7 +497,7 @@ pub async fn start_manifest(
         return Err(ApiError::invalid_field(
             "organization",
             "github_login_invalid",
-            "a GitHub organization login",
+            "Enter the GitHub organization’s account name.",
         ));
     }
     let (st, hash) = app::new_state()?;
@@ -738,7 +738,7 @@ pub async fn import_app(
     if slug.is_empty() {
         return Err(ApiError::new(
             ErrorCode::Unavailable,
-            "GitHub returned no app slug",
+            "GitHub didn’t return the app’s short name.",
         ));
     }
     let (_, hash) = app::new_state()?;
@@ -973,7 +973,7 @@ pub async fn sync_installations(
     let a = load_app(&state, &caller, app_id).await?;
     caller.authorize(Permission::ProviderManage, &org_target(a.org_id))?;
     if a.state != "active" {
-        return Err(CoreError::Conflict("the app is not registered yet".into()).into());
+        return Err(CoreError::Conflict("Register the GitHub App first.".into()).into());
     }
     let found = client::list_app_installations(&state, &a)
         .await
@@ -1184,7 +1184,13 @@ pub async fn list_deliveries(
     let before = match q.before.as_deref() {
         Some(s) => Some(
             OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).map_err(
-                |_| ApiError::invalid_field("before", "time_invalid", "an RFC 3339 time"),
+                |_| {
+                    ApiError::invalid_field(
+                        "before",
+                        "time_invalid",
+                        "Enter a date and time with a time zone, such as 2026-01-01T12:00:00Z.",
+                    )
+                },
             )?,
         ),
         None => None,
@@ -1415,7 +1421,7 @@ pub async fn set_preview_settings(
         .is_some()
     {
         return Err(CoreError::Conflict(
-            "a preview environment cannot be a preview template".into(),
+            "Choose a regular environment as the preview template.".into(),
         )
         .into());
     }
@@ -1451,9 +1457,9 @@ pub async fn set_preview_settings(
         m.conn(),
         &outside,
         if s.enabled {
-            "fork previews were turned off for the template environment"
+            "Previews of forks are off for this template environment."
         } else {
-            "previews were turned off for the template environment"
+            "Previews are off for this template environment."
         },
     )
     .await?;

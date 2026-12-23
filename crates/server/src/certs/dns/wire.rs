@@ -68,17 +68,19 @@ pub async fn exchange(
     };
     let resp = tokio::time::timeout(EXCHANGE_TIMEOUT, run)
         .await
-        .map_err(|_| DnsError::Network(format!("DNS server {server} did not answer")))??;
+        .map_err(|_| DnsError::Network(format!("DNS server {server} didn’t answer.")))??;
     if resp.metadata.id != id || resp.metadata.message_type != MessageType::Response {
-        return Err(DnsError::Network("unexpected DNS answer".into()));
+        return Err(DnsError::Network(
+            "The DNS server returned an unexpected answer.".into(),
+        ));
     }
     Ok(resp)
 }
 
 /// A query message for `name`/`rtype` (`recursive`: RD set).
 pub fn query_message(name: &str, rtype: RecordType, recursive: bool) -> Result<Message, DnsError> {
-    let name =
-        Name::from_ascii(name).map_err(|e| DnsError::Config(format!("invalid name: {e}")))?;
+    let name = Name::from_ascii(name)
+        .map_err(|e| DnsError::Config(format!("Check the DNS name. Details: {e}")))?;
     let mut m = Message::new(rand::random::<u16>(), MessageType::Query, OpCode::Query);
     m.metadata.recursion_desired = recursive;
     m.add_query(Query::query(name, rtype));

@@ -401,7 +401,7 @@ pub fn on_refused(i: &OriginInputs) -> Option<OriginFinding> {
         return Some(OriginFinding::new(
             "kubernetes_node",
             "",
-            "this server is a Kubernetes node: its cluster's ingress owns ports 80 and 443, so Kubeify does not restrict them",
+            "This server belongs to a Kubernetes cluster. The cluster handles web traffic on ports 80 and 443, so Kubeify leaves those ports unrestricted.",
         ));
     }
     match &i.control_plane {
@@ -410,14 +410,14 @@ pub fn on_refused(i: &OriginInputs) -> Option<OriginFinding> {
         }) => Some(OriginFinding::new(
             "join_endpoint",
             "443/tcp",
-            "port 443 of this control-plane host also carries the join endpoint and the mesh relay, which servers reach directly, never through Cloudflare. Re-run `kubeify install --join-port 0` (servers then join through the dashboard port) or another join port, so the edge owns 443; then this can be turned on",
+            "Servers use port 443 on this main Kubeify server to join and exchange private traffic directly, outside Cloudflare. Run `kubeify install --join-port 0` again to use the dashboard port for joining, or choose another join port. Then the web router can use 443 and you can enable this setting.",
         )),
         Some(ControlPlaneInputs {
             edge_owns_443: None,
         }) => Some(OriginFinding::new(
             "edge_unknown",
             "",
-            "this control-plane host has not reported which Traefik owns port 443 yet",
+            "The main Kubeify server hasn’t reported which web router uses port 443 yet.",
         )),
         _ => None,
     }
@@ -485,7 +485,7 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
         CloudflareOnly::Auto if !i.behind_cloudflare => blockers.push(OriginFinding::new(
             "not_behind_cloudflare",
             "",
-            "the instance is not marked as behind Cloudflare",
+            "This Kubeify isn’t marked as using Cloudflare.",
         )),
         CloudflareOnly::Auto if unproxied => blockers.push(OriginFinding::new(
             "unproxied_name",
@@ -495,7 +495,7 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
         CloudflareOnly::Auto if i.names.is_empty() => blockers.push(OriginFinding::new(
             "no_names",
             "",
-            "this server's edge serves no web names",
+            "This server’s web router has no domains to serve.",
         )),
         CloudflareOnly::Auto | CloudflareOnly::On => {}
     }
@@ -512,7 +512,7 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
             blockers.push(OriginFinding::new(
                 "agent_too_old",
                 "",
-                "this server's agent is too old to apply a Cloudflare-only firewall; upgrade it",
+                "Update the Kubeify agent to limit web traffic to Cloudflare.",
             ));
         }
     }
@@ -536,7 +536,7 @@ pub fn plan(i: &OriginInputs) -> OriginPlan {
         exposures.push(OriginFinding::new(
             "join_endpoint",
             if shared { "443/tcp" } else { "" },
-            "as a control-plane host it answers the join endpoint and the bootstrap port directly (servers never connect through Cloudflare), which reveals its address",
+            "Other servers join this main Kubeify server directly and use its setup port outside Cloudflare, exposing its address.",
         ));
     }
     // Only the bootstrap port and the join endpoint use it: it never

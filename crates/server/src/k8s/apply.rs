@@ -198,13 +198,16 @@ pub async fn apply_all(
 /// A CronJob under the name a kept one had until 1.4.5 that still has a
 /// run in progress is suspended instead (deleting it would delete its
 /// running Jobs and kill the run); a later pass deletes it once the run
-/// is over ([`hold_renamed_cron_jobs`]).
+/// is over ([`hold_renamed_cron_jobs`]). `held` names the old CronJobs
+/// whose new one this pass applied suspended: they stay even when their
+/// run ended since, so the pass that deletes one also resumes its new one.
 pub async fn prune(
     client: &kube::Client,
     namespace: &str,
     selector: &str,
     kinds: &[Kind],
     keep: &[Object],
+    held: &BTreeSet<String>,
 ) -> Result<Vec<String>, kube::Error> {
     // The names kept CronJobs had until 1.4.5.
     let renamed: BTreeSet<String> = keep
@@ -230,7 +233,7 @@ pub async fn prune(
             if keep.contains(&key) {
                 continue;
             }
-            if kind == Kind::CronJob && renamed.contains(&name) && cron_running(&o.data) {
+            if kind == Kind::CronJob && old_cron_waits(&name, &o.data, &renamed, held) {
                 if !cron_suspended(&o.data) {
                     let body = serde_json::json!({"spec": {"suspend": true}});
                     match api
@@ -262,7 +265,8 @@ pub async fn prune(
 /// run): [`prune`] keeps the old one (suspended) until the run is over,
 /// and the reconciler's next pass after that applies the new one as
 /// rendered and deletes the old one. Changes `objects` in place, so the
-/// applied set's hash is the held one (resuming is not drift).
+/// applied set's hash is the held one (resuming is not drift). Returns the
+/// old names it held for, for [`prune`].
 ///
 /// # Errors
 ///
@@ -271,8 +275,9 @@ pub async fn hold_renamed_cron_jobs(
     client: &kube::Client,
     namespace: &str,
     objects: &mut [Object],
-) -> Result<(), kube::Error> {
+) -> Result<BTreeSet<String>, kube::Error> {
     let api = api_for(client, Kind::CronJob, Some(namespace));
+    let mut held = BTreeSet::new();
     for o in objects.iter_mut().filter(|o| o.kind == Kind::CronJob) {
         let Some(legacy) = o.legacy_name.clone().filter(|n| *n != o.name) else {
             continue;
@@ -299,9 +304,22 @@ pub async fn hold_renamed_cron_jobs(
             && let Some(spec) = o.body.get_mut("spec").and_then(Value::as_object_mut)
         {
             spec.insert("suspend".into(), Value::Bool(true));
+            held.insert(legacy);
         }
     }
-    Ok(())
+    Ok(held)
+}
+
+/// The CronJob `name`, not in the kept set, stays for now: it is the old
+/// name of a kept one and has a run in progress, or had one when this pass
+/// applied its new CronJob suspended (`held`).
+fn old_cron_waits(
+    name: &str,
+    cron: &Value,
+    renamed: &BTreeSet<String>,
+    held: &BTreeSet<String>,
+) -> bool {
+    held.contains(name) || (renamed.contains(name) && cron_running(cron))
 }
 
 /// A CronJob (its body, or a listed object's `data`) has active Jobs.
@@ -414,7 +432,7 @@ pub async fn remove_all(
     if volumes {
         kinds.push(Kind::PersistentVolumeClaim);
     }
-    prune(client, namespace, &selector, &kinds, &[]).await
+    prune(client, namespace, &selector, &kinds, &[], &BTreeSet::new()).await
 }
 
 /// Hash of an object set (sorted keys and bodies; drift detection).
@@ -717,7 +735,7 @@ pub async fn workload_progress(
     }
     if deadline {
         return Ok(Progress::Failed(
-            "the rollout made no progress within its deadline".into(),
+            "The update timed out without making progress.".into(),
         ));
     }
     if observed < generation {
@@ -751,7 +769,9 @@ pub async fn wait_workload(
     loop {
         let p = match workload_progress(client, ns, kind, name, resource).await {
             Ok(p) => p,
-            Err(e) => Progress::Waiting(format!("cannot read the workload: {e}")),
+            Err(e) => Progress::Waiting(format!(
+                "Kubeify couldn’t read the app settings. Details: {e}"
+            )),
         };
         match &p {
             Progress::Ready | Progress::Failed(_) => return p,
@@ -867,6 +887,21 @@ mod tests {
             serde_json::json!({"spec": {"concurrencyPolicy": "Forbid", "suspend": true}});
         assert!(cron_suspended(&disabled));
         assert!(!forbids_concurrent_runs(&disabled));
+    }
+
+    /// The run ending between the hold and the prune of one pass does not
+    /// delete the old CronJob: its new one was just applied suspended, and
+    /// only the next pass resumes it.
+    #[test]
+    fn an_old_cron_job_held_for_stays_until_the_next_pass() {
+        let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>();
+        let running = serde_json::json!({"status": {"active": [{"name": "run"}]}});
+        let ended = serde_json::json!({"status": {}});
+        let (renamed, none) = (names(&["old"]), names(&[]));
+        assert!(old_cron_waits("old", &ended, &renamed, &names(&["old"])));
+        assert!(old_cron_waits("old", &running, &renamed, &none));
+        assert!(!old_cron_waits("old", &ended, &renamed, &none));
+        assert!(!old_cron_waits("other", &running, &renamed, &none));
     }
 
     /// An IngressRoute is pruned before the Middlewares and the TLS

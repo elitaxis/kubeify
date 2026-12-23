@@ -2,7 +2,6 @@
 
 // The Phase 7 backup screens rendered from their real components with sample data, for review and
 // screenshots of populated states (the e2e server has no agent, so it never stores a backup).
-import { Archive, Plus } from "lucide-react"
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { PageHeader } from "@/components/ui/page-header"
@@ -164,6 +163,7 @@ export function BackupsOverviewSample() {
         backups={data.backups}
         destinations={data.destinations}
         missed={data.missed}
+        schedules={data.policies}
         now={now}
         history={
           <Section id="history" title="History">
@@ -187,21 +187,15 @@ export function ResourceBackupsSample() {
     <>
       <PageHeader
         title="postgres"
-        crumb="Backups"
         trail={[{ label: "Backups", href: backupRoutes.overview }]}
-        status={<Status tone="warning" label="Partly stored 2 hours ago" />}
+        status={<Status tone="warning" label="Missing a copy, 2 hours ago" />}
         meta={<span>Database</span>}
         topbarEnd={<SampleTag />}
-        actions={
-          <Button variant="primary">
-            <Archive aria-hidden="true" />
-            Back up now
-          </Button>
-        }
+        actions={<Button variant="primary">Back up now</Button>}
       />
       <div className={styles.page}>
         <SchedulesSection resource={data.resource} policies={data.policies} loading={false} destinations={data.destinations} kubernetes={false} canManage canRun now={now} creating={creating} onCreatingChange={setCreating} />
-        <Section id="history" title="Backups" description="Newest first. Pick one to restore it.">
+        <Section id="history" title="Backups" description="Newest first. Open one to restore it.">
           <BackupsTable label="Backups of postgres" rows={data.backups.filter((item) => item.resource_id === PG)} now={now} policyName={(id) => data.policies.find((policy) => policy.id === id)?.name} />
         </Section>
         <Section id="restores" title="Restores into this resource">
@@ -221,7 +215,6 @@ export function SelfBackupSample() {
       status={<Status tone={line.tone} label={line.label} />}
       actions={
         <Button variant="primary" disabled focusableWhenDisabled>
-          <Archive aria-hidden="true" />
           Back up now
         </Button>
       }
@@ -232,7 +225,7 @@ export function SelfBackupSample() {
         destinations={data.destinations}
         now={now}
         destinationsSection={
-          <Section id="instance-destinations" title="Destinations for Kubeify’s backups" actions={<Button size="sm"><Plus aria-hidden="true" />Add destination</Button>}>
+          <Section id="instance-destinations" title="Destinations for Kubeify’s backups" actions={<Button size="sm">Add destination</Button>}>
             <DestinationsTable rows={data.destinations.slice(0, 2)} loading={false} servers={data.servers} canManage instanceAdmin scope={{ kind: "instance" }} />
           </Section>
         }

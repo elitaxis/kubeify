@@ -1,14 +1,17 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
+import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import Link from "next/link"
 import { useState } from "react"
-import { Button } from "@/components/ui/button"
 import { DetailList } from "@/components/ui/detail-list"
 import { FormField, Segmented, TextInput } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
 import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
+import { announce } from "@/components/ui/announce"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { OriginFindings } from "@/features/shared/origin-findings"
@@ -18,17 +21,17 @@ import type { CloudflareOnly, Server, ServerOrigin, ServerRouting } from "@/lib/
 import { setCached, useApi } from "@/lib/data"
 import shared from "@/features/shared/screens.module.css"
 
-// The edge router's routing state and the address used for DNS hints and sslip.io-style names.
+// The web router's state and the address used for DNS hints and instant (sslip.io) addresses.
 export function ServerRoutingSection({ server, canManage }: { server: Server; canManage: boolean }) {
   const key = canManage ? `/servers/${server.id}/routing` : null
   const routing = useApi<ServerRouting>(key)
   if (!canManage) return null
   return (
-    <Section id="server-routing" title="Domains and edge router" layout="aside" description="Traefik on this server routes domains on ports 80 and 443 and owns published ports.">
+    <Section id="server-routing" title="Web traffic" layout="aside" description="Kubeify’s web router on this server handles ports 80 and 443 and apps’ published ports.">
       {routing.error ? (
         <LoadError error={routing.error} onRetry={() => routing.reload()} what="routing" />
       ) : routing.data ? (
-        <RoutingForm key={routing.data.public_address_override ? (routing.data.public_address ?? "") : ""} serverId={server.id} data={routing.data} />
+        <KeepDraft version={routing.data.public_address_override ? (routing.data.public_address ?? "") : ""}><RoutingForm serverId={server.id} data={routing.data} /></KeepDraft>
       ) : null}
       <CloudflareOnlyBlock serverId={server.id} />
     </Section>
@@ -38,25 +41,26 @@ export function ServerRoutingSection({ server, canManage }: { server: Server; ca
 function RoutingForm({ serverId, data }: { serverId: string; data: ServerRouting }) {
   const [address, setAddress] = useState(data.public_address_override ? (data.public_address ?? "") : "")
   const [error, setError] = useState<string | undefined>()
+  const [saving, setSaving] = useState(false)
   const current = data.public_address_override ? (data.public_address ?? "") : ""
   return (
     <div>
       <DetailList
         items={[
           {
-            term: "Routing",
+            term: "Web router",
             value: data.last_error ? (
               <Status tone="danger" label="Not applied" detail={data.last_error} />
             ) : data.revision === 0 ? (
               <Status tone="idle" label="Nothing routed here yet" />
             ) : data.in_sync ? (
-              <Status tone="success" label={`Up to date (revision ${data.applied_revision})`} />
+              <Status tone="success" label="Up to date" />
             ) : (
-              <Status tone="progress" label="Applying" live />
+              <Status tone="progress" label="Updating" live />
             ),
           },
-          { term: "Published", value: data.published.length ? <span className="mono">{data.published.join(", ")}</span> : "None" },
-          ...(data.front_door ? [{ term: "HTTPS", value: "Through the control plane’s Traefik on 443" }] : []),
+          { term: "Published ports", value: data.published.length ? <span className="mono">{data.published.join(", ")}</span> : "None" },
+          ...(data.front_door ? [{ term: "HTTPS", value: "Through the main Kubeify server (port 443)" }] : []),
         ]}
       />
       <form
@@ -64,29 +68,29 @@ function RoutingForm({ serverId, data }: { serverId: string; data: ServerRouting
         onSubmit={async (event) => {
           event.preventDefault()
           setError(undefined)
+          const attempt = startSave(event)
+          setSaving(true)
           try {
             const next = await api.put<ServerRouting>(`/servers/${serverId}/routing`, { public_address: address.trim() || null })
             setCached(`/servers/${serverId}/routing`, next)
-            notify.success(address.trim() ? `Public address set to ${address.trim()}` : "Public address detected automatically")
+            attempt.saved()
           } catch (caught) {
             const byField = fieldErrors(caught)
             setError(byField.public_address)
-            if (!byField.public_address) notify.error("Couldn’t save", { description: errorMessage(caught) })
+            attempt.failed(errorMessage(caught), byField.public_address)
+          } finally {
+            setSaving(false)
           }
         }}
       >
         <FormField
           label="Public address"
           error={error}
-          description={data.public_address && !data.public_address_override ? `Detected: ${data.public_address}. Set it when the server sits behind NAT.` : "Used for DNS hints and sslip.io-style names."}
+          description={data.public_address && !data.public_address_override ? `Detected as ${data.public_address}. Set it yourself if the server is behind NAT.` : "Shown as the address to point DNS records at, and used for instant addresses (sslip.io)."}
         >
           <TextInput mono value={address} onValueChange={(next: string) => setAddress(next)} spellCheck={false} placeholder={data.public_address ?? "203.0.113.7"} name="public-address" />
         </FormField>
-        <div className={shared.formActions}>
-          <Button type="submit" disabled={address.trim() === current}>
-            Save address
-          </Button>
-        </div>
+        <SaveBar dirty={address.trim() !== current} pending={saving} saveLabel="Save address" onDiscard={() => setAddress(current)} />
       </form>
     </div>
   )
@@ -106,9 +110,7 @@ function CloudflareOnlyBlock({ serverId }: { serverId: string }) {
     try {
       const next = await api.put<ServerOrigin>(key, { cloudflare_only: mode })
       setCached(key, next)
-      notify.success(next.cloudflare_only_active ? "Only Cloudflare reaches ports 80 and 443" : "Ports 80 and 443 stay open to everyone", {
-        description: next.cloudflare_only_active ? "The host firewall is updated within seconds." : next.blockers[0]?.message,
-      })
+      announce(next.cloudflare_only_active ? "Only Cloudflare reaches ports 80 and 443" : "Ports 80 and 443 stay open to everyone")
     } catch (caught) {
       notify.error("Couldn’t change it", { description: errorMessage(caught) })
     } finally {
@@ -121,11 +123,11 @@ function CloudflareOnlyBlock({ serverId }: { serverId: string }) {
         label="Cloudflare-only firewall"
         description={
           <>
-            Ports 80 and 443 accept only Cloudflare’s addresses, so visitors can’t reach this server around Cloudflare. Auto: once the instance is{" "}
+            Ports 80 and 443 accept only Cloudflare’s addresses, so visitors can’t go around Cloudflare. Automatic turns it on once this Kubeify is{" "}
             <Link className="link" href={"/settings/instance/domains#cloudflare" as Route}>
               behind Cloudflare
             </Link>{" "}
-            and every name this server answers is proxied.
+            and every name this server answers goes through Cloudflare.
           </>
         }
       >
@@ -137,7 +139,7 @@ function CloudflareOnlyBlock({ serverId }: { serverId: string }) {
             if (v === "auto" || v === "on" || v === "off") void change(v)
           }}
           options={[
-            { value: "auto", label: "Auto" },
+            { value: "auto", label: "Automatic" },
             { value: "on", label: "On", disabled: Boolean(o.on_refused) && o.cloudflare_only !== "on" },
             { value: "off", label: "Off" },
           ]}

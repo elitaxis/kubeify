@@ -39,26 +39,24 @@ pub const MAX_LABEL_LEN: usize = 63;
 #[non_exhaustive]
 pub enum DomainError {
     /// Empty input.
-    #[error("domain name is empty")]
+    #[error("Enter a domain name.")]
     Empty,
     /// Longer than [`MAX_DOMAIN_LEN`].
-    #[error("domain name is {0} characters long; the maximum is 253")]
+    #[error("This domain has {0} characters. Shorten it to 253 or fewer.")]
     TooLong(usize),
     /// Contains non-ASCII characters.
     #[error(
-        "domain name contains non-ASCII characters; submit internationalized names in punycode form (xn--...)"
+        "Use the encoded form of the international domain name (Punycode, starting with xn--)."
     )]
     NonAscii,
     /// Contains an empty label (`a..b`, leading dot).
-    #[error("domain name contains an empty label (consecutive or leading dots)")]
+    #[error("Remove the dot at the start of the domain or any repeated dots.")]
     EmptyLabel,
     /// A label is longer than [`MAX_LABEL_LEN`].
-    #[error("label '{0}' is longer than 63 characters")]
+    #[error("Shorten “{0}” to 63 characters or fewer.")]
     LabelTooLong(String),
     /// A label contains a character other than letters, digits or hyphen.
-    #[error(
-        "label '{label}' contains invalid character '{ch}'; only letters, digits and '-' are allowed"
-    )]
+    #[error("Remove “{ch}” from “{label}”. Use only letters, numbers and hyphens.")]
     InvalidChar {
         /// Offending label.
         label: String,
@@ -66,27 +64,29 @@ pub enum DomainError {
         ch: char,
     },
     /// A label starts or ends with a hyphen.
-    #[error("label '{0}' must not start or end with '-'")]
+    #[error("Remove the hyphen at the start or end of “{0}”.")]
     HyphenEdge(String),
     /// A label uses the reserved `??--` form without being an `xn--` A-label.
     #[error(
-        "label '{0}' has '--' in the third and fourth positions, which is reserved for punycode (xn--)"
+        "Change “{0}”. Only encoded international names starting with xn-- can have hyphens in positions three and four."
     )]
     ReservedHyphens(String),
     /// Only one label.
-    #[error("domain name must have at least two labels (e.g. example.com)")]
+    #[error("Enter a full domain name, such as example.com.")]
     SingleLabel,
     /// The TLD is all digits (looks like an IP address).
-    #[error("top-level label '{0}' is numeric; IP addresses are not domain names")]
+    #[error(
+        "The last part “{0}” can’t be all numbers. Enter a domain name instead of an IP address."
+    )]
     NumericTld(String),
     /// Wildcards are not allowed in this context.
-    #[error("wildcard domains are not allowed here")]
+    #[error("Enter one domain without a wildcard.")]
     WildcardNotAllowed,
     /// Wildcard is in a position other than the full left-most label.
-    #[error("'*' is only allowed as the entire left-most label (e.g. *.example.com)")]
+    #[error("Use * only at the start, followed by a dot, as in *.example.com.")]
     WildcardPosition,
     /// Wildcard directly above a TLD.
-    #[error("wildcard must be followed by at least two labels (e.g. *.example.com)")]
+    #[error("Enter a full domain after the wildcard, as in *.example.com.")]
     WildcardTooBroad,
 }
 

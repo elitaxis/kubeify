@@ -139,35 +139,62 @@ const SERVICE_KEYS: &[&str] = &[
 ];
 /// Keys refused because they weaken isolation, with the reason.
 const UNSAFE_KEYS: &[(&str, &str)] = &[
-    ("pid", "sharing a PID namespace is not allowed"),
-    ("ipc", "sharing an IPC namespace is not allowed"),
-    ("userns_mode", "changing the user namespace is not allowed"),
-    ("uts", "sharing the UTS namespace is not allowed"),
-    ("cgroup", "sharing the cgroup namespace is not allowed"),
-    ("cgroup_parent", "choosing the cgroup parent is not allowed"),
-    ("devices", "host devices cannot be passed to containers"),
-    ("device_cgroup_rules", "device cgroup rules are not allowed"),
+    (
+        "pid",
+        "Apps can’t share access to each other’s running processes through pid.",
+    ),
+    (
+        "ipc",
+        "Apps can’t share the same system messaging and memory settings through ipc.",
+    ),
+    (
+        "userns_mode",
+        "You can’t change how Docker matches app users to users on the server.",
+    ),
+    (
+        "uts",
+        "You can’t share the server’s system name with the app through uts.",
+    ),
+    (
+        "cgroup",
+        "You can’t change which resource groups the app can see.",
+    ),
+    (
+        "cgroup_parent",
+        "You can’t choose a parent group for the app’s resource limits.",
+    ),
+    ("devices", "Apps can’t use the server’s devices directly."),
+    (
+        "device_cgroup_rules",
+        "You can’t change which devices the app can access.",
+    ),
     (
         "security_opt",
-        "security options (seccomp, AppArmor) cannot be changed",
+        "You can’t change the server’s security settings for this app (seccomp or AppArmor).",
     ),
-    ("sysctls", "kernel parameters cannot be changed"),
+    (
+        "sysctls",
+        "You can’t change the server’s kernel settings here.",
+    ),
     (
         "volumes_from",
-        "mounting another container's volumes is not allowed",
+        "You can’t use another app’s storage volumes here.",
     ),
-    ("runtime", "choosing the container runtime is not allowed"),
+    ("runtime", "You can’t choose which program runs the app."),
     (
         "isolation",
-        "choosing the isolation technology is not allowed",
+        "You can’t change how Docker separates the app from the server.",
     ),
-    ("gpus", "GPU access is not supported"),
+    ("gpus", "Apps can’t use a GPU here."),
     (
         "oom_kill_disable",
-        "disabling the OOM killer is not allowed",
+        "You can’t prevent the server from stopping apps when it runs out of memory.",
     ),
-    ("links", "use service names instead of links"),
-    ("external_links", "external links are not supported"),
+    ("links", "Use service names instead of links."),
+    (
+        "external_links",
+        "Remove external_links. External links aren’t supported.",
+    ),
 ];
 
 /// How a compose service is built from the repository.
@@ -292,18 +319,22 @@ impl Errors {
 pub fn yaml_to_json(text: &str) -> Result<Value, String> {
     if text.len() > MAX_COMPOSE_BYTES {
         return Err(format!(
-            "the compose file is larger than {} KiB",
+            "Use a Compose file no larger than {} KiB.",
             MAX_COMPOSE_BYTES / 1024
         ));
     }
-    let mut v: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(text).map_err(|e| format!("not valid YAML: {e}"))?;
+    let mut v: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)
+        .map_err(|e| format!("Check the YAML in the Compose file. Details: {e}"))?;
     v.apply_merge()
-        .map_err(|e| format!("invalid merge key: {e}"))?;
-    let json = serde_json::to_value(&v).map_err(|e| format!("unsupported YAML: {e}"))?;
+        .map_err(|e| format!("Check the YAML merge key. Details: {e}"))?;
+    let json = serde_json::to_value(&v)
+        .map_err(|e| format!("Kubeify can’t read this YAML. Details: {e}"))?;
     // Bound the expanded size too (aliases can multiply a small file).
     if json.to_string().len() > MAX_COMPOSE_BYTES * 8 {
-        return Err("the compose file expands to too much data".into());
+        return Err(
+            "The Compose file is too large after expanding references. Reduce repeated sections."
+                .into(),
+        );
     }
     Ok(json)
 }
@@ -323,7 +354,7 @@ pub fn shell_split(s: &str) -> Result<Vec<String>, &'static str> {
                     match chars.next() {
                         Some('\'') => break,
                         Some(x) => cur.push(x),
-                        None => return Err("unclosed single quote"),
+                        None => return Err("Add the closing single quote."),
                     }
                 }
             }
@@ -339,10 +370,10 @@ pub fn shell_split(s: &str) -> Result<Vec<String>, &'static str> {
                                 cur.push('\\');
                                 cur.push(x);
                             }
-                            None => return Err("unclosed double quote"),
+                            None => return Err("Add the closing double quote."),
                         },
                         Some(x) => cur.push(x),
-                        None => return Err("unclosed double quote"),
+                        None => return Err("Add the closing double quote."),
                     }
                 }
             }
@@ -546,7 +577,9 @@ fn interpolate(
                     inner.push(x);
                 }
                 if !closed {
-                    return Err(format!("unclosed '${{' in '{s}'"));
+                    return Err(format!(
+                        "Close the variable reference starting with “${{” in “{s}”."
+                    ));
                 }
                 let (name, default, use_default_if_empty) =
                     if let Some((n, d)) = inner.split_once(":-") {
@@ -562,7 +595,7 @@ fn interpolate(
                     };
                 if !valid_arg_name(name) {
                     return Err(format!(
-                        "'${{{inner}}}' is not a supported variable reference"
+                        "Check the variable reference “${{{inner}}}”. Kubeify can’t read this format."
                     ));
                 }
                 match vars.get(name) {
@@ -677,10 +710,10 @@ fn command_list(v: &Value) -> Result<Vec<String>, &'static str> {
         Value::String(s) => shell_split(s),
         Value::Array(a) => a
             .iter()
-            .map(|x| scalar_string(x).ok_or("command arguments must be strings"))
+            .map(|x| scalar_string(x).ok_or("Use text for each command argument."))
             .collect(),
         Value::Null => Ok(Vec::new()),
-        _ => Err("a string or a list of strings"),
+        _ => Err("Enter text or a list of text values."),
     }
 }
 
@@ -707,11 +740,11 @@ fn parse_port_short(s: &str) -> Result<Port, String> {
         None => (s, "tcp".to_owned()),
     };
     if protocol != "tcp" && protocol != "udp" {
-        return Err(format!("'{s}': only tcp and udp ports are supported"));
+        return Err(format!("Use tcp or udp for “{s}”."));
     }
     let parts: Vec<&str> = if spec.starts_with('[') {
         return Err(format!(
-            "'{s}': binding a published port to a host IP is not supported (published ports go through the server's edge router)"
+            "“{s}” can’t use a specific server IP for a public port. The web router handles public ports."
         ));
     } else {
         spec.split(':').collect()
@@ -719,14 +752,16 @@ fn parse_port_short(s: &str) -> Result<Port, String> {
     let num = |p: &str| -> Result<u16, String> {
         if p.contains('-') {
             return Err(format!(
-                "'{s}': port ranges are not supported; list each port"
+                "List each port separately instead of using the range “{s}”."
             ));
         }
         p.trim()
             .parse::<u16>()
             .ok()
             .filter(|n| *n > 0)
-            .ok_or_else(|| format!("'{s}': '{p}' is not a port number"))
+            .ok_or_else(|| {
+                format!("“{p}” in “{s}” isn’t a port number. Use a number from 1 to 65535.")
+            })
     };
     match parts.as_slice() {
         [c] => Ok(Port {
@@ -740,9 +775,11 @@ fn parse_port_short(s: &str) -> Result<Port, String> {
             host: if h.is_empty() { Some(0) } else { Some(num(h)?) },
         }),
         [_, _, _] => Err(format!(
-            "'{s}': binding a published port to a host IP is not supported (published ports go through the server's edge router)"
+            "“{s}” can’t use a specific server IP for a public port. The web router handles public ports."
         )),
-        _ => Err(format!("'{s}' is not a valid port mapping")),
+        _ => Err(format!(
+            "Check the port settings in “{s}”. Use a port number or a pair such as 8080:80."
+        )),
     }
 }
 
@@ -767,12 +804,12 @@ pub fn parse(text: &str, ctx: &ParseContext) -> Result<ComposeStack, Vec<FieldEr
         }
         let msg = match k.as_str() {
             "networks" => {
-                "custom networks are not supported: every service of the stack shares one private network and reaches the others by service name"
+                "Remove custom networks. All services share a private network and can reach each other by name."
             }
             "secrets" | "configs" => {
-                "compose secrets and configs are not supported: use secret variables and file mounts of the resource"
+                "Replace Compose secrets and configs with secret variables and files on the resource."
             }
-            _ => "this top-level key is not supported",
+            _ => "Remove this setting from the top level of the Compose file.",
         };
         e.push(k, "compose_key_unsupported", msg);
     }
@@ -791,7 +828,7 @@ pub fn parse(text: &str, ctx: &ParseContext) -> Result<ComposeStack, Vec<FieldEr
                         e.push(
                             &format!("volumes/{name}"),
                             "compose_volume_unsupported",
-                            "volume drivers, options and external volumes are not supported; declare the volume without options",
+                            "Declare the storage volume without options. Custom drivers and external storage volumes aren’t supported.",
                         );
                     }
                     let norm = volume_name(name);
@@ -799,39 +836,43 @@ pub fn parse(text: &str, ctx: &ParseContext) -> Result<ComposeStack, Vec<FieldEr
                         e.push(
                             &format!("volumes/{name}"),
                             "compose_volume_name",
-                            format!("'{name}' cannot be used as a volume name: {err}"),
+                            format!("Choose another storage volume name instead of “{name}”. Details: {err}"),
                         );
                     }
                     if volumes.values().any(|n: &String| *n == norm) {
                         e.push(
                             &format!("volumes/{name}"),
                             "duplicate",
-                            format!("two volumes normalize to '{norm}'"),
+                            format!("Two storage volumes would have the same name, “{norm}”. Rename one."),
                         );
                     }
                     volumes.insert(name.clone(), norm);
                 }
             }
             Value::Null => {}
-            _ => e.push("volumes", "compose_invalid", "must be a mapping"),
+            _ => e.push(
+                "volumes",
+                "compose_invalid",
+                "Enter settings as key-value pairs.",
+            ),
         }
     }
     let Some(services) = top.get("services").and_then(Value::as_object) else {
         e.push(
             "services",
             "required",
-            "a compose file needs a services mapping",
+            "Add a services section with each service name and its settings.",
         );
         return Err(e.list);
     };
     if services.is_empty() {
-        e.push("services", "required", "define at least one service");
+        e.push("services", "required", "Add at least one service.");
     }
     if services.len() > MAX_SERVICES {
         e.push(
             "services",
             "too_many",
-            format!("at most {MAX_SERVICES} services"),
+            format!("Use up to {MAX_SERVICES} services."),
         );
     }
     let mut unknown = BTreeSet::new();
@@ -842,11 +883,15 @@ pub fn parse(text: &str, ctx: &ParseContext) -> Result<ComposeStack, Vec<FieldEr
             e.push(
                 &path,
                 "compose_service_name",
-                "service names are 1–40 lowercase letters, digits, '-' or '_' (they become host names)",
+                "Use 1 to 40 lowercase letters, digits, hyphens or underscores. Other services connect using this name.",
             );
         }
         let Some(obj) = raw.as_object() else {
-            e.push(&path, "compose_invalid", "a service must be a mapping");
+            e.push(
+                &path,
+                "compose_invalid",
+                "Enter the service settings as key-value pairs.",
+            );
             continue;
         };
         if let Some(s) = parse_service(name, obj, &path, ctx, &volumes, &mut unknown, &mut e) {
@@ -861,7 +906,7 @@ pub fn parse(text: &str, ctx: &ParseContext) -> Result<ComposeStack, Vec<FieldEr
                 e.push(
                     &format!("services/{}/depends_on", s.name),
                     "compose_unknown_service",
-                    format!("no service '{d}'"),
+                    format!("There’s no service named “{d}”. Check the name in depends_on."),
                 );
             }
         }
@@ -879,9 +924,9 @@ pub fn parse(text: &str, ctx: &ParseContext) -> Result<ComposeStack, Vec<FieldEr
                 &format!("services/{}/container_name", s.name),
                 "duplicate",
                 if other == c {
-                    format!("'{c}' is also a service name")
+                    format!("A service already uses the name “{c}”. Choose a different name.")
                 } else {
-                    format!("'{c}' is also the container_name of '{other}'")
+                    format!("“{other}” already uses “{c}” as its container_name. Choose a different name.")
                 },
             );
         }
@@ -897,7 +942,7 @@ pub fn parse(text: &str, ctx: &ParseContext) -> Result<ComposeStack, Vec<FieldEr
                     &format!("services/{}/ports", s.name),
                     "duplicate",
                     format!(
-                        "host port {h}/{} is also published by '{other}'",
+                        "“{other}” already uses server port {h}/{}. Choose another port.",
                         p.protocol
                     ),
                 );
@@ -910,7 +955,10 @@ pub fn parse(text: &str, ctx: &ParseContext) -> Result<ComposeStack, Vec<FieldEr
             e.push(
                 "services",
                 "compose_dependency_cycle",
-                format!("depends_on forms a cycle: {}", cycle.join(" → ")),
+                format!(
+                    "These services depend on each other. Change depends_on to break the loop: {}",
+                    cycle.join(" → ")
+                ),
             );
             out
         }
@@ -985,25 +1033,25 @@ fn parse_service(
             e.push(&format!("{path}/{k}"), "compose_key_unsafe", *why);
         } else {
             let msg = match k.as_str() {
-                "env_file" => {
-                    "env_file is not supported: add the variables to the resource instead"
-                }
+                "env_file" => "Add the variables to the resource instead of using env_file.",
                 "networks" => {
-                    "per-service networks are not supported: services reach each other by name on the stack's network"
+                    "Remove the network settings for this service. All services share one network and can connect by name."
                 }
                 "hostname" | "domainname" => {
-                    "host names are not supported: services are reachable by their service name"
+                    "Use the service name to connect. Custom server names aren’t supported."
                 }
-                "secrets" | "configs" => "use secret variables and file mounts of the resource",
+                "secrets" | "configs" => "Add secret variables and files to the resource instead.",
                 "extra_hosts" | "dns" | "dns_search" | "dns_opt" => {
-                    "custom DNS and host entries are not supported"
+                    "Remove custom DNS settings and server addresses."
                 }
-                "platform" => "set build.platforms on the resource instead",
-                "profiles" => "profiles are not supported; remove the service or the key",
-                "tmpfs" => "tmpfs mounts are not supported",
-                "logging" => "logging drivers are managed by Kubeify",
-                "stop_signal" => "the image's stop signal is used",
-                _ => "this key is not supported by Kubeify",
+                "platform" => "Choose the platforms on the resource using build.platforms.",
+                "profiles" => {
+                    "Remove profiles or remove the service. Kubeify doesn’t support Compose profiles."
+                }
+                "tmpfs" => "Remove tmpfs. Kubeify can’t use memory as temporary storage here.",
+                "logging" => "Remove this setting. Kubeify manages how logs are collected.",
+                "stop_signal" => "Remove stop_signal. Kubeify uses the stop signal from the image.",
+                _ => "Remove this setting. Kubeify doesn’t support it.",
             };
             e.push(&format!("{path}/{k}"), "compose_key_unsupported", msg);
         }
@@ -1020,7 +1068,7 @@ fn parse_service(
                 Ok(true) => e.push(
                     &format!("{path}/{k}"),
                     "compose_secret_outside_environment",
-                    "secret variables can only be interpolated into environment values",
+                    "Use secrets only in values under environment.",
                 ),
                 Ok(false) => {}
                 Err(m) => e.push(&format!("{path}/{k}"), "compose_interpolation", m),
@@ -1041,7 +1089,7 @@ fn parse_service(
                         e.push(
                             &format!("{path}/environment/{k}"),
                             "env_name_invalid",
-                            "letters, digits and '_', not starting with a digit or KUBEIFY_",
+                            "Use letters, digits and underscores. Don’t start with a digit or KUBEIFY_.",
                         );
                         continue;
                     }
@@ -1077,7 +1125,7 @@ fn parse_service(
             None => e.push(
                 &field("environment"),
                 "compose_invalid",
-                "a mapping or a list of KEY=VALUE",
+                "Use key-value pairs or a list of KEY=VALUE entries.",
             ),
         }
     }
@@ -1085,7 +1133,7 @@ fn parse_service(
     // Image or build.
     let image = obj.get("image").and_then(Value::as_str).map(str::to_owned);
     if obj.get("image").is_some_and(|v| !v.is_string()) {
-        e.push(&field("image"), "compose_invalid", "must be a string");
+        e.push(&field("image"), "compose_invalid", "Enter text.");
     }
     let build = match obj.get("build") {
         None => None,
@@ -1094,14 +1142,14 @@ fn parse_service(
                 e.push(
                     &field("build"),
                     "compose_build_needs_repository",
-                    "building needs the compose file to come from a repository; use an image or set the source's repository",
+                    "To build from source, choose a repository that contains the Compose file. Otherwise, choose an image.",
                 );
             }
             parse_build(b, &field("build"), &ctx.base_dir, e)
         }
     };
     if image.is_none() && build.is_none() {
-        e.push(path, "required", "set image or build");
+        e.push(path, "required", "Set image or build.");
     }
     spec.source = Some(Source::Image {
         image: if build.is_some() {
@@ -1126,13 +1174,13 @@ fn parse_service(
     if let Some(v) = obj.get("working_dir") {
         match v.as_str() {
             Some(s) => spec.working_dir = Some(s.to_owned()),
-            None => e.push(&field("working_dir"), "compose_invalid", "must be a string"),
+            None => e.push(&field("working_dir"), "compose_invalid", "Enter text."),
         }
     }
     if let Some(v) = obj.get("user") {
         match scalar_string(v) {
             Some(s) if !s.is_empty() => spec.user = Some(s),
-            _ => e.push(&field("user"), "compose_invalid", "must be a string"),
+            _ => e.push(&field("user"), "compose_invalid", "Enter text."),
         }
     }
 
@@ -1140,7 +1188,7 @@ fn parse_service(
     let mut ports: Vec<Port> = Vec::new();
     if let Some(v) = obj.get("ports") {
         let Some(list) = v.as_array() else {
-            e.push(&field("ports"), "compose_invalid", "must be a list");
+            e.push(&field("ports"), "compose_invalid", "Enter a list.");
             return None;
         };
         for (i, p) in list.iter().enumerate() {
@@ -1164,7 +1212,11 @@ fn parse_service(
                             } else {
                                 "compose_key_unsupported"
                             };
-                            e.push(&format!("{f}/{k}"), code, "not supported (published ports go through the server's edge router)");
+                            e.push(
+                                &format!("{f}/{k}"),
+                                code,
+                                "Remove this setting. The web router handles public ports.",
+                            );
                         }
                     }
                     let target = o
@@ -1179,7 +1231,7 @@ fn parse_service(
                                 e.push(
                                     &format!("{f}/published"),
                                     "compose_port",
-                                    "a single port number",
+                                    "Enter one port number.",
                                 );
                                 None
                             }
@@ -1199,11 +1251,15 @@ fn parse_service(
                         _ => e.push(
                             &format!("{f}/target"),
                             "compose_port",
-                            "a container port is required",
+                            "Enter the port the app listens on.",
                         ),
                     }
                 }
-                _ => e.push(&f, "compose_port", "a port mapping string or mapping"),
+                _ => e.push(
+                    &f,
+                    "compose_port",
+                    "Enter the ports as text or as key-value pairs.",
+                ),
             }
         }
     }
@@ -1216,12 +1272,12 @@ fn parse_service(
                         _ => e.push(
                             &format!("{path}/expose/{i}"),
                             "compose_port",
-                            "a container port",
+                            "Enter the port the app listens on.",
                         ),
                     }
                 }
             }
-            None => e.push(&field("expose"), "compose_invalid", "must be a list"),
+            None => e.push(&field("expose"), "compose_invalid", "Enter a list."),
         }
     }
     let mut seen_ports = BTreeSet::new();
@@ -1258,7 +1314,7 @@ fn parse_service(
                     parse_mount(m, &format!("{path}/volumes/{i}"), volumes, &mut spec, e);
                 }
             }
-            None => e.push(&field("volumes"), "compose_invalid", "must be a list"),
+            None => e.push(&field("volumes"), "compose_invalid", "Enter a list."),
         }
     }
 
@@ -1275,7 +1331,11 @@ fn parse_service(
             for d in a {
                 match d.as_str() {
                     Some(s) => depends_on.push(s.to_owned()),
-                    None => e.push(&field("depends_on"), "compose_invalid", "service names"),
+                    None => e.push(
+                        &field("depends_on"),
+                        "compose_invalid",
+                        "Use service names.",
+                    ),
                 }
             }
         }
@@ -1289,12 +1349,16 @@ fn parse_service(
                     e.push(
                         &format!("{path}/depends_on/{d}/condition"),
                         "compose_key_unsupported",
-                        "only service_started and service_healthy are supported (services start in dependency order, each health-gated)",
+                        "Use service_started or service_healthy. Kubeify waits for each service to be healthy before starting services that depend on it.",
                     );
                 }
             }
         }
-        Some(_) => e.push(&field("depends_on"), "compose_invalid", "a list or mapping"),
+        Some(_) => e.push(
+            &field("depends_on"),
+            "compose_invalid",
+            "Enter a list or key-value pairs.",
+        ),
     }
 
     // Restart.
@@ -1310,7 +1374,7 @@ fn parse_service(
                 e.push(
                     &field("restart"),
                     "compose_invalid",
-                    "no, always, unless-stopped or on-failure",
+                    "Choose no, always, unless-stopped or on-failure.",
                 );
                 RestartPolicy::default()
             }
@@ -1328,7 +1392,7 @@ fn parse_service(
             None => e.push(
                 &field("labels"),
                 "compose_invalid",
-                "a mapping or a list of KEY=VALUE",
+                "Use key-value pairs or a list of KEY=VALUE entries.",
             ),
         }
     }
@@ -1341,14 +1405,18 @@ fn parse_service(
             None => e.push(
                 &field("cpus"),
                 "compose_invalid",
-                "a number of CPUs, e.g. 0.5",
+                "Enter the number of CPUs, for example 0.5.",
             ),
         }
     }
     if let Some(m) = obj.get("mem_limit") {
         match parse_memory_mb(m) {
             Some(m) => limits.memory_mb = Some(m),
-            None => e.push(&field("mem_limit"), "compose_invalid", "a size, e.g. 512m"),
+            None => e.push(
+                &field("mem_limit"),
+                "compose_invalid",
+                "Enter a size such as 512m.",
+            ),
         }
     }
     if let Some(d) = obj.get("deploy") {
@@ -1361,7 +1429,7 @@ fn parse_service(
                             None => e.push(
                                 &format!("{path}/deploy/replicas"),
                                 "compose_invalid",
-                                "a whole number",
+                                "Enter a whole number.",
                             ),
                         },
                         "resources" => {
@@ -1369,7 +1437,7 @@ fn parse_service(
                                 e.push(
                                     &format!("{path}/deploy/resources"),
                                     "compose_invalid",
-                                    "a mapping",
+                                    "Enter key-value pairs.",
                                 );
                                 continue;
                             };
@@ -1382,7 +1450,7 @@ fn parse_service(
                                                 None => e.push(
                                                     &format!("{path}/deploy/resources/limits/cpus"),
                                                     "compose_invalid",
-                                                    "a number of CPUs",
+                                                    "Enter the number of CPUs.",
                                                 ),
                                             }
                                         }
@@ -1394,7 +1462,7 @@ fn parse_service(
                                                         "{path}/deploy/resources/limits/memory"
                                                     ),
                                                     "compose_invalid",
-                                                    "a size, e.g. 512M",
+                                                    "Enter a size such as 512M.",
                                                 ),
                                             }
                                         }
@@ -1405,7 +1473,7 @@ fn parse_service(
                                                 e.push(
                                                     &format!("{path}/deploy/resources/limits/{k}"),
                                                     "compose_key_unsupported",
-                                                    "only cpus and memory limits are supported",
+                                                    "Set limits only for cpus and memory.",
                                                 );
                                             }
                                         }
@@ -1415,7 +1483,7 @@ fn parse_service(
                                     other => e.push(
                                         &format!("{path}/deploy/resources/{other}"),
                                         "compose_key_unsupported",
-                                        "only limits are supported",
+                                        "Set only limits here.",
                                     ),
                                 }
                             }
@@ -1423,12 +1491,16 @@ fn parse_service(
                         other => e.push(
                             &format!("{path}/deploy/{other}"),
                             "compose_key_unsupported",
-                            "only deploy.replicas and deploy.resources are supported",
+                            "Use deploy.replicas for the number of copies or deploy.resources for limits. Remove other deploy settings.",
                         ),
                     }
                 }
             }
-            None => e.push(&field("deploy"), "compose_invalid", "a mapping"),
+            None => e.push(
+                &field("deploy"),
+                "compose_invalid",
+                "Enter key-value pairs.",
+            ),
         }
     }
     spec.limits = limits;
@@ -1438,7 +1510,7 @@ fn parse_service(
             None => e.push(
                 &field("stop_grace_period"),
                 "compose_invalid",
-                "a duration, e.g. 10s",
+                "Enter a duration such as 10s.",
             ),
         }
     }
@@ -1448,7 +1520,11 @@ fn parse_service(
         let mut out = Vec::new();
         if let Some(v) = obj.get(k) {
             let Some(list) = v.as_array() else {
-                e.push(&field(k), "compose_invalid", "a list of capabilities");
+                e.push(
+                    &field(k),
+                    "compose_invalid",
+                    "Enter a list of Docker permissions.",
+                );
                 return out;
             };
             for c in list {
@@ -1464,13 +1540,13 @@ fn parse_service(
                     e.push(
                         &field(k),
                         "compose_key_unsafe",
-                        format!("adding capability {name} is not allowed (only Docker's default set: {})", SAFE_CAPS.join(", ")),
+                        format!("You can’t add the “{name}” permission. Choose from Docker’s default permissions: {}", SAFE_CAPS.join(", ")),
                     );
                 } else {
                     e.push(
                         &field(k),
                         "compose_invalid",
-                        format!("unknown capability {name}"),
+                        format!("Docker permission “{name}” isn’t recognized. Check its name."),
                     );
                 }
             }
@@ -1484,7 +1560,11 @@ fn parse_service(
     match obj.get("privileged") {
         None | Some(Value::Bool(false)) => {}
         Some(Value::Bool(true)) => spec.privileged = true,
-        Some(_) => e.push(&field("privileged"), "compose_invalid", "true or false"),
+        Some(_) => e.push(
+            &field("privileged"),
+            "compose_invalid",
+            "Choose true or false.",
+        ),
     }
     match obj.get("network_mode").and_then(Value::as_str) {
         None => {}
@@ -1492,7 +1572,7 @@ fn parse_service(
         Some(_) => e.push(
             &field("network_mode"),
             "compose_key_unsupported",
-            "only the stack's own network is supported (network_mode: host is subject to the runtime policy)",
+            "Use the Compose project’s network. Using the server’s network directly (network_mode: host) depends on the safety rules.",
         ),
     }
     let read_only = obj
@@ -1506,7 +1586,7 @@ fn parse_service(
         e.push(
             &field("pull_policy"),
             "compose_key_unsupported",
-            "images are always pulled and pinned by digest",
+            "Kubeify always downloads images and keeps the exact version.",
         );
     }
 
@@ -1518,7 +1598,7 @@ fn parse_service(
             e.push(
                 &field("container_name"),
                 "compose_container_name",
-                "1–40 lowercase letters, digits, '-' or '_' (it becomes a host name on the stack's network)",
+                "Use 1 to 40 lowercase letters, digits, hyphens or underscores. Other services can connect using this name.",
             );
             None
         }
@@ -1566,7 +1646,7 @@ fn parse_build(b: &Value, field: &str, base: &str, e: &mut Errors) -> Option<Com
                     e.push(
                         &format!("{field}/{k}"),
                         "compose_key_unsupported",
-                        "only context, dockerfile, args and target are supported (secrets come from secret build variables; platforms from build.platforms)",
+                        "Use only context, dockerfile, args and target here. Set secrets in secret build variables and platforms in build.platforms.",
                     );
                 }
             }
@@ -1590,7 +1670,7 @@ fn parse_build(b: &Value, field: &str, base: &str, e: &mut Errors) -> Option<Com
                                 e.push(
                                     &format!("{field}/args/{k}"),
                                     "build_arg_invalid",
-                                    "letters, digits and '_'",
+                                    "Use letters, digits and underscores.",
                                 );
                             }
                         }
@@ -1598,7 +1678,7 @@ fn parse_build(b: &Value, field: &str, base: &str, e: &mut Errors) -> Option<Com
                     None => e.push(
                         &format!("{field}/args"),
                         "compose_invalid",
-                        "a mapping or a list of KEY=VALUE",
+                        "Use key-value pairs or a list of KEY=VALUE entries.",
                     ),
                 }
             }
@@ -1606,7 +1686,11 @@ fn parse_build(b: &Value, field: &str, base: &str, e: &mut Errors) -> Option<Com
             (context, dockerfile, args, target)
         }
         _ => {
-            e.push(field, "compose_invalid", "a context path or a mapping");
+            e.push(
+                field,
+                "compose_invalid",
+                "Enter a folder to build from or use key-value pairs.",
+            );
             return None;
         }
     };
@@ -1614,7 +1698,7 @@ fn parse_build(b: &Value, field: &str, base: &str, e: &mut Errors) -> Option<Com
         e.push(
             &format!("{field}/context"),
             "compose_build_context",
-            "the build context must be a path inside the repository",
+            "Choose a folder inside the repository to build from.",
         );
         return None;
     };
@@ -1623,7 +1707,7 @@ fn parse_build(b: &Value, field: &str, base: &str, e: &mut Errors) -> Option<Com
         e.push(
             &format!("{field}/dockerfile"),
             "compose_build_context",
-            "the Dockerfile must be a path inside the repository",
+            "Choose a Dockerfile inside the repository.",
         );
         return None;
     };
@@ -1631,7 +1715,7 @@ fn parse_build(b: &Value, field: &str, base: &str, e: &mut Errors) -> Option<Com
         e.push(
             &format!("{field}/dockerfile"),
             "compose_build_context",
-            "a path inside the repository",
+            "Choose a path inside the repository.",
         );
     }
     if let Some(t) = &target
@@ -1640,7 +1724,7 @@ fn parse_build(b: &Value, field: &str, base: &str, e: &mut Errors) -> Option<Com
         e.push(
             &format!("{field}/target"),
             "build_target_invalid",
-            "a stage name",
+            "Enter the build stage name.",
         );
     }
     Some(ComposeBuild {
@@ -1666,7 +1750,11 @@ fn parse_mount(
                 [src, dst] => (Some(*src), *dst, None),
                 [src, dst, mode] => (Some(*src), *dst, Some(*mode)),
                 _ => {
-                    e.push(field, "compose_volume", "use name:/path[:ro]");
+                    e.push(
+                        field,
+                        "compose_volume",
+                        "Use name:/path[:ro] to name the storage volume and its folder in the app.",
+                    );
                     return;
                 }
             };
@@ -1677,7 +1765,9 @@ fn parse_mount(
                     e.push(
                         field,
                         "compose_volume",
-                        format!("mount option '{other}' is not supported (use ro or rw)"),
+                        format!(
+                            "Replace “{other}” with ro for read-only access or rw to allow changes."
+                        ),
                     );
                     return;
                 }
@@ -1699,7 +1789,7 @@ fn parse_mount(
                     e.push(
                         &format!("{field}/{k}"),
                         "compose_key_unsupported",
-                        "only type, source, target and read_only are supported",
+                        "Use only type, source, target and read_only here.",
                     );
                 }
             }
@@ -1723,7 +1813,11 @@ fn parse_mount(
             )
         }
         _ => {
-            e.push(field, "compose_volume", "a volume string or mapping");
+            e.push(
+                field,
+                "compose_volume",
+                "Enter storage volume settings as text or key-value pairs.",
+            );
             return;
         }
     };
@@ -1740,7 +1834,7 @@ fn parse_mount(
                 None => e.push(
                     field,
                     "compose_volume_undeclared",
-                    format!("volume '{src}' is not declared under the top-level volumes key"),
+                    format!("Declare storage volume “{src}” under volumes at the top of the Compose file."),
                 ),
             }
         }
@@ -1752,24 +1846,24 @@ fn parse_mount(
         "relative" => e.push(
             field,
             "compose_bind_relative",
-            "bind mounts of repository or relative paths are not supported; use a named volume or a file mount of the resource",
+            "Use a named storage volume or add a file to the resource. Relative paths and repository folders aren’t supported.",
         ),
         "anonymous" => e.push(
             field,
             "compose_volume_anonymous",
-            "anonymous volumes are not supported; name the volume (name:/path) and declare it",
+            "Give the storage volume a name (name:/path) and declare it.",
         ),
         _ => e.push(
             field,
             "compose_volume",
-            "only named volumes are supported (tmpfs and other mount types are not)",
+            "Choose a named storage volume. Other storage types such as tmpfs aren’t supported.",
         ),
     }
 }
 
 fn parse_healthcheck(h: &Value, field: &str, e: &mut Errors) -> Option<HealthCheck> {
     let Some(o) = h.as_object() else {
-        e.push(field, "compose_invalid", "a mapping");
+        e.push(field, "compose_invalid", "Enter key-value pairs.");
         return None;
     };
     for k in o.keys() {
@@ -1786,7 +1880,7 @@ fn parse_healthcheck(h: &Value, field: &str, e: &mut Errors) -> Option<HealthChe
             e.push(
                 &format!("{field}/{k}"),
                 "compose_key_unsupported",
-                "not a supported health check key",
+                "Remove this setting. Kubeify doesn’t support it for health checks.",
             );
         }
     }
@@ -1808,7 +1902,7 @@ fn parse_healthcheck(h: &Value, field: &str, e: &mut Errors) -> Option<HealthChe
                     e.push(
                         &format!("{field}/test"),
                         "compose_invalid",
-                        "[\"CMD\", ...], [\"CMD-SHELL\", \"...\"] or a string",
+                        "Use [\"CMD\", ...], [\"CMD-SHELL\", \"...\"] or text.",
                     );
                     return None;
                 }
@@ -1818,7 +1912,7 @@ fn parse_healthcheck(h: &Value, field: &str, e: &mut Errors) -> Option<HealthChe
             e.push(
                 &format!("{field}/test"),
                 "compose_invalid",
-                "a list or string",
+                "Enter a list or text.",
             );
             return None;
         }
@@ -1830,7 +1924,7 @@ fn parse_healthcheck(h: &Value, field: &str, e: &mut Errors) -> Option<HealthChe
                 e.push(
                     &format!("{field}/{k}"),
                     "compose_invalid",
-                    "a duration, e.g. 10s",
+                    "Enter a duration such as 10s.",
                 );
                 default
             }),

@@ -288,16 +288,16 @@ impl fmt::Display for Version {
 /// A sentence explaining why the change is refused.
 pub fn check_upgrade(from: &Version, to: &Version) -> Result<(), String> {
     if to == from {
-        return Err(format!("the cluster already runs {to}"));
+        return Err(format!("The cluster already runs {to}."));
     }
     if to < from {
         return Err(format!(
-            "{to} is older than {from}; Kubeify does not downgrade clusters"
+            "{to} is older than {from}. Kubeify does not downgrade clusters."
         ));
     }
     if to.major != from.major || to.minor > from.minor + 1 {
         return Err(format!(
-            "{from} → {to} skips a minor version; upgrade one minor version at a time"
+            "Updating from {from} to {to} skips a minor version. Update one minor version at a time."
         ));
     }
     Ok(())
@@ -443,7 +443,10 @@ fn yaml_list(o: &mut String, key: &str, items: &[String]) {
 #[must_use]
 pub fn config_problem(c: &NodeConfig) -> Option<String> {
     if !super::is_dns_subdomain(&c.node_name) {
-        return Some(format!("'{}' is not a valid node name", c.node_name));
+        return Some(format!(
+            "Choose a valid server name instead of “{}”.",
+            c.node_name
+        ));
     }
     if c.flannel_iface.is_empty()
         || c.flannel_iface.len() > 15
@@ -452,31 +455,35 @@ pub fn config_problem(c: &NodeConfig) -> Option<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Some("the mesh interface name is not valid".to_owned());
+        return Some("Enter a valid name for the private network interface.".to_owned());
     }
     if c.cluster_init && (c.role != NodeRole::Server || c.server_url.is_some()) {
-        return Some("only the first server initialises the cluster".to_owned());
+        return Some("Only the first server can start a new cluster.".to_owned());
     }
     if !c.cluster_init && c.server_url.is_none() {
-        return Some("a joining node needs the address of a server".to_owned());
+        return Some("Enter a cluster manager’s address to join this server.".to_owned());
     }
     if let Some(u) = &c.server_url
         && !(u.starts_with("https://") && !u.contains(char::is_whitespace))
     {
-        return Some("the server address must be an https:// URL".to_owned());
+        return Some("Use a server address starting with “https://”.".to_owned());
     }
     for (k, v) in &c.labels {
         if k.is_empty() || k.contains(['=', ',', ' ']) || v.contains([',', ' ', '=']) {
-            return Some(format!("node label '{k}' is not valid"));
+            return Some(format!("Check the server label “{k}”."));
         }
     }
     for t in &c.taints {
         if !t.contains(':') || t.contains([',', ' ']) {
-            return Some(format!("taint '{t}' is not valid (key[=value]:Effect)"));
+            return Some(format!(
+                "Check the scheduling restriction “{t}”. Use key[=value]:Effect."
+            ));
         }
         let effect = t.rsplit(':').next().unwrap_or_default();
         if !matches!(effect, "NoSchedule" | "PreferNoSchedule" | "NoExecute") {
-            return Some(format!("taint '{t}' has an unknown effect"));
+            return Some(format!(
+                "The scheduling restriction “{t}” has an unknown effect."
+            ));
         }
     }
     None
@@ -733,7 +740,11 @@ mod tests {
     fn bad_configs_are_refused() {
         let mut c = server();
         c.cluster_init = false;
-        assert!(config_problem(&c).unwrap().contains("needs the address"));
+        assert!(
+            config_problem(&c)
+                .unwrap()
+                .contains("Enter a cluster manager’s address")
+        );
         let mut c = server();
         c.flannel_iface = "eth0; rm -rf".into();
         assert!(config_problem(&c).is_some());

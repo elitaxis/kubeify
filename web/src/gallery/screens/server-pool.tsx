@@ -2,7 +2,6 @@
 
 // The Phase 2 server screens rendered from their real components with sample data, for review and
 // screenshots before any server has joined. Nothing here talks to the API.
-import { Plus } from "lucide-react"
 import type { Route } from "next"
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
@@ -158,10 +157,10 @@ function history(now: number, latest: ServerMetrics): ServerMetrics[] {
 function events(now: number): ServerEvent[] {
   return [
     { id: 44, kind: "cert_superseded", message: "Refused an attempt from 192.0.2.66 to open a stream with a superseded certificate.", at: iso(now, 86_400_000 * 2) },
-    { id: 41, kind: "online", message: "Connected to the control plane.", at: iso(now, 86_400_000 * 6) },
+    { id: 41, kind: "online", message: "Connected to the main Kubeify server.", at: iso(now, 86_400_000 * 6) },
     { id: 40, kind: "offline", message: "No heartbeat for 90 seconds.", at: iso(now, 86_400_000 * 6 + 14 * MIN) },
     { id: 33, kind: "cert_renewed", message: "Certificate renewed, valid for 90 days.", at: iso(now, 86_400_000 * 9) },
-    { id: 2, kind: "online", message: "Connected to the control plane.", at: iso(now, 86_400_000 * 31 - MIN) },
+    { id: 2, kind: "online", message: "Connected to the main Kubeify server.", at: iso(now, 86_400_000 * 31 - MIN) },
     { id: 1, kind: "enrolled", message: "Joined with a join command from 198.51.100.7.", at: iso(now, 86_400_000 * 31) },
   ]
 }
@@ -234,16 +233,13 @@ export function ServerPoolSample() {
           <>
             <span>{plural(pool.length, "server")}</span>
             <span>
-              <Status tone="warning" label={`${look} need a look`} />
+              <Status tone="warning" label={`${look} ${look === 1 ? "needs" : "need"} attention`} />
             </span>
             <span>Updated just now</span>
           </>
         }
         actions={
-          <Button variant="primary">
-            <Plus aria-hidden="true" />
-            Add server
-          </Button>
+          <Button variant="primary">Add server</Button>
         }
       />
       <ServersTable servers={pool} now={now} hrefFor={() => sampleRoutes.host} />
@@ -277,7 +273,7 @@ export function ServerHostSample() {
               purposeHref={sampleRoutes.host}
             />
           ) : (
-            <p>Workloads, updates, the host shell and settings are shown on a real server.</p>
+            <p>Apps, updates, the server terminal and settings are shown on a real server.</p>
           )
         }
       </ResourceTabs>

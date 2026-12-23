@@ -18,26 +18,27 @@ export function TerminalTab() {
   const [picked, setPicked] = useState<string | null>(null)
   const container = picked ?? running[0]?.name ?? null
 
-  if (resource.kind === "volume") return <p className={styles.later}>Volumes have no shell. Browse their files under Settings.</p>
+  if (resource.kind === "volume") return <p className={styles.later}>Storage has no terminal. Browse its files under Settings.</p>
 
   const allowed = perms.can("terminal:open")
   const reason = !allowed
     ? "Your role can’t open terminals here."
     : !resource.current_deployment_id
-      ? "Deploy it first: there’s no container to open a shell in yet."
+      ? "Deploy it first. There’s no running app to open a terminal in yet."
       : !connected
-        ? "The server’s agent isn’t connected, so no shell can open."
+        ? "The server isn’t connected to Kubeify, so no terminal can open."
         : containers.data && running.length === 0
-        ? "No replica is running right now."
+        ? "No copy is running right now."
         : undefined
 
   return (
     <div className={styles.panel}>
+      <p className={styles.settingsNote}>A command line inside the running app, for looking around and fixing problems.</p>
       {running.length > 1 ? (
         <div className={styles.toolbar}>
           <div className={styles.filterSelect}>
-            <FormField label="Container">
-              <SelectInput options={running.map((item) => ({ value: item.name, label: `${item.name} (replica ${item.replica})` }))} value={container} onValueChange={setPicked} />
+            <FormField label="Copy">
+              <SelectInput options={running.map((item) => ({ value: item.name, label: `Copy ${item.replica} (${item.name})` }))} value={container} onValueChange={setPicked} />
             </FormField>
           </div>
         </div>
@@ -48,7 +49,7 @@ export function TerminalTab() {
         connectLabel="Open terminal"
         disabledReason={reason}
         open={async ({ cols, rows }) => socketUrl(`/resources/${resource.id}/terminal`, { container: container ?? undefined, cols, rows })}
-        footnote="Sessions are audited. They end after 15 minutes without input or after 8 hours. You can have 5 open at once."
+        footnote="Sessions are recorded in the audit log. They end after 15 minutes without typing or after 8 hours, and you can have 5 open at once."
       />
     </div>
   )

@@ -213,7 +213,7 @@ fn clean_name(name: &str) -> Result<String, ApiError> {
         return Err(invalid(
             "name",
             "invalid_name",
-            "use 1 to 100 characters without control characters",
+            "Use 1 to 100 characters without control characters.",
         ));
     }
     Ok(n.to_owned())
@@ -224,7 +224,7 @@ fn check_rate(rate: Option<i32>) -> Result<Option<i32>, ApiError> {
         Some(r) if !(1..=600).contains(&r) => Err(invalid(
             "rate_limit_per_minute",
             "out_of_range",
-            "between 1 and 600",
+            "Enter a number from 1 to 600.",
         )),
         r => Ok(r),
     }
@@ -433,8 +433,12 @@ pub async fn update_channel(
     ApiJson(req): ApiJson<UpdateChannel>,
 ) -> Result<Json<ChannelSaved>, ApiError> {
     let c = load_managed(&state, &caller, id).await?;
-    let kind = ChannelKind::parse(&c.kind)
-        .ok_or_else(|| ApiError::new(ErrorCode::Internal, "unknown channel kind"))?;
+    let kind = ChannelKind::parse(&c.kind).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::Internal,
+            "Choose a supported notification channel.",
+        )
+    })?;
     let name = match &req.name {
         Some(n) => clean_name(n)?,
         None => c.name.clone(),
@@ -444,7 +448,7 @@ pub async fn update_channel(
         return Err(invalid(
             "rotate_signing_secret",
             "not_applicable",
-            "only generic webhooks have a signing secret",
+            "Only generic webhooks have a signing secret.",
         ));
     }
     let mut config = c.config.as_object().cloned().unwrap_or_default();
@@ -676,35 +680,35 @@ async fn validate_rules(
     let mut f = Fields::default();
     let mut seen = std::collections::HashSet::new();
     if rules.len() > 200 {
-        f.push("rules", "too_many", "at most 200 rules");
+        f.push("rules", "too_many", "Add up to 200 rules.");
     }
     for (i, r) in rules.iter().enumerate() {
         if !channels.iter().any(|c| c.id == r.channel_id) {
             f.push(
                 &format!("rules/{i}/channel_id"),
                 "not_found",
-                "no such channel in this organization",
+                "Choose a channel from this organization.",
             );
         }
         if !seen.insert(r.channel_id) {
             f.push(
                 &format!("rules/{i}/channel_id"),
                 "duplicate",
-                "one rule per channel",
+                "Add only one rule per channel.",
             );
         }
         if r.events.is_empty() && !project {
             f.push(
                 &format!("rules/{i}/events"),
                 "required",
-                "choose at least one event",
+                "Choose at least one event.",
             );
         }
         if r.events.len() > 64 {
             f.push(
                 &format!("rules/{i}/events"),
                 "too_many",
-                "at most 64 entries",
+                "Add up to 64 entries.",
             );
         }
         for (j, e) in r.events.iter().enumerate() {
@@ -712,7 +716,7 @@ async fn validate_rules(
                 f.push(
                     &format!("rules/{i}/events/{j}"),
                     "unknown_event",
-                    format!("'{e}' is not an event kind or group (see the catalogue)"),
+                    format!("Choose an event or group from the list instead of “{e}”."),
                 );
             }
         }
@@ -983,7 +987,7 @@ async fn personal_view(
     let uid = caller.user_id().ok_or_else(|| {
         ApiError::new(
             ErrorCode::PermissionDenied,
-            "only users have personal settings",
+            "Sign in as a user to change personal settings.",
         )
     })?;
     let user = kubeify_db::tenancy::get_user(&state.pool, uid)
@@ -1040,30 +1044,30 @@ pub async fn set_personal(
     let uid = caller.user_id().ok_or_else(|| {
         ApiError::new(
             ErrorCode::PermissionDenied,
-            "only users have personal settings",
+            "Sign in as a user to change personal settings.",
         )
     })?;
     let mut f = Fields::default();
     if req.email_events.len() > 64 {
-        f.push("email_events", "too_many", "at most 64 entries");
+        f.push("email_events", "too_many", "Add up to 64 entries.");
     }
     for (i, e) in req.email_events.iter().enumerate() {
         if !event::valid_selector(e) {
             f.push(
                 &format!("email_events/{i}"),
                 "unknown_event",
-                format!("'{e}' is not an event kind or group"),
+                format!("Choose an event or group from the list instead of “{e}”."),
             );
         } else if e == "security.*" || e.starts_with("security.") {
             f.push(
                 &format!("email_events/{i}"),
                 "always_on",
-                "security alerts about your account are always emailed",
+                "Kubeify always emails you about security alerts for your account.",
             );
         }
     }
     if req.muted_projects.len() > 500 {
-        f.push("muted_projects", "too_many", "at most 500 projects");
+        f.push("muted_projects", "too_many", "Choose up to 500 projects.");
     }
     f.finish()?;
     let mut events = req.email_events.clone();
@@ -1167,7 +1171,11 @@ async fn deliveries(
 ) -> Result<DeliveryList, ApiError> {
     let limit = q.limit.unwrap_or(50);
     if !(1..=200).contains(&limit) {
-        return Err(invalid("limit", "out_of_range", "between 1 and 200"));
+        return Err(invalid(
+            "limit",
+            "out_of_range",
+            "Enter a number from 1 to 200.",
+        ));
     }
     if let Some(b) = &q.before {
         let (at, id) = decode_delivery_cursor(b).ok_or_else(|| {
@@ -1185,7 +1193,7 @@ async fn deliveries(
             return Err(invalid(
                 "status",
                 "invalid_status",
-                "pending, sent, failed, suppressed or skipped",
+                "Choose pending, sent, failed, suppressed or skipped.",
             ));
         }
         f.status = Some(s.clone());
@@ -1313,7 +1321,7 @@ pub async fn list_my_deliveries(
     let uid = caller.user_id().ok_or_else(|| {
         ApiError::new(
             ErrorCode::PermissionDenied,
-            "only users have personal notifications",
+            "Sign in as a user to view personal notifications.",
         )
     })?;
     let f = DeliveryFilter {

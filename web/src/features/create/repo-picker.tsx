@@ -1,6 +1,6 @@
 "use client"
 
-import { ExternalLink, LoaderCircle, RefreshCw } from "lucide-react"
+import { ExternalLink, LoaderCircle } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { buttonClass } from "@/components/ui/button-class"
@@ -91,7 +91,6 @@ export function RepoPicker({ ctx, deployedIn, onChoose }: { ctx: StepContext; de
                 ) : null}
                 {canSync ? (
                   <Button onClick={() => void askAgain()}>
-                    <RefreshCw aria-hidden="true" />
                     Ask GitHub again
                   </Button>
                 ) : null}
@@ -99,8 +98,8 @@ export function RepoPicker({ ctx, deployedIn, onChoose }: { ctx: StepContext; de
             }
           >
             {canSync
-              ? "The installation was asked for its list and reports none. On GitHub, open the app’s installation settings and give it access to the repositories to deploy, then ask again."
-              : "The installation lists none. Owners and admins can give the app access to repositories on GitHub and sync the list; ask one of them."}
+              ? "GitHub reports no repositories for the app. On GitHub, open the app’s installation settings and give it access to the repositories you want to deploy, then ask again."
+              : "GitHub reports no repositories for the app. Ask an organization owner or admin to give it access to repositories on GitHub and refresh the list."}
           </Notice>
         )}
         {syncError ? (

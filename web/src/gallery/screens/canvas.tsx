@@ -1,6 +1,6 @@
 "use client"
 
-import { Maximize2, Minimize2, Plus, X } from "lucide-react"
+import { Maximize2, Minimize2, X } from "lucide-react"
 import type { Route } from "next"
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react"
 import { ActivityFeed } from "@/components/ui/activity"
@@ -44,8 +44,8 @@ function sampleNodes(now: number, deploying: boolean): CanvasNode[] {
       ...(deploying ? { progress: { number: 1483, stage: 1, done: [true, false, false, false, false], startedAt: now - 72_000 } } : { pending: { age: "7 min" } }),
     },
     base("worker", "app", "App", "worker:4.12.1", "42 minutes ago", "warning", "Degraded, 1 of 2 healthy"),
-    base("postgres", "database", "Database", "postgres:17.2", "14 days ago", "success", "Running, primary + 1 replica"),
-    base("nightly-report", "cron", "Cron job", "report:1.4.0", "9 hours ago", "idle", "Idle, next run 02:00 UTC"),
+    base("postgres", "database", "Database", "postgres:17.2", "14 days ago", "success", "Running, main copy + 1 standby"),
+    base("nightly-report", "cron", "Scheduled job", "report:1.4.0", "9 hours ago", "idle", "Idle, next run 02:00 UTC"),
   ]
 }
 
@@ -57,7 +57,7 @@ const edges: Edge[] = [
 ]
 
 const environments = [
-  { slug: "production", name: "production", protected: true, tone: "warning" as const, summary: "1 degraded", count: 5 },
+  { slug: "production", name: "production", protected: true, tone: "warning" as const, summary: "1 partly working", count: 5 },
   { slug: "staging", name: "staging", protected: false, tone: "success" as const, summary: "All running", count: 5 },
   { slug: "preview-482", name: "preview-482", protected: false, tone: "progress" as const, summary: "Deploying from pull request #482", count: 2 },
 ]
@@ -151,10 +151,9 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
                       </kbd>
                     ) : null}
                 <span className={styles.headerFacts}>
-                  <span className={styles.headerEnv}>production</span>
                   <span>5 resources</span>
                   <span className={styles.headerStatus}>
-                    <StatusDot tone="warning" />1 degraded
+                    <StatusDot tone="warning" />1 partly working
                   </span>
                 </span>
               </div>
@@ -168,7 +167,6 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
                   setAddOpen(true)
                 }}
               >
-                <Plus aria-hidden="true" />
                 <span>New resource</span>
                 {keys ? (
                   <kbd aria-hidden="true" data-shortcut-hint="">
@@ -181,7 +179,7 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
           <div className={styles.phoneList}>
             <div className={styles.phoneApprovals}>
               {deploying ? null : (
-                <Section id="sample-phone-approvals" title="Waiting for approval" description="1">
+                <Section id="sample-phone-approvals" title="Waiting for approval">
                   <ApprovalCard
                     id="sample-phone-approval"
                     title="Deploy api 4.12.1 to production"
@@ -201,7 +199,7 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
               <h2>Resources</h2>
               <span className={styles.quiet}>5</span>
               <span className={styles.phoneSummary}>
-                <StatusDot tone="warning" />1 degraded
+                <StatusDot tone="warning" />1 partly working
               </span>
             </div>
             <PhoneRows label="Resources in production" nodes={nodes} onOpen={onOpen} />
@@ -265,9 +263,9 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
           <PanelShell ref={panelRef} kind="activity" labelledBy="sample-activity-title" modal={false} resize={resize}>
             <div className={styles.activityHead}>
               <h2 id="sample-activity-title" tabIndex={-1} className={styles.activityTitle}>
-                Activity
+                Approvals and activity
               </h2>
-              <span className={styles.quiet}>larchwood · all environments</span>
+              <span className={styles.quiet}>All environments</span>
               <div className={styles.activityActions}>
                 <Hint
                   hint={resize.maximized ? "Restore panel size" : "Maximize panel"}
@@ -280,13 +278,13 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
                 >
                   {resize.maximized ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
                 </Hint>
-                <Hint hint="Close (Esc)" side="bottom" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close activity" onClick={() => setActivityOpen(false)}>
+                <Hint hint="Close (Esc)" side="bottom" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close approvals and activity" onClick={() => setActivityOpen(false)}>
                   <X aria-hidden="true" />
                 </Hint>
               </div>
             </div>
             <div className={styles.activityBody}>
-              <Section id="sample-approvals" title="Waiting for approval" description="1">
+              <Section id="sample-approvals" title="Waiting for approval">
                 <ApprovalCard
                   id="sample-approval"
                   title="Deploy api 4.12.1 to production"

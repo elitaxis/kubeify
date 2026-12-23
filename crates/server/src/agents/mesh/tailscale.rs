@@ -168,7 +168,7 @@ impl TailscaleMesh {
             &mut *tx,
             server,
             "mesh_auth_key_sent",
-            "the Tailscale auth key was sent to the agent (once per enrollment or re-key)",
+            "Kubeify sent the Tailscale key to the server. It sends the key once when a server joins or gets a new key.",
             None,
         )
         .await?;
@@ -270,7 +270,7 @@ impl TailscaleMesh {
             &mut *conn,
             server,
             "mesh_address_rejected",
-            &format!("refused the reported tailnet address {addr}: {why}"),
+            &format!("Kubeify rejected the Tailscale address {addr}. Details: {why}"),
             None,
         )
         .await?;
@@ -402,7 +402,7 @@ impl MeshAllocator for TailscaleMesh {
                 server,
                 stored,
                 addr,
-                &format!("the server already reported {old}; re-key it to change its address"),
+                &format!("The server already uses {old}. Give it a new key to change its address."),
             )
             .await;
         }

@@ -173,11 +173,11 @@ impl Stats {
 #[derive(Debug, thiserror::Error)]
 pub enum ContextError {
     /// Not a (compressed) tar archive, or a damaged one.
-    #[error("the build context is not a valid tar archive: {0}")]
+    #[error("Upload the build files as a valid tar archive. Details: {0}")]
     Malformed(String),
     /// An entry path that is absolute, has `..`, control characters or is
     /// too long or deep.
-    #[error("the build context has an unsafe path {path:?}: {reason}")]
+    #[error("The build files contain an unsafe path {path:?}. Details: {reason}")]
     PathInvalid {
         /// The path (lossy, shortened).
         path: String,
@@ -186,7 +186,7 @@ pub enum ContextError {
     },
     /// A link that leads outside the context, or a hard link to something
     /// that is not an earlier file.
-    #[error("the build context has a link {path:?} that {reason}")]
+    #[error("The build files contain a link {path:?} that {reason}.")]
     LinkInvalid {
         /// The link's path.
         path: String,
@@ -194,9 +194,7 @@ pub enum ContextError {
         reason: &'static str,
     },
     /// A device, FIFO or other special entry.
-    #[error(
-        "the build context has {path:?}, a {kind} (only files, directories and links are allowed)"
-    )]
+    #[error("Remove {path:?} ({kind}). Only files, folders and links are allowed.")]
     EntryType {
         /// The entry's path.
         path: String,
@@ -204,18 +202,18 @@ pub enum ContextError {
         kind: &'static str,
     },
     /// Too many entries.
-    #[error("the build context has more than {0} files and directories")]
+    #[error("Upload at most {0} files and folders.")]
     TooManyFiles(u64),
     /// Too much content.
-    #[error("the build context unpacks to more than {0} bytes")]
+    #[error(
+        "The build files exceed {0} bytes when unpacked. Exclude unnecessary files in .dockerignore."
+    )]
     TooLarge(u64),
     /// Its paths take more than the path budget.
-    #[error(
-        "the build context's paths take more than {0} bytes; use fewer or shorter paths (.dockerignore)"
-    )]
+    #[error("The file paths exceed {0} bytes. Shorten them or exclude files in .dockerignore.")]
     PathsTooLarge(u64),
     /// Writing the normalized archive failed (the reader went away).
-    #[error("cannot write the build context: {0}")]
+    #[error("Kubeify couldn’t save the build files. Details: {0}")]
     Write(String),
 }
 
@@ -309,7 +307,7 @@ pub fn check_symlink_target(path: &str, raw: &[u8]) -> Result<String, ContextErr
         }
     }
     if ups > depth {
-        return Err(bad("points outside the build context"));
+        return Err(bad("points outside the folder to build from"));
     }
     let mut out: Vec<&str> = std::iter::repeat_n("..", ups).collect();
     out.extend(names);

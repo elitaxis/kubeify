@@ -59,6 +59,19 @@ const pairs = [
   ["color-warn", "color-surface", UI, "dot on a canvas tile: warning"],
   ["color-busy", "color-surface", UI, "dot and stage bar on a canvas tile: in progress"],
   ["color-ink", "color-surface", UI, "selected tile edge, finished stage bar"],
+  // Controls (n89): disabled labels, the chosen segment, the hairline between a cell's label and its value.
+  ["color-text-3", "color-fill-current", UI, "disabled primary or danger label on its fill"],
+  ["color-text-3", "color-bg-sunken", TEXT, "disabled field value, disabled switch label"],
+  ["color-text-3", "color-surface", TEXT, "disabled secondary or ghost button label"],
+  ["color-text-2", "color-bg-sunken", TEXT, "read-only and disabled field value"],
+  ["color-text", "color-fill-hover", TEXT, "chosen segment, hovered ghost button"],
+  ["color-ink", "color-fill-hover", UI, "chosen segment's bottom rule"],
+  ["color-control-edge", "color-fill-hover", UI, "segmented control frame beside a chosen cell"],
+  ["color-ink-text", "color-ink-hover", TEXT, "primary button, pressed"],
+  ["color-bad-text", "color-fill-hover", TEXT, "error text over a hovered row"],
+  ["color-bad", "color-surface", UI, "invalid field frame, toast mark: error"],
+  ["color-ok", "color-surface", UI, "toast mark: success"],
+  ["color-text-3", "color-surface", UI, "toast mark: info"],
 ]
 
 function channel(value) {

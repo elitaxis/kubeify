@@ -6,12 +6,12 @@ import { sentenceStart } from "@/features/cloudflare/text"
 // What reveals a server's address behind Cloudflare (decision n77): one ruled row per finding, named by what it is
 // about (a host name, a port) or, for the server as a whole, by its kind.
 const kindLabel: Record<string, string> = {
-  web_ports_open: "Ports 80/443",
-  firewall_unmanaged: "Host firewall",
-  join_endpoint: "Join endpoint",
-  panel_unproxied: "Panel domain",
-  ingress_unproxied: "Ingress host name",
-  sslip_enabled: "sslip.io names",
+  web_ports_open: "Web ports (80 and 443)",
+  firewall_unmanaged: "Server firewall",
+  join_endpoint: "Address servers join at",
+  panel_unproxied: "Kubeify’s web address",
+  ingress_unproxied: "Shared address for all servers",
+  sslip_enabled: "Instant addresses (sslip.io)",
 }
 
 // `actions`: a control shown with the findings of a kind (e.g. "Proxy it" for the ingress host name).

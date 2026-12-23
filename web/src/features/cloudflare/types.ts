@@ -25,7 +25,7 @@ export function connectionPath(id: string): string {
 // Display order of the capabilities (the API sends them in this order too).
 export const CAPABILITIES: readonly { key: Capability; short: string }[] = [
   { key: "dns_records", short: "DNS" },
-  { key: "ssl_certificates", short: "Origin certs" },
+  { key: "ssl_certificates", short: "Origin certificates" },
   { key: "config_rules", short: "SSL rules" },
   { key: "zone_settings", short: "Settings" },
   { key: "custom_hostnames", short: "Customer domains" },
@@ -45,8 +45,8 @@ export function managedDnsPath(scope: CloudflareScope): string {
 
 export const PROXY_OPTIONS: readonly { value: ProxyChoice; label: string }[] = [
   { value: "auto", label: "Automatic" },
-  { value: "on", label: "Proxied (orange cloud)" },
-  { value: "off", label: "DNS only (grey cloud)" },
+  { value: "on", label: "Through Cloudflare (orange cloud)" },
+  { value: "off", label: "Direct (DNS only, grey cloud)" },
 ]
 
 // What a managed name's state means, in a few words.
@@ -54,15 +54,15 @@ export function managedNameLabel(n: CloudflareDnsName): { tone: "success" | "war
   switch (n.state) {
     case "ok":
       return n.proxied_live
-        ? { tone: "success", label: n.certificate === "origin_ca" ? "Proxied · origin certificate" : "Proxied" }
-        : { tone: "idle", label: n.adopted_dns_only ? "DNS only · adopted" : "DNS only" }
+        ? { tone: "success", label: n.certificate === "origin_ca" ? "Through Cloudflare · origin certificate" : "Through Cloudflare" }
+        : { tone: "idle", label: n.adopted_dns_only ? "Direct (DNS only) · adopted" : "Direct (DNS only)" }
     case "waiting":
       if (n.proxied && !n.proxied_live && n.records.length === 0) return { tone: "progress", label: "Not published yet" }
-      return { tone: "progress", label: n.proxied && !n.proxied_live ? "Turning the proxy on" : n.proxied_live && !n.proxied ? "Turning the proxy off" : "Waiting" }
+      return { tone: "progress", label: n.proxied && !n.proxied_live ? "Switching to Cloudflare" : n.proxied_live && !n.proxied ? "Switching to direct" : "Waiting" }
     case "blocked":
-      return { tone: "danger", label: n.records.length === 0 ? "Not published · action needed" : "DNS only · action needed" }
+      return { tone: "danger", label: n.records.length === 0 ? "Not published · action needed" : "Direct (DNS only) · action needed" }
     case "released":
-      return { tone: "idle", label: n.proxied_live ? "Not managed · proxied" : "Not managed" }
+      return { tone: "idle", label: n.proxied_live ? "Not managed · through Cloudflare" : "Not managed" }
     case "conflict":
       return { tone: "warning", label: "Records Kubeify didn’t create" }
     case "missing_permission":
@@ -78,10 +78,10 @@ export const NAME_KIND_LABEL: Record<string, string> = {
   domain: "App domain",
   alias: "www alias",
   database: "Database domain",
-  base: "Generated names",
-  ingress: "Ingress host name",
-  panel: "Panel domain",
-  panel_pending: "Next panel domain",
+  base: "Generated addresses",
+  ingress: "Shared address",
+  panel: "Dashboard address",
+  panel_pending: "Next dashboard address",
   fallback: "Customer domains fallback",
 }
 

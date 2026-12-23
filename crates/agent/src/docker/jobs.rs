@@ -25,7 +25,7 @@ pub async fn run_job(
     let Some(w) = cmd.workload.as_ref() else {
         return Err(RuntimeError::new(
             "invalid_command",
-            "job without a workload",
+            "The job has no app to run.",
         ));
     };
     if cmd.command.is_empty() {

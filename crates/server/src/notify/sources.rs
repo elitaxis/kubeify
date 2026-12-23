@@ -102,12 +102,14 @@ pub fn deploy_finished(
         ),
         _ => return None,
     };
-    let mut detail = message.unwrap_or_default().to_owned();
+    let mut detail = message.unwrap_or_default().trim_end().to_owned();
     if state == DeploymentState::Failed && kept_previous {
         detail.push_str(if detail.is_empty() {
-            "The previous release keeps serving."
+            "The previous version is still live."
+        } else if detail.ends_with(['.', '!', '?', '…']) {
+            " The previous version is still live."
         } else {
-            " The previous release keeps serving."
+            ". The previous version is still live."
         });
     }
     Some(
@@ -139,7 +141,7 @@ pub fn approval_requested(r: &DeploymentRequest, slug: &str) -> Event {
         format!("{} approvals", r.required_approvals)
     };
     let mut detail = format!(
-        "{} asked to {} {slug}; it needs {needs}.",
+        "{} requested a {} for {slug}. This needs {needs}.",
         r.requested_label, r.trigger
     );
     if !r.reason.trim().is_empty() {
@@ -147,7 +149,7 @@ pub fn approval_requested(r: &DeploymentRequest, slug: &str) -> Event {
     }
     Event::new(
         "approval.requested",
-        format!("{slug}: {} #{} waits for approval", r.trigger, r.number),
+        format!("{slug}: {} #{} needs approval", r.trigger, r.number),
     )
     .org(r.org_id.as_uuid())
     .project(r.project_id.as_uuid())
@@ -188,13 +190,17 @@ fn summary_of(code: &str) -> &'static str {
         "timeout" => "It did not finish in time.",
         "interrupted" => "It was interrupted.",
         "resource_deleted" => "The resource was deleted.",
-        "integrity_failed" => "An integrity check failed (checksum or encryption).",
-        "destination_refused" => "A destination's address is not allowed.",
-        "destination_auth" => "A destination refused the credentials.",
-        "destination_unreachable" => "A destination could not be reached.",
+        "integrity_failed" => {
+            "Kubeify couldn’t verify that the backup is intact. Check the file’s fingerprint and encryption."
+        }
+        "destination_refused" => "Kubeify blocked a backup destination’s address.",
+        "destination_auth" => {
+            "A backup destination rejected the sign-in details. Check the destination settings."
+        }
+        "destination_unreachable" => "Kubeify couldn’t reach a backup destination.",
         "destination_failed" => "A destination failed.",
-        "source_failed" => "Reading the data from the resource failed.",
-        "verification_failed" => "The restored data did not pass its verification.",
+        "source_failed" => "Kubeify couldn’t read the resource’s data.",
+        "verification_failed" => "The restored data failed its checks.",
         _ => "It failed.",
     }
 }
@@ -219,10 +225,7 @@ fn failure_detail(meta: &Value, keys: &[&str]) -> Option<(&'static str, String)>
         return None;
     }
     let (code, summary) = failure_summary(&raw);
-    Some((
-        code,
-        format!("{summary} The backup's page has the full error ({code})."),
-    ))
+    Some((code, format!("{summary} Open the backup for details.")))
 }
 
 /// The failure part of a backup event: code and safe detail.
@@ -242,8 +245,7 @@ fn backup_failure(action: &str, meta: &Value) -> Option<(&'static str, String)> 
             Some((
                 code,
                 format!(
-                    "{} of {total} destinations failed. {summary} The backup's page has the full \
-                     error ({code}).",
+                    "{} of {total} destinations failed. {summary} Open the backup for details.",
                     total.saturating_sub(ok)
                 ),
             ))
@@ -251,7 +253,11 @@ fn backup_failure(action: &str, meta: &Value) -> Option<(&'static str, String)> 
         "backup.restore_test_failed" => match text(meta, "message") {
             Some(m) if m.starts_with("the verification exited with status ") => Some((
                 "verification_failed",
-                format!("{} ({m}.)", summary_of("verification_failed")),
+                format!(
+                    "{} {}.",
+                    summary_of("verification_failed"),
+                    capitalize(m.trim_end().trim_end_matches('.'))
+                ),
             )),
             _ => failure_detail(meta, &["error", "message"]),
         },
@@ -350,11 +356,11 @@ pub fn certificate_issue_failed(
     };
     let mut e = Event::new(
         "certificate.issue_failed",
-        format!("No certificate for {names} yet"),
+        format!("No HTTPS certificate for {names} yet"),
     )
     .severity(Severity::Error)
     .detail(format!(
-        "The order failed {} times; HTTPS uses a default certificate until it succeeds. Last error: {error}",
+        "Kubeify tried {} times to get a certificate. Visitors may see a warning while it uses the default certificate. Last error: {error}",
         c.failures + 1
     ))
     .link(link)
@@ -395,10 +401,13 @@ pub fn certificate_expiring(
     };
     let mut e = Event::new(
         "certificate.expiring",
-        format!("Certificate for {names} {when}"),
+        format!("HTTPS certificate for {names} {when}"),
     )
     .severity(severity)
-    .detail(format!("{}.", capitalize(reason)))
+    .detail(format!(
+        "{}.",
+        capitalize(reason.trim_end().trim_end_matches('.'))
+    ))
     .link(link)
     .coalesce(format!("certificate.expiring:{}", c.id))
     .meta(json!({
@@ -441,7 +450,7 @@ pub fn cloudflare_zone_not_active(
     )
     .severity(Severity::Warning)
     .detail(format!(
-        "Kubeify publishes {}{more} proxied only once Cloudflare proxies the zone (status: {}). Point the domain's nameservers at the ones Cloudflare shows for {zone}; Kubeify continues on its own once the zone is active.",
+        "To publish {}{more} through Cloudflare, set the nameservers at your domain provider to the ones Cloudflare lists for {zone}. Kubeify continues automatically when the domain is active. Current status: {}.",
         shown.join(", "),
         status.unwrap_or("not active")
     ))
@@ -471,18 +480,18 @@ pub fn cloudflare_strict_blocked(
     };
     let mut e = Event::new(
         "cloudflare.ssl_strict_blocked",
-        format!("Names in {zone} are not published"),
+        format!("Domains in {zone} aren’t published"),
     )
     .severity(Severity::Warning)
     .detail(if mode == Some("strict") {
         format!(
-            "Kubeify publishes {}{more} only once Cloudflare verifiably checks the origin's certificate (SSL Full (strict)). The zone is Full (strict), but the token of the connection {} cannot read its Configuration Rules, so Kubeify cannot verify that no rule overrides that for these names. Add \"Zone → Config Rules → Edit\" (or at least \"→ Read\") to the token (Cloudflare dashboard → My Profile → API Tokens).",
+            "Kubeify can’t publish {}{more} yet. Cloudflare uses Full (strict), but the token for {} can’t check if any rules override it. In Cloudflare → My Profile → API Tokens, add “Zone → Config Rules → Edit” or “Read”.",
             shown.join(", "),
             c.name,
         )
     } else {
         format!(
-            "Kubeify publishes {}{more} only once Cloudflare checks the origin's certificate (SSL Full (strict)). The token of the connection {} cannot write Configuration Rules and the zone's SSL mode is {}. Add \"Zone → Config Rules → Edit\" to the token (Cloudflare dashboard → My Profile → API Tokens). Setting the zone's SSL mode to Full (strict) from the connection's page (this changes it for every site in the zone) is enough only together with \"Zone → Config Rules → Read\", so Kubeify can verify no rule overrides it.",
+            "Kubeify can’t publish {}{more} until Cloudflare checks the server’s HTTPS certificate. The token for {} can’t change rules and the SSL mode is {}. In Cloudflare → My Profile → API Tokens, add “Zone → Config Rules → Edit”. Alternatively, grant “Zone → Config Rules → Read” and set Full (strict) on the connection page. This changes SSL for every site in the zone.",
             shown.join(", "),
             c.name,
             mode.unwrap_or("unknown")
@@ -566,7 +575,7 @@ pub fn custom_hostname_failed(
             "cloudflare.custom_hostname_failed",
             format!("Customer domain {} is not validated", h.hostname),
             format!(
-                "Cloudflare reports it as {}: the customer's CNAME (or ownership record) was missing for too long, or Cloudflare blocked the name.",
+                "Cloudflare reports “{}”. It may have blocked the domain or waited too long for the customer to add the CNAME or ownership record at their domain provider.",
                 h.cf_status.as_deref().unwrap_or("failed")
             ),
         )
@@ -582,7 +591,7 @@ pub fn custom_hostname_failed(
     let mut e = Event::new(kind, title)
         .severity(Severity::Error)
         .detail(format!(
-            "{what}{errors} Check the records the customer must add (resource → Domains → Customer domains), then use \"Check now\"."
+            "{what}{errors} Check the records in Domains → Customer domains, then select “Check now”."
         ))
         .org(h.org_id.as_uuid())
         .coalesce(format!("{kind}:{}", h.id))
@@ -605,7 +614,7 @@ pub fn custom_hostnames_ssl_full(s: &kubeify_db::custom_hostnames::Settings, hos
     Event::new(kind, format!("Customer domain {host} uses SSL Full"))
         .severity(Severity::Warning)
         .detail(format!(
-            "Cloudflare answered its own 526 for {host} on two checks at least 10 minutes apart: its Full (strict) mode refuses this customer domain, which reaches Kubeify through a custom origin ({}). Kubeify added its own configuration rule setting SSL Full for {host} only; the zone's SSL mode, its other names and the other customer domains are unchanged. You can remove the exception on the customer domain (Domains tab).",
+            "Cloudflare rejected {host} in Full (strict) mode twice, at least 10 minutes apart. This domain reaches Kubeify through {}. Kubeify set SSL Full for {host} only, so Cloudflare no longer checks its server certificate. Other domains and the zone’s SSL mode are unchanged. Remove this exception in Domains.",
             s.origin_hostname
         ))
         .org(s.org_id.as_uuid())
@@ -657,11 +666,14 @@ pub fn database_certificate_failing(
     };
     Event::new(
         "certificate.expiring",
-        format!("TLS certificate of database {} {when}", r.slug),
+        format!(
+            "Certificate for encrypted connections to database {} {when}",
+            r.slug
+        ),
     )
     .severity(Severity::Error)
     .detail(format!(
-        "Renewing or delivering its certificate keeps failing; Kubeify retries automatically. Last error: {error}"
+        "Kubeify keeps trying to renew or deliver the certificate. Last error: {error}"
     ))
     .org(r.org_id.as_uuid())
     .project(r.project_id.as_uuid())
@@ -689,7 +701,7 @@ fn capitalize(s: &str) -> String {
 pub fn server_offline(server: Uuid, name: &str) -> Event {
     Event::new("server.offline", format!("Server {name} is offline"))
         .server(server)
-        .detail("No heartbeat from its agent. Workloads on it may be unreachable.")
+        .detail("The server stopped checking in. Its apps and databases may be unreachable.")
         .link(format!("/servers/{server}"))
         .coalesce(format!("server.offline:{server}"))
         .meta(json!({"server_id": server, "server_name": name}))
@@ -728,7 +740,7 @@ pub fn host(action: &str, server: Uuid, name: &str, meta: &Value) -> Option<Even
             let free = meta.get("free_percent").and_then(Value::as_f64).unwrap_or(0.0);
             Event::new("disk.low", format!("Server {name} is low on disk space"))
                 .detail(format!(
-                    "{free:.1}% of the root filesystem is free (threshold {}%).",
+                    "The server’s main disk has {free:.1}% free space. The warning level is {}%.",
                     meta.get("threshold_percent").and_then(Value::as_i64).unwrap_or(0)
                 ))
                 .link(format!("/servers/{server}/updates"))
@@ -744,9 +756,9 @@ pub fn host(action: &str, server: Uuid, name: &str, meta: &Value) -> Option<Even
             let items = meta.get("items").and_then(Value::as_array).map_or(0, Vec::len);
             let mut e = Event::new("update.available", format!("Updates available for server {name}"))
                 .detail(if security > 0 {
-                    format!("{items} components can be updated, with {security} security updates.")
+                    format!("Items with updates: {items}. Security updates: {security}.")
                 } else {
-                    format!("{items} components can be updated.")
+                    format!("Items with updates available: {items}.")
                 })
                 .link(format!("/servers/{server}/updates"))
                 .meta(json!({"items": meta.get("items"), "security_updates": security}));
@@ -776,10 +788,10 @@ pub fn host(action: &str, server: Uuid, name: &str, meta: &Value) -> Option<Even
                 format!("Security updates started on server {name}"),
             )
             .detail(format!(
-                "{security} security update{} install automatically in the maintenance window{}. Nothing reboots automatically.",
+                "Kubeify installs {security} security update{} during the maintenance window{}. The server won’t restart automatically.",
                 if security == 1 { "" } else { "s" },
                 if meta.get("restarts_docker").and_then(Value::as_bool) == Some(true) {
-                    "; Docker restarts, so the server's workloads stop and start again"
+                    ". Docker restarts, so apps and databases stop and start again"
                 } else {
                     ""
                 }
@@ -832,7 +844,7 @@ pub fn vulnerability_found(target: &AuditTarget, slug: &str, meta: &Value) -> Ev
     )
     .scope_of(target)
     .detail(format!(
-        "{critical} critical and {high} high in {image} have a fixed version{}. Rebuild or redeploy to pick up the fixes.",
+        "Security fixes are available for {critical} critical and {high} high-risk problems in {image}{}. Rebuild or redeploy to get the fixes.",
         if ids.is_empty() {
             String::new()
         } else {
@@ -854,7 +866,7 @@ pub fn kubeify_update_available(version: &str, current: &str) -> Event {
         "kubeify.update_available",
         format!("Kubeify {version} is available"),
     )
-    .detail(format!("This installation runs {current}."))
+    .detail(format!("You’re running Kubeify {current}."))
     .link("/settings/instance/updates")
     .meta(json!({"version": version, "current_version": current}))
 }
@@ -906,6 +918,17 @@ mod tests {
         .unwrap();
         assert_eq!(code, "verification_failed");
         assert!(d.contains("exited with status 3"), "{d}");
+        assert_eq!(
+            d,
+            "The restored data failed its checks. The verification exited with status 3."
+        );
+        assert_eq!(
+            backup_failure(
+                "backup.restore_test_failed",
+                &json!({"message": "the verification exited with status 3."})
+            ),
+            Some((code, d.clone()))
+        );
         assert!(!d.contains("secret"), "{d}");
         // Anything else is still reduced to a code.
         let (code, d) = backup_failure(
@@ -936,7 +959,7 @@ mod tests {
             e.detail
                 .as_deref()
                 .unwrap()
-                .contains("4.2% of the root filesystem")
+                .contains("main disk has 4.2% free space")
         );
         assert_eq!(e.metadata["server_name"], "db-1");
         let u = host(
@@ -968,7 +991,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(code, "destination_unreachable");
-        assert!(d.contains("could not be reached") && !d.contains("internal.corp"));
+        assert!(d.contains("couldn’t reach a backup destination") && !d.contains("internal.corp"));
         let (code, d) = failure_detail(
             &json!({"message": "pg_dump: connection to /var/run/postgresql failed"}),
             &["error", "message"],

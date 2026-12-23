@@ -279,7 +279,7 @@ pub enum PlacementError {
     /// Servers are online, but none builds these platforms natively and
     /// none can emulate them.
     #[error(
-        "no build server can build {platforms}: none runs it natively and none has QEMU emulation for it; add a {platforms} server (a dedicated build server, Servers, the server, Settings, Purpose), install emulation on a build server (`docker run --privileged --rm tonistiigi/binfmt --install all`), or change the resource's build platforms"
+        "No build server supports {platforms}. Add a {platforms} build server in Servers → Settings → Purpose, install QEMU on a build server (`docker run --privileged --rm tonistiigi/binfmt --install all`), or change the build platforms."
     )]
     NoBuilderForPlatform {
         /// The platforms (`linux/ppc64le`).

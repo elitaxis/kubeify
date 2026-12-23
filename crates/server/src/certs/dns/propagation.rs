@@ -206,7 +206,7 @@ async fn wait_on(
         }
         if tokio::time::Instant::now() + POLL_INTERVAL > deadline {
             return Err(DnsError::Propagation(format!(
-                "the TXT record {fqdn} did not appear on {} within {}s",
+                "The TXT record for {fqdn} didn’t appear on {} within {} seconds. Check the record at your domain provider.",
                 missing.join(", "),
                 timeout.as_secs()
             )));

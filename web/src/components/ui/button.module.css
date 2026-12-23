@@ -1,3 +1,6 @@
+/* Buttons: square, 32px, 500 weight. Primary is solid ink; secondary is a surface with a 1px edge that turns ink on
+   hover; ghost has no edge. Disabled never fades the button: it gets its own quiet colors. Pending keeps the
+   button's colors and draws a 2px bar along its bottom edge (the same mark as the deploy stage bar). */
 .button {
   position: relative;
   display: inline-flex;
@@ -6,9 +9,9 @@
   justify-content: center;
   gap: var(--space-2);
   height: var(--control-height);
-  padding: 0 var(--space-3);
+  padding: 0 0.875rem;
   border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-sm);
+  border-radius: 0;
   background: var(--color-surface);
   color: var(--color-text);
   font-family: var(--font-sans);
@@ -22,35 +25,46 @@
   transition:
     background-color var(--duration-fast) ease,
     border-color var(--duration-fast) ease,
-    color var(--duration-fast) ease,
-    translate var(--duration-fast) ease;
+    color var(--duration-fast) ease;
 }
 
-.button:hover:not(:disabled, [aria-disabled="true"], [data-disabled]) {
-  border-color: var(--color-control-edge);
-  background: var(--color-fill-hover);
-}
-
-.button:active:not(:disabled, [aria-disabled="true"], [data-disabled]) {
-  translate: 0 1px;
-}
-
-.button:focus-visible {
+.button:focus-visible,
+.button[data-force-focus] {
   outline: 2px solid var(--color-focus);
   outline-offset: 2px;
 }
 
+/* ---- Secondary (the default) ---- */
+.button:hover:not(:disabled, [aria-disabled="true"], [data-disabled]),
+.button[data-force-hover] {
+  border-color: var(--color-ink);
+}
+
+.button:active:not(:disabled, [aria-disabled="true"], [data-disabled]),
+.button[data-force-pressed] {
+  background: var(--color-fill-current);
+}
+
+/* ---- Primary ---- */
 .primary {
   border-color: var(--color-ink);
   background: var(--color-ink);
   color: var(--color-ink-text);
 }
 
-.primary:hover:not(:disabled, [aria-disabled="true"], [data-disabled]) {
+.primary:hover:not(:disabled, [aria-disabled="true"], [data-disabled]),
+.primary[data-force-hover] {
   border-color: var(--color-ink-hover);
   background: var(--color-ink-hover);
 }
 
+.primary:active:not(:disabled, [aria-disabled="true"], [data-disabled]),
+.primary[data-force-pressed] {
+  border-color: color-mix(in srgb, var(--color-ink-hover) 86%, var(--color-bg));
+  background: color-mix(in srgb, var(--color-ink-hover) 86%, var(--color-bg));
+}
+
+/* ---- Ghost ---- */
 .ghost {
   border-color: transparent;
   background: transparent;
@@ -58,32 +72,56 @@
 }
 
 .ghost[aria-expanded="true"],
-.ghost:hover:not(:disabled, [aria-disabled="true"], [data-disabled]) {
+.ghost:hover:not(:disabled, [aria-disabled="true"], [data-disabled]),
+.ghost[data-force-hover] {
   border-color: transparent;
   background: var(--color-fill-hover);
   color: var(--color-text);
 }
 
+.ghost:active:not(:disabled, [aria-disabled="true"], [data-disabled]),
+.ghost[data-force-pressed] {
+  border-color: transparent;
+  background: var(--color-fill-current);
+  color: var(--color-text);
+}
+
+/* ---- Danger: solid, in confirm dialogs only ---- */
 .danger {
   border-color: var(--color-danger);
   background: var(--color-danger);
   color: var(--color-danger-text);
 }
 
-.danger:hover:not(:disabled, [aria-disabled="true"], [data-disabled]) {
+.danger:hover:not(:disabled, [aria-disabled="true"], [data-disabled]),
+.danger[data-force-hover] {
   border-color: var(--color-danger-hover);
   background: var(--color-danger-hover);
 }
 
+.danger:active:not(:disabled, [aria-disabled="true"], [data-disabled]),
+.danger[data-force-pressed] {
+  border-color: color-mix(in srgb, var(--color-danger-hover) 86%, var(--color-surface));
+  background: color-mix(in srgb, var(--color-danger-hover) 86%, var(--color-surface));
+}
+
+/* ---- Danger, secondary: a destructive trigger ---- */
 .dangerSecondary {
   color: var(--color-bad-text);
 }
 
-.dangerSecondary:hover:not(:disabled, [aria-disabled="true"], [data-disabled]) {
-  border-color: color-mix(in srgb, var(--color-bad) 45%, var(--color-border-strong));
+.dangerSecondary:hover:not(:disabled, [aria-disabled="true"], [data-disabled]),
+.dangerSecondary[data-force-hover] {
+  border-color: var(--color-bad);
   background: color-mix(in srgb, var(--color-bad) 6%, var(--color-surface));
 }
 
+.dangerSecondary:active:not(:disabled, [aria-disabled="true"], [data-disabled]),
+.dangerSecondary[data-force-pressed] {
+  background: color-mix(in srgb, var(--color-bad) 14%, var(--color-surface));
+}
+
+/* ---- Sizes ---- */
 .sm {
   height: 1.75rem;
   gap: var(--space-1);
@@ -91,8 +129,7 @@
 }
 
 .lg {
-  height: 2.5rem;
-  padding: 0 var(--space-4);
+  height: 2.75rem;
 }
 
 .icon {
@@ -105,44 +142,120 @@
 }
 
 .icon.lg {
-  width: 2.5rem;
+  width: 2.75rem;
 }
 
 .block {
   width: 100%;
 }
 
-.button kbd {
-  margin-left: 2px;
-  border-color: color-mix(in srgb, currentColor 25%, transparent);
-  background: transparent;
-  color: inherit;
-  opacity: 0.85;
+/* A full-width large button is a bar with its label on the left edge and a trailing hint (an arrow, or the
+   Enter key on a submit): the sign-in pages' style. */
+.block.lg {
+  height: 3rem;
+  justify-content: flex-start;
+  gap: var(--space-3);
+  padding: 0 var(--space-3) 0 var(--space-4);
 }
 
+/* A key hint inside a button is quieter text, not a second box. */
+.button kbd {
+  height: auto;
+  margin-left: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-3);
+}
+
+.primary kbd {
+  color: color-mix(in srgb, var(--color-ink-text) 72%, var(--color-ink));
+}
+
+.danger kbd {
+  color: color-mix(in srgb, var(--color-danger-text) 72%, var(--color-danger));
+}
+
+/* ---- Disabled (disabled, aria-disabled and data-disabled): its own quiet colors, never opacity ---- */
 .button:is(:disabled, [aria-disabled="true"], [data-disabled]) {
-  opacity: 0.45;
+  border-color: var(--color-border-strong);
+  background: transparent;
+  color: var(--color-text-3);
   cursor: not-allowed;
 }
 
-.button:is(:disabled, [aria-disabled="true"], [data-disabled]):hover {
+.primary:is(:disabled, [aria-disabled="true"], [data-disabled]),
+.danger:is(:disabled, [aria-disabled="true"], [data-disabled]) {
+  border-color: var(--color-fill-current);
+  background: var(--color-fill-current);
+}
+
+.ghost:is(:disabled, [aria-disabled="true"], [data-disabled]) {
+  border-color: transparent;
+}
+
+.button:is(:disabled, [aria-disabled="true"], [data-disabled]) kbd {
+  color: inherit;
+}
+
+/* ---- Pending: the button keeps its colors; a 2px bar runs along its bottom edge. It keeps focus and its
+   exact width (the label stays; nothing swaps). ---- */
+.button:is([data-pending], [aria-busy="true"]) {
+  overflow: hidden;
+  cursor: progress;
+}
+
+.primary:is([data-pending], [aria-busy="true"]) {
+  border-color: var(--color-ink);
+  background: var(--color-ink);
+  color: var(--color-ink-text);
+}
+
+.danger:is([data-pending], [aria-busy="true"]) {
+  border-color: var(--color-danger);
+  background: var(--color-danger);
+  color: var(--color-danger-text);
+}
+
+.ghost:is([data-pending], [aria-busy="true"]) {
+  color: var(--color-text);
+}
+
+.dangerSecondary:is([data-pending], [aria-busy="true"]) {
+  color: var(--color-bad-text);
+}
+
+.button:is([data-pending], [aria-busy="true"]):not(.primary, .danger, .ghost) {
   background: var(--color-surface);
 }
 
-.primary:is(:disabled, [aria-disabled="true"], [data-disabled]):hover {
-  background: var(--color-ink);
+.button:is([data-pending], [aria-busy="true"]):not(.primary, .danger, .ghost, .dangerSecondary) {
+  color: var(--color-text);
 }
 
-.ghost:is(:disabled, [aria-disabled="true"], [data-disabled]):hover {
-  background: transparent;
+.button:is([data-pending], [aria-busy="true"]):not(.primary, .danger, .ghost, .dangerSecondary) {
+  border-color: var(--color-border-strong);
 }
 
-.danger:is(:disabled, [aria-disabled="true"], [data-disabled]):hover {
-  background: var(--color-danger);
+.button:is([data-pending], [aria-busy="true"])::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 40%;
+  height: 2px;
+  background: currentColor;
+  animation: pending-bar 1.4s var(--ease-out) infinite;
 }
 
-.button[data-pending] {
-  cursor: progress;
+@keyframes pending-bar {
+  from {
+    left: -40%;
+  }
+
+  to {
+    left: 100%;
+  }
 }
 
 /* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size). */
@@ -152,8 +265,12 @@
     height: var(--control-height);
   }
 
+  .block.lg {
+    height: 3rem;
+  }
+
   .sm {
-    padding: 0 var(--space-3);
+    padding: 0 0.875rem;
   }
 
   .icon,
@@ -163,28 +280,21 @@
   }
 }
 
-/* ---- Ruled controls (n74), on the sign-in pages for now: squared corners; a full-width button is a bar
-   with its label on the left edge and a trailing hint (an arrow, or the Enter key on a submit). ---- */
-:global([data-controls="ruled"]) .button {
-  border-radius: 0;
-}
-
-:global([data-controls="ruled"]) .block {
-  justify-content: flex-start;
-  gap: var(--space-3);
-  padding: 0 var(--space-3) 0 var(--space-4);
-}
-
-:global([data-controls="ruled"]) .lg {
-  height: 3rem;
-}
-
-:global([data-controls="ruled"]) .button kbd {
-  border-radius: 0;
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .button:active:not(:disabled, [aria-disabled="true"], [data-disabled]) {
-    translate: none;
+  .button:is([data-pending], [aria-busy="true"])::after {
+    left: 0;
+    width: 100%;
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .button:is([data-pending], [aria-busy="true"])::after {
+    background: ButtonText;
+  }
+
+  .button:is(:disabled, [aria-disabled="true"], [data-disabled]) {
+    border-color: GrayText;
+    color: GrayText;
   }
 }

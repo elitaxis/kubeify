@@ -204,25 +204,24 @@ pub fn repin_snapshot(
     pins: &[ImagePin],
     key: Option<&str>,
 ) -> Result<(), String> {
-    let changed = |what: String| {
-        format!("skipped: the configuration changed since the image update was checked ({what})")
-    };
+    let changed =
+        |what: String| format!("Skipped because settings changed after the image check. {what}");
     if let Some(services) = config["compose"]["services"].as_array_mut() {
         for p in pins {
             let Some(name) = p.service.as_deref() else {
                 return Err(changed(
-                    "a compose stack's images belong to services".into(),
+                    "Choose an image for each service in the Compose file.".into(),
                 ));
             };
             let svc = services
                 .iter_mut()
                 .find(|s| s["name"].as_str() == Some(name))
-                .ok_or_else(|| changed(format!("the release has no service {name}")))?;
+                .ok_or_else(|| changed(format!("This version has no service named {name}.")))?;
             if svc["built"].as_bool() == Some(true)
                 || svc["requested_image"].as_str() != Some(p.image.as_str())
             {
                 return Err(changed(format!(
-                    "service {name} of the release does not pull {}",
+                    "Service {name} in this version doesn’t download {}.",
                     p.image
                 )));
             }
@@ -230,7 +229,7 @@ pub fn repin_snapshot(
             svc["image"] = Value::String(p.image.clone());
         }
     } else if pins.len() != 1 || pins[0].service.is_some() {
-        return Err(changed("the release is not a compose stack".into()));
+        return Err(changed("This version doesn’t use Compose.".into()));
     }
     if let Some(o) = config.as_object_mut() {
         o.remove("image_digest");
@@ -287,7 +286,7 @@ pub async fn still_current(
 ) -> Result<Result<(), String>, DbError> {
     if base_of(config).is_none() || base_of(config) != r.current_deployment_id {
         return Ok(Err(
-            "skipped: the running release changed since the image update was checked (a deploy, rollback or another update replaced it)"
+            "Skipped because a deploy, rollback or update replaced the running version after the image check."
                 .into(),
         ));
     }
@@ -310,7 +309,7 @@ pub async fn check_current(
         Ok(w) => w,
         Err(why) => {
             return Ok(Err(format!(
-                "skipped: the configuration changed since the image update was checked ({why})"
+                "Skipped because settings changed after the image check. {why}"
             )));
         }
     };
@@ -321,7 +320,7 @@ pub async fn check_current(
         Ok(())
     } else {
         Err(format!(
-            "skipped: the configuration changed since the image update was checked (it checked {}; the current release runs {})",
+            "Skipped because settings changed. Kubeify checked {}, but {} is running now.",
             describe(&want),
             describe(&now)
         ))
@@ -374,7 +373,7 @@ pub async fn started_in(
         id,
         &CheckResult {
             result: "update_found",
-            message: Some("a new digest is being rolled out"),
+            message: Some("An update to a new image version is in progress."),
             latest: None,
             triggered: Some(&key),
             deployment,
@@ -446,18 +445,18 @@ pub async fn watched(
     r: &Resource,
 ) -> Result<Result<Vec<Watched>, String>, DbError> {
     let Ok(kind) = r.kind() else {
-        return Ok(Err("this kind of resource does not run images".into()));
+        return Ok(Err("This resource doesn’t use images.".into()));
     };
     if kind == ResourceKind::Database {
         return Ok(Err(
-            "databases change version through their settings, not image updates".into(),
+            "Change database versions in the database settings.".into()
         ));
     }
     if !kind.runs_containers() {
-        return Ok(Err("this kind of resource does not run images".into()));
+        return Ok(Err("This resource doesn’t use images.".into()));
     }
     let Ok(spec) = serde_json::from_value::<ResourceSpec>(r.spec.clone()) else {
-        return Ok(Err("the resource's settings cannot be read".into()));
+        return Ok(Err("Kubeify couldn’t read this resource’s settings.".into()));
     };
     let current = match r.current_deployment_id {
         Some(id) => db::get_deployment(&state.pool, id).await?,
@@ -466,17 +465,17 @@ pub async fn watched(
     match &spec.source {
         Some(Source::Image { image }) => {
             let Ok(parsed) = ImageRef::parse(image) else {
-                return Ok(Err("the image reference is not valid".into()));
+                return Ok(Err("Check the image name and version.".into()));
             };
             if parsed.is_pinned() {
-                return Ok(Err("the image is pinned by digest; it never changes".into()));
+                return Ok(Err("This image uses an exact version and won’t update automatically.".into()));
             }
             let Some(d) = current else {
-                return Ok(Err("deploy it once first".into()));
+                return Ok(Err("Deploy once to start checking for updates.".into()));
             };
             if d.image.as_deref() != Some(image.as_str()) {
                 return Ok(Err(
-                    "the image changed since the last deploy; deploy it to watch the new tag"
+                    "The image changed since the last deploy. Deploy again to watch the new version tag."
                         .into(),
                 ));
             }
@@ -488,7 +487,7 @@ pub async fn watched(
         }
         Some(Source::Compose(_)) => {
             let Some(d) = current else {
-                return Ok(Err("deploy it once first".into()));
+                return Ok(Err("Deploy once to start checking for updates.".into()));
             };
             let mut out = Vec::new();
             for svc in d.config["compose"]["services"]
@@ -514,13 +513,13 @@ pub async fn watched(
             }
             if out.is_empty() {
                 return Ok(Err(
-                    "no service of the current release pulls an image by tag (deploy once to start watching)".into(),
+                    "No service in this version downloads an image by version tag. Deploy one to start checking for updates.".into(),
                 ));
             }
             Ok(Ok(out))
         }
         _ => Ok(Err(
-            "built images change with their source; image updates watch pulled images".into(),
+            "Built images change with their source. Kubeify only checks downloaded images for updates.".into(),
         )),
     }
 }
@@ -679,16 +678,16 @@ pub async fn remote_digest(
     image: &ImageRef,
     auth: Option<&pb::RegistryAuth>,
 ) -> Result<String, RegistryError> {
-    let tag = image
-        .effective_tag()
-        .ok_or_else(|| RegistryError::new("the image is pinned by digest"))?;
+    let tag = image.effective_tag().ok_or_else(|| {
+        RegistryError::new("This image uses an exact version and won’t update automatically.")
+    })?;
     let host = api_host(image);
     let scheme = scheme_for(&host);
     let url = Url::parse(&format!(
         "{scheme}://{host}/v2/{}/manifests/{tag}",
         image.repository()
     ))
-    .map_err(|_| RegistryError::new("the registry address is not valid"))?;
+    .map_err(|_| RegistryError::new("Check the image registry address."))?;
     let ua = concat!("Kubeify-Image-Updates/", env!("CARGO_PKG_VERSION")).to_owned();
     let basic = auth
         .filter(|a| !a.username.is_empty() && !a.password.is_empty())
@@ -723,13 +722,13 @@ pub async fn remote_digest(
                 let resp = guarded_request(state, reqwest::Method::GET, &url, &headers).await?;
                 if !resp.status().is_success() {
                     return Err(RegistryError::new(format!(
-                        "the registry answered {} to a manifest request",
+                        "The image registry couldn’t provide version details. Response: {}",
                         resp.status().as_u16()
                     )));
                 }
                 let body = crate::outbound::read_prefix(resp, MAX_MANIFEST + 1).await;
                 if body.len() > MAX_MANIFEST {
-                    return Err(RegistryError::new("the manifest is too large"));
+                    return Err(RegistryError::new("The image version file is too large."));
                 }
                 return Ok(format!("sha256:{}", hex::encode(Sha256::digest(&body))));
             }
@@ -745,46 +744,59 @@ pub async fn remote_digest(
                 authorization = match kind.as_str() {
                     "bearer" => Some(format!(
                         "Bearer {}",
-                        token(state, &host, image, get("realm"), get("service"), get("scope"), basic.as_deref(), &ua)
-                            .await?
+                        token(
+                            state,
+                            &host,
+                            image,
+                            get("realm"),
+                            get("service"),
+                            get("scope"),
+                            basic.as_deref(),
+                            &ua
+                        )
+                        .await?
                     )),
                     "basic" => Some(basic.clone().ok_or_else(|| {
-                        RegistryError::new("the registry needs credentials; add them in the resource's registry settings")
+                        RegistryError::new(
+                            "Add sign-in details in the resource’s image registry settings.",
+                        )
                     })?),
                     _ => {
                         return Err(RegistryError::new(
-                            "the registry asked for an authentication scheme Kubeify does not support",
+                            "The image registry requires a sign-in method Kubeify doesn’t support.",
                         ));
                     }
                 };
             }
             401 | 403 => {
                 return Err(RegistryError::new(
-                    "the registry refused the credentials (check the resource's registry settings)",
+                    "The image registry rejected the sign-in details. Check the resource’s image registry settings.",
                 ));
             }
             404 => {
                 return Err(RegistryError::new(format!(
-                    "tag {tag} was not found in {}",
+                    "Kubeify couldn’t find version tag {tag} in {}.",
                     image.repository()
                 )));
             }
             429 => {
                 return Err(RegistryError {
-                    message: "the registry is rate limiting requests; checking again later".into(),
+                    message: "The image registry received too many requests. Kubeify will check again later.".into(),
                     retry_after: retry_after(&resp).or(Some(Duration::from_secs(3600))),
                 });
             }
             s => {
                 return Err(RegistryError {
-                    message: format!("the registry answered {s}"),
+                    message: format!(
+                        "The image registry couldn’t complete the request. Response: {s}"
+                    ),
                     retry_after: (s >= 500).then_some(Duration::from_secs(600)),
                 });
             }
         }
     }
     Err(RegistryError::new(
-        "the registry kept asking for credentials",
+        "The image registry kept asking for sign-in details. Check the resource’s image registry settings.",
     ))
 }
 
@@ -804,10 +816,12 @@ async fn token(
     let realm = realm
         .and_then(|r| Url::parse(&r).ok())
         .filter(|u| matches!(u.scheme(), "https" | "http"))
-        .ok_or_else(|| RegistryError::new("the registry sent no usable token realm"))?;
+        .ok_or_else(|| {
+            RegistryError::new("The image registry didn’t provide a usable sign-in address.")
+        })?;
     if realm.scheme() == "http" && scheme_for(registry_host) == "https" {
         return Err(RegistryError::new(
-            "the registry's token service is not HTTPS",
+            "The image registry’s sign-in service needs HTTPS.",
         ));
     }
     let mut url = realm.clone();
@@ -833,33 +847,40 @@ async fn token(
     let status = resp.status().as_u16();
     if status == 429 {
         return Err(RegistryError {
-            message: "the registry's token service is rate limiting requests".into(),
+            message:
+                "The image registry’s sign-in service received too many requests. Try again later."
+                    .into(),
             retry_after: retry_after(&resp).or(Some(Duration::from_secs(3600))),
         });
     }
     if withheld && matches!(status, 401 | 403) {
         return Err(RegistryError::new(format!(
-            "the registry's token service ({}) is not on the registry's own address, so Kubeify does not send it the registry credentials, and it refused an anonymous token",
+            "The sign-in service ({}) uses a different address from the image registry. Kubeify won’t send it your sign-in details, and it refused access without them.",
             realm.host_str().unwrap_or_default()
         )));
     }
     if !(200..300).contains(&status) {
         return Err(RegistryError::new(if matches!(status, 401 | 403) {
-            "the registry refused the credentials (check the resource's registry settings)"
+            "The image registry rejected the sign-in details. Check the resource’s image registry settings."
                 .to_owned()
         } else {
-            format!("the registry's token service answered {status}")
+            format!(
+                "The image registry’s sign-in service couldn’t complete the request. Response: {status}"
+            )
         }));
     }
     let body = crate::outbound::read_prefix(resp, 64 * 1024).await;
-    let v: Value = serde_json::from_slice(&body)
-        .map_err(|_| RegistryError::new("the registry's token service sent no token"))?;
+    let v: Value = serde_json::from_slice(&body).map_err(|_| {
+        RegistryError::new("The image registry’s sign-in service didn’t send a token.")
+    })?;
     v["token"]
         .as_str()
         .or_else(|| v["access_token"].as_str())
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| RegistryError::new("the registry's token service sent no token"))
+        .ok_or_else(|| {
+            RegistryError::new("The image registry’s sign-in service didn’t send a token.")
+        })
 }
 
 /// Checks a resource's watched images and starts a deployment when a tag
@@ -886,7 +907,7 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
             id,
             &CheckResult {
                 result: "not_eligible",
-                message: Some("the resource is stopped; start it to resume image updates"),
+                message: Some("Start this resource to resume image updates."),
                 latest: None,
                 triggered: None,
                 deployment: None,
@@ -987,7 +1008,7 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
             &CheckResult {
                 result: "update_found",
                 message: Some(
-                    "a new digest is available; turn image updates on (or deploy) to roll it out",
+                    "A new image version is available. Turn on image updates or deploy to use it.",
                 ),
                 latest: Some(&latest),
                 triggered: None,
@@ -1001,7 +1022,7 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
         watches::record(&state.pool, id, &CheckResult {
             result: "update_found",
             message: Some(
-                "this digest was already rolled out once; the next new digest starts another deploy",
+                "Kubeify already deployed this exact version. It will deploy again when a new version appears.",
             ),
             latest: Some(&latest),
             triggered: None,
@@ -1171,13 +1192,17 @@ fn short(digest: &str) -> String {
 /// external registry or the managed registry), then its digest.
 async fn lookup(state: &AppState, r: &Resource, image: &str) -> Result<String, RegistryError> {
     let parsed = ImageRef::parse(image)
-        .map_err(|_| RegistryError::new("the image reference is not valid"))?;
+        .map_err(|_| RegistryError::new("Check the image name and version."))?;
     crate::api::resources::check_image_host(state, "image", image)
         .await
         .map_err(|e| RegistryError::new(crate::deploy::registry_refusal(&e)))?;
     let own = super::build::own_auth_for(state, r, image)
         .await
-        .map_err(|e| RegistryError::new(format!("registry credentials: {e}")))?;
+        .map_err(|e| {
+            RegistryError::new(format!(
+                "Kubeify couldn’t use the image registry sign-in details. Details: {e}"
+            ))
+        })?;
     let auth = super::build::pull_auth(state, r, image, own)
         .await
         .map_err(|e| RegistryError::new(crate::deploy::registry_refusal(&e)))?;
@@ -1206,11 +1231,13 @@ async fn start(
 ) -> Result<Started, ApiError> {
     use crate::deploy::ops::{Outcome, Request};
     let Some(project) = kubeify_db::tenancy::get_project(&state.pool, r.project_id).await? else {
-        return Ok(Started::Refused("the project is gone".into()));
+        return Ok(Started::Refused("This project no longer exists.".into()));
     };
     let Some(env) = kubeify_db::tenancy::get_environment(&state.pool, r.environment_id).await?
     else {
-        return Ok(Started::Refused("the environment is gone".into()));
+        return Ok(Started::Refused(
+            "This environment no longer exists.".into(),
+        ));
     };
     let caller = Caller::new(Actor::system(), ACTOR_LABEL, RequestMeta::default());
     let req = Request {
@@ -1455,7 +1482,7 @@ mod tests {
         ] {
             let mut c = release.clone();
             let e = repin_snapshot(&mut c, base, &[bad], None).unwrap_err();
-            assert!(e.starts_with("skipped: the configuration changed"), "{e}");
+            assert!(e.starts_with("Skipped because settings changed"), "{e}");
         }
         // A single image.
         let mut single = json!({"spec": {}, "image_digest": "nginx@sha256:00"});

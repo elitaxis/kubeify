@@ -176,7 +176,7 @@ pub async fn finish(
     }
     (sum.total_steps > 0).then(|| {
         format!(
-            "build insights: {} of {} steps cached{}",
+            "Steps reused from earlier builds: {} of {}{}",
             sum.cached_steps,
             sum.total_steps,
             if sum.time_saved_ms > 0 {

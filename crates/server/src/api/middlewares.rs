@@ -179,14 +179,14 @@ async fn prepare(
         errors.push(field(
             "name",
             "name_invalid",
-            "lowercase letters, digits and '-', starting with a letter, at most 63",
+            "Start with a lowercase letter. Use up to 63 lowercase letters, numbers or hyphens.",
         ));
     }
     if req.description.chars().count() > 500 || !req.description.chars().all(|c| !c.is_control()) {
         errors.push(field(
             "description",
             "description_invalid",
-            "at most 500 characters, no control characters",
+            "Use up to 500 characters without control characters.",
         ));
     }
     if let Some(e) = existing
@@ -196,7 +196,7 @@ async fn prepare(
             "config/type",
             "kind_immutable",
             format!(
-                "this middleware is a {}; create another one instead",
+                "You can’t change the type of this access rule ({}). Create a new rule instead.",
                 e.kind
             ),
         ));
@@ -206,13 +206,13 @@ async fn prepare(
         errors.push(field(
             "basic_auth",
             "not_allowed",
-            "only basic_auth middlewares have users",
+            "Only password prompts can have users.",
         ));
     }
     if let MiddlewareConfig::BasicAuth { users } = &mut req.config {
         *users = req.basic_auth.iter().map(|u| u.username.clone()).collect();
         if users.is_empty() {
-            errors.push(field("basic_auth", "required", "add at least one user"));
+            errors.push(field("basic_auth", "required", "Add at least one user."));
         }
     }
     errors.extend(req.config.normalize());
@@ -222,7 +222,7 @@ async fn prepare(
         errors.push(field(
             "config/regex",
             "regex_invalid",
-            "not a valid regular expression",
+            "Enter a valid regular expression.",
         ));
     }
     let mut sealed = None;
@@ -267,7 +267,9 @@ async fn prepare(
 fn name_taken(e: kubeify_db::DbError) -> ApiError {
     if e.unique_violation().is_some() {
         crate::auth::with_reason(
-            CoreError::Conflict("a middleware with this name already exists".into()),
+            CoreError::Conflict(
+                "An access rule already uses this name. Choose another name.".into(),
+            ),
             "name_taken",
         )
     } else {
@@ -355,7 +357,9 @@ pub async fn create_middleware(
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     if db::count(&mut *m.conn(), org.id).await? >= i64::try_from(MAX_PER_ORG).unwrap_or(i64::MAX) {
         return Err(crate::auth::with_reason(
-            CoreError::Conflict(format!("an org has at most {MAX_PER_ORG} middlewares")),
+            CoreError::Conflict(format!(
+                "Each organization can have up to {MAX_PER_ORG} access rules."
+            )),
             "too_many",
         ));
     }
@@ -478,7 +482,7 @@ pub async fn delete_middleware(
     if let Some(u) = used.first() {
         return Err(crate::auth::with_reason(
             CoreError::Conflict(format!(
-                "{} is used by {} domain(s), e.g. {}; detach it first",
+                "Remove {} from the domains using it first (total: {}, including {}).",
                 before.name,
                 used.len(),
                 u.hostname
@@ -492,7 +496,10 @@ pub async fn delete_middleware(
     db::delete(m.conn(), before.id).await.map_err(|e| {
         if e.foreign_key_violation().is_some() {
             crate::auth::with_reason(
-                CoreError::Conflict(format!("{} is still attached to a domain", before.name)),
+                CoreError::Conflict(format!(
+                    "Remove {} from the domain using it first.",
+                    before.name
+                )),
                 "middleware_in_use",
             )
         } else {
@@ -616,7 +623,7 @@ pub async fn attach_domain_middleware(
             return Err(invalid(vec![field(
                 "middleware_id",
                 "too_many",
-                format!("at most {MAX_PER_DOMAIN} middlewares per domain"),
+                format!("Use up to {MAX_PER_DOMAIN} access rules per domain."),
             )]));
         }
         Ok(list)

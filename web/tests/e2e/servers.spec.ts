@@ -98,8 +98,9 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   // The token goes through the environment, never on a command line (ps, /proc/*/cmdline).
   await expect(command).not.toContainText("--token")
   await expect(dialog.getByRole("button", { name: "Copy join command" })).toBeVisible()
-  // Where the new server connects, and why that address.
-  await expect(dialog.getByText(/^Connects to .+: .+\.$/)).toBeVisible()
+  // Where the new server connects, and why that address, under Details.
+  await dialog.getByText("Details", { exact: true }).click()
+  await expect(dialog.getByText("Connects to", { exact: true })).toBeVisible()
   await expect(dialog.getByText("Waiting for the server to join")).toBeVisible()
   await expect(dialog.getByText(/Expires in (59|60):\d\d/)).toBeVisible()
   await review(page, "add-server-command", phaseTwoShots)
@@ -141,7 +142,7 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   expect((await owner.get<JoinToken[]>("/join-tokens")).find((token) => token.id === stored.id)?.state).toBe("active")
   await page.getByRole("button", { name: `Revoke join command for ${name}` }).click()
   await confirm.getByRole("button", { name: "Revoke" }).click()
-  await expect(page.getByText(`Revoked the join command for ${name}`)).toBeVisible()
+  await expect(confirm).toBeHidden()
   await expect(row).toHaveCount(0)
   await expect.poll(async () => (await owner.get<JoinToken[]>("/join-tokens")).find((token) => token.id === stored.id)?.state).toBe("revoked")
 })
@@ -194,7 +195,7 @@ test("people without instance:servers can look but not add or revoke", async ({ 
   await expect(page.getByRole("heading", { name: "No servers yet" })).toBeVisible()
   const add = page.getByRole("button", { name: "Add server" })
   await expect(add).toHaveAttribute("aria-disabled", "true")
-  await expect(add).toHaveAccessibleDescription("Only instance admins can change servers.")
+  await expect(add).toHaveAccessibleDescription("Only Kubeify admins can change servers.")
   await expect(page.getByRole("table", { name: "Unused join commands" })).toHaveCount(0)
   await expect(page.getByRole("button", { name: /^Revoke/ })).toHaveCount(0)
   await review(page, "servers-viewer", phaseTwoShots)
@@ -241,26 +242,26 @@ test("sample servers list and server overview", async ({ page }) => {
   await expect(page.getByRole("heading", { level: 1, name: "fra-1" })).toBeVisible()
   await expect(page.getByRole("heading", { name: "Private network" })).toBeVisible()
   await expect(page.getByRole("heading", { name: "Firewall" })).toBeVisible()
-  await page.getByText("Rule set").click()
-  await expect(page.getByRole("region", { name: "Firewall rule set" }).or(page.getByLabel("Firewall rule set"))).toContainText("policy drop")
-  const peers = page.getByRole("table", { name: "Mesh peers" })
+  await page.getByText("Firewall rules", { exact: true }).click()
+  await expect(page.getByRole("region", { name: "Firewall rules" }).or(page.getByLabel("Firewall rules", { exact: true }))).toContainText("policy drop")
+  const peers = page.getByRole("table", { name: "Other servers on the private network" })
   await expect(peers.getByRole("row").filter({ hasText: "lon-1" })).toContainText("relay")
   await expect(peers.getByRole("row").filter({ hasText: "ams-1" })).not.toContainText("relay")
-  await expect(page.getByText("The live rules differ from what Kubeify applied")).toBeVisible()
-  await expect(page.getByRole("list", { name: "Changes to Applied → live" })).toContainText("tcp dport 8080 accept")
-  await page.getByRole("button", { name: "Ping" }).click()
+  await expect(page.getByText("The firewall was changed outside Kubeify")).toBeVisible()
+  await expect(page.getByRole("list", { name: "Changes to Kubeify’s rules → current rules" })).toContainText("tcp dport 8080 accept")
+  await page.getByRole("button", { name: "Test connection" }).click()
   await expect(page.getByText("Answered in 38 ms")).toBeVisible()
   await review(page, "server-overview-sample", phaseTwoShots)
 
   await page.getByRole("button", { name: "Rotate key" }).click()
-  const confirm = page.getByRole("alertdialog", { name: "Rotate this server’s mesh key?" })
-  await expect(confirm).toContainText("Tunnels stay up")
+  const confirm = page.getByRole("alertdialog", { name: "Rotate this server’s private network key?" })
+  await expect(confirm).toContainText("Connections stay up")
   await review(page, "server-rotate-key-sample", phaseTwoShots)
   await confirm.getByRole("button", { name: "Rotate key" }).click()
   await expect(confirm).toBeHidden()
 
   for (const [tab, text] of [
-    ["Workloads", "shown on a real server"],
+    ["Apps", "shown on a real server"],
     ["Updates", "shown on a real server"],
     ["Terminal", "shown on a real server"],
   ] as const) {
@@ -275,9 +276,9 @@ test("server events read in plain language, security ones stand out", async ({ p
   await page.goto("/_gallery/screens/server-host")
   await settledPage(page)
   const events = page.getByRole("table", { name: "Recent events" })
-  const copied = events.getByRole("row").filter({ hasText: "Copied identity refused" })
+  const copied = events.getByRole("row").filter({ hasText: "Outdated certificate refused" })
   await expect(copied).toBeVisible()
   await expect(copied).toContainText("superseded certificate")
   await expect(events).not.toContainText("cert_superseded")
-  await expect(events.getByRole("row").filter({ hasText: "Joined" })).toBeVisible()
+  await expect(events.getByRole("row").filter({ hasText: "Server joined" })).toBeVisible()
 })

@@ -1,6 +1,5 @@
 "use client"
 
-import { Plus } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
@@ -11,10 +10,12 @@ import { EmptyState } from "@/components/ui/empty-state"
 import { SearchInput, Segmented } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { Status, type Tone } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { useServerAccess } from "@/features/servers/access"
 import { addServerHref } from "@/features/servers/add-intent"
 import { LoadError } from "@/features/shared/load-error"
+import { repeatsName } from "@/features/shared/short-name"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ItemList, Project, Server } from "@/lib/api/types"
@@ -34,16 +35,16 @@ interface ProjectStatus {
 }
 
 // One sentence for a project, from the API's summary of the resources you can read: the worst state leads, and it
-// names where it is when that's one place ("1 degraded in production", "Deploying web to staging").
+// names where it is when that's one place ("1 partly working in production", "Deploying web to staging").
 export function projectStatus(summary: ProjectSummary | null | undefined): ProjectStatus | null {
   if (!summary) return null
   const { attention } = summary
   const workloads = summary.running + summary.degraded + summary.failed + summary.deploying + summary.stopped + summary.not_deployed + summary.unknown
-  if (summary.resources === 0) return { tone: "idle", label: "No resources yet", rank: 0 }
+  if (summary.resources === 0) return { tone: "idle", label: "No apps yet", rank: 0 }
   if (workloads === 0) return { tone: "idle", label: "No apps or databases", rank: 0 }
   const where = (count: number, state: string) => (count === 1 && attention?.state === state ? ` in ${attention.environment_name}` : "")
   if (summary.failed) return { tone: "danger", label: `${summary.failed} failing${where(summary.failed, "failed")}`, rank: 4 }
-  if (summary.degraded) return { tone: "warning", label: `${summary.degraded} degraded${where(summary.degraded, "degraded")}`, rank: 3 }
+  if (summary.degraded) return { tone: "warning", label: `${summary.degraded} partly working${where(summary.degraded, "degraded")}`, rank: 3 }
   if (summary.deploying) {
     const label =
       summary.deploying === 1 && attention?.state === "deploying"
@@ -62,7 +63,7 @@ const columns: Column<Project>[] = [
   {
     key: "name",
     header: "Name",
-    cell: (row) => <StackedCell primary={<span translate="no">{row.name}</span>} secondary={row.description || row.slug} mono={!row.description} />,
+    cell: (row) => <StackedCell primary={<span translate="no">{row.name}</span>} secondary={row.description || (repeatsName(row.name, row.slug) ? undefined : row.slug)} mono={!row.description} />,
     sortValue: (row) => row.name,
   },
   {
@@ -70,14 +71,14 @@ const columns: Column<Project>[] = [
     header: "Status",
     cell: (row) => {
       const status = projectStatus(row.summary)
-      return status ? <Status tone={status.tone} label={status.label} /> : "—"
+      return status ? <Status tone={status.tone} label={status.label} /> : null
     },
     sortValue: (row) => projectStatus(row.summary)?.rank ?? -1,
   },
   {
     key: "deployed",
     header: "Last deploy",
-    cell: (row) => formatRelative(row.summary?.last_deployed_at),
+    cell: (row) => (row.summary?.last_deployed_at ? formatRelative(row.summary.last_deployed_at) : null),
     sortValue: (row) => row.summary?.last_deployed_at ?? "",
     muted: true,
     hideOnNarrow: true,
@@ -133,7 +134,7 @@ export function ProjectsScreen() {
             onClick={async () => {
               try {
                 await api.post(`/projects/${row.id}/restore`)
-                notify.success(`Restored ${row.name}`)
+                announce(`Restored ${row.name}`)
                 await invalidate(`/orgs/${row.org_id}/projects`)
               } catch (caught) {
                 notify.error(`Couldn’t restore ${row.name}`, { description: errorMessage(caught) })
@@ -155,22 +156,21 @@ export function ProjectsScreen() {
     servers.data?.length === 0 ? (
       serverAccess.canManage ? (
         <>
-          Apps run on your own servers, and none has joined yet.{" "}
+          Apps need a server to run on, and none has been added.{" "}
           <Link className="link" href={addServerHref()}>
             Add a server
           </Link>{" "}
           first, or start a project now.
         </>
       ) : (
-        "Apps run on your own servers, and none has joined yet. Ask an instance admin to add one."
+        "Apps need a server to run on, and none has been added. Ask a Kubeify admin to add one."
       )
     ) : (
-      "A project holds the environments, apps and databases for one product."
+      "A project groups the apps and databases that belong together."
     )
 
   const newProject = canCreate ? (
     <Button variant="primary" onClick={() => setCreating(true)}>
-      <Plus aria-hidden="true" />
       New project
     </Button>
   ) : null
@@ -182,7 +182,7 @@ export function ProjectsScreen() {
         {orgsError ? (
           <LoadError error={orgsError} onRetry={() => invalidate("/orgs")} what="your organizations" />
         ) : (
-          <EmptyState id="no-org" title="You’re not in an organization yet" action={{ label: "New project", unavailableReason: "Ask an admin to invite you to an organization." }} />
+          <EmptyState id="no-org" title="You’re not in an organization yet" action={{ label: "New project", unavailableReason: "Ask a Kubeify admin to invite you to an organization." }} />
         )}
       </>
     )
@@ -208,7 +208,7 @@ export function ProjectsScreen() {
           action={
             canCreate
               ? { label: "New project", onAction: () => setCreating(true) }
-              : { label: "New project", unavailableReason: "Only org admins can create projects." }
+              : { label: "New project", unavailableReason: "Only organization admins can create projects." }
           }
         >
           {emptyBody}
@@ -235,7 +235,7 @@ export function ProjectsScreen() {
             <EmptyState
               id="projects-empty"
               title="No projects yet"
-              action={canCreate ? { label: "New project", onAction: () => setCreating(true) } : { label: "New project", unavailableReason: "Only org admins can create projects." }}
+              action={canCreate ? { label: "New project", onAction: () => setCreating(true) } : { label: "New project", unavailableReason: "Only organization admins can create projects." }}
             >
               {emptyBody}
             </EmptyState>

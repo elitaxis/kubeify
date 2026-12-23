@@ -57,12 +57,12 @@ for (const theme of ["dark", "light"] as const) {
       await shot(page, `03-repo-search-${theme}`)
 
       await page.keyboard.press("Enter")
-      await expect(panel(page).getByText("No Dockerfile in the repository")).toBeVisible()
+      await expect(panel(page).getByText("No Dockerfile found")).toBeVisible()
       await ready(page)
       await shot(page, `04-detected-railpack-${theme}`)
 
       await page.goto(canvas("staging", "&new=github&repo=larchwood%2Fsearch"))
-      await expect(panel(page).getByText("Built as written")).toBeVisible()
+      await expect(panel(page).getByText("Built as the Dockerfile says")).toBeVisible()
       await ready(page)
       await shot(page, `05-detected-dockerfile-${theme}`)
 
@@ -74,10 +74,10 @@ for (const theme of ["dark", "light"] as const) {
 
     test("deploying, the database, compose and image", async ({ page }) => {
       await open(page, canvas("staging", "&new=github&repo=larchwood%2Fdocs"))
-      await expect(panel(page).getByText("No Dockerfile in the repository")).toBeVisible()
+      await expect(panel(page).getByText("No Dockerfile found")).toBeVisible()
       await panel(page).getByRole("button", { name: /^Deploy/ }).click()
       await expect(panel(page).getByRole("heading", { level: 2, name: "docs" })).toBeVisible()
-      await expect(panel(page).getByText("Queued").first()).toBeVisible()
+      await expect(panel(page).getByText("Waiting").first()).toBeVisible()
       await ready(page)
       await shot(page, `06-deploying-${theme}`)
 
@@ -94,7 +94,7 @@ for (const theme of ["dark", "light"] as const) {
 
       await page.goto(canvas("staging", "&new=compose"))
       await panel(page).getByRole("textbox", { name: "compose.yaml" }).fill(COMPOSE_OK)
-      await expect(panel(page).getByText("Valid", { exact: true })).toBeVisible()
+      await expect(panel(page).getByText("The file is valid", { exact: true })).toBeVisible()
       await panel(page).getByLabel("UMAMI_APP_SECRET").fill("correct horse battery staple")
       await ready(page)
       await shot(page, `09-compose-${theme}`)
@@ -141,9 +141,9 @@ for (const theme of ["dark", "light"] as const) {
 
     test("resume after a failed step", async ({ page }) => {
       await open(page, canvas("staging", "&new=github&repo=larchwood%2Fdocs"), { failVariablesOnce: true })
-      await expect(panel(page).getByText("No Dockerfile in the repository")).toBeVisible()
+      await expect(panel(page).getByText("No Dockerfile found")).toBeVisible()
       await panel(page).getByText("Variables").click()
-      await panel(page).getByRole("textbox", { name: "KEY=value, one per line" }).fill("NEXT_PUBLIC_SITE_URL=https://docs.staging.larchwood.example\nSEARCH_API_URL=http://search:8080")
+      await panel(page).getByRole("textbox", { name: "One per line, as NAME=value" }).fill("NEXT_PUBLIC_SITE_URL=https://docs.staging.larchwood.example\nSEARCH_API_URL=http://search:8080")
       await panel(page).getByRole("button", { name: /^Deploy/ }).click()
       await expect(panel(page).getByRole("button", { name: /^Resume: set 2 variables/ })).toBeVisible()
       await ready(page)
@@ -161,7 +161,7 @@ test.describe("dark at 390", () => {
     await ready(page)
     await shot(page, "02-picker-390-dark")
     await page.goto(canvas("staging", "&new=github&repo=larchwood%2Fdocs"))
-    await expect(panel(page).getByText("No Dockerfile in the repository")).toBeVisible()
+    await expect(panel(page).getByText("No Dockerfile found")).toBeVisible()
     await ready(page)
     await shot(page, "04-detected-railpack-390-dark")
     await panel(page).getByRole("button", { name: /^Deploy/ }).click()

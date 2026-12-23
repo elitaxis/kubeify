@@ -15,6 +15,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { isNotFound, LoadError } from "@/features/shared/load-error"
 import { useServerAccess } from "@/features/servers/access"
@@ -34,11 +35,11 @@ import type {
   UpgradePlan,
 } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
-import { plural } from "@/lib/format"
-import { CLUSTERS_KEY, clusterKey, clusterStatus, kindLabel, memory, nodeLabel, nodeTone, operationName, operationTone, POLL_MS, stepsOf, version } from "./model"
+import { formatRelative, formatTimestamp, plural } from "@/lib/format"
+import { CLUSTERS_KEY, clusterKey, clusterStatus, kindLabel, memory, nodeLabel, nodeTone, operationName, operationTone, POLL_MS, stepsOf, version, eventText } from "./model"
 import styles from "./clusters.module.css"
 
-const MANAGE_REASON = "Only instance admins can change clusters."
+const MANAGE_REASON = "Only Kubeify admins can change clusters."
 
 export interface ClusterActions {
   cordon: (node: ClusterNode, on: boolean) => Promise<void>
@@ -54,6 +55,8 @@ export interface ClusterActions {
 }
 
 // The live page: loads, polls and wires the actions to the API.
+const BUSY = "Wait until the current change to this cluster is done."
+
 export function ClusterScreen({ clusterId }: { clusterId: string }) {
   const router = useRouter()
   const { canManage } = useServerAccess()
@@ -73,7 +76,7 @@ export function ClusterScreen({ clusterId }: { clusterId: string }) {
   const actions: ClusterActions = {
     cordon: async (n, on) => {
       await api.post(`${node(n)}/${on ? "cordon" : "uncordon"}`, {})
-      notify.success(on ? `${n.name} cordoned` : `${n.name} uncordoned`)
+      announce(on ? `New apps are paused on ${n.name}` : `New apps can start on ${n.name} again`)
       await refresh()
     },
     drainPlan: (n) => api.get<DrainPlan>(`${node(n)}/drain-plan`),
@@ -144,16 +147,16 @@ export function ClusterScreen({ clusterId }: { clusterId: string }) {
 function NodeActions({ node, detail, actions, onDrain, onRemove }: { node: ClusterNode; detail: ClusterDetail; actions: ClusterActions; onDrain: () => void; onRemove: () => void }) {
   const busy = Boolean(detail.active_operation)
   const run = (work: () => Promise<void>) => () => {
-    work().catch((caught: unknown) => notify.error("Couldn’t change the node", { description: errorMessage(caught) }))
+    work().catch((caught: unknown) => notify.error("Couldn’t change the server", { description: errorMessage(caught) }))
   }
   return (
     <ActionMenu
       label={`Actions for ${node.name}`}
       items={[
         node.unschedulable
-          ? { id: "uncordon", label: "Uncordon", onSelect: run(() => actions.cordon(node, false)) }
-          : { id: "cordon", label: "Cordon", onSelect: run(() => actions.cordon(node, true)) },
-        { id: "drain", label: "Drain…", onSelect: onDrain, disabled: busy },
+          ? { id: "uncordon", label: "Resume new apps", onSelect: run(() => actions.cordon(node, false)) }
+          : { id: "cordon", label: "Pause new apps", onSelect: run(() => actions.cordon(node, true)) },
+        { id: "drain", label: "Move apps off…", onSelect: onDrain, disabled: busy },
         { id: "remove", label: "Remove from cluster…", onSelect: onRemove, danger: true, separated: true, disabled: busy },
       ]}
     />
@@ -194,8 +197,8 @@ export function ClusterView({
     () => [
       {
         key: "name",
-        header: "Node",
-        cell: (n) => <StackedCell primary={n.name} secondary={n.role === "server" ? "Control plane" : "Worker"} />,
+        header: "Server",
+        cell: (n) => <StackedCell primary={n.name} secondary={n.role === "server" ? "Manager" : "Worker"} />,
         sortValue: (n) => `${n.role === "server" ? 0 : 1}${n.name}`,
       },
       {
@@ -248,25 +251,24 @@ export function ClusterView({
         }
         actions={
           manage ? (
-            <Button variant="primary" onClick={() => setAdding(true)} disabled={Boolean(active)}>
-              Add nodes
+            <Button variant="primary" onClick={() => setAdding(true)} disabledReason={active ? BUSY : null}>
+              Add servers
             </Button>
           ) : undefined
         }
       />
       {active ? <OperationNotice op={active} canManage={canManage} onCancel={() => actions.cancel(active)} /> : null}
       {!detail.manages_nodes ? (
-        <p className={styles.lead}>Imported: Kubeify deploys here and reads its nodes; whoever runs the cluster manages and upgrades them.</p>
+        <p className={styles.lead}>Imported cluster: Kubeify deploys apps here and shows its servers, but whoever runs the cluster manages and upgrades them.</p>
       ) : null}
 
-      <Section id="nodes" title="Nodes" description={String(detail.nodes.length)}>
-        <DataTable label="Nodes" columns={columns} rows={detail.nodes} rowKey={(n) => n.name} defaultSort={{ key: "name", direction: "ascending" }} empty="No nodes yet." />
+      <Section id="nodes" title="Servers">
+        <DataTable label="Servers in this cluster" columns={columns} rows={detail.nodes} rowKey={(n) => n.name} defaultSort={{ key: "name", direction: "ascending" }} empty="No servers yet." />
       </Section>
 
       <DedicationSection
         key={cluster.dedicated_org_id ?? "shared"}
         kind="cluster"
-        name={cluster.name}
         path={`/clusters/${cluster.id}`}
         orgId={cluster.dedicated_org_id}
         canManage={canManage}
@@ -276,14 +278,14 @@ export function ClusterView({
       {detail.manages_nodes ? (
         <Section
           id="version"
-          title="k3s version"
+          title="Version"
           layout="aside"
-          description={canManage ? "Upgrades go one node at a time, control plane first: drain, upgrade, wait until Ready, uncordon. A failure stops it and rolls that node back." : MANAGE_REASON}
+          description={canManage ? "Upgrades one server at a time, managers first. If one fails, the upgrade stops and that server is rolled back." : MANAGE_REASON}
         >
           <div className={styles.row}>
             <span className="mono">{cluster.k3s_version ?? "–"}</span>
             {canManage ? (
-              <Button size="sm" onClick={() => setUpgrading(true)} disabled={Boolean(active)}>
+              <Button size="sm" onClick={() => setUpgrading(true)} disabledReason={active ? BUSY : null}>
                 Upgrade…
               </Button>
             ) : null}
@@ -291,20 +293,20 @@ export function ClusterView({
         </Section>
       ) : null}
 
-      <Section id="installs" title="Cluster components" layout="aside" description="What Kubeify installs and runs in the cluster.">
+      <Section id="installs" title="Cluster components" layout="aside">
         <DetailList
           label="Cluster components"
           items={[
             {
-              term: "Ingress",
+              term: "Web router",
               value: cluster.ingress_namespace ? (
                 <span>
-                  The cluster’s own Traefik: namespace <span className="mono">{cluster.ingress_namespace}</span>, class <span className="mono">{cluster.ingress_class ?? "–"}</span>
+                  The cluster’s own Traefik (namespace <span className="mono">{cluster.ingress_namespace}</span>, class <span className="mono">{cluster.ingress_class ?? "–"}</span>)
                 </span>
               ) : (
                 <Status
                   tone={cluster.addons_state === "installed" ? "success" : cluster.addons_state === "failed" ? "danger" : "pending"}
-                  label={cluster.addons_state === "installed" ? "Traefik, installed" : cluster.addons_state === "failed" ? "Traefik, install failed" : "Traefik, not installed yet"}
+                  label={cluster.addons_state === "installed" ? "Kubeify’s web router is installed" : cluster.addons_state === "failed" ? "Installing Kubeify’s web router failed" : "Kubeify’s web router isn’t installed yet"}
                   detail={cluster.addons_message || undefined}
                 />
               ),
@@ -313,29 +315,29 @@ export function ClusterView({
               term: "Load balancer",
               value:
                 cluster.load_balancer === "servicelb"
-                  ? "ServiceLB (node addresses)"
+                  ? "ServiceLB (uses the servers’ own addresses)"
                   : cluster.load_balancer === "metallb"
                     ? `MetalLB: ${cluster.metallb_addresses.join(", ")}`
                     : "The cluster’s own",
             },
-            { term: "Ingress address", value: cluster.ingress_address ? <span className="mono">{cluster.ingress_address}</span> : "None yet" },
+            { term: "Public address", value: cluster.ingress_address ? <span className="mono">{cluster.ingress_address}</span> : "None yet" },
             {
-              term: "Longhorn",
+              term: "Replicated storage (Longhorn)",
               value: cluster.longhorn === "off" ? "Not installed" : cluster.longhorn === "installed" ? "Installed" : cluster.longhorn === "installing" ? "Installing" : "Install failed",
             },
-            { term: "Default storage", value: cluster.default_storage_class ? <span className="mono">{cluster.default_storage_class}</span> : "The cluster’s default class" },
-            { term: "API server", value: <span className="mono">{cluster.api_url || "–"}</span> },
+            { term: "Default storage", value: cluster.default_storage_class ? <span className="mono">{cluster.default_storage_class}</span> : "The cluster’s default" },
+            { term: "Cluster address", value: <span className="mono">{cluster.api_url || "–"}</span> },
             {
               term: "Kubeify’s access",
               value: (
                 <Status
                   tone={cluster.credential_scope === "scoped" ? "success" : cluster.credential_scope === "full" ? "warning" : "pending"}
-                  label={cluster.credential_scope === "scoped" ? "Scoped role" : cluster.credential_scope === "full" ? "cluster-admin" : "Not checked yet"}
+                  label={cluster.credential_scope === "scoped" ? "Limited to what Kubeify needs" : cluster.credential_scope === "full" ? "Full administrator access" : "Not checked yet"}
                   detail={
                     cluster.credential_scope === "full"
                       ? cluster.kind === "k3s"
-                        ? "Provisioned before Kubeify’s scoped role; provision the cluster again to narrow it."
-                        : "The imported kubeconfig can do anything in the cluster."
+                        ? "Set up before Kubeify limited its access. Set the cluster up again to narrow it."
+                        : "The imported credentials can do anything in the cluster."
                       : undefined
                   }
                 />
@@ -346,8 +348,8 @@ export function ClusterView({
                   {
                     term: "Access token",
                     value: cluster.credential_expires_at
-                      ? `Short-lived, renewed before ${new Date(cluster.credential_expires_at).toLocaleDateString()}`
-                      : "Long-lived; replaced by a short-lived token on the next reconfigure",
+                      ? `Short-lived, renewed automatically before ${new Date(cluster.credential_expires_at).toLocaleDateString()}`
+                      : "Long-lived. It’s replaced by a short-lived one the next time the cluster’s settings are applied.",
                   },
                 ]
               : []),
@@ -355,23 +357,23 @@ export function ClusterView({
         />
         {canManage ? (
           <div className={styles.row}>
-            <Button size="sm" onClick={() => actions.reinstall().catch((caught: unknown) => notify.error("Couldn’t start", { description: errorMessage(caught) }))} disabled={Boolean(active)}>
+            <Button size="sm" onClick={() => actions.reinstall().catch((caught: unknown) => notify.error("Couldn’t start", { description: errorMessage(caught) }))} disabledReason={active ? BUSY : null}>
               Reinstall components
             </Button>
           </div>
         ) : null}
       </Section>
 
-      <Section id="activity" title="Activity" description={operations.length > 0 ? String(operations.length) : undefined}>
+      <Section id="activity" title="Activity">
         {operations.length === 0 && events.length === 0 ? (
-          <p className={styles.hint}>Nothing yet.</p>
+          <p className={styles.hint}>Nothing has happened yet.</p>
         ) : (
           <ul className={styles.events}>
             {events.map((e) => (
               <li key={`${e.at}-${e.message}`} className={styles.event}>
-                <Status tone={e.level === "error" ? "danger" : e.level === "warning" ? "warning" : "idle"} label={e.message} />
-                <time className={styles.time} dateTime={e.at}>
-                  {new Date(e.at).toLocaleString()}
+                <Status tone={e.level === "error" ? "danger" : e.level === "warning" ? "warning" : "idle"} label={eventText(e.message)} />
+                <time className={styles.time} dateTime={e.at} title={formatTimestamp(e.at)}>
+                  {formatRelative(e.at)}
                 </time>
               </li>
             ))}
@@ -386,9 +388,9 @@ export function ClusterView({
           layout="aside"
           description={
             cluster.environment_count > 0
-              ? "Environments deploy here: move them to Docker mode or another cluster first."
+              ? "Environments still deploy here. Move them to Docker or another cluster first."
               : cluster.kind === "k3s"
-                ? "Uninstalls k3s from every node. Workloads and volumes in the cluster are deleted."
+                ? "Uninstalls k3s from every server. Apps and storage in the cluster are deleted."
                 : "Kubeify forgets the credentials; nothing in the cluster changes."
           }
         >
@@ -398,11 +400,11 @@ export function ClusterView({
             actionLabel={cluster.kind === "k3s" ? "Remove cluster" : "Forget cluster"}
             consequences={
               cluster.kind === "k3s"
-                ? [`k3s is uninstalled from ${plural(detail.nodes.length, "node")}`, "Everything running in the cluster stops and its data is deleted"]
+                ? [`k3s is uninstalled from ${plural(detail.nodes.length, "server")}`, "Everything running in the cluster stops and its data is deleted"]
                 : ["Kubeify deletes its copy of the kubeconfig", "The cluster itself keeps running"]
             }
             onConfirm={actions.deleteCluster}
-            disabledReason={cluster.environment_count > 0 ? "Environments deploy to this cluster." : active ? "An operation is running." : undefined}
+            disabledReason={cluster.environment_count > 0 ? "Environments still deploy to this cluster." : active ? "Something is running on this cluster." : undefined}
           />
         </Section>
       ) : null}
@@ -411,14 +413,14 @@ export function ClusterView({
       {removing ? (
         <DestructiveConfirm
           resourceName={removing.name}
-          resourceKind="node"
-          actionLabel="Remove node"
+          resourceKind="server"
+          actionLabel="Remove server"
           trigger={false}
           open
           onOpenChange={(open) => {
             if (!open) setRemoving(null)
           }}
-          consequences={["Its pods are evicted (PodDisruptionBudgets hold)", "The node leaves the cluster and k3s is uninstalled from its server"]}
+          consequences={["Apps on it move to other servers in the cluster, respecting each app’s limit on how many copies may be down at once", "It leaves the cluster and k3s is uninstalled from it"]}
           onConfirm={async () => {
             await actions.remove(removing)
             setRemoving(null)
@@ -438,7 +440,7 @@ function OperationNotice({ op, canManage, onCancel }: { op: ClusterOperation; ca
     <Notice
       tone="progress"
       live
-      title={`${operationName(op)}${op.state === "queued" ? " (queued)" : ""}`}
+      title={`${operationName(op)}${op.state === "queued" ? " (waiting)" : ""}`}
       action={
         canManage ? (
           <Button size="sm" onClick={() => onCancel().catch((caught: unknown) => notify.error("Couldn’t cancel", { description: errorMessage(caught) }))}>
@@ -479,24 +481,24 @@ function DrainDialog({ node, actions, onClose }: { node: ClusterNode; actions: C
       onOpenChange={(open) => {
         if (!open) onClose()
       }}
-      title={`Drain ${node.name}`}
-      description="Cordons the node and evicts its pods through the Eviction API, so PodDisruptionBudgets hold. The node stays cordoned afterwards."
-      submitLabel="Drain node"
+      title={`Move apps off ${node.name}`}
+      description="Stops new apps from starting on this server and moves its running copies elsewhere, respecting each app’s limit on how many may be down at once. New apps stay paused afterwards."
+      submitLabel="Move apps off"
       submitDisabled={!plan || blocked}
       onSubmit={async () => {
         await actions.drain(node, force)
         onClose()
       }}
     >
-      {error ? <Notice tone="danger" title="Couldn’t read the node’s pods">{error}</Notice> : null}
-      {!plan && !error ? <SkeletonLines lines={3} label="Checking the node’s pods" /> : null}
+      {error ? <Notice tone="danger" title="Couldn’t check what runs on this server">{error}</Notice> : null}
+      {!plan && !error ? <SkeletonLines lines={3} label="Checking what runs on this server" /> : null}
       {plan ? (
         <>
           <p className={styles.hint}>
-            {plural(plan.evict.length, "pod")} evicted, {plan.skipped.length} left alone (DaemonSets, static pods, finished pods).
+            {plan.evict.length} {plan.evict.length === 1 ? "copy (pod) moves" : "copies (pods) move"} elsewhere. {plan.skipped.length} stay: they run on every server, belong to this one, or have already finished.
           </p>
           {plan.blockers.length > 0 ? (
-            <Notice tone="warning" title="Pods no controller would recreate">
+            <Notice tone="warning" title="These copies won’t start again elsewhere">
               <ul className={styles.plain}>
                 {plan.blockers.map((b) => (
                   <li key={b.pod} className="mono">
@@ -516,7 +518,7 @@ function DrainDialog({ node, actions, onClose }: { node: ClusterNode; actions: C
             </ul>
           ) : null}
           {plan.blockers.length > 0 ? (
-            <CheckboxField label="Delete these pods too (they are lost)" checked={force} onCheckedChange={(checked: boolean) => setForce(checked)} />
+            <CheckboxField label="Delete these copies too. They are lost for good." checked={force} onCheckedChange={(checked: boolean) => setForce(checked)} />
           ) : null}
         </>
       ) : null}
@@ -534,9 +536,9 @@ function AddNodesDialog({ servers, actions, onClose }: { servers: readonly Serve
       onOpenChange={(open) => {
         if (!open) onClose()
       }}
-      title="Add nodes"
-      description="Each server joins over the mesh with a token that pins the cluster’s CA. Going from one control-plane node to three means adding two at once."
-      submitLabel={chosen.length > 0 ? `Add ${plural(chosen.length, "node")}` : "Add nodes"}
+      title="Add servers"
+      description="Each server joins over the private network. Going from one manager to three means adding two at once."
+      submitLabel={chosen.length > 0 ? `Add ${plural(chosen.length, "server")}` : "Add servers"}
       submitDisabled={chosen.length === 0}
       onSubmit={async () => {
         setErrors({})
@@ -547,19 +549,19 @@ function AddNodesDialog({ servers, actions, onClose }: { servers: readonly Serve
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
       {servers.length === 0 ? (
-        <p className={styles.hint}>Every online server is already a node. Add a server to the pool first.</p>
+        <p className={styles.hint}>Every online server is already in this cluster. Add a server first.</p>
       ) : (
         <ul className={styles.picks}>
           {servers.map((s) => (
             <li key={s.id} className={styles.pick}>
               <span className={styles.pickName}>
                 {s.name}
-                {s.is_control_plane ? <Tag>Control plane host</Tag> : null}
+                {s.is_control_plane ? <Tag>Main Kubeify server</Tag> : null}
               </span>
               <Segmented
                 aria-label={`Add ${s.name} as`}
@@ -568,7 +570,7 @@ function AddNodesDialog({ servers, actions, onClose }: { servers: readonly Serve
                 options={[
                   { value: "none", label: "Skip" },
                   { value: "agent", label: "Worker" },
-                  { value: "server", label: "Control plane" },
+                  { value: "server", label: "Manager" },
                 ]}
               />
             </li>
@@ -610,7 +612,7 @@ function UpgradeDialog({ current, actions, onClose }: { current?: string; action
           if (!open) onClose()
         }}
         title="Upgrade k3s"
-        description={current ? `Now ${current}. One minor version at a time; every node must be Ready.` : undefined}
+        description={current ? `Now ${current}. Upgrade one minor version at a time; every server must be ready.` : undefined}
         submitLabel="Review upgrade"
         submitDisabled={!plan}
         onSubmit={() => {
@@ -626,7 +628,7 @@ function UpgradeDialog({ current, actions, onClose }: { current?: string; action
           <ol className={styles.plan} aria-label="Upgrade order">
             {plan.steps.map((s) => (
               <li key={s.node}>
-                <span className={styles.pickName}>{s.node}</span> <span className={styles.hint}>{s.role === "server" ? "control plane" : "worker"}</span>{" "}
+                <span className={styles.pickName}>{s.node}</span> <span className={styles.hint}>{s.role === "server" ? "manager" : "worker"}</span>{" "}
                 <span className="mono">
                   {s.from ?? "?"} → {s.to}
                 </span>
@@ -642,7 +644,7 @@ function UpgradeDialog({ current, actions, onClose }: { current?: string; action
             if (!open) onClose()
           }}
           title={`Upgrade to ${plan.version}?`}
-          description={`${plural(plan.steps.length, "node")} are drained and upgraded one at a time. Pods move while their node upgrades.`}
+          description={`${plural(plan.steps.length, "server")} are upgraded one at a time. Apps move to other servers while theirs is upgraded.`}
           confirmLabel="Start upgrade"
           onConfirm={async () => {
             await actions.upgrade(plan.version)

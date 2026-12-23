@@ -1,6 +1,5 @@
 "use client"
 
-import { Plus } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { UsageMeter } from "@/components/ui/meter"
@@ -19,7 +18,7 @@ const columns: Column<SampleServer>[] = [
   { key: "memory", header: "Memory", cell: (row) => meter(`Memory on ${row.name}`, row.memory), sortValue: (row) => row.memory, hideOnNarrow: true },
   { key: "disk", header: "Disk", cell: (row) => meter(`Disk on ${row.name}`, row.disk), sortValue: (row) => row.disk, hideOnNarrow: true },
   { key: "docker", header: "Docker", cell: (row) => row.docker, mono: true, muted: true, hideOnNarrow: true },
-  { key: "workloads", header: "Workloads", cell: (row) => row.workloads, align: "end", sortValue: (row) => row.workloads, hideOnNarrow: true },
+  { key: "workloads", header: "Apps", cell: (row) => row.workloads, align: "end", sortValue: (row) => row.workloads, hideOnNarrow: true },
   {
     key: "updates",
     header: "Updates",
@@ -37,17 +36,14 @@ export function ServersMock() {
         meta={
           <>
             <span>3 servers</span>
-            <span>29 workloads</span>
+            <span>29 apps</span>
             <span>
               <Status tone="warning" label="1 warning" />
             </span>
           </>
         }
         actions={
-          <Button variant="primary">
-            <Plus aria-hidden="true" />
-            Add server
-          </Button>
+          <Button variant="primary">Add server</Button>
         }
       />
       <DataTable label="Servers" columns={columns} rows={servers} rowKey={(row) => row.id} rowHref={() => mockRoutes.server} />

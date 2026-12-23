@@ -24,7 +24,7 @@ export function UsageMeter({ label, value, max, unit, capacity, warnAt = 0.75, d
   const percent = `${Math.round(ratio * 100)}%`
   const strong = unit ? String(value) : percent
   const rest = unit ? `of ${max} ${unit}` : capacity ? `of ${capacity}` : ""
-  const spoken = `${[strong, rest].filter(Boolean).join(" ")}${band === "danger" ? ", critical" : band === "warn" ? ", high" : ""}`
+  const spoken = `${[strong, rest].filter(Boolean).join(" ")}${band === "danger" ? ", nearly full" : band === "warn" ? ", getting full" : ""}`
   return (
     <Meter value={value} max={max} className={styles.meter} data-band={band} data-variant={variant} getValueLabel={() => spoken}>
       <MeterLabel className={variant === "compact" ? "visually-hidden" : styles.label}>{label}</MeterLabel>

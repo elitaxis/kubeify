@@ -239,13 +239,13 @@ impl FreezeSchedule {
                     push(
                         "ends_at",
                         "window_empty",
-                        "ends_at must be after starts_at".into(),
+                        "Choose an end time after the start time.".into(),
                     );
                 } else if len > MAX_ONE_OFF_SECONDS {
                     push(
                         "ends_at",
                         "window_too_long",
-                        "a one-off window lasts at most 366 days".into(),
+                        "A one-time deploy freeze can last up to 366 days.".into(),
                     );
                 }
             }
@@ -259,7 +259,7 @@ impl FreezeSchedule {
                     push(
                         "timezone",
                         "timezone_unknown",
-                        "an IANA time zone such as Europe/Berlin or UTC".into(),
+                        "Enter a time zone such as Europe/Berlin or UTC.".into(),
                     );
                 }
                 let mut seen = weekdays.clone();
@@ -269,23 +269,25 @@ impl FreezeSchedule {
                     push(
                         "weekdays",
                         "required",
-                        "at least one weekday (mon … sun)".into(),
+                        "Choose at least one day of the week.".into(),
                     );
                 } else if seen.len() != weekdays.len() {
-                    push("weekdays", "duplicate", "each weekday at most once".into());
+                    push("weekdays", "duplicate", "Choose each day only once.".into());
                 }
                 if parse_hhmm(start_time).is_none() {
                     push(
                         "start_time",
                         "time_invalid",
-                        "a local time HH:MM between 00:00 and 23:59".into(),
+                        "Enter a local time between 00:00 and 23:59.".into(),
                     );
                 }
                 if !(1..=MAX_RECURRING_MINUTES).contains(duration_minutes) {
                     push(
                         "duration_minutes",
                         "out_of_range",
-                        format!("between 1 and {MAX_RECURRING_MINUTES} minutes (7 days)"),
+                        format!(
+                            "Choose a duration from 1 to {MAX_RECURRING_MINUTES} minutes (7 days)."
+                        ),
                     );
                 }
             }

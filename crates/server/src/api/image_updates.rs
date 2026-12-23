@@ -195,14 +195,16 @@ pub async fn set_image_updates(
         return Err(ApiError::invalid_field(
             "interval_minutes",
             "out_of_range",
-            "between 5 minutes and 7 days (10080 minutes)",
+            "Choose a duration from 5 minutes to 7 days (10080 minutes).",
         ));
     }
     if req.enabled
         && let Err(why) = iu::watched(&state, &r).await?
     {
         return Err(crate::auth::with_reason(
-            kubeify_core::Error::Conflict(format!("nothing to watch: {why}")),
+            kubeify_core::Error::Conflict(format!(
+                "Kubeify can’t check for image updates. Details: {why}"
+            )),
             "not_eligible",
         ));
     }

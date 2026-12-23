@@ -1,7 +1,7 @@
 "use client"
 
 import { Menu, MenuContent, MenuGroupLabel, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu"
-import { Brain, Check, ChevronDown } from "lucide-react"
+import { Check, ChevronDown } from "lucide-react"
 import type { ChatThinking } from "@/lib/api"
 import styles from "./chat.module.css"
 
@@ -22,8 +22,7 @@ export function ThinkingPicker({ value, onChange, disabled }: { value: ChatThink
   return (
     <Menu>
       <MenuTrigger className={styles.picker} disabled={disabled} aria-label={`Thinking: ${thinkingLabel(value)}`}>
-        <Brain aria-hidden="true" />
-        <span>{value === "off" ? "Thinking off" : thinkingLabel(value)}</span>
+        <span>Thinking: {thinkingLabel(value)}</span>
         <ChevronDown aria-hidden="true" className={styles.pickerChevron} />
       </MenuTrigger>
       <MenuContent className={styles.pickerMenu} side="top" align="start" sideOffset={6}>

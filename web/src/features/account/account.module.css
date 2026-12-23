@@ -126,3 +126,28 @@
   display: grid;
   gap: var(--space-4);
 }
+
+/* The role line and the buttons under the organization, on phones only (the table has their columns elsewhere). */
+.inviteNarrow {
+  display: none;
+}
+
+div.inviteNarrow > span:last-child {
+  justify-content: flex-start;
+}
+
+@media (max-width: 56.25rem) {
+  .inviteNarrow {
+    display: grid;
+    gap: var(--space-2);
+    margin-top: var(--space-1);
+    color: var(--color-text-2);
+    font-size: var(--text-xs);
+    line-height: var(--leading-xs);
+  }
+}
+
+.formError {
+  flex-basis: 100%;
+  color: var(--color-bad-text);
+}

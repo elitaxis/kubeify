@@ -107,13 +107,13 @@ impl BuiltinRole {
         match self {
             Self::Owner => "Everything, including deleting the organization and managing owners.",
             Self::Admin => {
-                "Manage members, servers, providers and settings; everything except owner-only actions."
+                "Manage members, servers, providers and settings and do everything else except actions reserved for owners."
             }
             Self::Maintainer => {
-                "Create and edit resources, manage environment variables and domains, deploy."
+                "Create and edit resources, manage variables and domains, and deploy."
             }
-            Self::Deployer => "Trigger deploys and rollbacks; otherwise read-only.",
-            Self::Viewer => "Read-only access; secrets are masked.",
+            Self::Deployer => "Deploy and roll back, with read-only access to everything else.",
+            Self::Viewer => "View resources with secrets hidden.",
         }
     }
 
@@ -176,10 +176,10 @@ impl FromStr for BuiltinRole {
 #[non_exhaustive]
 pub enum CustomRoleError {
     /// No permissions.
-    #[error("a role needs at least one permission")]
+    #[error("Choose at least one permission for this role.")]
     Empty,
     /// An owner-only permission was included.
-    #[error("'{0}' can only be held by owners and cannot be part of a custom role")]
+    #[error("Only owners can have “{0}”. Remove it from this custom role.")]
     OwnerOnly(Permission),
 }
 

@@ -283,16 +283,16 @@ pub fn volume_kept_because(
     live_resources: &BTreeSet<String>,
 ) -> Option<&'static str> {
     if containers > 0 {
-        return Some("a container mounts it");
+        return Some("A running or stopped app uses this storage.");
     }
     if system_volume(name) {
-        return Some("Kubeify's registry data");
+        return Some("Kubeify uses this storage for its image registry.");
     }
     if labels
         .get(naming::LABEL_RESOURCE)
         .is_some_and(|r| live_resources.contains(r))
     {
-        return Some("data of a resource that exists now");
+        return Some("A resource still uses this data.");
     }
     None
 }
@@ -317,11 +317,14 @@ pub fn plan(inv: &Inventory, keep: &Keep) -> Plan {
             });
         };
         if image_matches(i, &keep.retained_images) {
-            protect("a retained release or rollback target uses it", &mut out);
+            protect(
+                "A saved version still needs this image, possibly for a rollback.",
+                &mut out,
+            );
             continue;
         }
         if image_matches(i, &keep.system_images) {
-            protect("Kubeify itself runs it", &mut out);
+            protect("Kubeify uses this image.", &mut out);
             continue;
         }
         let labelled = i.labels.keys().any(|k| k.starts_with("kubeify."));
@@ -340,9 +343,9 @@ pub fn plan(inv: &Inventory, keep: &Keep) -> Plan {
             kubeify,
             default_selected: kubeify,
             reason: if kubeify {
-                "an earlier Kubeify release no longer kept for rollback".into()
+                "Kubeify no longer keeps this version for rollback.".into()
             } else {
-                "not used by any container; Kubeify did not pull it".into()
+                "No copy uses this image. Kubeify didn’t download it.".into()
             },
         });
     }
@@ -364,9 +367,9 @@ pub fn plan(inv: &Inventory, keep: &Keep) -> Plan {
                 name: c.name.clone(),
                 size: c.size,
                 reason: if role == naming::ROLE_REPLICA {
-                    "a stopped replica of a resource; start or delete the resource instead".into()
+                    "This copy is stopped. Start or delete the resource instead.".into()
                 } else {
-                    "a stopped Kubeify system container".into()
+                    "This part of Kubeify has stopped.".into()
                 },
             });
             continue;
@@ -379,9 +382,12 @@ pub fn plan(inv: &Inventory, keep: &Keep) -> Plan {
             kubeify: managed,
             default_selected: managed,
             reason: if managed {
-                format!("a finished Kubeify {role} container")
+                format!("This Kubeify task has finished ({role}).")
             } else {
-                format!("stopped; Kubeify did not create it (image {})", c.image)
+                format!(
+                    "This copy has stopped. Kubeify didn’t create it (image {}).",
+                    c.image
+                )
             },
         });
     }
@@ -401,7 +407,7 @@ pub fn plan(inv: &Inventory, keep: &Keep) -> Plan {
                 id: v.name.clone(),
                 name: v.name.clone(),
                 size,
-                reason: "Kubeify's registry data".into(),
+                reason: "Kubeify uses this storage for its image registry.".into(),
             });
             continue;
         }
@@ -413,8 +419,7 @@ pub fn plan(inv: &Inventory, keep: &Keep) -> Plan {
                 id: v.name.clone(),
                 name: v.name.clone(),
                 size,
-                reason: "data of a resource that still exists (delete the resource to free it)"
-                    .into(),
+                reason: "Delete the resource that owns this data to free up the space.".into(),
             });
             continue;
         }
@@ -427,9 +432,9 @@ pub fn plan(inv: &Inventory, keep: &Keep) -> Plan {
             // Volumes hold data: never pre-selected.
             default_selected: false,
             reason: if managed {
-                "not mounted; left by a Kubeify resource or build that no longer exists".into()
+                "Nothing uses this storage. The resource or build that created it is gone.".into()
             } else {
-                "not mounted by any container; Kubeify did not create it".into()
+                "No copy uses this storage. Kubeify didn’t create it.".into()
             },
         });
     }
@@ -450,7 +455,7 @@ pub fn plan(inv: &Inventory, keep: &Keep) -> Plan {
             size: inv.build_cache_unused_bytes,
             kubeify: false,
             default_selected: true,
-            reason: "the Engine's build cache entries no build is using".into(),
+            reason: "No build is using these saved files.".into(),
         });
     }
 
@@ -475,12 +480,12 @@ mod tests {
         };
         assert_eq!(
             volume_kept_because("v", &labels("r1"), 0, &live),
-            Some("data of a resource that exists now")
+            Some("A resource still uses this data.")
         );
         assert_eq!(volume_kept_because("v", &labels("gone"), 0, &live), None);
         assert_eq!(
             volume_kept_because("v", &BTreeMap::new(), 1, &live),
-            Some("a container mounts it")
+            Some("A running or stopped app uses this storage.")
         );
         assert!(volume_kept_because(naming::REGISTRY_VOLUME, &BTreeMap::new(), 0, &live).is_some());
     }

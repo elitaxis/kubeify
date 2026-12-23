@@ -42,34 +42,6 @@
   min-width: 0;
 }
 
-.search > svg {
-  position: absolute;
-  left: 10px;
-  color: var(--color-text-3);
-  pointer-events: none;
-}
-
-.searchInput {
-  width: 100%;
-  height: 1.75rem;
-  padding: 0 var(--space-3) 0 2rem;
-  border: 1px solid var(--color-control-edge);
-  border-radius: var(--radius-sm);
-  background: var(--color-surface);
-  color: var(--color-text);
-  transition: border-color var(--duration-fast) ease;
-}
-
-.searchInput::-webkit-search-cancel-button {
-  display: none;
-}
-
-.searchInput:focus {
-  border-color: var(--color-text);
-  outline: none;
-  box-shadow: 0 0 0 1px var(--color-text);
-}
-
 .matches {
   color: var(--color-text-2);
   font-size: var(--text-xs);
@@ -178,7 +150,7 @@
 }
 
 .text mark {
-  border-radius: 2px;
+  border-radius: 0;
   background: color-mix(in srgb, var(--color-text) 14%, transparent);
   color: inherit;
 }
@@ -238,10 +210,6 @@
 
 /* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size). */
 @media (max-width: 56.25rem), (pointer: coarse) {
-  .searchInput {
-    height: var(--control-height);
-  }
-
   .toolbar {
     flex-wrap: wrap;
   }

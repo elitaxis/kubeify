@@ -51,10 +51,11 @@ pub const RUN_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
 
 /// The agent hub, or `unavailable`.
 pub fn hub(state: &AppState) -> Result<AgentHub, CoreError> {
-    state
-        .agents
-        .clone()
-        .ok_or_else(|| CoreError::Unavailable("agents are disabled on this control plane".into()))
+    state.agents.clone().ok_or_else(|| {
+        CoreError::Unavailable(
+            "Server connections are turned off. Ask a Kubeify admin to enable them.".into(),
+        )
+    })
 }
 
 /// Registers the backup job handlers.

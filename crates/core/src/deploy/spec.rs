@@ -982,21 +982,21 @@ impl Problems {
 /// Validates an absolute container path.
 fn check_container_path(p: &mut Problems, field: &str, path: &str) {
     if !path.starts_with('/') {
-        p.push(field, "path_not_absolute", "must be an absolute path");
+        p.push(
+            field,
+            "path_not_absolute",
+            "Enter a full path starting with /.",
+        );
         return;
     }
     if path.len() > 4096 {
-        p.push(field, "path_too_long", "at most 4096 bytes");
+        p.push(field, "path_too_long", "Use up to 4096 bytes.");
     }
     if path.chars().any(char::is_control) {
-        p.push(
-            field,
-            "path_control_char",
-            "must not contain control characters",
-        );
+        p.push(field, "path_control_char", "Remove control characters.");
     }
     if path.split('/').any(|s| s == "..") {
-        p.push(field, "path_parent", "must not contain '..'");
+        p.push(field, "path_parent", "Remove “..” from the path.");
     }
     // Checked on the normalized form: `//sys/x`, `/./dev/x` and `/proc/`
     // are the same places as `/sys/x`, `/dev/x` and `/proc`.
@@ -1008,14 +1008,18 @@ fn check_container_path(p: &mut Problems, field: &str, path: &str) {
             .join("/")
     );
     if normalized == "/" {
-        p.push(field, "path_root", "cannot mount over '/'");
+        p.push(
+            field,
+            "path_root",
+            "Choose a folder inside the app instead of /.",
+        );
     }
     for forbidden in ["/proc", "/sys", "/dev"] {
         if normalized == forbidden || normalized.starts_with(&format!("{forbidden}/")) {
             p.push(
                 field,
                 "path_forbidden",
-                format!("cannot mount under {forbidden}"),
+                format!("Choose a folder outside {forbidden}."),
             );
         }
     }
@@ -1023,24 +1027,28 @@ fn check_container_path(p: &mut Problems, field: &str, path: &str) {
 
 fn check_args(p: &mut Problems, field: &str, args: &[String], allow_empty: bool) {
     if args.is_empty() && !allow_empty {
-        p.push(field, "command_empty", "must not be empty");
+        p.push(field, "command_empty", "Enter a value.");
     }
     if args.len() > 256 {
-        p.push(field, "command_too_long", "at most 256 arguments");
+        p.push(
+            field,
+            "command_too_long",
+            "Use up to 256 command arguments.",
+        );
     }
     for (i, a) in args.iter().enumerate() {
         if a.len() > 8192 {
             p.push(
                 &format!("{field}/{i}"),
                 "argument_too_long",
-                "at most 8192 bytes",
+                "Use up to 8192 bytes.",
             );
         }
         if a.contains('\0') {
             p.push(
                 &format!("{field}/{i}"),
                 "argument_nul",
-                "must not contain NUL bytes",
+                "Remove null characters.",
             );
         }
     }
@@ -1048,7 +1056,7 @@ fn check_args(p: &mut Problems, field: &str, args: &[String], allow_empty: bool)
 
 fn check_port(p: &mut Problems, field: &str, port: u16) {
     if Port::new(i64::from(port)).is_err() {
-        p.push(field, "port_out_of_range", "must be between 1 and 65535");
+        p.push(field, "port_out_of_range", "Enter a port from 1 to 65535.");
     }
 }
 
@@ -1068,11 +1076,15 @@ pub fn check_label_key(key: &str) -> Result<(), &'static str> {
         .next()
         .is_some_and(|b| b.is_ascii_alphanumeric());
     if !(ok_len && ok_chars && ok_start) {
-        return Err("1–128 letters, digits, '.', '_', '/' or '-', starting with a letter or digit");
+        return Err(
+            "Start with a letter or number. Use 1 to 128 letters, numbers, dots, underscores, slashes or hyphens.",
+        );
     }
     let lower = key.to_ascii_lowercase();
     if RESERVED_LABEL_PREFIXES.iter().any(|r| lower.starts_with(r)) {
-        return Err("the kubeify., com.docker., io.kubeify and traefik. prefixes are reserved");
+        return Err(
+            "Choose a name without the reserved prefixes kubeify., com.docker., io.kubeify or traefik.",
+        );
     }
     Ok(())
 }
@@ -1206,7 +1218,7 @@ impl ResourceSpec {
             p.push(
                 "storage_mb",
                 "storage_out_of_range",
-                format!("between 1 and {MAX_STORAGE_MB} MiB"),
+                format!("Choose a storage size from 1 to {MAX_STORAGE_MB} MiB."),
             );
         }
         self.kubernetes.check(kind, self, &mut p);
@@ -1232,7 +1244,7 @@ impl ResourceSpec {
                 p.push(
                     "user",
                     "user_invalid",
-                    "a user name or uid[:gid] (letters, digits, '_', '-', '.', ':')",
+                    "Enter a username or uid[:gid] using letters, numbers, underscores, hyphens, dots or colons.",
                 );
             }
         }
@@ -1241,7 +1253,7 @@ impl ResourceSpec {
             p.push(
                 "replicas",
                 "replicas_out_of_range",
-                format!("between 0 and {MAX_REPLICAS}"),
+                format!("Choose 0 to {MAX_REPLICAS} copies."),
             );
         }
         if let Some(c) = self.limits.cpu_millicores
@@ -1250,7 +1262,7 @@ impl ResourceSpec {
             p.push(
                 "limits/cpu_millicores",
                 "cpu_out_of_range",
-                "between 10 and 256000 millicores",
+                "Set the CPU limit between 10 and 256000 millicores.",
             );
         }
         if let Some(m) = self.limits.memory_mb
@@ -1259,7 +1271,7 @@ impl ResourceSpec {
             p.push(
                 "limits/memory_mb",
                 "memory_out_of_range",
-                "between 6 and 1048576 MiB",
+                "Set the memory limit between 6 and 1048576 MiB.",
             );
         }
         if let Some(n) = self.limits.pids
@@ -1268,7 +1280,7 @@ impl ResourceSpec {
             p.push(
                 "limits/pids",
                 "pids_out_of_range",
-                "between 16 and 4194304 processes",
+                "Set the limit between 16 and 4194304 processes.",
             );
         }
         if let Some(h) = &self.health_check {
@@ -1284,12 +1296,12 @@ impl ResourceSpec {
                 p.push(
                     &format!("labels/{k}"),
                     "label_value_invalid",
-                    "at most 1024 bytes, no control characters",
+                    "Use up to 1024 bytes without control characters.",
                 );
             }
         }
         if self.labels.len() > 64 {
-            p.push("labels", "too_many", "at most 64 labels");
+            p.push("labels", "too_many", "Add up to 64 labels.");
         }
         for (name, hook) in [
             ("pre_deploy", &self.pre_deploy),
@@ -1301,22 +1313,30 @@ impl ResourceSpec {
                     p.push(
                         &format!("{name}/timeout_seconds"),
                         "out_of_range",
-                        "between 1 and 3600",
+                        "Choose a timeout of 1 to 3600 seconds.",
                     );
                 }
             }
         }
         if !(1..=300).contains(&self.stop_grace_seconds) {
-            p.push("stop_grace_seconds", "out_of_range", "between 1 and 300");
+            p.push(
+                "stop_grace_seconds",
+                "out_of_range",
+                "Enter a time from 1 to 300 seconds.",
+            );
         }
         if self.drain_seconds > 120 {
-            p.push("drain_seconds", "out_of_range", "between 0 and 120");
+            p.push(
+                "drain_seconds",
+                "out_of_range",
+                "Enter a time from 0 to 120 seconds.",
+            );
         }
         if !(1..=MAX_KEEP_IMAGES).contains(&self.keep_images) {
             p.push(
                 "keep_images",
                 "out_of_range",
-                format!("between 1 and {MAX_KEEP_IMAGES}"),
+                format!("Keep between 1 and {MAX_KEEP_IMAGES} images."),
             );
         }
         for (i, m) in self.host_mounts.iter().enumerate() {
@@ -1327,7 +1347,7 @@ impl ResourceSpec {
                 p.push(
                     &format!("host_mounts/{i}/host_path"),
                     "path_invalid",
-                    "an absolute path without '..'",
+                    "Enter a full path starting with / and without “..”.",
                 );
             }
             check_container_path(&mut p, &format!("host_mounts/{i}/path"), &m.path);
@@ -1336,14 +1356,14 @@ impl ResourceSpec {
             p.push(
                 "ports",
                 "publish_with_host_network",
-                "ports cannot be published when using the host network",
+                "You can’t publish ports separately when the app uses the server’s network directly.",
             );
         }
         if self.host_network && self.replicas > 1 {
             p.push(
                 "replicas",
                 "replicas_with_host_network",
-                "only one replica can use the host network",
+                "Only one copy can use the server’s network directly.",
             );
         }
         p.into_errors()
@@ -1353,9 +1373,13 @@ impl ResourceSpec {
         match (&self.source, kind) {
             (None, ResourceKind::Volume) => {}
             (Some(_), ResourceKind::Volume) => {
-                p.push("source", "source_not_allowed", "volumes have no source");
+                p.push(
+                    "source",
+                    "source_not_allowed",
+                    "Storage volumes don’t need a source. Remove it.",
+                );
             }
-            (None, _) => p.push("source", "required", "a source is required"),
+            (None, _) => p.push("source", "required", "Choose a source."),
             (Some(Source::Image { image }), _) => {
                 if let Err(e) = ImageRef::parse(image.trim()) {
                     p.push(
@@ -1367,7 +1391,7 @@ impl ResourceSpec {
                     p.push(
                         "source/image",
                         "image_whitespace",
-                        "remove surrounding spaces",
+                        "Remove spaces at the start and end.",
                     );
                 }
             }
@@ -1423,7 +1447,7 @@ impl ResourceSpec {
             p.push(
                 "build/platforms",
                 "railpack_single_platform",
-                "Railpack builds several platforms only as linux/amd64 and linux/arm64, each natively on a server of that platform: list one platform, or only those two, or build with a Dockerfile",
+                "Automatic builds (Railpack) support a single platform or linux/amd64 and linux/arm64 together, each on a matching server. Choose those platforms or use a Dockerfile.",
             );
         }
     }
@@ -1436,37 +1460,49 @@ impl ResourceSpec {
             (Some(_), Some(_)) => p.push(
                 "source/inline",
                 "compose_source_ambiguous",
-                "use either a repository file or an inline compose file, not both",
+                "Choose either a Compose file in the repository or the text you entered here.",
             ),
             (None, None) => p.push(
                 "source/inline",
                 "required",
-                "give the compose file inline or a repository that holds it",
+                "Enter the Compose file here or choose a repository that contains it.",
             ),
             (None, Some(text)) => {
                 if text.len() > super::compose::MAX_COMPOSE_BYTES {
-                    p.push("source/inline", "too_large", "at most 256 KiB");
+                    p.push(
+                        "source/inline",
+                        "too_large",
+                        "Use a Compose file no larger than 256 KiB.",
+                    );
                 }
             }
             (Some(_), None) => {}
         }
         if let Some(path) = &c.path {
             if c.repository.is_none() {
-                p.push("source/path", "not_allowed", "a path needs a repository");
+                p.push(
+                    "source/path",
+                    "not_allowed",
+                    "Choose a repository before entering a file path.",
+                );
             }
             if let Err(m) = check_repo_path(path) {
                 p.push("source/path", "repo_path_invalid", m);
             }
         }
         if c.services.len() > super::compose::MAX_SERVICES {
-            p.push("source/services", "too_many", "too many services");
+            p.push(
+                "source/services",
+                "too_many",
+                "Reduce the number of services.",
+            );
         }
         for (name, s) in &c.services {
             if s.domains.len() > 32 {
                 p.push(
                     &format!("source/services/{name}/domains"),
                     "too_many",
-                    "at most 32 domains",
+                    "Add up to 32 domains.",
                 );
             }
             for (i, d) in s.domains.iter().enumerate() {
@@ -1497,7 +1533,7 @@ impl ResourceSpec {
             p.push(
                 "",
                 "compose_spec_fields",
-                "a compose resource takes its command, ports, volumes, health checks and replicas from the compose file",
+                "Set the command, ports, storage, health checks and number of copies in the Compose file.",
             );
         }
     }
@@ -1520,7 +1556,7 @@ impl ResourceSpec {
             p.push(
                 "",
                 "volume_spec",
-                "a volume resource only takes labels; mount it from an app with shared: true",
+                "Storage resources only accept labels. To use this storage in an app, set shared: true on the app.",
             );
         }
         for k in self.labels.keys() {
@@ -1533,7 +1569,7 @@ impl ResourceSpec {
     fn check_ports(&self, p: &mut Problems) {
         let mut seen = BTreeSet::new();
         if self.ports.len() > 32 {
-            p.push("ports", "too_many", "at most 32 ports");
+            p.push("ports", "too_many", "Add up to 32 ports.");
         }
         for (i, port) in self.ports.iter().enumerate() {
             check_port(p, &format!("ports/{i}/container_port"), port.container_port);
@@ -1541,14 +1577,14 @@ impl ResourceSpec {
                 p.push(
                     &format!("ports/{i}/protocol"),
                     "port_unknown_protocol",
-                    "tcp or udp",
+                    "Choose TCP or UDP.",
                 );
             }
             if !seen.insert((port.container_port, port.protocol.clone())) {
                 p.push(
                     &format!("ports/{i}"),
                     "duplicate",
-                    "the same port and protocol is listed twice",
+                    "Remove the duplicate port and protocol.",
                 );
             }
             if let Some(Publish { host_port: Some(h) }) = &port.publish {
@@ -1556,13 +1592,13 @@ impl ResourceSpec {
                     p.push(
                         &format!("ports/{i}/publish/host_port"),
                         "host_port_privileged",
-                        "host ports below 1024 are reserved (80/443 belong to the edge router)",
+                        "Choose a port of 1024 or higher. The web router uses ports 80 and 443.",
                     );
                 } else if super::ports::RESERVED_HOST_PORTS.contains(h) {
                     p.push(
                         &format!("ports/{i}/publish/host_port"),
                         "host_port_reserved",
-                        format!("port {h} is reserved for Kubeify"),
+                        format!("Kubeify reserves port {h}. Choose another port."),
                     );
                 }
             }
@@ -1573,7 +1609,7 @@ impl ResourceSpec {
         let mut names = BTreeSet::new();
         let mut paths = BTreeSet::new();
         if self.volumes.len() > 32 {
-            p.push("volumes", "too_many", "at most 32 volumes");
+            p.push("volumes", "too_many", "Add up to 32 storage volumes.");
         }
         for (i, v) in self.volumes.iter().enumerate() {
             if let Err(e) = Slug::parse(&v.name) {
@@ -1584,16 +1620,28 @@ impl ResourceSpec {
                 );
             }
             if !names.insert((v.name.clone(), v.shared)) {
-                p.push(&format!("volumes/{i}/name"), "duplicate", "listed twice");
+                p.push(
+                    &format!("volumes/{i}/name"),
+                    "duplicate",
+                    "Remove the duplicate entry.",
+                );
             }
             check_container_path(p, &format!("volumes/{i}/path"), &v.path);
             if !paths.insert(v.path.clone()) {
-                p.push(&format!("volumes/{i}/path"), "duplicate", "path used twice");
+                p.push(
+                    &format!("volumes/{i}/path"),
+                    "duplicate",
+                    "Choose a different path for each item.",
+                );
             }
         }
         for f in &self.files {
             if paths.contains(&f.path) {
-                p.push("files", "duplicate", "a file and a volume share a path");
+                p.push(
+                    "files",
+                    "duplicate",
+                    "Choose separate paths for the file and the storage volume.",
+                );
             }
         }
     }
@@ -1601,7 +1649,7 @@ impl ResourceSpec {
     fn check_files(&self, p: &mut Problems) {
         let mut paths = BTreeSet::new();
         if self.files.len() > MAX_FILES {
-            p.push("files", "too_many", format!("at most {MAX_FILES} files"));
+            p.push("files", "too_many", format!("Add up to {MAX_FILES} files."));
         }
         for (i, f) in self.files.iter().enumerate() {
             check_container_path(p, &format!("files/{i}/path"), &f.path);
@@ -1609,11 +1657,15 @@ impl ResourceSpec {
                 p.push(
                     &format!("files/{i}/path"),
                     "path_is_dir",
-                    "must name a file",
+                    "Enter a file name.",
                 );
             }
             if !paths.insert(f.path.clone()) {
-                p.push(&format!("files/{i}/path"), "duplicate", "listed twice");
+                p.push(
+                    &format!("files/{i}/path"),
+                    "duplicate",
+                    "Remove the duplicate entry.",
+                );
             }
             if let Some(m) = f.mode
                 && m > 0o777
@@ -1621,14 +1673,14 @@ impl ResourceSpec {
                 p.push(
                     &format!("files/{i}/mode"),
                     "mode_invalid",
-                    "permission bits only (at most 0777 = 511)",
+                    "Use only file permissions up to 0777 (511).",
                 );
             }
             if f.path.starts_with("/run/secrets/") && self.secret_env == SecretEnvMode::File {
                 p.push(
                     &format!("files/{i}/path"),
                     "path_reserved",
-                    "/run/secrets is used for secret variables",
+                    "Choose a folder outside /run/secrets. Kubeify uses it for secret variables.",
                 );
             }
         }
@@ -1652,7 +1704,7 @@ fn check_repository(p: &mut Problems, prefix: &str, r: &Repository) {
                 p.push(
                     &format!("{prefix}/repository"),
                     "github_repository_invalid",
-                    "a GitHub repository as owner/name",
+                    "Enter the GitHub repository as owner/name.",
                 );
             }
             if let Err(m) = check_git_ref(&g.git_ref) {
@@ -1664,7 +1716,7 @@ fn check_repository(p: &mut Problems, prefix: &str, r: &Repository) {
                     Ok(_) => p.push(
                         &format!("{prefix}/url"),
                         "git_url_invalid",
-                        "GitHub repositories are cloned over https://",
+                        "Use an https:// address for the GitHub repository.",
                     ),
                     Err(e) => p.push(&format!("{prefix}/url"), e.code(), e.to_string()),
                 }
@@ -1690,7 +1742,7 @@ fn check_dockerfile_fields(
         p.push(
             "source/build_args",
             "too_many",
-            "at most 128 build arguments",
+            "Add up to 128 build settings.",
         );
     }
     for (k, v) in args {
@@ -1698,14 +1750,14 @@ fn check_dockerfile_fields(
             p.push(
                 &format!("source/build_args/{k}"),
                 "build_arg_invalid",
-                "letters, digits and '_', not starting with a digit",
+                "Use letters, numbers and underscores. Don’t start with a number.",
             );
         }
         if v.len() > 8192 || v.contains('\0') {
             p.push(
                 &format!("source/build_args/{k}"),
                 "build_arg_invalid",
-                "at most 8192 bytes, no NUL",
+                "Use up to 8192 bytes without null characters.",
             );
         }
     }
@@ -1715,7 +1767,7 @@ fn check_dockerfile_fields(
         p.push(
             "source/target",
             "build_target_invalid",
-            "a stage name (letters, digits, '_', '.', '-')",
+            "Enter a build stage using letters, numbers, underscores, dots or hyphens.",
         );
     }
 }
@@ -1739,26 +1791,26 @@ fn check_builder_fields(
             p.push(
                 field,
                 "railpack_only",
-                "only Railpack builds take a build or start command; set builder to auto or railpack (a Dockerfile sets its own)",
+                "Choose Automatic or Railpack to set build and start commands. A Dockerfile sets its own commands.",
             );
         }
         if c.trim().is_empty() {
             p.push(
                 field,
                 "command_empty",
-                "must not be empty (omit it to use the detected command)",
+                "Enter a command or leave it out to use the detected command.",
             );
         } else if c.len() > MAX_COMMAND_BYTES {
             p.push(
                 field,
                 "command_too_long",
-                format!("at most {MAX_COMMAND_BYTES} bytes"),
+                format!("Use up to {MAX_COMMAND_BYTES} bytes."),
             );
         } else if c.chars().any(|ch| ch.is_control() && ch != '\t') {
             p.push(
                 field,
                 "command_invalid",
-                "one line without control characters",
+                "Enter one line without control characters.",
             );
         }
     }
@@ -1766,7 +1818,7 @@ fn check_builder_fields(
         p.push(
             "source/target",
             "dockerfile_only",
-            "a target stage only applies to Dockerfile builds",
+            "Only Dockerfile builds use a build stage.",
         );
     }
 }
@@ -1782,7 +1834,7 @@ fn check_health(p: &mut Problems, h: &HealthCheck) {
                 p.push(
                     "health_check/probe/path",
                     "path_invalid",
-                    "an absolute URL path without spaces",
+                    "Enter a web path starting with / and without spaces.",
                 );
             }
         }
@@ -1795,24 +1847,28 @@ fn check_health(p: &mut Problems, h: &HealthCheck) {
         p.push(
             "health_check/interval_seconds",
             "out_of_range",
-            "between 1 and 300",
+            "Enter a time from 1 to 300 seconds.",
         );
     }
     if !(1..=60).contains(&h.timeout_seconds) {
         p.push(
             "health_check/timeout_seconds",
             "out_of_range",
-            "between 1 and 60",
+            "Choose a timeout of 1 to 60 seconds.",
         );
     }
     if !(1..=20).contains(&h.retries) {
-        p.push("health_check/retries", "out_of_range", "between 1 and 20");
+        p.push(
+            "health_check/retries",
+            "out_of_range",
+            "Choose 1 to 20 retries.",
+        );
     }
     if h.start_period_seconds > 600 {
         p.push(
             "health_check/start_period_seconds",
             "out_of_range",
-            "between 0 and 600",
+            "Enter a time from 0 to 600 seconds.",
         );
     }
 }

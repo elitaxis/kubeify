@@ -366,8 +366,7 @@ impl S3 {
                 && addrs.iter().all(|a| crate::net::is_private(a.ip())))
         {
             return Err(DestinationError::Config(
-                "endpoint: plain http:// is only allowed for private endpoints (with private \
-                 backup endpoints allowed in the instance settings); use https://"
+                "Use https:// for the destination. You can use http:// only for private addresses when Kubeify allows private backup destinations."
                     .into(),
             ));
         }

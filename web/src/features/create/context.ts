@@ -27,10 +27,11 @@ export interface StepContext {
   goto: (step: "list" | "github" | "git" | "image" | "compose" | "database" | "volume", extra?: { repo?: string; engine?: string }) => void
 }
 
-// "Creates docs in staging and starts deploy #1." and its variants, by what the person may do here.
-export function deploySummary(name: string, ctx: Pick<StepContext, "environment" | "can">, what = "starts deploy #1"): { label: string; summary: string } {
+// "Creates docs in staging, then deploys it." and its variants, by what the person may do here.
+export function deploySummary(name: string, ctx: Pick<StepContext, "environment" | "can">, what = "then deploys it"): { label: string; summary: string } {
   const env = ctx.environment.name
-  if (!ctx.can.deploy) return { label: `Create ${name || "it"}`, summary: `Creates ${name || "it"} in ${env}. Your role can’t deploy here, so someone who can starts the first deploy.` }
-  if (ctx.environment.protected) return { label: "Request deploy", summary: `Creates ${name || "it"} in ${env} and asks for approval; ${env} is protected.` }
-  return { label: "Deploy", summary: `Creates ${name || "it"} in ${env} and ${what}.` }
+  const it = name || "it"
+  if (!ctx.can.deploy) return { label: `Create ${it}`, summary: `Creates ${it} in ${env}. Someone who can deploy starts it.` }
+  if (ctx.environment.protected) return { label: "Request deploy", summary: `Creates ${it} in ${env}. Its deploy waits for approval.` }
+  return { label: "Deploy", summary: `Creates ${it} in ${env}, ${what}.` }
 }

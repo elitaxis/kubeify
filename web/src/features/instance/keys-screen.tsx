@@ -4,6 +4,7 @@ import type { Route } from "next"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/ui/data-table"
+import { Disclosure } from "@/components/ui/disclosure"
 import { ConfirmDialog } from "@/components/ui/dialog"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -25,9 +26,9 @@ export function KeysScreen() {
       <PageHeader title="Encryption keys" trail={trail} />
       <SettingsBody>
         <RequireInstanceAdmin>
-          <Section id="rotate" title="Rotate data keys" description="Stored secrets are encrypted with data keys, which are wrapped by the master key." layout="aside">
+          <Section id="rotate" title="Rotate encryption keys" description="Do this when you want new secrets protected by fresh keys, for example on a schedule or after someone with access leaves." layout="aside">
             <div className={instanceStyles.result}>
-              <p className={styles.muted}>Rotating creates new data keys for new writes. Existing secrets stay readable; nothing goes offline.</p>
+              <p className={styles.muted}>Secrets saved from now on use the new keys. Existing secrets stay readable and nothing goes offline.</p>
               <div>
                 <Button onClick={() => setConfirming(true)}>Rotate keys</Button>
               </div>
@@ -38,7 +39,7 @@ export function KeysScreen() {
                   rows={result.rotated}
                   rowKey={(row) => `${row.owner}-${row.version}`}
                   columns={[
-                    { key: "owner", header: "Key", cell: (row) => row.owner, mono: true },
+                    { key: "owner", header: "Key for", cell: (row) => row.owner, mono: true },
                     { key: "version", header: "New version", cell: (row) => row.version, align: "end" },
                   ]}
                   empty="No keys needed rotating."
@@ -46,17 +47,19 @@ export function KeysScreen() {
               ) : null}
             </div>
           </Section>
-          <Section id="master-key" title="Master key" description="Lives on the server, never in the database." layout="aside">
-            <p className={styles.muted}>
-              To replace it, point <span className="mono">secrets.master_key_file</span> at the new key on the host and list the old one in{" "}
-              <span className="mono">secrets.previous_master_key_files</span>.
-            </p>
+          <Section id="master-key" title="Master key" description="Protects the encryption keys. It lives on the main Kubeify server, never in the database." layout="aside">
+            <Disclosure title="How to replace it">
+              <p className={styles.muted}>
+                In the server’s configuration file, point <span className="mono">secrets.master_key_file</span> at the new key and list the old one in{" "}
+                <span className="mono">secrets.previous_master_key_files</span>.
+              </p>
+            </Disclosure>
           </Section>
           <ConfirmDialog
             open={confirming}
             onOpenChange={setConfirming}
-            title="Rotate data keys?"
-            description="New secrets will use the new keys. Existing secrets keep working. This is recorded in the audit log."
+            title="Rotate encryption keys?"
+            description="New secrets will use the new keys. Existing secrets keep working. It is recorded in the audit log."
             confirmLabel="Rotate keys"
             onConfirm={async () => {
               const response = await api.post<RotateKeysResponse>("/instance/keys/rotate")

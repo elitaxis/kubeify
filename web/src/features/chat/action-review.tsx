@@ -14,10 +14,10 @@ import { invalidate } from "@/lib/data"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 
 const operations = {
-  deploy: { label: "Deploy", description: "Deploy the saved configuration." },
-  restart: { label: "Restart", description: "Traffic may be interrupted while the resource restarts." },
-  start: { label: "Start", description: "Start the resource with its current configuration." },
-  stop: { label: "Stop", description: "Traffic stops until you start the resource again." },
+  deploy: { label: "Deploy", description: "Deploy the saved settings." },
+  restart: { label: "Restart", description: "Visitors may see errors while it restarts." },
+  start: { label: "Start", description: "Start it with its current settings." },
+  stop: { label: "Stop", description: "It stops serving visitors until you start it again." },
 }
 
 interface Review {
@@ -46,7 +46,7 @@ export function ActionReview({ action, proposalId }: { action: ChatAction; propo
     setChecking(true)
     try {
       const target = await api.get<Resource>(key)
-      if (target.org_id !== org?.id) return notify.error("This resource is outside the current organization.")
+      if (target.org_id !== org?.id) return notify.error("This belongs to a different organization.")
       const [project, preview] = await Promise.all([
         api.get<ProjectDetail>(`/projects/${target.project_id}`),
         deploy ? api.get<DeployPreview>(`${key}/deploy/preview`) : undefined,
@@ -67,7 +67,7 @@ export function ActionReview({ action, proposalId }: { action: ChatAction; propo
     if (!environment || stale || !perms.can(deploy ? "deploy:create" : "resource:operate")) {
       return (
         <Notice tone="warning" title="This action is unavailable" live action={<Button onClick={close}>Dismiss</Button>}>
-          Check the resource and your current permissions.
+          It may have changed since the assistant suggested it, or your role doesn’t allow it.
         </Notice>
       )
     }
@@ -100,7 +100,7 @@ export function ActionReview({ action, proposalId }: { action: ChatAction; propo
 
   return (
     <div data-agent-hidden="">
-      <Button disabled={checking} aria-busy={checking || undefined} onClick={() => void check()}>Review {action.operation} of {action.resource_name}</Button>
+      <Button pending={checking} onClick={() => void check()}>Review {action.operation} of {action.resource_name}</Button>
       {review ? dialog(review) : null}
     </div>
   )

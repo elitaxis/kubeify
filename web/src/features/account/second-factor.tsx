@@ -1,6 +1,5 @@
 "use client"
 
-import { Download } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { encode } from "uqr"
 import { Button } from "@/components/ui/button"
@@ -64,7 +63,6 @@ export function RecoveryCodesView({ codes }: { codes: readonly string[] }) {
           {copied ? "Copied" : "Copy all"}
         </Button>
         <Button size="sm" onClick={() => downloadText("kubeify-recovery-codes.txt", text)}>
-          <Download aria-hidden="true" />
           Download
         </Button>
       </div>
@@ -200,7 +198,7 @@ export function TotpSetup({
         autoFocus
       />
       <div className={styles.row}>
-        <Button variant="primary" type="submit" disabled={pending} aria-busy={pending || undefined}>
+        <Button variant="primary" type="submit" pending={pending}>
           Turn on
         </Button>
         {onCancel ? (

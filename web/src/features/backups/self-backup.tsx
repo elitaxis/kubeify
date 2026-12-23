@@ -1,6 +1,7 @@
 "use client"
 
-import { Archive } from "lucide-react"
+import { KeepDraft } from "@/components/ui/keep-draft"
+import { SaveBar } from "@/components/ui/save-bar"
 import { useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
@@ -9,12 +10,15 @@ import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { DetailList } from "@/components/ui/detail-list"
+import { Disclosure } from "@/components/ui/disclosure"
 import { CheckboxField, FormField, SwitchField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import formStyles from "@/components/ui/forms.module.css"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
@@ -22,7 +26,7 @@ import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import { apiKey, invalidate, useApi, useNow, usePolling } from "@/lib/data"
-import { formatDateTime, formatRelative, formatTimestamp } from "@/lib/format"
+import { formatDateTime, formatRelative, timeAttrs } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
 import { cronProblem, describeCron } from "@/features/resources/cron-jobs"
 import { pathErrors, type FieldErrors } from "@/features/resources/spec-fields"
@@ -72,7 +76,7 @@ export function SelfBackupScreen() {
     try {
       const run = await api.post<SelfBackupRun>("/instance/self-backups")
       setJob(run.job_id ?? null)
-      notify.success("Backing up Kubeify", { description: "Its progress shows below." })
+      announce("Backing up Kubeify")
       await invalidate(SETTINGS_KEY, "/instance/self-backups")
     } catch (caught) {
       notify.error("Couldn’t start the backup", { description: errorMessage(caught) })
@@ -87,9 +91,8 @@ export function SelfBackupScreen() {
         instanceAdmin && settings.data ? (
           <span className={styles.toolbar}>
             {blocked ? <span className={styles.note} id="self-backup-blocked">Fix the problem below first.</span> : null}
-            <Button variant="primary" onClick={() => void backUpNow()} disabled={blocked || Boolean(settings.data.running)} focusableWhenDisabled aria-describedby={blocked ? "self-backup-blocked" : undefined}>
-              <Archive aria-hidden="true" />
-              {settings.data.running ? "Backing up…" : "Back up now"}
+            <Button variant="primary" onClick={() => void backUpNow()} disabled={blocked} pending={Boolean(settings.data.running)} focusableWhenDisabled aria-describedby={blocked ? "self-backup-blocked" : undefined}>
+              Back up now
             </Button>
           </span>
         ) : undefined
@@ -137,7 +140,7 @@ export function SelfBackupView({ settings, runs, runsLoading = false, runsError,
       {job ? <JobProgress id={job} /> : null}
       <div className={styles.split}>
         <div className={styles.page}>
-          <ScheduleSection key={settings.updated_at} settings={settings} destinations={destinations} />
+          <KeepDraft version={settings.updated_at}><ScheduleSection settings={settings} destinations={destinations} /></KeepDraft>
           <Section id="self-history" title="History" description={runs.length ? String(runs.length) : undefined}>
             {runsError ? <LoadError error={runsError} onRetry={() => onRetryRuns?.()} what="backups" /> : <SelfRunsTable runs={runs} loading={runsLoading} destinations={destinations} now={now} />}
           </Section>
@@ -149,13 +152,13 @@ export function SelfBackupView({ settings, runs, runsLoading = false, runsError,
             <DetailList
               termWidth="8rem"
               items={[
-                { term: "Last success", value: settings.last_success_at ? <time dateTime={settings.last_success_at} title={formatDateTime(settings.last_success_at)}>{formatRelative(settings.last_success_at, now)}</time> : "Never" },
+                { term: "Last stored", value: settings.last_success_at ? <time dateTime={settings.last_success_at} title={formatDateTime(settings.last_success_at)}>{formatRelative(settings.last_success_at, now)}</time> : "Never" },
                 { term: "Last failure", value: settings.last_failure_at ? <time dateTime={settings.last_failure_at}>{formatRelative(settings.last_failure_at, now)}</time> : "—" },
-                { term: "Next run", value: settings.enabled && settings.next_run_at ? formatDateTime(settings.next_run_at) : settings.enabled ? "—" : "Schedule off" },
-                { term: "Installation", value: <Copyable value={settings.installation_id} label="installation ID" display={settings.installation_id.slice(0, 8)} /> },
+                { term: "Next backup", value: settings.enabled && settings.next_run_at ? formatDateTime(settings.next_run_at) : settings.enabled ? "—" : "Schedule off" },
+                { term: "Installation ID", value: <Copyable value={settings.installation_id} label="installation ID" display={settings.installation_id.slice(0, 8)} /> },
                 {
-                  term: "Install settings",
-                  value: settings.install_settings_recorded_at ? `Recorded ${relativeIn(settings.install_settings_recorded_at, now)}` : "Not recorded: a restore needs the install flags again",
+                  term: "Install options",
+                  value: settings.install_settings_recorded_at ? `Recorded ${relativeIn(settings.install_settings_recorded_at, now)}` : "Not recorded. A restore will need the original install options again.",
                 },
               ]}
             />
@@ -168,20 +171,32 @@ export function SelfBackupView({ settings, runs, runsLoading = false, runsError,
 }
 
 function fixFor(problem: string): string | null {
-  if (/recovery key/i.test(problem)) return `Run ${RECOVERY_KEY_COMMAND} on the control-plane host.`
-  if (/destination/i.test(problem)) return "Add an instance destination below and select it in the schedule."
-  if (/agent/i.test(problem)) return "Check the control-plane server under Servers."
+  if (/recovery key/i.test(problem)) return `Run ${RECOVERY_KEY_COMMAND} on the main Kubeify server.`
+  if (/destination/i.test(problem)) return "Add a destination below and choose it in the schedule."
+  if (/agent/i.test(problem)) return "Check the main Kubeify server under Servers."
   return null
 }
 
+// What each problem code means for the person, in words. Codes the UI doesn’t know fall back to the API’s own text.
+const problemWords: Record<string, { title: string; fix: string }> = {
+  no_recovery_key: { title: "No recovery key is set.", fix: "Create one under Recovery key." },
+  invalid_recovery_key: { title: "The saved recovery key isn’t valid.", fix: "Set a new one under Recovery key." },
+  no_signing_key: { title: "Backups can’t be signed yet.", fix: "The recovery key was set before Kubeify signed backups. Export a new one with `sudo kubeify backup recovery-key export --rotate`." },
+  no_destination: { title: "No destination is chosen.", fix: "Add a destination below and choose it in the schedule." },
+  agent_offline: { title: "The main Kubeify server isn’t connected", fix: "Check that it is running under Servers, then try again." },
+  agent_too_old: { title: "The main Kubeify server needs an update", fix: "Update it under Servers. Until then it can’t sign Kubeify’s own backups." },
+}
+
 // "no recovery key is set: run `kubeify …` on the control-plane host first" → a title and its fix, commands in mono.
-export function splitProblem(raw: string): { title: string; fix: string | null } {
+export function splitProblem(raw: string, code?: string): { title: string; fix: string | null } {
+  const known = code ? problemWords[code] : undefined
+  if (known) return known
   // The API words each problem as its error, kind first ("precondition failed: …").
-  const problem = raw.replace(/^(precondition failed|conflict|unavailable|internal error): /i, "")
+  const problem = raw.replace(/^(precondition failed|conflict|unavailable|internal error): /i, "").replace(/the control-plane host/gi, "the main Kubeify server")
   const at = problem.indexOf(": ")
   const head = at > 0 ? problem.slice(0, at) : problem
   const tail = at > 0 ? problem.slice(at + 2) : null
-  return { title: `${capitalize(head)}.`, fix: tail ? `${capitalize(tail)}.` : fixFor(problem) }
+  return { title: /[.!?]$/.test(head) ? capitalize(head) : `${capitalize(head)}.`, fix: tail ? (/[.!?]$/.test(tail) ? capitalize(tail) : `${capitalize(tail)}.`) : fixFor(problem) }
 }
 
 function WithCode({ text }: { text: string }) {
@@ -202,7 +217,7 @@ function WithCode({ text }: { text: string }) {
 
 // Every problem the same way: its own notice, the fix beside it.
 export function ProblemsNotice({ problems }: { problems: readonly SelfBackupProblem[] }) {
-  const list = problems.map((problem) => splitProblem(problem.message))
+  const list = problems.map((problem) => splitProblem(problem.message, problem.code))
   if (list.length === 0) return null
   return (
     <div className={styles.problems} role="status">
@@ -240,33 +255,34 @@ function RecoveryKeySection({ settings }: { settings: SelfBackupSettings }) {
   const key = settings.recovery_key
   return (
     <Section id="recovery-key" title="Recovery key" actions={<Button size="sm" variant="ghost" onClick={() => setElsewhere(true)}>Use a key generated elsewhere</Button>}>
-      {key.set ? (
-        <div className={styles.stack}>
-          <DetailList
-            termWidth="8rem"
-            items={[
-              { term: "Key ID", value: <span className={styles.mono}>{key.key_id ?? "—"}</span> },
-              { term: "Set", value: formatDateTime(key.set_at) },
-            ]}
-          />
-          {key.manifest_verify_key ? (
-            <div className={styles.stack}>
-              <p className={styles.muted}>Backups are signed. A restore checks the signature with this verify key, which the exported key file already contains. For a key generated elsewhere, keep this line in the same file as the private key.</p>
-              <Copyable value={key.manifest_verify_key} label="verify key" variant="block" />
-            </div>
-          ) : (
-            <Status tone="warning" label="Set before backups were signed. Export a new key with --rotate." />
-          )}
-          <p className={styles.note}>Only the public half is stored here. Keep the private key offline; to replace it, run the command with --rotate on the control-plane host.</p>
-        </div>
-      ) : (
-        <div className={styles.stack}>
-          <Status tone="warning" label="Not set. Backups can’t run without it." />
-          <p className={styles.muted}>The key is generated on the control-plane host and shown once. It’s the only way to restore Kubeify on a new machine; the browser never sees it.</p>
-          <Copyable value={RECOVERY_KEY_COMMAND} label="command" variant="block" />
-          <p className={styles.note}>Store it offline, away from the backups.</p>
-        </div>
-      )}
+      <div className={styles.stack}>
+        <p className={styles.muted}>The recovery key unlocks Kubeify’s backups on a new server. If you lose it, the backups can’t be opened.</p>
+        {key.set ? (
+          <>
+            <DetailList
+              termWidth="8rem"
+              items={[
+                { term: "Key ID", value: <span className={styles.mono}>{key.key_id ?? "—"}</span> },
+                { term: "Set on", value: formatDateTime(key.set_at) },
+              ]}
+            />
+            {key.manifest_verify_key ? (
+              <div className={styles.stack}>
+                <p className={styles.muted}>A restore checks each backup’s signature with this verify key. Keys exported by Kubeify already include it; for a key made elsewhere, keep it in the same file as the private key.</p>
+                <Copyable value={key.manifest_verify_key} label="verify key" variant="block" />
+              </div>
+            ) : (
+              <Status tone="warning" label="Set before backups were signed. Export a new key with --rotate." />
+            )}
+            <p className={styles.note}>Kubeify stores only the public half. Keep the private key offline. To replace the key, run the command with --rotate on the main Kubeify server.</p>
+          </>
+        ) : (
+          <>
+            <p className={styles.muted}>Create it by running this command on the main Kubeify server. The key is shown once and never reaches the browser. Store it offline, away from the backups.</p>
+            <Copyable value={RECOVERY_KEY_COMMAND} label="command" variant="block" />
+          </>
+        )}
+      </div>
       {elsewhere ? <RecoveryKeyDialog replacing={key.set ? (key.key_id ?? "the current key") : null} onClose={() => setElsewhere(false)} /> : null}
     </Section>
   )
@@ -281,7 +297,7 @@ function RecoveryKeyDialog({ replacing, onClose }: { replacing: string | null; o
       open
       onOpenChange={(open) => (open ? undefined : onClose())}
       title="Use a key generated elsewhere"
-      description="Paste the public half (kubeify-rk1-…). Never paste the private key here. Kubeify then shows a verify key; a restore needs it next to the private key."
+      description="Paste the public half, which starts with kubeify-rk1-. Never paste the private key here."
       submitLabel={replacing ? "Replace recovery key" : "Set recovery key"}
       submitDisabled={Boolean(replacing) && !rotate}
       onSubmit={async () => {
@@ -310,7 +326,7 @@ function RecoveryKeyDialog({ replacing, onClose }: { replacing: string | null; o
       {replacing ? (
         <CheckboxField
           label={`Replace ${replacing}`}
-          description="New backups are sealed to the new key. Backups taken before still need the old key: keep it until they have expired."
+          description="New backups use the new key. Older backups still need the old one, so keep it until they expire."
           checked={rotate}
           onCheckedChange={setRotate}
         />
@@ -336,22 +352,23 @@ function ScheduleSection({ settings, destinations }: { settings: SelfBackupSetti
     [...chosen].sort().join() !== [...settings.destination_ids].sort().join()
   const cron = cronProblem(schedule)
 
-  const save = async () => {
+  const save = async (form: HTMLFormElement) => {
     const local: FieldErrors = {}
     if (cron) local.schedule = cron
     for (const [key, message] of Object.entries(retentionProblem(retention, 1))) local[`retention/${key}`] = message
     if (chosen.length > 8) local.destination_ids = "At most 8 destinations."
     setErrors(local)
     if (Object.keys(local).length) return
+    const attempt = startSave(form)
     setPending(true)
     try {
       await api.patch(SETTINGS_KEY, { enabled, schedule: schedule.trim(), timezone, retention, destination_ids: chosen })
-      notify.success("Saved Kubeify’s backup schedule")
+      attempt.saved()
       await invalidate(SETTINGS_KEY)
     } catch (caught) {
       const byPath = pathErrors(caught)
       setErrors(byPath)
-      if (!Object.keys(byPath).length) notify.error("Couldn’t save", { description: errorMessage(caught) })
+      attempt.failed(errorMessage(caught), byPath)
     } finally {
       setPending(false)
     }
@@ -363,12 +380,12 @@ function ScheduleSection({ settings, destinations }: { settings: SelfBackupSetti
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save()
+          void save(event.currentTarget)
         }}
       >
         <SwitchField label="Back up on a schedule" description="Back up now works either way." checked={enabled} onCheckedChange={(checked: boolean) => setEnabled(checked)} />
         <div className={styles.formRow}>
-          <FormField label="Schedule" error={errors.schedule ?? (schedule ? cron : undefined)} description={!cron ? `${describeCron(schedule)}, ${timezone}` : "minute hour day month weekday"}>
+          <FormField label="Schedule" error={errors.schedule ?? (schedule ? cron : undefined)} description={!cron ? `${describeCron(schedule)}, ${timezone}` : "Minute, hour, day, month, weekday. 0 3 * * * is every day at 03:00."}>
             <TextInput mono value={schedule} onValueChange={(value: string) => setSchedule(value)} name="self-schedule" placeholder="0 3 * * *" spellCheck={false} />
           </FormField>
           <FormField label="Time zone" error={errors.timezone}>
@@ -378,7 +395,7 @@ function ScheduleSection({ settings, destinations }: { settings: SelfBackupSetti
         <fieldset className={styles.fieldset}>
           <legend className={styles.legend}>Destinations</legend>
           {destinations.length === 0 ? (
-            <p className={styles.muted}>No instance destinations yet. Add one below.</p>
+            <p className={styles.muted}>No destinations yet. Add one below.</p>
           ) : (
             <div className={styles.checks}>
               {destinations.map((destination) => {
@@ -387,7 +404,7 @@ function ScheduleSection({ settings, destinations }: { settings: SelfBackupSetti
                   <CheckboxField
                     key={destination.id}
                     label={destination.name}
-                    description={destination.kind === "mesh" ? `${test.label}. kubeify restore can’t read it directly.` : test.label}
+                    description={destination.kind === "mesh" ? `${test.label}. The restore command can’t read it directly.` : test.label}
                     checked={chosen.includes(destination.id)}
                     onCheckedChange={(checked) => setChosen((current) => (checked ? [...current, destination.id] : current.filter((id) => id !== destination.id)))}
                   />
@@ -402,12 +419,7 @@ function ScheduleSection({ settings, destinations }: { settings: SelfBackupSetti
           ) : null}
         </fieldset>
         <RetentionFields value={retention} onChange={setRetention} errors={errors} minLast={1} />
-        <div className={styles.toolbar}>
-          <Button type="submit" disabled={!dirty || pending} aria-busy={pending || undefined}>
-            Save schedule
-          </Button>
-          {dirty ? <span className={styles.note}>Unsaved changes</span> : null}
-        </div>
+        <SaveBar dirty={dirty} pending={pending} saveLabel="Save schedule" />
       </form>
     </Section>
   )
@@ -467,15 +479,15 @@ export function SelfRunsTable({ runs, loading = false, destinations, now }: { ru
             <DetailList
               termWidth="8rem"
               items={[
-                { term: "Backup ID", value: <Copyable value={open.id} label="backup ID" /> },
                 { term: "Status", value: <Status tone={open.pruned_at ? "idle" : selfRunCaveat(open) ? "warning" : statusTone(open.status)} label={open.pruned_at ? "Removed" : statusWord(open.status)} detail={selfRunCaveat(open) ?? undefined} /> },
-                ...(selfRunUpdateNote(open) ? [{ term: "Updates", value: selfRunUpdateNote(open) }] : []),
-                { term: "Started", value: formatTimestamp(open.started_at ?? open.created_at) },
-                { term: "Finished", value: formatTimestamp(open.finished_at) },
+                ...(selfRunUpdateNote(open) ? [{ term: "Counts for updates", value: selfRunUpdateNote(open) }] : []),
+                { term: "Started", value: <time {...timeAttrs(open.started_at ?? open.created_at)}>{formatDateTime(open.started_at ?? open.created_at)}</time> },
+                { term: "Finished", value: <time {...timeAttrs(open.finished_at)}>{formatDateTime(open.finished_at)}</time> },
                 { term: "Size", value: `${formatSize(open.stored_size)} stored · ${formatSize(open.plaintext_size)} before compression` },
-                { term: "Schema", value: String(open.schema_version) },
-                { term: "Recovery key", value: <span className={styles.mono}>{open.recovery_key_id || "—"}</span> },
-                ...(open.restored_at ? [{ term: "Restored", value: `kubeify restore rebuilt the control plane from it ${relativeIn(open.restored_at, now)}` }] : []),
+                ...(open.restored_at ? [{ term: "Restored", value: `Used to rebuild Kubeify on a new server ${relativeIn(open.restored_at, now)}` }] : []),
+                { term: "Backup ID", value: <Copyable value={open.id} label="backup ID" /> },
+                { term: "Recovery key ID", value: <span className={styles.mono}>{open.recovery_key_id || "—"}</span> },
+                { term: "Data format", value: String(open.schema_version) },
               ]}
             />
             {open.error ? <pre className={styles.error}>{open.error}</pre> : null}
@@ -507,11 +519,11 @@ export function SelfRunsTable({ runs, loading = false, destinations, now }: { ru
           consequences={
             running(deleting.status)
               ? ["The running backup is cancelled.", "Anything already written is removed."]
-              : [`It’s removed from ${deleting.destinations.filter((item) => item.ok).length === 1 ? "its destination" : `${deleting.destinations.filter((item) => item.ok).length} destinations`}.`, "kubeify restore can no longer use it.", "The history keeps a record that it existed."]
+              : [`It’s removed from ${deleting.destinations.filter((item) => item.ok).length === 1 ? "its destination" : `${deleting.destinations.filter((item) => item.ok).length} destinations`}.`, "It can no longer be used to restore Kubeify.", "The history keeps a record that it existed."]
           }
           onConfirm={async () => {
             await api.delete(`/instance/self-backups/${deleting.id}`, { confirm: deleting.id })
-            notify.success(running(deleting.status) ? "Backup cancelled" : "Backup deleted")
+            announce(running(deleting.status) ? "Backup cancelled" : "Backup deleted")
             setDeleting(null)
             await invalidate("/instance/self-backups", SETTINGS_KEY)
           }}
@@ -556,21 +568,20 @@ export function restoreCommand(destination: Destination): string | null {
 function DisasterRecovery({ settings, destinations }: { settings: SelfBackupSettings; destinations: readonly Destination[] }) {
   const chosen = destinations.filter((item) => settings.destination_ids.includes(item.id))
   return (
-    <Section id="disaster-recovery" title="Disaster recovery">
+    <Section id="disaster-recovery" title="If you lose this server">
       <div className={styles.commands}>
-        <p className={styles.muted}>On a fresh server, with the recovery key in {KEY_FILE}:</p>
-        {chosen.length === 0 ? <p className={styles.note}>Select a destination in the schedule to see its restore command.</p> : null}
+        <p className={styles.muted}>On a fresh server, with the recovery key saved as {KEY_FILE}, run the command for the destination you restore from.</p>
+        {chosen.length === 0 ? <p className={styles.note}>Choose a destination in the schedule to see its restore command.</p> : null}
         {chosen.map((destination) => {
           const command = restoreCommand(destination)
           return (
-            <div key={destination.id} className={styles.stack}>
-              <span className={styles.legend}>{destination.name}</span>
-              {command ? <Copyable value={command} label={`restore command for ${destination.name}`} variant="block" /> : <p className={styles.note}>Another server’s store can’t be read by kubeify restore directly; copy its directory to the new machine first.</p>}
-              {destination.kind === "local" ? <p className={styles.note}>Copy the directory to the new machine first, or move the disk.</p> : null}
-            </div>
+            <Disclosure key={destination.id} title={`Restore from ${destination.name}`}>
+              {command ? <Copyable value={command} label={`restore command for ${destination.name}`} variant="block" /> : <p className={styles.note}>The restore command can’t read another server’s store directly. Copy its folder to the new server first.</p>}
+              {destination.kind === "local" ? <p className={styles.note}>Copy the folder to the new server first, or move the disk.</p> : null}
+            </Disclosure>
           )
         })}
-        <p className={styles.note}>Store the recovery key offline. Without it a backup can’t be restored; with it and a backup, anyone can read Kubeify’s secrets.</p>
+        <p className={styles.note}>Keep the recovery key offline. Without it a backup can’t be opened; with it and a backup, anyone can read Kubeify’s secrets.</p>
       </div>
     </Section>
   )

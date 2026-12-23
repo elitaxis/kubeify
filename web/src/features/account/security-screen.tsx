@@ -1,6 +1,5 @@
 "use client"
 
-import { Plus } from "lucide-react"
 import { useEffect, useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
@@ -12,6 +11,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { ProviderIcon, startOAuth } from "@/features/auth/provider-button"
 import { AccountBody } from "@/features/settings/settings-body"
@@ -66,8 +66,8 @@ export function SecurityScreen() {
       <PageHeader title="Security" trail={[{ label: "Account", href: "/account" }]} />
       <AccountBody>
         {mustEnroll && account.data && !account.data.two_factor.enabled ? (
-          <Notice tone="warning" title="Add a second factor to continue" live>
-            This instance requires two-factor authentication. Set up an authenticator app or add a passkey.
+          <Notice tone="warning" title="Set up two-factor sign-in to continue" live>
+            This Kubeify requires two-factor sign-in. Set up an authenticator app or add a passkey.
           </Notice>
         ) : null}
         {account.error ? (
@@ -95,6 +95,8 @@ function PasswordSection({ account, run }: { account: AccountView; run: ReturnTy
   const [next, setNext] = useState("")
   const [confirm, setConfirm] = useState("")
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const [failure, setFailure] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
   return (
     <Section id="password" title="Password" description={account.has_password ? "Changing it signs out your other sessions." : "You sign in without a password. Set one as a fallback."} layout="aside">
       <form
@@ -102,10 +104,13 @@ function PasswordSection({ account, run }: { account: AccountView; run: ReturnTy
         onSubmit={async (event) => {
           event.preventDefault()
           setErrors({})
+          setFailure(null)
           if (next !== confirm) {
             setErrors({ confirm: "The passwords don’t match." })
             return
           }
+          const form = event.currentTarget
+          setSaving(true)
           try {
             await run((proof) => api.post("/me/password", { ...proof, current_password: account.has_password ? current : (proof.current_password ?? null), new_password: next }))
             setCurrent("")
@@ -119,7 +124,11 @@ function PasswordSection({ account, run }: { account: AccountView; run: ReturnTy
             if (account.has_password && caught instanceof ApiError && (caught.reason === "reauthentication_failed" || caught.reason === "invalid_credentials")) byField.current_password = "That isn’t your current password."
             if (byField.password && !byField.new_password) byField.new_password = byField.password
             setErrors(byField)
-            if (Object.keys(byField).length === 0) notify.error("Couldn’t change the password", { description: errorMessage(caught) })
+            const message = Object.values(byField)[0] ?? errorMessage(caught)
+            if (!form.isConnected) notify.error("Couldn’t change the password", { description: message })
+            else if (!byField.new_password && !(account.has_password && byField.current_password)) setFailure(message)
+          } finally {
+            setSaving(false)
           }
         }}
       >
@@ -136,7 +145,14 @@ function PasswordSection({ account, run }: { account: AccountView; run: ReturnTy
           <TextInput type="password" name="confirm-password" autoComplete="new-password" required value={confirm} onValueChange={(value: string) => setConfirm(value)} />
         </FormField>
         <div className={styles.formActions}>
-          <Button type="submit">{account.has_password ? "Change password" : "Set password"}</Button>
+          <Button type="submit" pending={saving}>
+            {account.has_password ? "Change password" : "Set password"}
+          </Button>
+          {failure ? (
+            <p className={styles.formError} role="alert">
+              Couldn’t change the password. {failure}
+            </p>
+          ) : null}
         </div>
       </form>
     </Section>
@@ -154,7 +170,7 @@ function TwoFactorSection({ account, run, onChange }: { account: AccountView; ru
     <Section
       id="two-factor"
       title="Two-factor authentication"
-      description={factor.required ? "Required on this instance." : "A second step after your password: a code or a passkey."}
+      description={factor.required ? "Required on this Kubeify." : "A second step after your password: a code or a passkey."}
       layout="aside"
     >
       <div className={styles.stack}>
@@ -170,7 +186,7 @@ function TwoFactorSection({ account, run, onChange }: { account: AccountView; ru
                 onClick={async () => {
                   try {
                     await run((proof) => api.delete("/me/totp", proof))
-                    notify.success("Authenticator app turned off")
+                    announce("Authenticator app turned off")
                     await onChange()
                   } catch (caught) {
                     if (!quiet(caught)) notify.error("Couldn’t turn it off", { description: errorMessage(caught) })
@@ -233,7 +249,7 @@ function PasskeysSection({ run, onChange }: { run: Run; onChange: () => Promise<
 
   const remove = async (passkey: PasskeyView) => {
     await run((proof) => api.delete(`/me/passkeys/${passkey.id}`, proof))
-    notify.success(`Removed ${passkey.name}`)
+    announce(`Removed ${passkey.name}`)
     await Promise.all([passkeys.reload(), onChange()])
   }
 
@@ -275,7 +291,6 @@ function PasskeysSection({ run, onChange }: { run: Run; onChange: () => Promise<
               setAdding(true)
             }}
           >
-            <Plus aria-hidden="true" />
             Add passkey
           </Button>
           {!supported ? <span className={screen.note}>This browser doesn’t support passkeys.</span> : null}
@@ -294,7 +309,7 @@ function PasskeysSection({ run, onChange }: { run: Run; onChange: () => Promise<
             if (quiet(caught)) return false
             throw caught
           }
-          notify.success("Passkey added")
+          announce("Passkey added")
           await Promise.all([passkeys.reload(), onChange()])
         }}
       >
@@ -314,7 +329,7 @@ function PasskeysSection({ run, onChange }: { run: Run; onChange: () => Promise<
             const target = removing
             try {
               await api.delete(`/me/passkeys/${target.id}`, {})
-              notify.success(`Removed ${target.name}`)
+              announce(`Removed ${target.name}`)
               await Promise.all([passkeys.reload(), onChange()])
             } catch (caught) {
               if (caught instanceof ApiError && caught.reason === "reauthentication_required") {
@@ -418,7 +433,7 @@ function IdentitiesSection({ run }: { run: ReturnType<typeof useReauth>["run"] }
           consequences={[`You can no longer sign in with ${unlinking.provider_name}.`]}
           onConfirm={async () => {
             await api.delete(`/me/identities/${unlinking.id}`)
-            notify.success(`Unlinked ${unlinking.provider_name}`)
+            announce(`Unlinked ${unlinking.provider_name}`)
             await refreshAccount()
           }}
         />

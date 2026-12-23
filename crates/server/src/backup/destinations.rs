@@ -121,7 +121,7 @@ pub fn site(d: &db::Destination) -> Site {
 pub fn usable_from(d: &db::Destination, server: ServerId) -> Result<(), String> {
     match (d.kind.as_str(), d.server_id) {
         ("local", Some(s)) if s != server.as_uuid() => Err(format!(
-            "{} is a directory on another server; use a mesh destination to store backups on another server",
+            "{} is a folder on another server. Choose a private network destination to back up to that server.",
             d.name
         )),
         _ => Ok(()),
@@ -265,7 +265,7 @@ pub async fn new_mesh_config(
         .await?
         .ok_or_else(|| {
             CoreError::Conflict(
-                "the server has no private mesh address yet: mesh destinations are reached over the mesh only"
+                "This destination needs a private network address. Wait for the server to join the private network."
                     .into(),
             )
         })?;
@@ -275,7 +275,9 @@ pub async fn new_mesh_config(
         .unwrap_or_default()
         .parse()
         .map_err(|_| {
-            CoreError::Conflict(format!("the server's mesh address {address} is not an IP"))
+            CoreError::Conflict(format!(
+                "The server’s private address {address} isn’t a valid IP address."
+            ))
         })?;
     let settings = db::get_settings(&state.pool).await?;
     check_store_port(state, settings.mesh_store_port).await?;
@@ -300,8 +302,7 @@ pub async fn check_store_port(state: &AppState, store_port: i32) -> Result<(), C
     let registry = kubeify_db::builds::managed_registry(&state.pool).await?;
     if registry.port == store_port {
         return Err(CoreError::Conflict(format!(
-            "the mesh backup store and the managed registry would both use port {store_port} \
-             on the mesh address; change one of them (Settings → Backups, or the registry)"
+            "Backup storage and the image registry both use port {store_port} on the private network. Change one port in backup or image registry settings."
         )));
     }
     Ok(())

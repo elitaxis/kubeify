@@ -5,7 +5,7 @@ import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { Button, buttonClass } from "@/components/ui/button"
-import { FormField, TextInput } from "@/components/ui/forms"
+import { FormField, TextInput, FieldGroup } from "@/components/ui/forms"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
@@ -47,10 +47,10 @@ export function SignupScreen() {
   if (!options.data || !ready) return <SkeletonLines lines={4} label="Loading…" />
 
   const mode = options.data.registration_mode
-  if (!invite && (mode === "disabled" || mode === "invite_only")) {
+  if (!invite && mode === "disabled") {
     return (
       <div className={styles.form}>
-        <AuthHeading title="Sign-up is closed" lead="Accounts on this instance are by invite. Ask an admin to invite you." />
+        <AuthHeading title="Sign-up is closed" lead="Joining is by invitation only. Ask an organization admin to invite you." />
         <BackToSignIn label="Sign in instead" />
       </div>
     )
@@ -123,7 +123,7 @@ export function SignupScreen() {
         title="Create your account"
         lead={invite ? "Use the email address the invite was sent to." : mode === "email_domain" ? "Sign-up is limited to your organization’s email domains." : undefined}
       />
-      <div className={styles.fields}>
+      <FieldGroup>
         <FormField label="Your name" error={errors.display_name}>
           <TextInput name="name" autoComplete="name" inputSize="lg" required value={name} onValueChange={(value: string) => setName(value)} />
         </FormField>
@@ -133,8 +133,8 @@ export function SignupScreen() {
         <FormField label="Password" description="At least 12 characters. A few unrelated words work well." error={errors.password}>
           <PasswordInput name="new-password" autoComplete="new-password" required minLength={12} value={password} onValueChange={(value: string) => setPassword(value)} />
         </FormField>
-      </div>
-      <Button variant="primary" type="submit" size="lg" block className={styles.submit} disabled={pending} aria-busy={pending || undefined}>
+      </FieldGroup>
+      <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={pending}>
         Create account
         <BarTrail enter />
       </Button>
@@ -152,6 +152,7 @@ export function SignupScreen() {
 export function ForgotPasswordScreen() {
   const [email, setEmail] = useState("")
   const [sent, setSent] = useState(false)
+  const [sending, setSending] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   if (sent) {
@@ -169,21 +170,24 @@ export function ForgotPasswordScreen() {
       onSubmit={async (event) => {
         event.preventDefault()
         setError(null)
+        setSending(true)
         try {
           await api.post("/auth/password/forgot", { email: email.trim() })
           setSent(true)
         } catch (caught) {
           setError(errorMessage(caught))
+        } finally {
+          setSending(false)
         }
       }}
     >
       <AuthHeading title="Reset your password" lead="We’ll email you a link to choose a new one." />
-      <div className={styles.fields}>
+      <FieldGroup>
         <FormField label="Email">
           <TextInput type="email" name="email" autoComplete="email" spellCheck={false} autoCapitalize="off" inputSize="lg" required value={email} onValueChange={(value: string) => setEmail(value)} />
         </FormField>
-      </div>
-      <Button variant="primary" type="submit" size="lg" block className={styles.submit}>
+      </FieldGroup>
+      <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={sending}>
         Send reset link
         <BarTrail enter />
       </Button>
@@ -221,6 +225,7 @@ export function ResetPasswordScreen() {
   const [error, setError] = useState<string | null>(null)
   const [invalid, setInvalid] = useState(false)
   const [done, setDone] = useState(false)
+  const [changing, setChangingPassword] = useState(false)
 
   if (!ready) return <SkeletonLines lines={3} label="Loading…" />
   if (!token || invalid) {
@@ -256,6 +261,7 @@ export function ResetPasswordScreen() {
           setErrors({ confirm: "The passwords don’t match." })
           return
         }
+        setChangingPassword(true)
         try {
           await api.post("/auth/password/reset", { token, password })
           setDone(true)
@@ -264,19 +270,21 @@ export function ResetPasswordScreen() {
           const byField = fieldErrors(caught)
           setErrors(byField)
           if (!byField.password) setError(errorMessage(caught))
+        } finally {
+          setChangingPassword(false)
         }
       }}
     >
       <AuthHeading title="Choose a new password" />
-      <div className={styles.fields}>
+      <FieldGroup>
         <FormField label="New password" description="At least 12 characters." error={errors.password}>
           <PasswordInput name="new-password" autoComplete="new-password" required minLength={12} value={password} onValueChange={(value: string) => setPassword(value)} />
         </FormField>
         <FormField label="Confirm new password" error={errors.confirm}>
           <PasswordInput name="confirm-password" autoComplete="new-password" required value={confirm} onValueChange={(value: string) => setConfirm(value)} />
         </FormField>
-      </div>
-      <Button variant="primary" type="submit" size="lg" block className={styles.submit}>
+      </FieldGroup>
+      <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={changing}>
         Change password
         <BarTrail enter />
       </Button>
@@ -337,21 +345,27 @@ export function VerifyEmailScreen() {
 function ResendVerification() {
   const [email, setEmail] = useState("")
   const [sent, setSent] = useState(false)
+  const [sending, setSending] = useState(false)
   if (sent) return <p className={styles.message}>If that address has an account waiting for verification, we sent a new link.</p>
   return (
     <form
       onSubmit={async (event) => {
         event.preventDefault()
-        await api.post("/auth/email/resend", { email: email.trim() })
-        setSent(true)
+        setSending(true)
+        try {
+          await api.post("/auth/email/resend", { email: email.trim() })
+          setSent(true)
+        } finally {
+          setSending(false)
+        }
       }}
     >
-      <div className={styles.fields}>
+      <FieldGroup>
         <FormField label="Email">
           <TextInput type="email" name="email" autoComplete="email" spellCheck={false} autoCapitalize="off" inputSize="lg" required value={email} onValueChange={(value: string) => setEmail(value)} />
         </FormField>
-      </div>
-      <Button variant="primary" type="submit" size="lg" block className={styles.submit}>
+      </FieldGroup>
+      <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={sending}>
         Send a new link
         <BarTrail enter />
       </Button>

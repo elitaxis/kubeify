@@ -477,8 +477,11 @@ async fn builds_on_an_outdated_agent_say_what_to_do() {
     assert_eq!(d["state"], "failed", "{last}");
     assert_eq!(d["error_code"], "agent_outdated", "{last}");
     let msg = d["error_message"].as_str().unwrap();
-    assert!(msg.contains("too old for Railpack builds"), "{msg}");
-    assert!(msg.contains("update that agent"), "{msg}");
+    assert!(
+        msg.contains("needs a newer Kubeify agent for automatic builds"),
+        "{msg}"
+    );
+    assert!(msg.contains("Update agent"), "{msg}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -82,10 +82,10 @@ test("the feed: sentences, links to the object, no secret reads, older pages", a
   // Each item names its object and links to where it lives.
   const failed = items.filter({ hasText: "couldn’t deploy" })
   await expect(failed).toContainText("Kubeify couldn’t deploy ledger-web (#56) in production")
-  await expect(failed).toContainText("Health check failed, the previous release kept running")
+  await expect(failed).toContainText("Health check failed, the previous version kept running")
   await expect(failed.getByRole("link", { name: "ledger-web" })).toHaveAttribute("href", `/resources/${webId}/deployments`)
   await expect(items.filter({ hasText: "added the domain" }).getByRole("link", { name: "ledger.example.com" })).toHaveAttribute("href", `/resources/${webId}/domains`)
-  await expect(items.filter({ hasText: "restarted a pod of" })).toContainText("in staging")
+  await expect(items.filter({ hasText: "restarted a copy of" })).toContainText("in staging")
   await review(page, "activity", shots)
 
   await page.getByRole("button", { name: "Show older" }).click()
@@ -115,7 +115,7 @@ test("filters narrow the feed and stay in the address", async ({ page }) => {
   await expect(page.getByRole("combobox", { name: "Environment" })).toContainText("staging")
   await expect(page.getByRole("combobox", { name: "Who" })).toContainText("Kubeify")
   await expect(items).toHaveCount(1)
-  await expect(items.first()).toContainText("Kubeify restarted a pod of ledger-web")
+  await expect(items.first()).toContainText("Kubeify restarted a copy of ledger-web")
 
   // People only: the owner created the project, its environments and the app.
   await open(page, `/projects/${projectId}/activity?actor=me`)

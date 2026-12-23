@@ -743,7 +743,7 @@ pub async fn start(
     let redirect = redirect_uri(state, &p.row.slug).ok_or_else(|| {
         ApiError::new(
             ErrorCode::PreconditionFailed,
-            "sign-in providers need Kubeify's public URL: an instance admin sets a panel domain in Settings → Panel and generated domains (or sets server.public_base_url by re-running kubeify install with --public-url)",
+            "Sign-in providers need a public Kubeify address. Ask a Kubeify admin to set the dashboard domain or run kubeify install again with --public-url to set server.public_base_url.",
         )
     })?;
     let link_user = link.map(|s| s.user_id);

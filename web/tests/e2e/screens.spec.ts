@@ -9,12 +9,12 @@ const signedIn = [
   { path: "/account/preferences", heading: "Preferences", shot: "account-preferences" },
   { path: "/settings/org", heading: "Organization", shot: "settings-org" },
   { path: "/settings/roles/new", heading: "New role", shot: "role-new-empty" },
-  { path: "/settings/instance/overview", heading: "Instance", shot: "instance-overview" },
-  { path: "/settings/instance", heading: "Sign-in and registration", shot: "instance-access" },
+  { path: "/settings/instance/overview", heading: "Overview", shot: "instance-overview" },
+  { path: "/settings/instance", heading: "Sign-in and sign-up", shot: "instance-access" },
   { path: "/settings/instance/providers", heading: "Sign-in providers", shot: "instance-providers" },
-  { path: "/settings/instance/mail", heading: "Mail", shot: "instance-mail" },
+  { path: "/settings/instance/mail", heading: "Email", shot: "instance-mail" },
   { path: "/settings/instance/keys", heading: "Encryption keys", shot: "instance-keys" },
-  { path: "/settings/instance/audit", heading: "Instance audit log", shot: "instance-audit" },
+  { path: "/settings/instance/audit", heading: "Audit log", shot: "instance-audit" },
 ] as const
 
 for (const screen of signedIn) {
@@ -31,17 +31,17 @@ test("adding an OIDC provider shows its fields and, once saved, the redirect URI
   await page.getByRole("combobox", { name: "Type" }).click()
   await page.getByRole("option", { name: "OpenID Connect" }).click()
   await expect(page.getByLabel("Issuer or discovery URL")).toBeVisible()
-  await expect(page.getByRole("region", { name: "Group to role" })).toBeVisible()
+  await expect(page.getByRole("region", { name: "Roles from groups" })).toBeVisible()
   await page.getByRole("button", { name: "Add rule" }).click()
   await review(page, "instance-provider-new")
 
   const slug = `sso${Date.now().toString(36)}`
   await page.getByLabel("Name", { exact: true }).fill("Company SSO")
-  await page.getByLabel("Slug").fill(slug)
+  await page.getByLabel("Short name").fill(slug)
   await page.getByLabel("Client ID").fill("kubeify-dashboard")
   await page.getByLabel("Client secret").fill("an-oidc-client-secret")
   await page.getByLabel("Issuer or discovery URL").fill("https://id.larchwood.example")
-  await page.getByRole("region", { name: "Group to role" }).getByRole("textbox", { name: "Group", exact: true }).fill("platform-team")
+  await page.getByRole("region", { name: "Roles from groups" }).getByRole("textbox", { name: "Group", exact: true }).fill("platform-team")
   await page.getByRole("switch", { name: "Enabled" }).click()
   await page.getByRole("button", { name: "Add provider" }).click()
 
@@ -71,7 +71,7 @@ test("a provider whose settings can't be read is listed with only a delete actio
   await page.goto("/settings/instance/providers")
   await settledPage(page)
   const row = page.getByRole("row", { name: new RegExp(slug) })
-  await expect(row.getByText("Settings unreadable — delete and recreate")).toBeVisible()
+  await expect(row.getByText("Settings can’t be read")).toBeVisible()
   await expect(row.getByRole("link")).toHaveCount(0)
   await row.getByRole("button", { name: "Delete" }).click()
   const confirm = page.getByRole("alertdialog")

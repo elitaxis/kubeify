@@ -128,14 +128,14 @@ impl OpRequest {
     #[must_use]
     pub const fn label(&self) -> &'static str {
         match self {
-            Self::Provision { .. } => "Provisioning",
-            Self::AddNodes { .. } => "Adding nodes",
-            Self::RemoveNode { .. } => "Removing a node",
-            Self::Drain { .. } => "Draining a node",
+            Self::Provision { .. } => "Setup",
+            Self::AddNodes { .. } => "Adding servers",
+            Self::RemoveNode { .. } => "Removing a server",
+            Self::Drain { .. } => "Moving apps off a server",
             Self::Upgrade { .. } => "Upgrade",
-            Self::Addons => "Installing Kubeify's components",
-            Self::Reconfigure => "Reconfiguring the nodes",
-            Self::Uninstall => "Uninstall",
+            Self::Addons => "Installing Kubeify’s components",
+            Self::Reconfigure => "Updating server settings",
+            Self::Uninstall => "Removal",
         }
     }
 
@@ -203,7 +203,7 @@ pub async fn queue_operation(
 
 fn busy(kind: &str) -> CoreError {
     CoreError::Conflict(format!(
-        "the cluster is busy ({} operation in progress); wait for it to finish or cancel it",
+        "A cluster operation is in progress ({}). Wait for it to finish or cancel it.",
         kind.replace('_', " ")
     ))
 }

@@ -1,6 +1,5 @@
 "use client"
 
-import { Download, FolderPlus, Upload } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/ui/data-table"
@@ -8,6 +7,7 @@ import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api, apiUrl, ApiError } from "@/lib/api"
@@ -39,16 +39,16 @@ export function FileBrowser() {
   const current = volume ?? items[0]?.name ?? null
 
   return (
-    <Section id="files-browser" title="Volume files" description={volumes.data ? (volumes.data.writable ? "Read and write" : "Read-only") : undefined}>
+    <Section id="files-browser" title="Files in storage" description={volumes.data ? (volumes.data.writable ? "You can read and change these files." : "You can read these files but not change them.") : undefined} layout="aside" level={3}>
       {volumes.error ? (
-        <LoadError error={volumes.error} onRetry={() => volumes.reload()} what="volumes" />
+        <LoadError error={volumes.error} onRetry={() => volumes.reload()} what="storage" />
       ) : !volumes.data ? null : items.length === 0 ? (
-        <p className={styles.muted}>No volumes to browse. Add one under Volumes.</p>
+        <p className={styles.muted}>No storage to browse yet. Add storage under Storage volumes.</p>
       ) : (
         <div className={styles.panel}>
           {items.length > 1 ? (
             <div className={styles.filterSelect}>
-              <FormField label="Volume">
+              <FormField label="Storage">
                 <SelectInput options={items.map((item) => ({ value: item.name, label: item.mount_path ? `${item.name} (${item.mount_path})` : item.name }))} value={current} onValueChange={setVolume} />
               </FormField>
             </div>
@@ -114,14 +114,12 @@ function Browser({ volume, writable }: { volume: string; writable: boolean }) {
         {writable ? (
           <div className={styles.formActions}>
             <Button size="sm" onClick={() => upload.current?.click()}>
-              <Upload aria-hidden="true" />
               Upload
             </Button>
             <Button size="sm" onClick={() => {
                 setFolder("")
                 setDialog("folder")
               }}>
-              <FolderPlus aria-hidden="true" />
               New folder
             </Button>
             <input
@@ -145,7 +143,7 @@ function Browser({ volume, writable }: { volume: string; writable: boolean }) {
                     body: file,
                   })
                   if (!response.ok) throw new Error((await response.json().catch(() => null))?.detail ?? response.statusText)
-                  notify.success(`Uploaded ${file.name}`)
+                  announce(`Uploaded ${file.name}`)
                   await refresh()
                 } catch (caught) {
                   notify.error("Couldn’t upload", { description: errorMessage(caught) })
@@ -177,7 +175,7 @@ function Browser({ volume, writable }: { volume: string; writable: boolean }) {
                 },
                 { key: "size", header: "Size", cell: (row) => (row.kind === "file" ? formatBytes(row.size) : "—"), align: "end", muted: true },
                 { key: "modified", header: "Modified", cell: (row) => formatDateTime(row.modified_at), muted: true, hideOnNarrow: true },
-                { key: "mode", header: "Mode", cell: (row) => mode(row.mode), mono: true, muted: true, hideOnNarrow: true },
+                { key: "mode", header: "Permissions", cell: (row) => mode(row.mode), mono: true, muted: true, hideOnNarrow: true },
               ]}
             />
           )}
@@ -206,7 +204,7 @@ function Browser({ volume, writable }: { volume: string; writable: boolean }) {
         submitDisabled={!folder.trim() || folder.includes("/") || folder.trim() === ".."}
         onSubmit={async () => {
           await api.post(`${base}/directories`, undefined, { query: { path: join(path, folder.trim()) } })
-          notify.success(`Created ${folder.trim()}`)
+          announce(`Created ${folder.trim()}`)
           await refresh()
         }}
       >
@@ -222,10 +220,10 @@ function Browser({ volume, writable }: { volume: string; writable: boolean }) {
           resourceName={selected.name}
           resourceKind="file"
           actionLabel="Delete file"
-          consequences={[`${join(path, selected.name)} is deleted from the volume ${volume}.`, "Running containers see it disappear immediately."]}
+          consequences={[`${join(path, selected.name)} is deleted from the storage ${volume}.`, "Running apps lose access to it right away.", "It can’t be restored."]}
           onConfirm={async () => {
             await api.delete(`${base}/files`, undefined, { query: { path: join(path, selected.name) } })
-            notify.success(`Deleted ${selected.name}`)
+            announce(`Deleted ${selected.name}`)
             setSelected(null)
             setDialog(null)
             await refresh()
@@ -267,10 +265,7 @@ function Preview({ base, path, entry, writable, onDelete }: { base: string; path
         <span className="mono">{entry.name}</span>
         <span className={styles.faint}>{formatBytes(entry.size)}</span>
         <a className="link" href={apiUrl(`${base}/files/content`, { path, download: true })} download={entry.name}>
-          <span className={styles.inline}>
-            <Download aria-hidden="true" width={14} height={14} />
-            Download
-          </span>
+          Download
         </a>
         {writable ? (
           <Button size="sm" variant="danger-secondary" onClick={onDelete}>

@@ -94,7 +94,7 @@ fn too_large(cap: u64) -> ApiError {
     ApiError::http(
         StatusCode::PAYLOAD_TOO_LARGE,
         Some(format!(
-            "the build context is larger than {} MiB (deploy.build_context_max_mb); add what the build does not need to .dockerignore",
+            "Your build files exceed {} MiB. List files the build doesn’t need in .dockerignore.",
             cap / (1024 * 1024)
         )),
     )
@@ -132,7 +132,7 @@ fn uploads_busy(state: &AppState) -> ApiError {
     ApiError::http(
         StatusCode::TOO_MANY_REQUESTS,
         Some(format!(
-            "this organization already has {} build context uploads in progress (deploy.build_context_max_uploads); wait for one to finish",
+            "This organization already has {} uploads in progress. Wait for one to finish.",
             state.config.deploy.build_context_max_uploads
         )),
     )
@@ -144,7 +144,7 @@ fn over_quota(cap: u64) -> ApiError {
     ApiError::http(
         StatusCode::PAYLOAD_TOO_LARGE,
         Some(format!(
-            "this organization's stored build contexts would exceed {} MiB (deploy.build_context_org_max_mb); wait for its builds to end or unused uploads to expire",
+            "These files would take the organization over its {} MiB storage limit for builds. Wait for builds to finish or unused uploads to expire.",
             cap / (1024 * 1024)
         )),
     )
@@ -290,7 +290,7 @@ pub async fn upload_context(
             ApiError::invalid_field(
                 "body",
                 "context_incomplete",
-                format!("the upload stopped before the whole context arrived: {why}"),
+                format!("The upload stopped before all build files arrived. Details: {why}"),
             ),
             "context_incomplete",
         )),
@@ -299,7 +299,7 @@ pub async fn upload_context(
         (Ok(Received::Refused), Ok(Ok(_))) => Err(ApiError::invalid_field(
             "body",
             "context_malformed",
-            "the build context ended before its archive did",
+            "The uploaded archive is incomplete. Upload the build files again.",
         )),
         (Ok(Received::Done { size, sha256 }), Ok(Ok(stats))) => Ok((size, sha256, stats)),
     };
@@ -396,22 +396,16 @@ async fn receive(
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return Ok(Received::Interrupted(format!(
-                "it took longer than {} s (deploy.build_context_upload_timeout)",
+                "the upload took longer than {} seconds",
                 total.as_secs()
             )));
         }
         let wait = idle.min(deadline - now);
         let Ok(next) = tokio::time::timeout(wait, stream.next()).await else {
             return Ok(Received::Interrupted(if wait < idle {
-                format!(
-                    "it took longer than {} s (deploy.build_context_upload_timeout)",
-                    total.as_secs()
-                )
+                format!("the upload took longer than {} seconds", total.as_secs())
             } else {
-                format!(
-                    "nothing arrived for {} s (deploy.build_context_idle_timeout)",
-                    idle.as_secs()
-                )
+                format!("no data arrived for {} seconds", idle.as_secs())
             }));
         };
         let Some(item) = next else { break };
@@ -462,7 +456,7 @@ async fn receive(
     }
     drop(tx);
     if size == 0 {
-        return Ok(Received::Interrupted("the body is empty".to_owned()));
+        return Ok(Received::Interrupted("the upload was empty".to_owned()));
     }
     Ok(Received::Done {
         size,
@@ -548,14 +542,14 @@ fn validate(req: &BuildRequest) -> Result<CliBuild, ApiError> {
         return Err(ApiError::invalid_field(
             "target",
             "invalid_target",
-            "letters, digits, '.', '_' and '-' (at most 128)",
+            "Use up to 128 letters, numbers, dots, underscores or hyphens.",
         ));
     }
     if req.build_args.len() > MAX_ENTRIES || req.secrets.len() > MAX_ENTRIES {
         return Err(ApiError::invalid_field(
             "build_args",
             "too_many",
-            format!("at most {MAX_ENTRIES} build arguments and {MAX_ENTRIES} secrets"),
+            format!("Use up to {MAX_ENTRIES} build settings and {MAX_ENTRIES} secrets."),
         ));
     }
     for (k, v) in &req.build_args {
@@ -564,7 +558,7 @@ fn validate(req: &BuildRequest) -> Result<CliBuild, ApiError> {
                 format!("build_args/{k}"),
                 "invalid_build_arg",
                 format!(
-                    "a name of letters, digits and '_' and a value of at most {MAX_ARG_BYTES} bytes"
+                    "Use letters, numbers and underscores for the name. Keep the value under or equal to {MAX_ARG_BYTES} bytes."
                 ),
             ));
         }
@@ -575,7 +569,7 @@ fn validate(req: &BuildRequest) -> Result<CliBuild, ApiError> {
                 format!("secrets/{k}"),
                 "invalid_secret",
                 format!(
-                    "an id of letters, digits and '_' and a value of at most {MAX_SECRET_BYTES} bytes"
+                    "Use letters, numbers and underscores for the ID. Keep the value under or equal to {MAX_SECRET_BYTES} bytes."
                 ),
             ));
         }
@@ -585,7 +579,7 @@ fn validate(req: &BuildRequest) -> Result<CliBuild, ApiError> {
             return Err(ApiError::invalid_field(
                 "platforms",
                 "too_few",
-                "one or more platforms (omit the field for the resource's own)",
+                "Choose at least one platform or leave this out to use the resource’s platform.",
             ));
         }
         // The stored spec's rules (unknown, duplicates, too many).
@@ -640,7 +634,7 @@ pub async fn build_from_context(
         return Err(ApiError::invalid_field(
             "idempotency_key",
             "invalid_length",
-            "1–200 printable characters",
+            "Use 1 to 200 printable characters.",
         ));
     }
     let cli = validate(&req)?;

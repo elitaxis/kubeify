@@ -228,11 +228,15 @@ export function sampleData(now: number, options: SampleOptions = {}) {
     id, name, slug, protected: prot, preview, org_id: ORG, project_id: PROJECT, created_at: iso(-90 * 86400_000, now), updated_at: iso(-86400_000, now),
   })
   const environments = [env(ENV.production, "production", "production", true), env(ENV.staging, "staging", "staging", false), env(ENV.preview, "preview-482", "preview-482", false, true)]
-  const project = { id: PROJECT, org_id: ORG, name: "larchwood", slug: "larchwood", description: "", created_at: iso(-90 * 86400_000, now), updated_at: iso(-86400_000, now) }
+  const summary = (counts: Record<string, number>, deployedAgoMin?: number) => ({
+    resources: 0, running: 0, degraded: 0, failed: 0, deploying: 0, stopped: 0, not_deployed: 0, unknown: 0, attention: null, ...counts,
+    last_deployed_at: deployedAgoMin === undefined ? null : iso(-deployedAgoMin * MIN, now),
+  })
+  const project = { id: PROJECT, org_id: ORG, name: "larchwood", slug: "larchwood", description: "", created_at: iso(-90 * 86400_000, now), updated_at: iso(-86400_000, now), summary: summary({ resources: 5, running: 3, degraded: 1, stopped: 1 }, 42) }
   const others = [
-    { id: "0193b3f2-0000-7000-8000-00000000b002", org_id: ORG, name: "harbor-api", slug: "harbor-api", description: "", created_at: iso(-60 * 86400_000, now), updated_at: iso(-86400_000, now) },
-    { id: "0193b3f2-0000-7000-8000-00000000b003", org_id: ORG, name: "atlas-docs", slug: "atlas-docs", description: "", created_at: iso(-50 * 86400_000, now), updated_at: iso(-86400_000, now) },
-    { id: "0193b3f2-0000-7000-8000-00000000b004", org_id: ORG, name: "billing", slug: "billing", description: "", created_at: iso(-40 * 86400_000, now), updated_at: iso(-86400_000, now) },
+    { id: "0193b3f2-0000-7000-8000-00000000b002", org_id: ORG, name: "harbor-api", slug: "harbor-api", description: "", created_at: iso(-60 * 86400_000, now), updated_at: iso(-86400_000, now), summary: summary({ resources: 2, running: 2 }, 300) },
+    { id: "0193b3f2-0000-7000-8000-00000000b003", org_id: ORG, name: "atlas-docs", slug: "atlas-docs", description: "", created_at: iso(-50 * 86400_000, now), updated_at: iso(-86400_000, now), summary: summary({ resources: 1, running: 1 }, 4000) },
+    { id: "0193b3f2-0000-7000-8000-00000000b004", org_id: ORG, name: "billing", slug: "billing", description: "", created_at: iso(-40 * 86400_000, now), updated_at: iso(-86400_000, now), summary: summary({}) },
   ]
 
   const status = (state: string, summary: string, desired: number, healthy: number) => ({ state, summary, desired, healthy, running: desired, containers: [] })
@@ -255,7 +259,7 @@ export function sampleData(now: number, options: SampleOptions = {}) {
     resource(RES.web, "web", "app", "ghcr.io/larchwood/web:2.8.0", SERVERS.ams2, 180, status("running", "Running, 2 of 2 healthy", 2, 2)),
     api,
     resource(RES.worker, "worker", "app", "ghcr.io/larchwood/worker:4.12.1", SERVERS.ams2, 42, status("degraded", "Degraded, 1 of 2 healthy", 2, 1)),
-    resource(RES.postgres, "postgres", "database", "postgres:17.2", SERVERS.ams1, 14 * 1440, status("running", "Running, primary + 1 replica", 2, 2)),
+    resource(RES.postgres, "postgres", "database", "postgres:17.2", SERVERS.ams1, 14 * 1440, status("running", "Running, main copy + 1 standby", 2, 2)),
     resource(RES.nightly, "nightly-report", "cron", "ghcr.io/larchwood/report:1.4.0", SERVERS.ams2, 9 * 60, { state: "stopped", summary: "Idle, next run 02:00 UTC", desired: 0, healthy: 0, running: 0, containers: [] }),
   ]
   const variables: Record<string, string[]> = {

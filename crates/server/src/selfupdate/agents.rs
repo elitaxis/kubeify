@@ -96,23 +96,20 @@ fn view(
     let online = s.status == ServerStatus::Online;
     let updating = update.as_ref().is_some_and(|u| u.state == "updating");
     let blocked = if !behind {
-        Some("the agent is up to date".to_owned())
+        Some("The Kubeify agent is up to date.".to_owned())
     } else if run_active {
         Some(
-            "a Kubeify update run is in progress; it updates the agents itself (wait for it to \
-             finish)"
-                .to_owned(),
+            "Wait for the current Kubeify update to finish. It also updates the agents.".to_owned(),
         )
     } else if let Some(holder) = lease {
         Some(lease_blocked(holder))
     } else if !online {
-        Some("the agent is offline".to_owned())
+        Some("The server isn’t connected.".to_owned())
     } else if updating {
-        Some("an update of this agent is running".to_owned())
+        Some("This Kubeify agent is already updating.".to_owned())
     } else if !release_known {
         Some(format!(
-            "the signed manifest of {target} is not known to the control plane (check for \
-             updates, or upload it in Settings → Updates)"
+            "Kubeify needs the signed version file for {target}. Check for updates or upload the file in Settings → Updates."
         ))
     } else {
         None
@@ -137,8 +134,7 @@ fn view(
 /// agents itself.
 fn lease_blocked(holder: &str) -> String {
     format!(
-        "a control-plane host is being replaced ({holder}); it updates the agents itself (wait \
-         for it to finish)"
+        "Wait for the main Kubeify server update ({holder}) to finish. It also updates the agents."
     )
 }
 
@@ -224,7 +220,7 @@ pub async fn start_update(
     .await?
     {
         return Err(Error::PreconditionFailed(
-            "an update of this agent is running".into(),
+            "This Kubeify agent is already updating.".into(),
         ));
     }
     tx.commit().await.map_err(DbError::from)?;

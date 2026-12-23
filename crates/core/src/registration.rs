@@ -19,13 +19,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegistrationMode {
-    /// No public sign-up (the default). Invited people can still create
-    /// an account for the invited address.
+    /// New accounts only through a valid invite (the default). Older
+    /// releases also stored `invite_only`, which behaved the same; it still
+    /// reads as this mode.
     #[default]
+    #[serde(alias = "invite_only")]
     Disabled,
-    /// New accounts only through a valid invite (same as `Disabled` for
-    /// sign-up; kept as a distinct, explicit setting).
-    InviteOnly,
     /// Anyone with an email address in one of the listed domains (and
     /// anyone holding a valid invite).
     EmailDomain,
@@ -35,19 +34,13 @@ pub enum RegistrationMode {
 
 impl RegistrationMode {
     /// Every mode.
-    pub const ALL: &'static [Self] = &[
-        Self::Disabled,
-        Self::InviteOnly,
-        Self::EmailDomain,
-        Self::Open,
-    ];
+    pub const ALL: &'static [Self] = &[Self::Disabled, Self::EmailDomain, Self::Open];
 
     /// Database / wire value.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
-            Self::InviteOnly => "invite_only",
             Self::EmailDomain => "email_domain",
             Self::Open => "open",
         }
@@ -68,6 +61,9 @@ pub struct UnknownRegistrationMode(pub String);
 impl FromStr for RegistrationMode {
     type Err = UnknownRegistrationMode;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "invite_only" {
+            return Ok(Self::Disabled);
+        }
         Self::ALL
             .iter()
             .copied()
@@ -88,14 +84,11 @@ pub struct RegistrationPolicy {
 /// Why a sign-up was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RegistrationDenied {
-    /// Registration is disabled.
-    #[error("registration is disabled on this Kubeify instance")]
-    Disabled,
     /// An invite is required.
-    #[error("registration requires an invite")]
+    #[error("You need an invitation to create an account.")]
     InviteRequired,
     /// The email domain is not allowed.
-    #[error("registration is restricted to specific email domains")]
+    #[error("Use an email address from an allowed domain to sign up.")]
     DomainNotAllowed,
 }
 
@@ -109,8 +102,7 @@ impl RegistrationPolicy {
         }
         match self.mode {
             RegistrationMode::Open => Ok(()),
-            RegistrationMode::Disabled => Err(RegistrationDenied::Disabled),
-            RegistrationMode::InviteOnly => Err(RegistrationDenied::InviteRequired),
+            RegistrationMode::Disabled => Err(RegistrationDenied::InviteRequired),
             RegistrationMode::EmailDomain => {
                 let domain = email
                     .rsplit_once('@')
@@ -134,7 +126,10 @@ mod tests {
     fn default_is_disabled_but_invites_still_work() {
         let p = RegistrationPolicy::default();
         assert_eq!(p.mode, RegistrationMode::Disabled);
-        assert_eq!(p.check("a@b.c", false), Err(RegistrationDenied::Disabled));
+        assert_eq!(
+            p.check("a@b.c", false),
+            Err(RegistrationDenied::InviteRequired)
+        );
         // A valid invite allows an account for the invited address.
         assert_eq!(p.check("a@b.c", true), Ok(()));
     }
@@ -158,7 +153,7 @@ mod tests {
         };
         let open = policy(RegistrationMode::Open);
         assert!(open.check("x@y.z", false).is_ok());
-        let inv = policy(RegistrationMode::InviteOnly);
+        let inv = policy(RegistrationMode::Disabled);
         assert!(inv.check("x@y.z", true).is_ok());
         assert_eq!(
             inv.check("x@y.z", false),
@@ -178,5 +173,14 @@ mod tests {
         for m in RegistrationMode::ALL {
             assert_eq!(m.as_str().parse::<RegistrationMode>().unwrap(), *m);
         }
+    }
+
+    #[test]
+    fn the_old_invite_only_value_still_reads() {
+        assert_eq!("invite_only".parse(), Ok(RegistrationMode::Disabled));
+        assert_eq!(
+            serde_json::from_str::<RegistrationMode>("\"invite_only\"").unwrap(),
+            RegistrationMode::Disabled
+        );
     }
 }

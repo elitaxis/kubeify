@@ -254,13 +254,17 @@ pub async fn create_project(
         );
         if let Some(s) = parsed {
             if envs.contains(&s) {
-                fields.push(&format!("environments/{i}"), "duplicate", "listed twice");
+                fields.push(
+                    &format!("environments/{i}"),
+                    "duplicate",
+                    "Remove the duplicate entry.",
+                );
             }
             envs.push(s);
         }
     }
     if envs.len() > 20 {
-        fields.push("environments", "too_many", "at most 20 environments");
+        fields.push("environments", "too_many", "Add up to 20 environments.");
     }
     fields.finish()?;
     let (Some(name), Some(slug)) = (name, slug) else {
@@ -745,7 +749,7 @@ pub async fn delete_environment(
         &state,
         m.conn(),
         &previews,
-        "the template environment was deleted",
+        "The environment you chose as a template was deleted.",
     )
     .await?;
     let deleted = tenancy::soft_delete_environment(m.conn(), e.id, caller.user_id(), days)
@@ -797,7 +801,7 @@ pub async fn restore_environment(
         crate::deploy::dedication::foreign_dedication(&state.pool, e.org_id, e.id, None).await?
     {
         return Err(crate::deploy::dedication::dedicated_elsewhere(format!(
-            "the environment cannot be restored: {msg}"
+            "Kubeify couldn’t restore this environment. Details: {msg}"
         )));
     }
     let restored = tenancy::restore_environment(m.conn(), e.id)

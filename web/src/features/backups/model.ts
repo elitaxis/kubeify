@@ -2,6 +2,7 @@ import type { Route } from "next"
 import type { Tone } from "@/components/ui/status"
 import type { components } from "@/lib/api/schema"
 import { formatRelative, plural } from "@/lib/format"
+import { failureReason } from "./failure-reason"
 
 type S = components["schemas"]
 
@@ -56,7 +57,13 @@ export const kindLabels: Record<DestinationKind, string> = {
 }
 
 export function kindLabel(kind: string): string {
-  return kindLabels[kind as DestinationKind] ?? kind
+  return kindLabels[kind as DestinationKind] ?? words(kind)
+}
+
+// An unknown value from the API as plain words: "pre_restore" → "Pre restore".
+export function words(value: string): string {
+  const text = value.replace(/[_-]+/g, " ").trim()
+  return text.charAt(0).toUpperCase() + text.slice(1)
 }
 
 const statusTones: Record<string, Tone> = {
@@ -81,39 +88,39 @@ const statusWords: Record<string, string> = {
   queued: "Queued",
   running: "Backing up",
   succeeded: "Stored",
-  partial: "Partly stored",
+  partial: "Missing a copy",
   failed: "Failed",
   cancelled: "Cancelled",
   missed: "Missed",
 }
 
 export function statusWord(status: string): string {
-  return statusWords[status] ?? status
+  return statusWords[status] ?? words(status)
 }
 
 // Why a stored Kubeify backup is not the restorable point an update needs (null when it is, or when it was never stored).
 export function selfRunCaveat(run: Pick<SelfBackupRun, "status" | "pruned_at" | "verified" | "stored_copies" | "counts_for_update">): string | null {
   if (run.status !== "succeeded" || run.pruned_at || run.counts_for_update) return null
-  if (!run.verified) return "unverified"
+  if (!run.verified) return "not verified"
   if (run.stored_copies === 0) return "no copy left"
   return null
 }
 
 // The same reason as a sentence for the backup's details.
 export function selfRunUpdateNote(run: Pick<SelfBackupRun, "status" | "pruned_at" | "verified" | "stored_copies" | "counts_for_update">): string | null {
-  if (run.counts_for_update) return "Counts as the restorable point an update needs"
+  if (run.counts_for_update) return "Counts as the backup an update can go back to"
   const caveat = selfRunCaveat(run)
-  if (caveat === "unverified") return "Doesn’t count: its signature was never checked (taken before Kubeify signed backups), so an update takes a new backup first"
-  if (caveat === "no copy left") return "Doesn’t count: no complete copy is left on a destination that still exists, so an update takes a new backup first"
+  if (caveat === "not verified") return "Doesn’t count: it was taken before Kubeify signed backups, so its signature can’t be checked. An update takes a new backup first."
+  if (caveat === "no copy left") return "Doesn’t count: no complete copy is left on a destination that still exists. An update takes a new backup first."
   return null
 }
 
-// "Stored in 3 of 3", "Stored in 1 of 2 — sftp unreachable", "Snapshot · 1Gi".
+// "Stored in 3 of 3", "Stored in 1 of 2" with the failing destination named, "Cluster snapshot" with its size.
 export function backupStatus(backup: Pick<Backup, "status" | "method" | "copies" | "kubernetes" | "error" | "pruned_at">): { tone: Tone; label: string; detail?: string } {
   if (backup.pruned_at) return { tone: "idle", label: "Removed", detail: undefined }
   if (backup.method === "snapshot") {
-    if (backup.status === "succeeded") return { tone: "success", label: "Snapshot", detail: backup.kubernetes?.restore_size ?? undefined }
-    return { tone: statusTone(backup.status), label: backup.status === "running" ? "Taking snapshot" : statusWord(backup.status) }
+    if (backup.status === "succeeded") return { tone: "success", label: "Cluster snapshot", detail: backup.kubernetes?.restore_size ?? undefined }
+    return { tone: statusTone(backup.status), label: backup.status === "running" ? "Taking a snapshot" : statusWord(backup.status) }
   }
   const total = backup.copies.length
   const stored = backup.copies.filter((copy) => copy.status === "stored").length
@@ -122,19 +129,22 @@ export function backupStatus(backup: Pick<Backup, "status" | "method" | "copies"
     const reason = failed ? `${failed.destination_name ?? "a destination"} failed` : undefined
     return { tone: statusTone(backup.status), label: `Stored in ${stored} of ${total}`, detail: backup.status === "partial" ? reason : undefined }
   }
-  if (backup.status === "failed") return { tone: "danger", label: "Failed", detail: backup.error ? shortError(backup.error) : undefined }
+  if (backup.status === "failed") return { tone: "danger", label: "Failed", detail: backup.error ? failureReason(backup.error) : undefined }
   return { tone: statusTone(backup.status), label: statusWord(backup.status) }
 }
 
-function shortError(error: string): string {
-  const first = error.split("\n")[0] ?? error
-  return first.length > 40 ? `${first.slice(0, 39)}…` : first
+// A sentence from the API’s lowercase reason: "the previous backup was still running" → "The previous backup was still running."
+export function sentence(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed) return trimmed
+  const capital = trimmed.charAt(0).toUpperCase() + trimmed.slice(1)
+  return /[.!?]$/.test(capital) ? capital : `${capital}.`
 }
 
-const triggerWords: Record<string, string> = { schedule: "Schedule", manual: "Manual", pre_restore: "Before a restore", cli: "Host CLI" }
+const triggerWords: Record<string, string> = { schedule: "On a schedule", manual: "Started by hand", pre_restore: "Safety backup before a restore", cli: "From the server’s command line" }
 
 export function triggerWord(trigger: string): string {
-  return triggerWords[trigger] ?? trigger
+  return triggerWords[trigger] ?? words(trigger)
 }
 
 export function restoreTestStatus(status: string | null | undefined): { tone: Tone; label: string } | null {
@@ -163,19 +173,19 @@ export function restoreStatus(status: string): { tone: Tone; label: string } {
     case "queued":
       return { tone: "pending", label: "Queued" }
     default:
-      return { tone: "idle", label: status.charAt(0).toUpperCase() + status.slice(1) }
+      return { tone: "idle", label: words(status) }
   }
 }
 
 export const restoreModeWords: Record<string, string> = { same: "Replaced its data", new: "Into a new resource", other: "Into another resource" }
 
-// "Keep the last 7, 7 daily, 4 weekly, 6 monthly".
+// "The latest 7, 7 daily, 4 weekly, 6 monthly".
 export function retentionWords(retention: Retention): string {
-  const parts = [`the last ${retention.keep_last}`]
+  const parts = [`${retention.keep_last}`]
   if (retention.keep_daily) parts.push(`${retention.keep_daily} daily`)
   if (retention.keep_weekly) parts.push(`${retention.keep_weekly} weekly`)
   if (retention.keep_monthly) parts.push(`${retention.keep_monthly} monthly`)
-  return `Keep ${parts.join(", ")}`
+  return `The latest ${parts.join(", ")}`
 }
 
 export const defaultRetention: Retention = { keep_last: 7, keep_daily: 7, keep_weekly: 4, keep_monthly: 6 }
@@ -185,7 +195,7 @@ export function retentionProblem(retention: Retention, minLast = 0): Partial<Rec
   for (const key of ["keep_last", "keep_daily", "keep_weekly", "keep_monthly"] as const) {
     const value = retention[key]
     const min = key === "keep_last" ? minLast : 0
-    if (!Number.isInteger(value) || value < min || value > 1000) problems[key] = `${min}–1000`
+    if (!Number.isInteger(value) || value < min || value > 1000) problems[key] = `Enter ${min} to 1000.`
   }
   if (minLast === 0 && Object.keys(problems).length === 0 && retention.keep_last + retention.keep_daily + retention.keep_weekly + retention.keep_monthly === 0) {
     problems.keep_last = "Keep at least one backup."
@@ -194,9 +204,9 @@ export function retentionProblem(retention: Retention, minLast = 0): Partial<Rec
 }
 
 export function sourceWords(backup: Pick<Backup, "source" | "volume" | "engine" | "method">): string {
-  if (backup.source === "database") return backup.engine ? `${engineLabel(backup.engine)} dump` : "Database dump"
-  const what = backup.method === "snapshot" ? "Snapshot" : "Archive"
-  return backup.volume ? `${what} of ${backup.volume}` : what
+  if (backup.source === "database") return backup.engine ? `${engineLabel(backup.engine)} export` : "Database export"
+  const what = backup.method === "snapshot" ? "Cluster snapshot" : "Copy of the files"
+  return backup.volume ? `${what} in ${backup.volume}` : what
 }
 
 const engines: Record<string, string> = { postgres: "PostgreSQL", postgresql: "PostgreSQL", mysql: "MySQL", mariadb: "MariaDB", mongodb: "MongoDB", mongo: "MongoDB", redis: "Redis", valkey: "Valkey" }
@@ -244,7 +254,7 @@ export function lastTest(destination: Pick<Destination, "last_test_at" | "last_t
   if (!destination.last_test_at) return { tone: "idle", label: "Not tested" }
   return destination.last_test_ok
     ? { tone: "success", label: "Connected", detail: formatRelative(destination.last_test_at, now) }
-    : { tone: "danger", label: "Test failed", detail: formatRelative(destination.last_test_at, now) }
+    : { tone: "danger", label: "Connection failed", detail: formatRelative(destination.last_test_at, now) }
 }
 
 // Where a destination writes, in one line: bucket and endpoint, user@host:path, server and path.
@@ -264,7 +274,7 @@ export function destinationWhere(destination: Pick<Destination, "kind" | "config
     case "local":
       return `${text("path")} on ${serverName ?? "its server"}`
     case "mesh":
-      return `Stored by ${serverName ?? "another server"} over the private network`
+      return `Kept by ${serverName ?? "another server"} over the private network`
     default:
       return ""
   }
@@ -272,7 +282,7 @@ export function destinationWhere(destination: Pick<Destination, "kind" | "config
 
 // The org's private-endpoint refusal names the instance setting; admins get a link to it.
 export function mentionsPrivateEndpoints(message: string | null | undefined): boolean {
-  return Boolean(message && /private backup endpoints/i.test(message))
+  return Boolean(message && /private backup (?:endpoints|addresses|destinations)/i.test(message))
 }
 
 export interface ResourceHealth {
@@ -306,7 +316,7 @@ export function healthLine(health: ResourceHealth, now?: number): { tone: Tone; 
   const latest = health.latest
   if (running(latest.status)) return { tone: "progress", label: "Backing up now" }
   if (latest.status === "failed") return { tone: "danger", label: `Last backup failed ${relativeIn(latest.created_at, now)}` }
-  if (latest.status === "partial") return { tone: "warning", label: `Partly stored ${relativeIn(latest.created_at, now)}` }
+  if (latest.status === "partial") return { tone: "warning", label: `Missing a copy, ${relativeIn(latest.created_at, now)}` }
   if (health.lastSuccess) return { tone: "success", label: `Last backup ${relativeIn(health.lastSuccess.finished_at ?? health.lastSuccess.created_at, now)}` }
   return { tone: "idle", label: "Never stored" }
 }
@@ -323,7 +333,7 @@ export function selfStatusLine(settings: SelfBackupSettings, now?: number): { to
   if (settings.running) return { tone: "progress", label: "Backing up now" }
   const success = settings.last_success_at ? Date.parse(settings.last_success_at) : 0
   const failure = settings.last_failure_at ? Date.parse(settings.last_failure_at) : 0
-  if (failure && failure > success) return { tone: "danger", label: `Last backup failed ${relativeIn(settings.last_failure_at, now)} — see below` }
+  if (failure && failure > success) return { tone: "danger", label: `Last backup failed ${relativeIn(settings.last_failure_at, now)}` }
   if (success) return { tone: "success", label: `Last backup ${relativeIn(settings.last_success_at, now)}` }
   return { tone: "idle", label: "Never backed up" }
 }

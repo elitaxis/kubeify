@@ -96,10 +96,9 @@ async fn first_running(
     server: ServerId,
     resource: ResourceId,
 ) -> Result<String, ApiError> {
-    let hub = state
-        .agents
-        .as_ref()
-        .ok_or_else(|| unavailable("agents are disabled"))?;
+    let hub = state.agents.as_ref().ok_or_else(|| {
+        unavailable("Server connections are off. Ask a Kubeify admin to turn them on.")
+    })?;
     let out = hub
         .run(
             server,
@@ -116,7 +115,11 @@ async fn first_running(
             },
         )
         .await
-        .map_err(|e| unavailable(format!("the server did not answer: {e}")))?;
+        .map_err(|e| {
+            unavailable(format!(
+                "The server didn’t respond. Check its connection. Details: {e}"
+            ))
+        })?;
     match out.output {
         Some(CommandOutput::DockerResourceStatus(r)) => r
             .containers
@@ -125,13 +128,12 @@ async fn first_running(
             .map(|c| c.name.clone())
             .ok_or_else(|| {
                 ApiError::from(CoreError::Conflict(
-                    "no running container to open a terminal in".into(),
+                    "Start a copy before opening a terminal.".into(),
                 ))
             }),
-        _ => Err(unavailable(
-            out.error_message
-                .unwrap_or_else(|| "the server did not answer".into()),
-        )),
+        _ => Err(unavailable(out.error_message.unwrap_or_else(|| {
+            "The server didn’t respond. Check its connection.".into()
+        }))),
     }
 }
 
@@ -150,7 +152,7 @@ fn shell_command(shell: Option<&str>) -> Result<Vec<String>, ApiError> {
         Some(_) => Err(ApiError::invalid_field(
             "shell",
             "shell_invalid",
-            "an absolute path like /bin/bash",
+            "Enter a full path, such as /bin/bash.",
         )),
     }
 }
@@ -215,7 +217,7 @@ pub async fn open_terminal(
     }
     let server = r.server_id.ok_or_else(|| {
         ApiError::from(CoreError::Conflict(
-            "the resource is not placed on a server".into(),
+            "Choose a server for this resource first.".into(),
         ))
     })?;
     let command = shell_command(q.shell.as_deref())?;
@@ -226,7 +228,7 @@ pub async fn open_terminal(
             return Err(ApiError::invalid_field(
                 "container",
                 "invalid",
-                "a container name",
+                "Enter the Docker container name.",
             ));
         }
         None => first_running(&state, server, r.id).await?,
@@ -369,7 +371,7 @@ pub async fn create_host_shell_ticket(
     if !settings.host_shell_enabled {
         return Err(ApiError::new(
             ErrorCode::PermissionDenied,
-            "Host shells are disabled on this instance (instance operations settings).",
+            "Server terminals are off. Ask a Kubeify admin to enable them in Kubeify settings.",
         ));
     }
     let user = kubeify_db::tenancy::get_user(&state.pool, sc.session.user_id)
@@ -472,13 +474,13 @@ pub async fn open_host_shell(
     if !settings.host_shell_enabled {
         return Err(ApiError::new(
             ErrorCode::PermissionDenied,
-            "Host shells are disabled on this instance.",
+            "Server terminals are off. Ask a Kubeify admin to enable them in Kubeify settings.",
         ));
     }
     let denied = || {
         ApiError::new(
             ErrorCode::PermissionDenied,
-            "The host-shell ticket is invalid, used or expired.",
+            "This terminal link is invalid, used or expired. Open a new terminal.",
         )
     };
     let mut conn = state
@@ -505,7 +507,7 @@ pub async fn open_host_shell(
             0,
             0,
             None,
-            "ticket used by another session",
+            "Another session already used this terminal link. Open a new terminal.",
             None,
         )
         .await;
@@ -542,7 +544,7 @@ pub async fn open_host_shell(
         target,
         record: s.recorded,
         org: None,
-        title: format!("host shell on {name}"),
+        title: format!("Server terminal on {name}"),
         preopened: None,
         auth: StreamAuth::new(&sc.caller, Some(sc.session.id), Need::HostShell),
     };
@@ -642,7 +644,11 @@ fn before_param(q: &SessionQuery) -> Result<Option<OffsetDateTime>, ApiError> {
         .as_deref()
         .map(|b| {
             OffsetDateTime::parse(b, &time::format_description::well_known::Rfc3339).map_err(|_| {
-                ApiError::invalid_field("before", "invalid_time", "an RFC 3339 timestamp")
+                ApiError::invalid_field(
+                    "before",
+                    "invalid_time",
+                    "Enter a date and time with a time zone, such as 2026-01-01T12:00:00Z.",
+                )
             })
         })
         .transpose()
@@ -837,17 +843,21 @@ pub async fn set_operations_settings(
         fields.push(
             "terminal_recording_retention_days",
             "out_of_range",
-            "between 1 and 3650",
+            "Enter a number from 1 to 3650.",
         );
     }
     if !(1..=90).contains(&req.log_retention_days) {
-        fields.push("log_retention_days", "out_of_range", "between 1 and 90");
+        fields.push(
+            "log_retention_days",
+            "out_of_range",
+            "Enter a number from 1 to 90.",
+        );
     }
     if !(1_048_576..=1_099_511_627_776).contains(&req.log_max_bytes_per_resource) {
         fields.push(
             "log_max_bytes_per_resource",
             "out_of_range",
-            "between 1 MiB and 1 TiB",
+            "Choose a size from 1 MiB to 1 TiB.",
         );
     }
     fields.finish()?;

@@ -1130,7 +1130,7 @@ async fn control_endpoint_needs_a_reported_working_mesh() {
     assert!(
         st["control_route_problem"]
             .as_str()
-            .is_some_and(|p| p.contains("s old")),
+            .is_some_and(|p| p.contains("seconds ago")),
         "{st}"
     );
     assert_eq!(st["control_endpoint_public"], false, "{st}");

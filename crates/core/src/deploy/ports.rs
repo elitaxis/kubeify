@@ -41,23 +41,23 @@ pub const DEFAULT_RANGE: (u16, u16) = (20000, 29999);
 #[non_exhaustive]
 pub enum PortAllocError {
     /// Reserved for Kubeify or the system.
-    #[error("host port {0} is reserved for Kubeify")]
+    #[error("Kubeify reserves port {0}. Choose another port.")]
     Reserved(u16),
     /// Below 1024.
-    #[error("host port {0} is below 1024")]
+    #[error("Port {0} is reserved. Choose a port of 1024 or higher.")]
     Privileged(u16),
     /// Already allocated.
-    #[error("host port {0} is already in use on this server")]
+    #[error("Port {0} is already in use on this server. Choose another port.")]
     Taken(u16),
     /// Something else on the host listens on it (or Kubeify's own
     /// services do: WireGuard, the registry, the bootstrap port).
-    #[error("host port {0} is used by another program on this server")]
+    #[error("Another program on this server uses port {0}. Choose another port.")]
     InUseOnHost(u16),
     /// The range is full.
-    #[error("no free host port left in {0}-{1}")]
+    #[error("All ports from {0} to {1} are in use. Free a port or change the range.")]
     Exhausted(u16, u16),
     /// The range is invalid.
-    #[error("invalid port range {0}-{1}")]
+    #[error("Check the port range {0}–{1}.")]
     InvalidRange(u16, u16),
 }
 

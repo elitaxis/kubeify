@@ -3,10 +3,6 @@
   gap: var(--space-2);
 }
 
-.code {
-  composes: codeEditor from "../../components/ui/forms.module.css";
-  --editor-height: 10rem;
-}
 
 .fieldset {
   display: grid;

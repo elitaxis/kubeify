@@ -5,12 +5,13 @@ import { useRouter } from "next/navigation"
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
+import { Disclosure } from "@/components/ui/disclosure"
 import { TaskDialog } from "@/components/ui/dialog"
-import { CheckboxField, FormField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { CheckboxField, FormField, Segmented, SelectInput, SwitchField, TextInput, CodeEditor } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { fieldErrors } from "@/lib/api/messages"
@@ -56,7 +57,6 @@ export function ClustersSection({ list, canManage, onDialog }: { list: ReturnTyp
     <Section
       id="clusters"
       title="Clusters"
-      description={clusters.length > 0 ? String(clusters.length) : undefined}
       actions={
         canManage ? (
           <span className={styles.actions}>
@@ -109,7 +109,7 @@ function ImportClusterDialog({ open, onOpenChange }: { open: boolean; onOpenChan
         onOpenChange(next)
       }}
       title="Import a cluster"
-      description="Kubeify checks the API server, its version and what these credentials may do, then stores the kubeconfig encrypted. Its nodes stay read-only here."
+      description="Kubeify checks the cluster and what these credentials may do, then stores the kubeconfig encrypted. Its servers stay read-only here."
       submitLabel="Import"
       size="lg"
       submitDisabled={!name.trim() || !kubeconfig.trim()}
@@ -127,67 +127,64 @@ function ImportClusterDialog({ open, onOpenChange }: { open: boolean; onOpenChan
             service_cidr: serviceCidr.trim() || null,
           })
           await invalidate(CLUSTERS_KEY)
-          notify.success(`Imported ${created.cluster.name}`)
+          announce(`Imported ${created.cluster.name}`)
           setKubeconfig("")
           router.push(`/servers/clusters/${created.cluster.id}` as Route)
         } catch (caught) {
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
       <FormField label="Name" name="name" error={errors.name} description="Lowercase letters, digits and “-”.">
         <TextInput value={name} onValueChange={(value: string) => setName(value)} autoComplete="off" spellCheck={false} />
       </FormField>
-      <FormField label="Kubeconfig" name="kubeconfig" error={kubeconfigError} description="A token or a client certificate, inline. Exec plugins, local files and proxies are refused.">
-        <textarea
-          className={styles.code}
-          rows={8}
-          value={kubeconfig}
-          onChange={(event) => setKubeconfig(event.target.value)}
-          spellCheck={false}
-          autoComplete="off"
-          aria-label="Kubeconfig"
-          name="kubeconfig"
-        />
+      <FormField label="Kubeconfig" name="kubeconfig" error={kubeconfigError} description="Must hold a token or client certificate inline. Credentials that run a program, point to local files or use a proxy are refused.">
+        <CodeEditor rows={8} value={kubeconfig} onChange={(event) => setKubeconfig(event.target.value)} name="kubeconfig" />
       </FormField>
       <FormField label="Context" name="context" error={errors.context} description="Leave empty for the current context.">
         <TextInput value={context} onValueChange={(value: string) => setContext(value)} mono autoComplete="off" spellCheck={false} />
       </FormField>
-      <FormField
-        label="Pod network"
-        name="cluster_cidr"
-        error={errors.cluster_cidr}
-        description="Detected for k3s. Otherwise the cluster’s pod CIDR (comma-separated for dual-stack). Tenant workloads cannot reach it."
+      <Disclosure
+        title="Network options"
+        summary={ingress ? "Kubeify installs its web router" : "Uses the cluster’s own web router"}
+        defaultOpen={Boolean(errors.cluster_cidr || errors.service_cidr || errors.ingress_namespace || errors.ingress_class || errors.install_ingress)}
       >
-        <TextInput value={clusterCidr} onValueChange={(value: string) => setClusterCidr(value)} mono autoComplete="off" spellCheck={false} placeholder="10.244.0.0/16" />
-      </FormField>
-      <FormField
-        label="Service network"
-        name="service_cidr"
-        error={errors.service_cidr}
-        description="Detected from the cluster’s ServiceCIDRs or for k3s. Otherwise its Service CIDR."
-      >
-        <TextInput value={serviceCidr} onValueChange={(value: string) => setServiceCidr(value)} mono autoComplete="off" spellCheck={false} placeholder="10.96.0.0/12" />
-      </FormField>
-      <SwitchField label="Install Kubeify’s ingress controller (Traefik)" checked={ingress} onCheckedChange={(checked: boolean) => setIngress(checked)} />
-      {ingress ? null : (
-        <>
-          <FormField
-            label="Traefik namespace"
-            name="ingress_namespace"
-            error={errors.ingress_namespace ?? errors.install_ingress}
-            description="Where the cluster’s own Traefik runs. It needs the traefik.io/v1alpha1 CRDs; tenant network policies admit its pods."
-          >
-            <TextInput value={ingressNamespace} onValueChange={(value: string) => setIngressNamespace(value)} mono autoComplete="off" spellCheck={false} />
-          </FormField>
-          <FormField label="Ingress class" name="ingress_class" error={errors.ingress_class} description="The class that Traefik serves. Kubeify’s routes carry it.">
-            <TextInput value={ingressClass} onValueChange={(value: string) => setIngressClass(value)} mono autoComplete="off" spellCheck={false} />
-          </FormField>
-        </>
-      )}
+        <FormField
+          label="Network for apps (pod CIDR)"
+          name="cluster_cidr"
+          error={errors.cluster_cidr}
+          description="Detected automatically for k3s. Otherwise enter the cluster’s address range for apps, separated by commas for IPv4 and IPv6. Apps can’t reach it."
+        >
+          <TextInput value={clusterCidr} onValueChange={(value: string) => setClusterCidr(value)} mono autoComplete="off" spellCheck={false} placeholder="10.244.0.0/16" />
+        </FormField>
+        <FormField
+          label="Network for services (service CIDR)"
+          name="service_cidr"
+          error={errors.service_cidr}
+          description="Detected automatically for k3s and most clusters. Otherwise enter the cluster’s address range for services."
+        >
+          <TextInput value={serviceCidr} onValueChange={(value: string) => setServiceCidr(value)} mono autoComplete="off" spellCheck={false} placeholder="10.96.0.0/12" />
+        </FormField>
+        <SwitchField label="Install Kubeify’s web router (Traefik)" checked={ingress} onCheckedChange={(checked: boolean) => setIngress(checked)} />
+        {ingress ? null : (
+          <>
+            <FormField
+              label="Namespace of the cluster’s Traefik"
+              name="ingress_namespace"
+              error={errors.ingress_namespace ?? errors.install_ingress}
+              description="Where the cluster’s own Traefik runs. It needs Traefik’s custom resources (traefik.io/v1alpha1) installed."
+            >
+              <TextInput value={ingressNamespace} onValueChange={(value: string) => setIngressNamespace(value)} mono autoComplete="off" spellCheck={false} />
+            </FormField>
+            <FormField label="Ingress class name" name="ingress_class" error={errors.ingress_class} description="The class this Traefik serves. Kubeify’s routes use it.">
+              <TextInput value={ingressClass} onValueChange={(value: string) => setIngressClass(value)} mono autoComplete="off" spellCheck={false} />
+            </FormField>
+          </>
+        )}
+      </Disclosure>
     </TaskDialog>
   )
 }
@@ -223,9 +220,9 @@ export function CreateClusterDialog({
     picked.length === 0
       ? undefined
       : controlPlane === 0
-        ? "Choose at least one control-plane node."
+        ? "Choose at least one manager server."
         : controlPlane === 2
-          ? "Two control-plane nodes can’t keep etcd quorum: use one, or three or more."
+          ? "Two managers aren’t safer than one: if either fails, the cluster stops. Use one, or three or more."
           : undefined
   const version = chosenVersion ?? versions.data?.default ?? null
   const inCluster = clusters.data && clusters.data.length > 0
@@ -237,7 +234,7 @@ export function CreateClusterDialog({
         onOpenChange(next)
       }}
       title="Create a k3s cluster"
-      description="Kubeify installs a pinned, checksum-verified k3s on the servers you choose. The API server, kubelet, etcd and pod network stay on the private mesh."
+      description="Kubeify installs k3s, a lightweight Kubernetes, on the servers you choose. Cluster traffic stays on the private network."
       submitLabel="Create cluster"
       size="lg"
       submitDisabled={!name.trim() || picked.length === 0 || Boolean(sizeProblem)}
@@ -258,14 +255,14 @@ export function CreateClusterDialog({
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
       <FormField label="Name" name="name" error={errors.name} description="Lowercase letters, digits and “-”.">
         <TextInput value={name} onValueChange={(value: string) => setName(value)} autoComplete="off" spellCheck={false} />
       </FormField>
-      <FormField label="k3s version" name="version" error={errors.version}>
+      <FormField label="Version" name="version" error={errors.version}>
         <SelectInput
           value={version}
           onValueChange={(value) => setVersion(value)}
@@ -273,7 +270,7 @@ export function CreateClusterDialog({
         />
       </FormField>
       <fieldset className={styles.fieldset}>
-        <legend className={styles.legend}>Nodes</legend>
+        <legend className={styles.legend}>Servers</legend>
         {online.length === 0 ? (
           <p className={styles.hint}>No server is online. Add a server first.</p>
         ) : (
@@ -284,7 +281,7 @@ export function CreateClusterDialog({
                 <li key={s.id} className={styles.pick}>
                   <CheckboxField
                     label={s.name}
-                    description={s.is_control_plane ? "Runs Kubeify’s control plane" : undefined}
+                    description={s.is_control_plane ? "Runs the main Kubeify server" : undefined}
                     checked={pick.selected}
                     onCheckedChange={(checked: boolean) => setPicks({ ...picks, [s.id]: { ...pick, selected: checked } })}
                   />
@@ -294,7 +291,7 @@ export function CreateClusterDialog({
                     disabled={!pick.selected}
                     onValueChange={(value) => setPicks({ ...picks, [s.id]: { ...pick, role: value === "agent" ? "agent" : "server" } })}
                     options={[
-                      { value: "server", label: "Control plane" },
+                      { value: "server", label: "Manager" },
                       { value: "agent", label: "Worker" },
                     ]}
                   />
@@ -309,7 +306,8 @@ export function CreateClusterDialog({
           </p>
         ) : picked.length > 0 ? (
           <p className={styles.hint}>
-            {plural(picked.length, "node")}, {controlPlane >= 3 ? "highly available control plane (embedded etcd)" : "one control-plane node"}.
+            {plural(picked.length, "server")}.{" "}
+            {controlPlane >= 3 ? "The cluster keeps running if one manager is lost." : "One manager: the cluster stops if it fails."}
           </p>
         ) : null}
         {errors.nodes ? (
@@ -317,31 +315,33 @@ export function CreateClusterDialog({
             {errors.nodes}
           </p>
         ) : null}
-        {inCluster ? <p className={styles.hint}>Servers already in a cluster are refused.</p> : null}
+        {inCluster ? <p className={styles.hint}>Servers that are already in a cluster can’t be added.</p> : null}
       </fieldset>
-      <FormField label="Load balancer" name="load_balancer" error={errors.load_balancer}>
-        <Segmented
-          aria-label="Load balancer"
-          value={lb}
-          onValueChange={(value) => setLb(value === "metallb" ? "metallb" : "servicelb")}
-          options={[
-            { value: "servicelb", label: "ServiceLB (node addresses)" },
-            { value: "metallb", label: "MetalLB (address pool)" },
-          ]}
-        />
-      </FormField>
-      {lb === "metallb" ? (
-        <FormField label="Address ranges" name="metallb_addresses" error={errors.metallb_addresses} description="CIDRs or ranges like 10.0.0.200-10.0.0.220, separated by commas.">
-          <TextInput value={ranges} onValueChange={(value: string) => setRanges(value)} mono autoComplete="off" spellCheck={false} />
+      <Disclosure title="Network options" summary={lb === "metallb" ? "MetalLB" : "ServiceLB"} defaultOpen={Boolean(errors.load_balancer || errors.metallb_addresses)}>
+        <FormField label="Load balancer" name="load_balancer" error={errors.load_balancer}>
+          <Segmented
+            aria-label="Load balancer"
+            value={lb}
+            onValueChange={(value) => setLb(value === "metallb" ? "metallb" : "servicelb")}
+            options={[
+              { value: "servicelb", label: "ServiceLB (the servers’ own addresses)" },
+              { value: "metallb", label: "MetalLB (a pool of addresses)" },
+            ]}
+          />
         </FormField>
-      ) : null}
+        {lb === "metallb" ? (
+          <FormField label="Address ranges" name="metallb_addresses" error={errors.metallb_addresses} description="CIDRs or ranges like 10.0.0.200-10.0.0.220, separated by commas.">
+            <TextInput value={ranges} onValueChange={(value: string) => setRanges(value)} mono autoComplete="off" spellCheck={false} />
+          </FormField>
+        ) : null}
+      </Disclosure>
       <SwitchField
-        label="Install Longhorn (replicated volumes)"
-        description="Nodes need open-iscsi installed."
+        label="Install replicated storage (Longhorn)"
+        description="Servers need open-iscsi installed."
         checked={longhorn}
         onCheckedChange={(checked: boolean) => setLonghorn(checked)}
       />
-      {errors.cluster_cidr || errors.service_cidr ? <Notice tone="danger" title="Networks">{errors.cluster_cidr ?? errors.service_cidr}</Notice> : null}
+      {errors.cluster_cidr || errors.service_cidr ? <Notice tone="danger" title="Network settings">{errors.cluster_cidr ?? errors.service_cidr}</Notice> : null}
     </TaskDialog>
   )
 }

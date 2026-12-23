@@ -37,6 +37,29 @@ test.beforeAll(async ({}, testInfo) => {
   await owner.dispose()
 })
 
+test("on a phone both buttons are fully in view, with no sideways scrolling", async ({ browser }) => {
+  for (const width of [360, 390]) {
+    const context = await browser.newContext({ storageState: memberState, viewport: { width, height: 844 }, hasTouch: true })
+    const page = await context.newPage()
+    await page.goto("/account")
+    await settledPage(page)
+    const section = page.getByRole("region", { name: "Invitations" })
+    for (const name of [/^Accept the invite/, /^Decline the invite/]) {
+      const button = section.getByRole("button", { name }).first()
+      await expect(button).toBeVisible()
+      const box = (await button.boundingBox())!
+      expect(box.x).toBeGreaterThanOrEqual(0)
+      expect(box.x + box.width).toBeLessThanOrEqual(width)
+      expect(box.height).toBeGreaterThanOrEqual(43.5)
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0)
+    // The table itself doesn't scroll sideways either.
+    expect(await section.locator("table").evaluate((table) => (table.parentElement ? table.parentElement.scrollWidth - table.parentElement.clientWidth : 0))).toBeLessThanOrEqual(0)
+    await page.screenshot({ path: `/tmp/kfy/slot3-seg/invitations-${width}.png`, fullPage: true }).catch(() => undefined)
+    await context.close()
+  }
+})
+
 test("an invited person accepts from their account once their email is verified", async ({ browser }) => {
   const context = await browser.newContext({ storageState: memberState, viewport: { width: 1280, height: 800 } })
   const page = await context.newPage()
@@ -54,7 +77,7 @@ test("an invited person accepts from their account once their email is verified"
   await page.goto("/account")
   await review(page, "account-invitations")
   await page.getByRole("region", { name: "Invitations" }).getByRole("button", { name: /^Accept the invite/ }).click()
-  await expect(page.getByText(/^You joined /)).toBeVisible()
+  await expect(page.getByRole("region", { name: "Status messages" }).getByText(/^You joined /)).toBeVisible()
   await expect(page.getByRole("region", { name: "Invitations" })).toHaveCount(0)
   await page.goto(`/projects/${projectB}`)
   await settledPage(page)

@@ -90,7 +90,7 @@ fn named<'a>(
 ) -> Result<&'a Mapping, Problem> {
     let items = get(root, list)
         .and_then(Value::as_sequence)
-        .ok_or_else(|| problem(list, format!("the kubeconfig has no {list}")))?;
+        .ok_or_else(|| problem(list, format!("The kubeconfig file has no {list} list.")))?;
     let mut found = None;
     for item in items {
         let Some(m) = item.as_mapping() else {
@@ -100,7 +100,7 @@ fn named<'a>(
             if found.is_some() {
                 return Err(problem(
                     format!("{list}[{name}]"),
-                    format!("'{name}' appears more than once"),
+                    format!("“{name}” appears more than once. Give each entry a different name."),
                 ));
             }
             found = Some(m);
@@ -109,12 +109,15 @@ fn named<'a>(
     let m = found.ok_or_else(|| {
         problem(
             format!("{list}[{name}]"),
-            format!("no entry named '{name}' in {list}"),
+            format!("There’s no entry named “{name}” in {list}. Check the name."),
         )
     })?;
-    get(m, inner)
-        .and_then(Value::as_mapping)
-        .ok_or_else(|| problem(format!("{list}[{name}].{inner}"), "missing"))
+    get(m, inner).and_then(Value::as_mapping).ok_or_else(|| {
+        problem(
+            format!("{list}[{name}].{inner}"),
+            "This setting is missing.",
+        )
+    })
 }
 
 /// Splits an `https://` URL into host (without brackets) and port.
@@ -125,30 +128,35 @@ fn named<'a>(
 pub fn split_https_url(url: &str) -> Result<(String, u16), String> {
     let rest = url
         .strip_prefix("https://")
-        .ok_or("the API server URL must start with https://")?;
+        .ok_or("Use an address starting with https:// for the cluster’s API.")?;
     if rest.contains(['@', '?', '#', ' ', '\\']) || rest.chars().any(char::is_control) {
-        return Err("the API server URL may not contain credentials, a query or spaces".into());
+        return Err("Remove credentials, query parameters, fragments, backslashes and spaces from the cluster’s API address.".into());
     }
     let authority = rest.split('/').next().unwrap_or_default();
     let (host, port) = if let Some(r) = authority.strip_prefix('[') {
-        let (h, after) = r.split_once(']').ok_or("unterminated IPv6 address")?;
+        let (h, after) = r
+            .split_once(']')
+            .ok_or("Add the closing bracket after the IPv6 address.")?;
         if h.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err("not a valid IPv6 address".into());
+            return Err("Check the IPv6 address.".into());
         }
         let port = match after.strip_prefix(':') {
-            Some(p) => p.parse().map_err(|_| "not a valid port")?,
+            Some(p) => p.parse().map_err(|_| "Enter a port from 1 to 65535.")?,
             None if after.is_empty() => 443,
-            None => return Err("unexpected characters after the address".into()),
+            None => return Err("Remove the unexpected characters after the address.".into()),
         };
         (h.to_owned(), port)
     } else {
         match authority.rsplit_once(':') {
-            Some((h, p)) => (h.to_owned(), p.parse().map_err(|_| "not a valid port")?),
+            Some((h, p)) => (
+                h.to_owned(),
+                p.parse().map_err(|_| "Enter a port from 1 to 65535.")?,
+            ),
             None => (authority.to_owned(), 443),
         }
     };
     if host.is_empty() || port == 0 {
-        return Err("the API server URL has no host or port".into());
+        return Err("The cluster’s API address has no host or uses port 0. Enter a server address with a valid port.".into());
     }
     let host = host.to_ascii_lowercase();
     if host.parse::<std::net::IpAddr>().is_err()
@@ -158,7 +166,9 @@ pub fn split_https_url(url: &str) -> Result<(String, u16), String> {
                 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
     {
-        return Err(format!("'{host}' is not a valid host name"));
+        return Err(format!(
+            "“{host}” isn’t a valid server name. Check the address."
+        ));
     }
     Ok((host, port))
 }
@@ -166,25 +176,29 @@ pub fn split_https_url(url: &str) -> Result<(String, u16), String> {
 fn check_keys(m: &Mapping, field: &str, allowed: &[&str]) -> Result<(), Problem> {
     for k in m.keys() {
         let Some(k) = k.as_str() else {
-            return Err(problem(field, "keys must be strings"));
+            return Err(problem(field, "Use text for the setting names."));
         };
         if !allowed.contains(&k) {
             let why = match k {
                 "exec" | "auth-provider" => {
-                    "runs a program to get credentials; use a token or client certificate instead"
+                    "runs a program to get credentials. Use a token or client certificate instead."
                 }
                 "certificate-authority" | "client-certificate" | "client-key" | "tokenFile" => {
-                    "refers to a local file; inline it (`*-data`) instead"
+                    "points to a local file. Include the contents directly in the kubeconfig file using the matching *-data setting or token."
                 }
                 "insecure-skip-tls-verify" => {
-                    "turns TLS verification off; add `certificate-authority-data` instead"
+                    "turns off certificate checks. Add `certificate-authority-data` instead."
                 }
-                "proxy-url" => "proxies are not supported; Kubeify connects directly",
-                "username" | "password" => "basic authentication is not supported",
-                "as" | "as-uid" | "as-groups" | "as-user-extra" => "impersonation is not supported",
-                _ => "is not supported",
+                "proxy-url" => "uses a proxy. Kubeify needs to connect directly.",
+                "username" | "password" => {
+                    "uses a username and password. Use a token or client certificate instead."
+                }
+                "as" | "as-uid" | "as-groups" | "as-user-extra" => {
+                    "asks to act as another user. Kubeify doesn’t support this."
+                }
+                _ => "isn’t supported. Remove this setting.",
             };
-            return Err(problem(format!("{field}.{k}"), format!("'{k}' {why}")));
+            return Err(problem(format!("{field}.{k}"), format!("“{k}” {why}")));
         }
     }
     Ok(())
@@ -202,17 +216,27 @@ fn nonempty_str<'a>(m: &'a Mapping, key: &str) -> Option<&'a str> {
 /// The first problem found.
 pub fn validate(text: &str, context: Option<&str>) -> Result<Validated, Problem> {
     if text.len() > MAX_BYTES {
-        return Err(problem("kubeconfig", "larger than 256 KiB"));
+        return Err(problem(
+            "kubeconfig",
+            "Use a kubeconfig file no larger than 256 KiB.",
+        ));
     }
-    let root: Value = serde_yaml_ng::from_str(text)
-        .map_err(|e| problem("kubeconfig", format!("not valid YAML: {e}")))?;
-    let root = root
-        .as_mapping()
-        .ok_or_else(|| problem("kubeconfig", "not a kubeconfig (expected a mapping)"))?;
+    let root: Value = serde_yaml_ng::from_str(text).map_err(|e| {
+        problem(
+            "kubeconfig",
+            format!("Check the YAML in the kubeconfig file. Details: {e}"),
+        )
+    })?;
+    let root = root.as_mapping().ok_or_else(|| {
+        problem(
+            "kubeconfig",
+            "Use a kubeconfig file with settings written as key-value pairs.",
+        )
+    })?;
     if let Some(kind) = get_str(root, "kind")
         && kind != "Config"
     {
-        return Err(problem("kind", "expected 'Config'"));
+        return Err(problem("kind", "Set kind to Config."));
     }
     let context_name = match context.map(str::trim).filter(|c| !c.is_empty()) {
         Some(c) => c.to_owned(),
@@ -225,11 +249,11 @@ pub fn validate(text: &str, context: Option<&str>) -> Result<Validated, Problem>
                         .as_mapping()
                         .and_then(|m| get_str(m, "name"))
                         .map(ToOwned::to_owned)
-                        .ok_or_else(|| problem("contexts", "the context has no name"))?,
+                        .ok_or_else(|| problem("contexts", "Give the context a name."))?,
                     _ => {
                         return Err(problem(
                             "context",
-                            "no current-context: choose which context to import",
+                            "The file has no current-context. Choose which context to import.",
                         ));
                     }
                 }
@@ -241,12 +265,17 @@ pub fn validate(text: &str, context: Option<&str>) -> Result<Validated, Problem>
         .ok_or_else(|| {
             problem(
                 format!("contexts[{context_name}].context.cluster"),
-                "missing",
+                "This setting is missing.",
             )
         })?
         .to_owned();
     let user_name = nonempty_str(ctx, "user")
-        .ok_or_else(|| problem(format!("contexts[{context_name}].context.user"), "missing"))?
+        .ok_or_else(|| {
+            problem(
+                format!("contexts[{context_name}].context.user"),
+                "This setting is missing.",
+            )
+        })?
         .to_owned();
     let cluster = named(root, "clusters", "cluster", &cluster_name)?;
     let user = named(root, "users", "user", &user_name)?;
@@ -274,7 +303,7 @@ pub fn validate(text: &str, context: Option<&str>) -> Result<Validated, Problem>
         ],
     )?;
     let server = nonempty_str(cluster, "server")
-        .ok_or_else(|| problem(format!("{cfield}.server"), "missing"))?
+        .ok_or_else(|| problem(format!("{cfield}.server"), "This setting is missing."))?
         .trim()
         .to_owned();
     let (host, port) =
@@ -285,7 +314,7 @@ pub fn validate(text: &str, context: Option<&str>) -> Result<Validated, Problem>
     {
         return Err(problem(
             format!("{cfield}.certificate-authority-data"),
-            "not base64",
+            "Encode this value in Base64.",
         ));
     }
     let tls_server_name = nonempty_str(cluster, "tls-server-name");
@@ -294,7 +323,7 @@ pub fn validate(text: &str, context: Option<&str>) -> Result<Validated, Problem>
     {
         return Err(problem(
             format!("{cfield}.tls-server-name"),
-            "not a valid host name",
+            "Enter a valid server name.",
         ));
     }
     let token = nonempty_str(user, "token");
@@ -305,7 +334,10 @@ pub fn validate(text: &str, context: Option<&str>) -> Result<Validated, Problem>
         (None, Some(c), Some(k)) => {
             for (f, v) in [("client-certificate-data", c), ("client-key-data", k)] {
                 if !is_base64(v) {
-                    return Err(problem(format!("{ufield}.{f}"), "not base64"));
+                    return Err(problem(
+                        format!("{ufield}.{f}"),
+                        "Encode this value in Base64.",
+                    ));
                 }
             }
             AuthKind::ClientCertificate
@@ -313,19 +345,19 @@ pub fn validate(text: &str, context: Option<&str>) -> Result<Validated, Problem>
         (None, Some(_), None) | (None, None, Some(_)) => {
             return Err(problem(
                 ufield,
-                "a client certificate needs both client-certificate-data and client-key-data",
+                "Add both client-certificate-data and client-key-data to use a client certificate.",
             ));
         }
         (None, None, None) => {
             return Err(problem(
                 ufield,
-                "no credentials: add a token or a client certificate and key",
+                "The file has no credentials. Add a token or a client certificate and key.",
             ));
         }
         _ => {
             return Err(problem(
                 ufield,
-                "use either a token or a client certificate, not both",
+                "Choose one way to connect. Use a token or a client certificate and key.",
             ));
         }
     };
@@ -522,8 +554,8 @@ mod tests {
             ("http://10.0.0.1:6443", "https://"),
             ("https://user:pw@h:6443", "credentials"),
             ("https://h:notaport", "port"),
-            ("https://[::1", "unterminated"),
-            ("https://bad_host:6443", "host name"),
+            ("https://[::1", "closing bracket"),
+            ("https://bad_host:6443", "server name"),
             ("https://:6443", "no host"),
         ] {
             let e = split_https_url(url).unwrap_err();
@@ -542,7 +574,12 @@ mod tests {
     #[test]
     fn context_selection() {
         let two = "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://h:6443\ncontexts:\n- name: a\n  context:\n    cluster: c\n    user: u\n- name: b\n  context:\n    cluster: c\n    user: u\nusers:\n- name: u\n  user:\n    token: t\n";
-        assert!(validate(two, None).unwrap_err().message.contains("choose"));
+        assert!(
+            validate(two, None)
+                .unwrap_err()
+                .message
+                .contains("Choose which context to import")
+        );
         let v = validate(two, Some("b")).unwrap();
         assert_eq!(v.context, "b");
         assert!(!v.has_ca);

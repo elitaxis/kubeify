@@ -11,6 +11,7 @@ import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { useReauth } from "@/features/account/reauth"
 import { TerminalSession } from "@/features/operations/terminal-session"
@@ -25,7 +26,8 @@ import { socketUrl } from "@/lib/stream"
 import { useWorkspace } from "@/lib/workspace"
 import styles from "./servers.module.css"
 
-const roleLabel: Record<string, string> = { replica: "Replica", hook: "Deploy command", job: "Scheduled job", files: "Files", edge: "Edge", probe: "Probe", build: "Build" }
+// What each of Kubeify's containers is for, in words.
+const roleLabel: Record<string, string> = { replica: "App", hook: "Deploy command", job: "Scheduled job", files: "Files", edge: "Web router", probe: "Health check", build: "Build" }
 
 export function WorkloadsTab({ server }: { server: Server }) {
   const connected = agentConnected(server)
@@ -36,12 +38,18 @@ export function WorkloadsTab({ server }: { server: Server }) {
 
   const act = async (row: ServerContainer, action: "start" | "stop" | "restart") => {
     if (!row.resource_id) return
+    // Stopping one can take as long as it needs to finish what it's doing.
+    const run = api.post(`/resources/${row.resource_id}/containers/${encodeURIComponent(row.name)}/actions`, { action })
+    notify.promise(run, {
+      loading: `${action === "restart" ? "Restarting" : action === "stop" ? "Stopping" : "Starting"} ${row.name}…`,
+      success: `${action === "restart" ? "Restarted" : action === "stop" ? "Stopped" : "Started"} ${row.name}`,
+      error: (caught) => ({ title: `Couldn’t ${action} ${row.name}`, description: errorMessage(caught) }),
+    })
     try {
-      await api.post(`/resources/${row.resource_id}/containers/${encodeURIComponent(row.name)}/actions`, { action })
-      notify.success(`${action === "restart" ? "Restarted" : action === "stop" ? "Stopped" : "Started"} ${row.name}`)
+      await run
       await invalidate(`/servers/${server.id}/containers`)
-    } catch (caught) {
-      notify.error(`Couldn’t ${action} ${row.name}`, { description: errorMessage(caught) })
+    } catch {
+      // Said by the toast.
     }
   }
 
@@ -49,7 +57,7 @@ export function WorkloadsTab({ server }: { server: Server }) {
     { key: "name", header: "Container", cell: (row) => <StackedCell primary={row.name} secondary={row.image} mono hideSecondaryOnNarrow />, sortValue: (row) => row.name },
     {
       key: "resource",
-      header: "Resource",
+      header: "Belongs to",
       cell: (row) =>
         row.resource_id ? (
           <Link href={resourceHref(row.resource_id)} className="link">
@@ -60,7 +68,7 @@ export function WorkloadsTab({ server }: { server: Server }) {
         ),
       sortValue: (row) => row.resource_slug ?? "",
     },
-    { key: "role", header: "Role", cell: (row) => roleLabel[row.role] ?? row.role, muted: true, hideOnNarrow: true },
+    { key: "role", header: "Used for", cell: (row) => roleLabel[row.role] ?? row.role.replaceAll("_", " "), muted: true, hideOnNarrow: true },
     { key: "state", header: "State", cell: (row) => <Status tone={containerTone(row)} label={containerLabel(row)} />, sortValue: (row) => row.state },
     { key: "restarts", header: "Restarts", cell: (row) => row.restart_count, align: "end", hideOnNarrow: true, sortValue: (row) => row.restart_count },
     { key: "cpu", header: "CPU", cell: (row) => `${row.cpu_percent.toFixed(1)}%`, align: "end", sortValue: (row) => row.cpu_percent },
@@ -95,15 +103,15 @@ export function WorkloadsTab({ server }: { server: Server }) {
   if (!connected) {
     return (
       <Section id="workloads" title="Containers">
-        <Notice tone="warning" title="The agent isn’t connected">
-          Containers are listed live from the server’s agent. They show here once it reconnects.
+        <Notice tone="warning" title="The server isn’t connected">
+          Containers show here once it reconnects.
         </Notice>
       </Section>
     )
   }
 
   return (
-    <Section id="workloads" title="Containers" description={containers.data ? `${containers.data.items.length} · sampled ${formatRelative(containers.data.sampled_at).toLowerCase()}` : undefined}>
+    <Section id="workloads" title="Containers" description={containers.data ? `checked ${formatRelative(containers.data.sampled_at).toLowerCase()}` : undefined}>
       {containers.error && !containers.data ? (
         <LoadError error={containers.error} onRetry={() => containers.reload()} what="the server’s containers" />
       ) : (
@@ -113,7 +121,7 @@ export function WorkloadsTab({ server }: { server: Server }) {
           rows={containers.data?.items ?? []}
           rowKey={(row) => row.id || row.name}
           loading={containers.loading && !containers.data}
-          empty="No Kubeify containers on this server yet."
+          empty="No containers yet. Apps you deploy to this server appear here."
           defaultSort={{ key: "resource", direction: "ascending" }}
         />
       )}
@@ -125,11 +133,11 @@ export function WorkloadsTab({ server }: { server: Server }) {
           resourceName={removing.name}
           resourceKind="container"
           actionLabel="Remove container"
-          description="The container is deleted. Kubeify starts a replacement on the resource’s next deploy or restart."
-          consequences={[`${removing.name} stops and is removed from ${server.name}.`, "Its writable layer is lost; volumes are kept."]}
+          description="Kubeify starts a replacement at the app’s next deploy or restart."
+          consequences={[`${removing.name} stops and is removed from ${server.name}.`, "Anything it wrote outside storage volumes is lost. Storage volumes are kept."]}
           onConfirm={async () => {
             await api.post(`/resources/${removing.resource_id}/containers/${encodeURIComponent(removing.name)}/actions`, { action: "remove", confirm: removing.name })
-            notify.success(`Removed ${removing.name}`)
+            announce(`Removed ${removing.name}`)
             setRemoving(null)
             await invalidate(`/servers/${server.id}/containers`)
           }}
@@ -139,8 +147,8 @@ export function WorkloadsTab({ server }: { server: Server }) {
   )
 }
 
-// Who may open a host shell, as the API decides it: an instance admin with the server pool (instance:servers)
-// who also holds host_shell:open in some org (Owner and Admin do).
+// Who may open a server terminal, as the API decides it: a Kubeify admin with the server pool (instance:servers)
+// who also holds host_shell:open in some organization (Owner and Admin do).
 export function hostShellAccess(permissions: MyPermissions | undefined, instanceAdmin: boolean): "allowed" | "not-admin" | "no-role" | "unknown" {
   if (!instanceAdmin) return "not-admin"
   if (!permissions) return "unknown"
@@ -161,34 +169,34 @@ export function HostShellTab({ server }: { server: Server }) {
   if (access === "unknown" || (canSettings && !operations.data && !operations.error)) return <SkeletonLines lines={2} label="Loading…" />
   if (operations.data && !operations.data.host_shell_enabled) {
     return (
-      <EmptyState id="host-shell-off" title="Host shells are off" action={{ label: "Turn on host shells", href: OPERATIONS_SETTINGS }}>
-        This instance doesn’t allow root shells on its servers.
+      <EmptyState id="host-shell-off" title="The server terminal is off" action={{ label: "Turn on the server terminal", href: OPERATIONS_SETTINGS }}>
+        This Kubeify doesn’t allow administrator access to its servers.
       </EmptyState>
     )
   }
   if (access === "not-admin") {
     return (
-      <EmptyState id="host-shell-admins" title="Host shells are for instance admins">
-        A root shell on {server.name} can only be opened by an instance admin.
+      <EmptyState id="host-shell-admins" title="The server terminal is for Kubeify admins">
+        Only a Kubeify admin can open a terminal on {server.name}.
       </EmptyState>
     )
   }
   if (access === "no-role") {
     return (
-      <EmptyState id="host-shell-role" title="Your roles don’t include host shells">
-        Opening one needs the Owner or Admin role in an organization, or a custom role that allows host shells.
+      <EmptyState id="host-shell-role" title="Your role doesn’t allow a server terminal">
+        You need the Owner or Admin role in an organization, or a custom role that allows server terminals.
       </EmptyState>
     )
   }
 
   return (
     <div className={styles.panelStack}>
-      <Notice dot={false} title={`Root shell on ${server.name}. Everything is audited.`}>
-        Commands run as root on the host, outside every container. Confirm it’s you before it opens.
+      <Notice dot={false} title={`Full administrator access to ${server.name}. Everything is recorded in the audit log.`}>
+        Commands run as root on the server itself, outside every container. You’re asked to confirm it’s you first.
       </Notice>
       <TerminalSession
         target={["root", server.name]}
-        connectLabel="Open host shell"
+        connectLabel="Open server terminal"
         open={async ({ cols, rows }) => {
           const ticket = await run((proof) => api.post<HostShellTicket>(`/servers/${server.id}/host-shell/tickets`, proof))
           return socketUrl(`/servers/${server.id}/host-shell`, { ticket: ticket.ticket, cols, rows })

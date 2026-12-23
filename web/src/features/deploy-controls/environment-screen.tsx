@@ -65,7 +65,7 @@ export function EnvironmentSettingsScreen({ projectId, environmentId }: { projec
 
   return (
     <>
-      <PageHeader title={`${environment.name} settings`} crumb="Settings" trail={trail} description="What may deploy here, when, and with whose approval." />
+      <PageHeader title={`${environment.name} settings`} crumb="Settings" trail={trail} />
       <ResourceTabs
         label={`${environment.name} settings`}
         tabs={tabs}

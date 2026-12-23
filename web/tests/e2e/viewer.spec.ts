@@ -67,8 +67,8 @@ test("a Viewer can see projects but not create or change them", async ({ browser
   await expect(page.getByRole("button", { name: /^Actions for/ })).toHaveCount(0)
   await expect(page.getByRole("button", { name: "Delete project" })).toHaveCount(0)
   // Fields stay visible but read-only, with the reason beside them.
-  await expect(page.getByText("Only maintainers and admins can change these.")).toBeVisible()
-  await expect(page.getByLabel("Name")).toBeDisabled()
+  await expect(page.getByText("Ask a project maintainer or an organization admin to change these.")).toBeVisible()
+  await expect(page.getByLabel("Name", { exact: true })).toBeDisabled()
   await expect(page.getByRole("button", { name: "Save" })).toHaveCount(0)
   await review(page, "viewer-project")
   await page.context().close()
@@ -97,18 +97,18 @@ test("a Viewer's settings hide what needs more access", async ({ browser }) => {
 
   await page.goto("/settings/org")
   await settledPage(page)
-  await expect(page.getByText("Only org admins can change these.")).toBeVisible()
+  await expect(page.getByText("Only organization admins can change these.")).toBeVisible()
   await expect(page.getByRole("button", { name: "Delete organization" })).toHaveCount(0)
 
   await page.goto("/settings/instance")
-  await expect(page.getByText("Only instance admins can see this.")).toBeVisible()
+  await expect(page.getByText("Only Kubeify admins can see this.")).toBeVisible()
 
   // The palette only offers what the Viewer can open.
   await page.goto("/projects")
   await settledPage(page)
   await page.keyboard.press("Control+k")
   await page.keyboard.type("audit")
-  await expect(page.getByRole("dialog", { name: "Command palette" }).getByText("No matching commands.")).toBeVisible()
+  await expect(page.getByRole("dialog", { name: "Search or jump to" }).getByText("Nothing matches.")).toBeVisible()
   await page.context().close()
 })
 

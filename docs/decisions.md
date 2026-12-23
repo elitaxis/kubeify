@@ -5228,3 +5228,90 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     tokens; approval for CLI deploys; build-only runs in parallel with a
     resource's deploys (a CLI build occupies the resource's deployment
     slot like any deploy).
+
+- <a id="n89"></a>**2026-12-22, spec §12 (dashboard): one control language for the
+  whole product, square corners, a pending bar, a save row that appears when
+  needed, and plain-language copy; carries on [n74](#n74).** The owner found
+  buttons and inputs in the app looked like library defaults next to the
+  sign-in pages' ruled controls. (1) *Ruled controls everywhere*: the
+  `data-controls="ruled"` scope is deleted and the n74 cell is the only field
+  style, from the kit's tokens and stylesheets (no per-screen patches). A
+  field in a form is one 1px cell with its label inside at the top and its
+  value under it; the whole cell is the click target; hint and error sit under
+  the cell, so cells side by side keep equal heights. Select, combobox,
+  number, labels, reference, one-time code and a new `CodeEditor` share the
+  same cell and the same states (hover, a 2px ink focus drawn inside the cell,
+  filled, invalid, disabled, read-only); a control with no label (a filter) is
+  the same frame on one line. `FieldGroup` joins cells (sign-in, host and port),
+  `FieldRow` lines an action up with the cells' bottom edge. (2) *Square
+  corners*: `--radius-xs/sm/md/lg` are 0; only dots, avatars and meters stay
+  round. (3) *Buttons*: square, 32px, ink hover for secondary, no translate when
+  pressed, disabled by its own colors instead of opacity. A new `pending` prop
+  keeps the button's colors, width and focus, blocks presses and submits, and
+  draws a 2px bar along the bottom edge (the deploy stage bar's motif; static
+  with reduced motion); "Saving…" label swaps are gone. (4) *Save row*: a
+  settings form's Save appears with a ghost Discard only once something in the
+  section changed (`SaveBar`), instead of a disabled Save in every section; a
+  settings row is 24px above and below with a rule between, whatever wraps it.
+  (5) *Plain-language copy*: every string answers "would someone who has never
+  written code understand what this does?"; the rules and the glossary (copy,
+  not replica; update, not rollout; the main Kubeify server, not the control
+  plane; Variables, not Environment; Apps, not Workloads; deploy stages Waiting,
+  Build, Upload, Start, Healthy) are in docs/design.md under Words. The kit and
+  lib strings are done; each screen's wording follows with its own phase.
+  Rejected: keeping the boxed library controls inside the app and the ruled ones
+  only on sign-in (two languages in one product), and a Save that stays disabled
+  (it said nothing about whether anything changed).
+
+- <a id="n90"></a>**2026-12-22, spec §12 (dashboard): labels above plain fields, one
+  small corner scale, choices raised out of a trough, and toasts that only say
+  what the page doesn't; supersedes [n74](#n74) and [n89](#n89) on controls.**
+  The ruled cells worked for two fields on a sign-in page and failed in bulk: a
+  settings page was a wall of equally loud outlined boxes, the label inside a
+  cell was as quiet as its hint, empty optional fields looked like empty tables,
+  every number carried − and +, and fields, buttons and segmented controls had
+  the same frame. (1) *Fields*: label above in full ink, a 32px box with a 1px
+  3:1 edge, the message and the hint under it, a 2px ring over the edge on focus.
+  Width follows content on one grid (576, half, 160, 112); numbers size
+  themselves and lose their steppers except for counts people step through;
+  "Optional" beside the label; a field that means nothing yet isn't drawn.
+  (2) *Corners*: 3, 4, 6, 8, 10 by role instead of 0. (3) *Kinds look different*:
+  a secondary button has its own ground and a hairline shadow, a segmented
+  control is a sunken trough with the choice raised (its edge at 3:1), a switch
+  is a pill. (4) *Feedback is instant*: colors don't fade; only opacity and
+  transforms move, 100–200ms. Pending is a spinner in the label's place at the
+  same width; the 2px bar read as a drawing error on a rounded button.
+  (5) *Layout*: a settings row is one column, title then fields, instead of a
+  title column with the form far to its right; a group with one section has one
+  title; a create form's action stays in view. Rules, tables and notices span
+  the page's one column (832 on settings pages) and only fields stop at 576, so a
+  page has one rule length. (6) *Toasts*: status mark, title, one detail, one
+  action, Dismiss in its own reserved place; time by type and length; repeats
+  collapse; they move above any bar marked `data-toast-clear`. They are only for
+  what happened elsewhere, later or out of sight: a saved form says so on its
+  save row (each save on its own, and in a toast with its name once the row is
+  gone), what the page already shows is only announced to screen readers, a
+  slow action's toast turns into its result, and a restorable delete offers Undo.
+  (7) *Said once*: a problem isn't repeated in the header, a notice and a
+  section; the Overview draws Needs attention only when there is something and
+  lost its updates and certificates section, which repeated it. Kept: ink as the only accent, color
+  as status, Geist, the sidebar and canvas, the save row, and every word of the
+  plain-language copy except where a layout made it redundant ("Leave empty for
+  no limit" is now the placeholder "No limit"). Rejected: a filled gray field (no
+  3:1 edge without adding one back), softer field edges (they fail 3:1), and a
+  floating save bar (it would cover the fields it saves on phones).
+
+- <a id="n91"></a>**2026-12-22, spec §12 (dashboard): back to the square ruled
+  controls and the two-column settings rows of [n89](#n89); supersedes
+  [n90](#n90) on looks and layout, keeps its feedback rules.** Shown both, the
+  owner preferred n89's look. Back: the cell with its label inside, square
+  corners, hairline segmented controls, steppers on numbers, the pending bar, a
+  settings row's title beside its fields, the sign-in pages' ruled style, and
+  the Overview and project settings in their earlier order. Kept from n90,
+  because they are behavior and not looks: a save's result on its own row
+  (`startSave`), toasts only for what happened elsewhere, later or out of sight
+  (now square like the rest), toasts that move above bars marked
+  `data-toast-clear`, Undo after a restorable delete, `disabledReason`, and
+  Enter in the type-the-name confirm. Gone with n90: `SettingsColumn`,
+  `FormField`'s `optional` and `width`, `NumberField`'s `stepper`, `arrowStep`
+  and `placeholder`, `Section`'s `hideTitle` and `Disclosure`'s `ruled`.

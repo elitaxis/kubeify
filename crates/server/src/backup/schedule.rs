@@ -132,7 +132,8 @@ async fn schedule_due(state: &AppState) -> Result<usize, CoreError> {
             },
         );
         let mut missed = plan.missed;
-        let mut reason = "the control plane did not run the slot in time".to_owned();
+        let mut reason =
+            "The main Kubeify server didn’t start the scheduled backup in time.".to_owned();
         if let Some(slot) = plan
             .run
             .and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok())

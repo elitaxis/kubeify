@@ -36,18 +36,18 @@ interface Phase {
 }
 
 const rolling: Phase[] = [
-  { key: "pull", name: "Pull" },
-  { key: "start", name: "Start new" },
-  { key: "health", name: "Health gate" },
+  { key: "pull", name: "Download" },
+  { key: "start", name: "Start new copy" },
+  { key: "health", name: "Health check" },
   { key: "switch", name: "Switch traffic" },
-  { key: "drain", name: "Drain old" },
+  { key: "drain", name: "Retire old copy" },
 ]
 
 const stopFirst: Phase[] = [
-  { key: "pull", name: "Pull" },
-  { key: "stop_old", name: "Stop old" },
-  { key: "start", name: "Start new" },
-  { key: "health", name: "Health gate" },
+  { key: "pull", name: "Download" },
+  { key: "stop_old", name: "Stop old copy" },
+  { key: "start", name: "Start new copy" },
+  { key: "health", name: "Health check" },
   { key: "switch", name: "Switch traffic" },
 ]
 
@@ -55,29 +55,29 @@ const stopFirst: Phase[] = [
 export function strategySentence(report: Pick<RolloutReport, "strategy" | "reason">): string | null {
   switch (report.strategy) {
     case "rolling":
-      return "Rolling update: new replicas pass the health gate before the old ones stop."
+      return "Rolling update: new copies pass the health check before the old ones stop."
     case "stop_first":
       return report.reason === "database"
-        ? "Stop-first: a database runs one server per data volume, so the old one stops before the new one starts. Expect a short interruption."
+        ? "Stop first: a database keeps one copy per storage volume, so the old one stops before the new one starts. Expect a short interruption."
         : report.reason === "host_network"
-          ? "Stop-first: host-network replicas hold the server’s ports, so the old one stops before the new one starts. Expect a short interruption."
-          : "Stop-first: the old replicas stop before the new ones start."
+          ? "Stop first: copies that use the server’s network directly hold its ports, so the old one stops before the new one starts. Expect a short interruption."
+          : "Stop first: the old copies stop before the new ones start."
     case "blue_green":
-      return "Blue-green: the new color takes all traffic once every pod is ready."
+      return "Blue-green: the new version takes all traffic once every copy is ready."
     case "canary":
-      return "Canary: a growing share of requests goes to the new release."
+      return "Canary: a growing share of requests goes to the new version."
     default:
       return null
   }
 }
 
-// The strategy in a few words, for summaries ("Stop-first, database").
+// The strategy in a few words, for summaries ("Stop first, database").
 export function strategyShort(report: Pick<RolloutReport, "strategy" | "reason">): string | null {
   switch (report.strategy) {
     case "rolling":
       return "Rolling update"
     case "stop_first":
-      return report.reason === "database" ? "Stop-first (database)" : report.reason === "host_network" ? "Stop-first (host network)" : "Stop-first"
+      return report.reason === "database" ? "Stop first (database)" : report.reason === "host_network" ? "Stop first (server network)" : "Stop first"
     case "blue_green":
       return "Blue-green"
     case "canary":
@@ -148,7 +148,7 @@ export function RolloutProgress({
       {phased && report.phase ? (
         <>
           {service ? <p className={styles.service}>{service}</p> : null}
-          <ol className={styles.phases} aria-label={service ? `Rollout of ${report.component}` : "Rollout"}>
+          <ol className={styles.phases} aria-label={service ? `Update of ${report.component}` : "Update"}>
             {phases.map((phase) => {
               const state = phaseState(phase, current, outcome)
               return (
@@ -163,7 +163,7 @@ export function RolloutProgress({
           <dl className={styles.counts}>
             {oldTotal > 0 || outcome === "live" ? (
               <div>
-                <dt>Old</dt>
+                <dt>Old copies</dt>
                 <dd>
                   <StatusDot tone={oldTone} />
                   {oldServing} serving
@@ -171,7 +171,7 @@ export function RolloutProgress({
               </div>
             ) : null}
             <div>
-              <dt>New</dt>
+              <dt>New copies</dt>
               <dd>
                 <StatusDot tone={newTone} />
                 {newHealthy} of {newTotal} healthy

@@ -1,8 +1,9 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
+import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import { useState } from "react"
-import { Button } from "@/components/ui/button"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
 import { ConfirmDialog } from "@/components/ui/dialog"
 import { FormField, LabelsInput, NumberField, Segmented, SwitchField, TextInput } from "@/components/ui/forms"
@@ -10,7 +11,8 @@ import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
+import { startSave } from "@/components/ui/save-result"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -41,7 +43,7 @@ export function NetworkScreen() {
         <RequireInstancePermission
           permission="instance:servers"
           title="You can’t change the private network."
-          reason="Instance admins manage it."
+          reason="Kubeify admins manage it."
         >
           <NetworkSettings />
         </RequireInstancePermission>
@@ -54,7 +56,7 @@ function NetworkSettings() {
   const mesh = useApi<MeshSettings>("/mesh")
   if (mesh.error && !mesh.data) return <LoadError error={mesh.error} onRetry={() => mesh.reload()} what="the private network settings" />
   if (!mesh.data) return <SkeletonLines lines={6} label="Loading private network settings…" />
-  return <NetworkForm key={mesh.data.updated_at + mesh.data.revision} data={mesh.data} />
+  return <KeepDraft version={mesh.data.updated_at + mesh.data.revision}><NetworkForm data={mesh.data} /></KeepDraft>
 }
 
 function splitInterval(secs: number): { amount: number; unit: Unit } {
@@ -86,7 +88,7 @@ function NetworkForm({ data }: { data: MeshSettings }) {
   if (data.provider === "none") {
     return (
       <Section id="provider" title="Provider" description="Chosen when Kubeify was installed." layout="aside">
-        <p className={styles.muted}>No private network. Agents talk to the control plane over mutual TLS, and servers don’t reach each other directly.</p>
+        <p className={styles.muted}>There is no private network. Servers connect to the main Kubeify server over encrypted connections and don’t reach each other directly.</p>
       </Section>
     )
   }
@@ -117,7 +119,6 @@ function NetworkForm({ data }: { data: MeshSettings }) {
   const providerItems: DetailItem[] = [
     { term: "Provider", value: providerNames[data.provider] ?? data.provider },
     ...(wireguard ? [{ term: "UDP port", value: <span className="mono">{data.listen_port}</span> }] : []),
-    { term: "Revision", value: <span className="mono">{data.revision}</span> },
     {
       term: "Last change",
       value: (
@@ -138,28 +139,29 @@ function NetworkForm({ data }: { data: MeshSettings }) {
           setErrors({ rotation_interval_secs: body.error })
           return
         }
+        const attempt = startSave(event)
         setSaving(true)
         try {
           const next = await api.patch<MeshSettings>("/mesh", body)
           setCached("/mesh", next)
-          notify.success("Private network settings saved", { description: "Servers pick up the change within seconds." })
+          attempt.saved("Servers pick up the change within seconds.")
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) notify.error("Couldn’t save the private network settings", { description: errorMessage(caught) })
+          attempt.failed(errorMessage(caught), byField)
         } finally {
           setSaving(false)
         }
       }}
     >
       {data.control_endpoint_public ? (
-        <Notice tone="warning" title="The control endpoint is still public">
-          Agents reach the control plane through the join port until the control-plane server is on the private network. Run kubeify install on it again once its mesh works.
+        <Notice tone="warning" title="Servers still connect over the public join port">
+          Servers reach the main Kubeify server through the join port until it is on the private network. Run kubeify install on it again once the private network works there.
         </Notice>
       ) : null}
       {data.control_route_healthy ? null : (
-        <Notice tone="danger" title="Agents may not reach the control plane">
-          {data.control_route_problem ?? "The control-plane server hasn’t recently reported a working private network."} Run kubeify status on the control-plane server.
+        <Notice tone="danger" title="Servers may not reach the main Kubeify server">
+          {data.control_route_problem ?? "The main Kubeify server hasn’t recently reported a working private network."} Run kubeify status on it.
         </Notice>
       )}
       <Section id="provider" title="Provider" description="Chosen when Kubeify was installed; it can’t change." layout="aside">
@@ -167,15 +169,15 @@ function NetworkForm({ data }: { data: MeshSettings }) {
       </Section>
 
       {wireguard ? (
-        <Section id="addresses" title="Addresses" description="Each server gets one address from this range." layout="aside">
+        <Section id="addresses" title="Server addresses" description="Each server gets one address from this range." layout="aside">
           {data.cidr_locked ? (
             <div className={styles.form}>
-              <DetailList items={[{ term: "Overlay range", value: <span className="mono">{data.overlay_cidr ?? "—"}</span> }]} termWidth="7rem" label="Addresses" />
-              <p className={styles.muted}>Locked: servers already have addresses in this range.</p>
+              <DetailList items={[{ term: "Address range", value: <span className="mono">{data.overlay_cidr ?? "—"}</span> }]} termWidth="7rem" label="Server addresses" />
+              <p className={styles.muted}>Locked, because servers already have addresses in this range.</p>
             </div>
           ) : (
             <div className={styles.form}>
-              <FormField label="Overlay range" description="Private IPv4, /16 to /26. Locked once the first server joins." error={errors.overlay_cidr}>
+              <FormField label="Address range" description="A private IPv4 range from /16 to /26. It locks once the first server joins." error={errors.overlay_cidr}>
                 <TextInput name="overlay-cidr" mono spellCheck={false} autoCapitalize="off" required value={cidr} onValueChange={(value: string) => setCidr(value)} />
               </FormField>
             </div>
@@ -184,7 +186,7 @@ function NetworkForm({ data }: { data: MeshSettings }) {
       ) : null}
 
       {wireguard ? (
-        <Section id="rotation" title="Key rotation" description="Servers get new WireGuard keys one at a time, without dropping tunnels." layout="aside">
+        <Section id="rotation" title="Key rotation" description="Servers get new WireGuard keys one at a time, without dropping connections." layout="aside">
           <div className={styles.form}>
             <SwitchField label="Rotate keys automatically" checked={rotate} onCheckedChange={(checked: boolean) => setRotate(checked)} />
             {rotate ? (
@@ -210,12 +212,12 @@ function NetworkForm({ data }: { data: MeshSettings }) {
       ) : null}
 
       {tailscale ? (
-        <Section id="tailscale" title="Tailscale" description="New servers join the tailnet with these settings." layout="aside">
+        <Section id="tailscale" title="Tailscale" description="New servers join your Tailscale network with these settings." layout="aside">
           <div className={styles.form}>
             <FormField label="Login server" description="Your Headscale URL. Leave empty for Tailscale’s own." error={errors.tailscale_login_server}>
               <TextInput name="tailscale-login-server" type="url" mono spellCheck={false} autoCapitalize="off" placeholder="https://headscale.example.com" value={loginServer} onValueChange={(value: string) => setLoginServer(value)} />
             </FormField>
-            <FormField label="Tags" description="ACL tags servers advertise, like tag:kubeify. Space or Enter adds one." error={errors.tailscale_tags}>
+            <FormField label="Tags" description="Access-control tags the servers use, like tag:kubeify. Press space or Enter to add one." error={errors.tailscale_tags}>
               <LabelsInput defaultValue={data.tailscale?.tags ?? []} onValueChange={setTags} placeholder="tag:kubeify" />
             </FormField>
             <WriteOnly
@@ -238,24 +240,19 @@ function NetworkForm({ data }: { data: MeshSettings }) {
               onOpenChange={setRemovingKey}
               tone="danger"
               title="Remove the stored auth key?"
-              description="Servers already on the tailnet stay there. New servers can’t join the tailnet until you set a key again."
+              description="Servers already on your Tailscale network stay there. New servers can’t join it until you set a key again."
               confirmLabel="Remove key"
               onConfirm={async () => {
                 const next = await api.patch<MeshSettings>("/mesh", { tailscale_auth_key: "" })
                 setCached("/mesh", next)
-                notify.success("Removed the Tailscale auth key")
+                announce("Removed the Tailscale auth key")
               }}
             />
           </div>
         </Section>
       ) : null}
 
-      <div className={instanceStyles.saveRow}>
-        <Button type="submit" variant="primary" disabled={!dirty || saving} aria-busy={saving || undefined}>
-          Save
-        </Button>
-        <span className={styles.muted}>Changes are recorded in the instance audit log.</span>
-      </div>
+      <SaveBar dirty={dirty} pending={saving} primary />
     </form>
   )
 }

@@ -38,7 +38,7 @@ fn invalid_url() -> ApiError {
     ApiError::invalid_field(
         "base_url",
         "invalid_url",
-        "Use a public HTTPS base URL without credentials, query or fragment, or your operator's exact trusted AI base URL.",
+        "Enter a public HTTPS address without sign-in details, a query or a fragment, or use the exact AI address trusted by your Kubeify admin.",
     )
 }
 
@@ -78,7 +78,9 @@ async fn client(state: &AppState, base: &str) -> Result<Client, ApiError> {
     };
     let port = url.port_or_known_default().ok_or_else(invalid_url)?;
     let addrs = net::resolve_checked(host, port, &ctx).await.map_err(|_| {
-        unavailable("The AI endpoint is unreachable or blocked by the server's network policy.")
+        unavailable(
+            "The server can’t reach the AI provider or its network rules block the connection.",
+        )
     })?;
     Client::builder()
         .no_proxy()
@@ -116,7 +118,8 @@ pub(super) const MAX_REPLY: usize = 32 * 1024;
 /// Prior messages sent with a new one (six turns and the new message).
 const HISTORY: usize = 13;
 
-const LIMIT_REACHED: &str = "I couldn't finish looking this up within the tool limit for one reply. Ask a narrower question, or ask me to continue.";
+const LIMIT_REACHED: &str =
+    "I couldn’t finish this search in one reply. Ask a narrower question or ask me to continue.";
 
 /// The longest prefix of `s` within `max` bytes, on a character boundary.
 fn clip(s: &str, max: usize) -> (&str, bool) {
@@ -258,7 +261,7 @@ async fn complete(
             () if e.is_timeout() => unavailable(
                 "The AI provider did not answer in time. Try again, or choose a faster model or a lower thinking level.",
             ),
-            () => unavailable("Cannot reach the AI provider. Check the endpoint and try again."),
+            () => unavailable("Kubeify couldn’t reach the AI provider. Check the address and try again."),
         })?;
         let status = response.status();
         // Some compatible endpoints accept neither a reasoning effort nor tools.
@@ -279,7 +282,7 @@ async fn complete(
         }
         if !status.is_success() {
             return Err(unavailable(&format!(
-                "The AI provider returned HTTP {}. Check your model, API key and provider limits.",
+                "The AI provider rejected the request. Check the model, API key and provider limits. Response: {}",
                 status.as_u16()
             )));
         }

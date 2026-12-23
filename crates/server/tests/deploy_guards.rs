@@ -297,7 +297,7 @@ async fn container_start_and_restart_follow_policy_quota_and_desired_state() {
             r["detail"]
                 .as_str()
                 .unwrap()
-                .contains("use Start on the resource"),
+                .contains("Select Start on the stopped resource"),
             "{r}"
         );
     }

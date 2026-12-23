@@ -1,6 +1,5 @@
 "use client"
 
-import { Check, Lock } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
@@ -16,6 +15,7 @@ import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { ConfigDiff, countChanges } from "@/features/resources/config-diff"
 import { deploymentHref, resourceHref, shortCommit, shortDigest } from "@/features/resources/model"
@@ -30,9 +30,9 @@ import styles from "./requests.module.css"
 
 export function originLabel(origin: DeployOrigin | null | undefined): string | null {
   if (!origin) return null
-  if (origin.kind === "pull_request") return `PR #${origin.pull_request ?? "?"} from ${origin.branch}${origin.fork ? " (fork)" : ""}`
+  if (origin.kind === "pull_request") return `pull request #${origin.pull_request ?? "?"} from ${origin.branch}${origin.fork ? " (from a fork)" : ""}`
   if (origin.kind === "push") return `push to ${origin.branch}`
-  if (origin.kind === "image_update") return `new digest of ${origin.repository}${origin.branch ? `:${origin.branch}` : ""}`
+  if (origin.kind === "image_update") return `newer image of ${origin.repository}${origin.branch ? `:${origin.branch}` : ""}`
   return null
 }
 
@@ -51,15 +51,15 @@ function WhatRuns({ request }: { request: DeploymentRequest }) {
   const commit = shortCommit(request.commit)
   if (commit && request.origin?.provider === "github") {
     return (
-      <a className="link mono" href={githubCommitUrl(request.origin.repository, request.origin.commit, request.origin.web_url)} target="_blank" rel="noreferrer">
+      <a className={`link mono ${styles.ref}`} href={githubCommitUrl(request.origin.repository, request.origin.commit, request.origin.web_url)} target="_blank" rel="noreferrer">
         {request.origin.repository}@{commit}
         <span className="visually-hidden"> (opens GitHub)</span>
       </a>
     )
   }
-  if (commit) return <span className="mono">commit {commit}</span>
+  if (commit) return <span className={`mono ${styles.ref}`}>commit {commit}</span>
   const image = shortDigest(request.image_digest) ?? request.image
-  return image ? <span className="mono">{image}</span> : null
+  return image ? <span className={`mono ${styles.ref}`}>{image}</span> : null
 }
 
 function refreshRequests(request: DeploymentRequest) {
@@ -102,7 +102,8 @@ export function RequestCard({ request, emphasis = false, linked = true, level = 
     try {
       const result = await api.post<DeploymentRequest>(`/deployment-requests/${request.id}/approve`, {})
       notify.success(
-        result.state === "dispatched" ? "Approved — the deploy started" : result.state === "approved" ? "Approved — it starts when it can" : `Approved (${result.approvals} of ${result.required_approvals})`,
+        result.state === "dispatched" ? "Approved. The deploy started." : result.state === "approved" ? "Approved. It starts when it can." : `Approved (${result.approvals} of ${result.required_approvals})`,
+        result.deployment_id ? { action: { label: "View deploy", href: deploymentHref(result.resource_id, result.deployment_id) } } : undefined,
       )
       await refreshRequests(request)
     } catch (caught) {
@@ -152,8 +153,7 @@ export function RequestCard({ request, emphasis = false, linked = true, level = 
               <Button variant="ghost" onClick={() => setDialog("reject")}>
                 Reject
               </Button>
-              <Button variant={emphasis ? "primary" : "secondary"} disabled={approving} aria-busy={approving || undefined} onClick={() => void approve()}>
-                <Check aria-hidden="true" />
+              <Button variant={emphasis ? "primary" : "secondary"} pending={approving} onClick={() => void approve()}>
                 Approve
               </Button>
             </>
@@ -162,12 +162,11 @@ export function RequestCard({ request, emphasis = false, linked = true, level = 
       ) : null}
       <div className={styles.foot}>
         <span id={policyId} className={styles.policy}>
-          <Lock aria-hidden="true" />
-          {denied ?? (pending ? "Protected environment: deploys wait for approval." : `Request #${request.number}`)}
+          {denied ?? `Request #${request.number}`}
         </span>
         {changes > 0 ? (
           <button type="button" className={styles.linkButton} onClick={() => setDialog("diff")}>
-            {!request.base_deployment_id ? "First release: see its configuration" : changes === 1 ? "1 configuration change" : `${changes} configuration changes`}
+            {!request.base_deployment_id ? "First version: see its configuration" : changes === 1 ? "1 configuration change" : `${changes} configuration changes`}
           </button>
         ) : (
           <span>No configuration changes</span>
@@ -207,7 +206,7 @@ function DecisionDialogs({ request, dialog, onClose }: { request: DeploymentRequ
       setFailure(decisionError(caught))
       return false
     }
-    notify.success(done)
+    announce(done)
     setComment("")
     await refreshRequests(request)
   }
@@ -217,10 +216,10 @@ function DecisionDialogs({ request, dialog, onClose }: { request: DeploymentRequ
         open={dialog === "reject"}
         onOpenChange={close}
         title={`Reject request #${request.number}?`}
-        description={`${requestTitle(request)}. The requester sees your reason; nothing is deployed.`}
-        submitLabel="Reject"
+        description={`${requestTitle(request)}. The requester sees your reason, and nothing is deployed.`}
+        submitLabel="Reject request"
         submitDisabled={!comment.trim()}
-        onSubmit={() => run(`/deployment-requests/${request.id}/reject`, { comment: comment.trim() }, "Rejected")}
+        onSubmit={() => run(`/deployment-requests/${request.id}/reject`, { comment: comment.trim() }, "Request rejected")}
       >
         <FormField label="Reason" description="Required.">
           <TextInput value={comment} onValueChange={(value: string) => setComment(value)} maxLength={1000} required autoFocus />
@@ -231,8 +230,8 @@ function DecisionDialogs({ request, dialog, onClose }: { request: DeploymentRequ
         open={dialog === "cancel"}
         onOpenChange={close}
         title={`Cancel request #${request.number}?`}
-        description="It stops waiting for approval and is never deployed. You can request a new deploy any time."
-        submitLabel="Cancel request"
+        description="It stops waiting for approval and is never deployed. You can ask for a new deploy any time."
+        submitLabel="Cancel the request"
         onSubmit={() => run(`/deployment-requests/${request.id}/cancel`, comment.trim() ? { reason: comment.trim() } : {}, "Request cancelled")}
       >
         <FormField label="Reason (optional)">
@@ -271,7 +270,7 @@ export function ApprovalsInboxScreen() {
   const items = list.data?.items ?? []
   return (
     <>
-      <PageHeader title="Approvals" trail={[{ label: "Projects", href: "/projects" as Route }]} description="Deploys and rollbacks into protected environments wait here for approval." />
+      <PageHeader title="Approvals" trail={[{ label: "Projects", href: "/projects" as Route }]} description="Deploys and rollbacks into protected environments wait here until someone approves them." />
       <div className={styles.stack}>
         <Segmented
           aria-label="Show"
@@ -288,8 +287,8 @@ export function ApprovalsInboxScreen() {
         ) : !list.data ? (
           <SkeletonLines lines={6} label="Loading approvals…" />
         ) : items.length === 0 ? (
-          <EmptyState id="approvals-empty" title={view === "mine" ? "Nothing waits for you" : "No requests"} action={{ label: "Go to Projects", onAction: () => router.push("/projects" as Route) }}>
-            {view === "mine" ? "When someone deploys to a protected environment you can approve, the request shows up here." : "Deploys into protected environments create requests here."}
+          <EmptyState id="approvals-empty" title={view === "mine" ? "Nothing needs your decision" : "No requests"} action={{ label: "Go to Projects", onAction: () => router.push("/projects" as Route) }}>
+            {view === "mine" ? "Requests you can approve will appear here." : "Deploys into protected environments will appear here as requests."}
           </EmptyState>
         ) : (
           <ul className={styles.list} aria-label="Deployment requests">
@@ -319,7 +318,7 @@ export function RequestScreen({ requestId }: { requestId: string }) {
       <>
         <PageHeader title={missing ? "Request not found" : "Deployment request"} trail={trail} />
         {missing ? (
-          <Notice title="This request doesn’t exist, or you can’t see its resource." />
+          <Notice title="This request doesn’t exist, or you don’t have access to it." />
         ) : detail.error ? (
           <LoadError error={detail.error} onRetry={() => detail.reload()} what="the request" />
         ) : (
@@ -374,14 +373,14 @@ export function RequestScreen({ requestId }: { requestId: string }) {
                   ]
                 : []),
               { term: "Runs", value: <WhatRuns request={request} /> },
-              { term: "Replicas", value: String(request.replicas) },
-              ...(request.override_freeze ? [{ term: "Freeze", value: "Requested with a freeze override" }] : []),
+              { term: "Copies", value: String(request.replicas) },
+              ...(request.override_freeze ? [{ term: "Deploy freeze", value: "Asked to override it" }] : []),
               { term: request.state === "pending" ? "Expires" : "Was open until", value: formatDateTime(request.expires_at) },
               ...(request.superseded_by ? [{ term: "Replaced by", value: <Link href={requestHref(request.superseded_by)} className="link">the newer request</Link> }] : []),
             ]}
           />
         </Section>
-        <Section id="request-decisions" title="Decisions" description={`${request.approvals} of ${request.required_approvals}`}>
+        <Section id="request-decisions" title="Decisions">
           {request.decisions.length === 0 ? (
             <p className={styles.muted}>Nobody has decided yet.</p>
           ) : (
@@ -398,11 +397,11 @@ export function RequestScreen({ requestId }: { requestId: string }) {
           )}
         </Section>
         {request.base_deployment_id ? (
-          <Section id="request-diff" title="Configuration changes" description="against the release serving when it was requested">
+          <Section id="request-diff" title="Configuration changes" description="Compared with the version running when it was requested.">
             <ConfigDiff diff={request.diff} label={`Changes in request #${request.number}`} />
           </Section>
         ) : (
-          <Section id="request-diff" title="Configuration" description="the first release: nothing runs yet">
+          <Section id="request-diff" title="Configuration" description="This is the first version, so nothing is running yet.">
             <details className={styles.disclosure}>
               <summary>Show the full configuration</summary>
               <ConfigDiff diff={request.diff} label={`Configuration of request #${request.number}`} />
@@ -422,7 +421,7 @@ export function ResourceRequests({ orgId, resourceId }: { orgId: string; resourc
   const items = useMemo(() => list.data?.items ?? [], [list.data])
   if (items.length === 0) return null
   return (
-    <Section id="waiting-for-approval" title="Waiting for approval" description={String(items.length)}>
+    <Section id="waiting-for-approval" title="Waiting for approval">
       <ul className={styles.list} aria-label="Open deployment requests">
         {items.map((request) => (
           <li key={request.id}>
@@ -446,7 +445,7 @@ export function ProjectRequests({ orgId, projectId, id = "project-approvals" }: 
   const items = list.data?.items ?? []
   if (items.length === 0) return null
   return (
-    <Section id={id} title="Waiting for approval" description={String(items.length)}>
+    <Section id={id} title="Waiting for approval">
       <ul className={styles.list} aria-label="Deployment requests in this project">
         {items.map((request) => (
           <li key={request.id}>

@@ -1,6 +1,6 @@
 "use client"
 
-import { ArrowUpRight, Box, ChevronLeft, Clock, Cog, Database, FileText, HardDrive, Maximize2, Minimize2, Play, Redo2, RotateCw, SquareTerminal, Undo2, X } from "lucide-react"
+import { ArrowUpRight, ChevronLeft, FileText, Maximize2, Minimize2, Redo2, RotateCw, SquareTerminal, Undo2, X } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { createContext, use, useEffect, useMemo, useState, type ReactNode } from "react"
@@ -13,7 +13,7 @@ import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
 import { FormField, NumberField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader, type TrailItem } from "@/components/ui/page-header"
-import { RESOURCE_TABS, ResourceTabs, tabsFrom } from "@/components/ui/resource-tabs"
+import { RESOURCE_TABS, ResourceTabs, tabsFrom, tabValue as tabValueOf } from "@/components/ui/resource-tabs"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { Hint } from "@/components/ui/tooltip"
@@ -23,12 +23,13 @@ import { ReleaseDialog, RollbackDialog as ReleaseRollbackDialog } from "@/featur
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { ResourceKind, DatabaseView, Deployment, DeploymentList, DeployPreview, DomainList, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
+import type { DatabaseView, Deployment, DeploymentList, DeployPreview, DomainList, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, type Permissions } from "@/lib/workspace"
 import { domainsKey, exposure, exposureLabel, isWildcard, needsDomainsForExposure, routed, shownDomain, useGenerateDomain } from "./address"
 import { ConfigDiff, countChanges } from "./config-diff"
 import { canRollBackTo, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
+import { useResourceLinks } from "./links"
 import styles from "./resources.module.css"
 
 export type ResourceTab = "overview" | "deployments" | "logs" | "terminal" | "environment" | "domains" | "security" | "settings"
@@ -193,7 +194,7 @@ export function ResourceFrame({
 }) {
   const tabs = panel
     ? RESOURCE_TABS.map((label) => {
-        const tabValue = label.toLowerCase()
+        const tabValue = tabValueOf(label)
         return { value: tabValue, label, href: panel.tabHref(tabValue), attentionHref: resourceHref(value.resource.id, tabValue === "overview" ? undefined : tabValue) }
       })
     : tabsFrom(RESOURCE_TABS, hrefBase)
@@ -234,11 +235,12 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
   const compose = resource.spec.source?.type === "compose"
   const address = usePublicAddress(resource, perms.can("domain:manage"))
 
+  const links = useResourceLinks()
   const operate = async (action: "restart" | "start" | "stop") => {
     try {
       const deployment = await api.post<Deployment>(`/resources/${resource.id}/${action}`, {})
       notify.success(`${action === "restart" ? "Restarting" : action === "start" ? "Starting" : "Stopping"} ${resource.name}`, {
-        description: `Recorded as #${deployment.number}.`,
+        action: { label: `View deploy #${deployment.number}`, href: links.deployment(resource.id, deployment.id) },
       })
       await Promise.all([reload(), invalidate(`/resources/${resource.id}/deployments`)])
     } catch (caught) {
@@ -262,13 +264,11 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
         {menu.length > 0 ? <ActionMenu label={`More actions for ${resource.name}`} items={menu} /> : null}
         {perms.can("deploy:rollback") && target ? (
           <Button onClick={() => setDialog("rollback")} data-resource-action="rollback">
-            {forward ? <Redo2 aria-hidden="true" /> : <Undo2 aria-hidden="true" />}
             {forward ? "Return" : "Roll back"} to #{target.number}
           </Button>
         ) : null}
         {canDeploy ? (
           <Button variant="primary" onClick={() => setDialog("deploy")} data-resource-action="deploy">
-            {current ? <RotateCw aria-hidden="true" /> : <Play aria-hidden="true" />}
             {!current ? "Deploy" : pending > 0 ? "Deploy changes" : "Redeploy"}
           </Button>
         ) : null}
@@ -304,9 +304,6 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
           </button>
           <div className={styles.panelRow}>
             <h2 id={panel.headingId} tabIndex={-1} className={styles.panelTitle} data-panel-heading="">
-              <span className={styles.panelIcon} aria-hidden="true">
-                <PanelKindIcon kind={resource.kind} />
-              </span>
               <span translate="no">{resource.name}</span>
             </h2>
             {actions ? <div className={styles.panelActions}>{actions}</div> : null}
@@ -384,7 +381,7 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
         open={dialog === "stop"}
         onOpenChange={(open) => setDialog(open ? "stop" : null)}
         title={`Stop ${resource.name}?`}
-        description="Its containers stop and it stops serving traffic until you start it again. Volumes and settings are kept."
+        description="It stops running and stops serving traffic until you start it again. Storage and settings are kept."
         confirmLabel="Stop"
         tone="danger"
         onConfirm={() => operate("stop")}
@@ -415,13 +412,13 @@ export function DeployDialog({ open, onOpenChange, apply = false }: { open: bool
       title={!current ? `Deploy ${resource.name}` : changed ? `Deploy changes to ${resource.name}` : `Redeploy ${resource.name}`}
       description={
         !current
-          ? "Starts the first release with the configuration below."
+          ? "Starts the first version with these settings."
           : changed && back
-            ? `Replaces the rollback to #${back.number} with your saved configuration. The current release keeps serving until the new one is healthy.`
+            ? `Replaces the rollback to #${back.number} with your saved settings. The running version keeps serving until the new one is healthy.`
             : changed
-              ? "These changes go live with this deploy. The current release keeps serving until the new one is healthy."
+              ? "These changes go live with this deploy. The running version keeps serving until the new one is healthy."
               : back
-                ? `Runs #${back.number}’s image and configuration again, as the rollback did.${saved > 0 ? ` Your saved configuration isn’t applied (${saved === 1 ? "1 change" : `${saved} changes`}).` : ""}`
+                ? `Runs #${back.number}’s image and settings again, as the rollback did.${saved > 0 ? ` Your saved settings aren’t applied (${saved === 1 ? "1 change" : `${saved} changes`}).` : ""}`
                 : `Nothing changed since #${current.number}. Redeploying starts it again from the same image.`
       }
       submitLabel={!current ? "Deploy" : changed ? "Deploy changes" : "Redeploy"}
@@ -469,7 +466,7 @@ function ScaleDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
       open={open}
       onOpenChange={onOpenChange}
       title={`Scale ${resource.name}`}
-      description="Replicas all run on this resource’s server. Scaling to 0 stops it without removing anything."
+      description="All copies run on this resource’s server. Scaling to 0 stops it without removing anything."
       submitLabel="Scale"
       submitDisabled={replicas === null || replicas === (resource.spec.replicas ?? 1)}
       onSubmit={async () => {
@@ -478,7 +475,7 @@ function ScaleDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
         await Promise.all([reload(), invalidate(`/resources/${resource.id}/deployments`)])
       }}
     >
-      <FormField label="Replicas">
+      <FormField label="Copies">
         <NumberField value={replicas} onValueChange={(value: number | null) => setReplicas(value)} min={0} max={50} />
       </FormField>
     </TaskDialog>
@@ -585,7 +582,7 @@ function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
           <>
             {" · "}
             <button type="button" className={`link ${styles.linkButton}`} onClick={() => void generate()} disabled={generating}>
-              {generating ? "Generating…" : "Generate domain"}
+              Generate domain
             </button>
           </>
         ) : null}
@@ -599,7 +596,7 @@ function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
         <span className="mono" translate="no">
           {domain.hostname}
         </span>{" "}
-        · not live yet
+        (not live yet)
       </span>
     )
   }
@@ -622,9 +619,4 @@ function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
       </a>
     </span>
   )
-}
-
-function PanelKindIcon({ kind }: { kind: ResourceKind }) {
-  const Icon = kind === "database" ? Database : kind === "cron" ? Clock : kind === "service" ? Cog : kind === "volume" ? HardDrive : Box
-  return <Icon />
 }

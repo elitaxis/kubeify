@@ -50,16 +50,6 @@
 
 /* Add server */
 
-.choice {
-  display: grid;
-  justify-items: start;
-  gap: var(--space-2);
-}
-
-.choiceLabel {
-  font-weight: var(--weight-medium);
-}
-
 .joinResult {
   display: grid;
   gap: var(--space-3);
@@ -70,13 +60,6 @@
   margin: 0;
 }
 
-.joinMeta {
-  margin: 0;
-  color: var(--color-text-3);
-  font-size: var(--text-xs);
-  overflow-wrap: anywhere;
-}
-
 .joinStatus {
   display: flex;
   flex-wrap: wrap;
@@ -84,8 +67,6 @@
   justify-content: space-between;
   gap: var(--space-2) var(--space-4);
   min-height: 2rem;
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--color-border);
 }
 
 /* Server page */
@@ -93,7 +74,20 @@
 .overview {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-6);
+  gap: var(--space-7);
+}
+
+.notices {
+  display: grid;
+  gap: var(--space-3);
+}
+
+/* The network, firewall and system facts behind "Technical details", 40px apart like page sections. */
+.technical {
+  display: grid;
+  gap: var(--space-7);
+  min-width: 0;
+  padding-top: var(--space-3);
 }
 
 .split {
@@ -152,28 +146,6 @@
   white-space: nowrap;
 }
 
-.rules {
-  border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
-}
-
-.rulesSummary {
-  padding: var(--space-2) var(--space-3);
-  color: var(--color-text-2);
-  font-weight: var(--weight-medium);
-  cursor: pointer;
-}
-
-.rulesSummary:hover {
-  color: var(--color-text);
-}
-
-.rules[open] .rulesSummary {
-  border-bottom: 1px solid var(--color-border);
-  background: var(--color-bg-sunken);
-}
-
 .code {
   max-height: 24rem;
   margin: 0;
@@ -206,13 +178,6 @@
   }
 }
 
-.peer {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-}
-
 .panelStack {
   display: grid;
   gap: var(--space-4);
@@ -224,4 +189,9 @@
   display: inline-flex;
   flex-wrap: wrap;
   gap: var(--space-1) var(--space-4);
+}
+
+/* The details list ends the disclosure: its last rule would double the disclosure's own. */
+.joinDetails dl > div:last-child {
+  border-bottom: 0;
 }

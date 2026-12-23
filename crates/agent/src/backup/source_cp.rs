@@ -72,7 +72,7 @@ async fn bundled(
         .await
         .map_err(|e| {
             format!(
-                "the control-plane database container {}: {e}",
+                "Kubeify couldn’t access its database on the main server ({}). Details: {e}",
                 src.container
             )
         })?;
@@ -81,7 +81,7 @@ async fn bundled(
         || labels.get(LABEL_COMPONENT).map(String::as_str) != Some("postgres")
     {
         return Err(format!(
-            "{} is not the Kubeify control plane's Postgres container",
+            "{} isn’t the main Kubeify server’s PostgreSQL database.",
             src.container
         ));
     }
@@ -108,7 +108,9 @@ async fn external(
     src: &pb::BackupControlPlaneDatabase,
 ) -> Result<(ObjectReader, tokio::task::JoinHandle<Result<(), String>>), String> {
     if !pinned(&src.image) {
-        return Err("the Postgres image for external dumps must be pinned by digest".into());
+        return Err(
+            "Choose an exact PostgreSQL image version for external database exports.".into(),
+        );
     }
     let split = kubeify_core::selfbackup::split_db_password(&src.url)?;
     let mut suffix = [0_u8; 5];

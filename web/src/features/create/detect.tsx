@@ -1,6 +1,6 @@
 "use client"
 
-import { CircleAlert, Info, RefreshCw } from "lucide-react"
+import { CircleAlert, Info } from "lucide-react"
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { SkeletonLines } from "@/components/ui/skeleton"
@@ -75,8 +75,8 @@ export function useDetection(input: DetectInput | null, delay = 450): { key: str
 // Why Deploy can't run yet, or null when detection for these exact inputs settled without a problem.
 export function detectionBlock(detection: Detection | null, what: string): string | null {
   if (!detection) return null
-  if (detection.status === "detecting") return `Detecting how ${what} builds…`
-  if (detection.status === "failed") return `Couldn’t detect how ${what} builds. Detect again, or use More options.`
+  if (detection.status === "detecting") return `Checking how ${what} builds…`
+  if (detection.status === "failed") return `Couldn’t check how ${what} builds. Check again, or use More options.`
   const { result } = detection
   const problem = result.problems[0]
   if (problem) return `${problem.message} Fix it above to deploy.`
@@ -120,7 +120,7 @@ export function DetectCard({
   branch,
   onRetry,
   fix,
-  heading = "Build",
+  heading = "How it builds",
 }: {
   detection: Detection | null
   branch: string
@@ -135,30 +135,29 @@ export function DetectCard({
       <div className={styles.detectHead}>
         <h3 id="detect-heading">{heading}</h3>
         <span className={styles.quiet} aria-live="polite">
-          {!detection ? "" : detection.status === "detecting" ? `Detecting on ${branch || "the default branch"}…` : done?.commit ? <>detected on {branch} at <span className="mono">{done.commit.slice(0, 7)}</span></> : `detected on ${branch}`}
+          {!detection ? "" : detection.status === "detecting" ? `Looking at ${branch || "the default branch"}…` : done?.commit ? <>read from {branch} (<span className="mono">{done.commit.slice(0, 7)}</span>)</> : `read from ${branch}`}
         </span>
       </div>
       {!detection ? null : detection.status === "detecting" ? (
         <div className={styles.detectBox}>
-          <SkeletonLines lines={3} label="Detecting how it builds…" />
+          <SkeletonLines lines={3} label="Checking how it builds…" />
         </div>
       ) : detection.status === "failed" ? (
         <div className={styles.detectBox} data-tone="danger" role="alert">
           <p className={styles.problemTitle}>
             <CircleAlert aria-hidden="true" />
-            Couldn’t run detection
+            Couldn’t check how it builds
           </p>
           <p className={styles.problemText}>{detection.error}</p>
           <div className={styles.problemActions}>
             <Button onClick={onRetry}>
-              <RefreshCw aria-hidden="true" />
-              Detect again
+              Check again
             </Button>
           </div>
         </div>
       ) : done && (done.problems.length > 0 || !done.builder) ? (
         <div className={styles.detectBox} data-tone="danger" role="alert">
-          {(done.problems.length ? done.problems : [{ code: "nothing_to_build", message: "Nothing to build.", hint: "Set the root directory to the folder with the app." }]).map((problem) => (
+          {(done.problems.length ? done.problems : [{ code: "nothing_to_build", message: "Nothing to build.", hint: "Set the folder to build from to the folder with the app." }]).map((problem) => (
             <div key={problem.code} className={styles.problem} data-code={problem.code}>
               <p className={styles.problemTitle}>
                 <CircleAlert aria-hidden="true" />
@@ -170,8 +169,7 @@ export function DetectCard({
           {fix}
           <div className={styles.problemActions}>
             <Button onClick={onRetry}>
-              <RefreshCw aria-hidden="true" />
-              Detect again
+              Check again
             </Button>
           </div>
         </div>
@@ -182,12 +180,12 @@ export function DetectCard({
             {done.railpack ? railpackFacts(done.railpack).map((fact) => <span key={fact} className={styles.fact}>{fact}</span>) : null}
           </p>
           <p className={styles.detectText}>
-            {done.requested_builder === "railpack" ? "Railpack builds it, as chosen." : "No Dockerfile in the repository, so Railpack builds it. Nothing to configure."}
+            {done.requested_builder === "railpack" ? "Built with Railpack, as you chose." : "No Dockerfile found, so Railpack builds it. There’s nothing to set up."}
           </p>
           <dl className={styles.detectRows}>
-            <Row term="Build" value={done.railpack?.build_command ?? "none"} note={done.railpack?.build_command ? "detected" : undefined} />
-            <Row term="Start" value={done.railpack?.start_command ?? "from the image"} note={done.railpack?.start_command ? "detected" : undefined} />
-            <Row term="Port" value="$PORT" note="Kubeify sets it and routes to it" />
+            <Row term="Build command" value={done.railpack?.build_command ?? "none"} note={done.railpack?.build_command ? "found automatically" : undefined} />
+            <Row term="Start command" value={done.railpack?.start_command ?? "from the image"} note={done.railpack?.start_command ? "found automatically" : undefined} />
+            <Row term="Port" value="$PORT" note="Kubeify sets it and sends traffic to it" />
           </dl>
         </div>
       ) : done ? (
@@ -196,10 +194,10 @@ export function DetectCard({
             <span className={styles.builderTag}>Dockerfile</span>
             <span className="mono">{done.dockerfile_path ? `./${done.dockerfile_path.replace(/^\.\//, "")}` : "Dockerfile"}</span>
           </p>
-          <p className={styles.detectText}>Built as written, with BuildKit and a layer cache.</p>
+          <p className={styles.detectText}>Built as the Dockerfile says, reusing earlier steps to go faster.</p>
           {done.port ? (
             <dl className={styles.detectRows}>
-              <Row term="Port" value={done.port} note="from EXPOSE" />
+              <Row term="Port" value={done.port} note="from the Dockerfile’s EXPOSE line" />
             </dl>
           ) : null}
         </div>

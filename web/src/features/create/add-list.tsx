@@ -26,10 +26,10 @@ export interface AddItem extends Rankable {
 }
 
 const others: AddItem[] = [
-  { value: "image", step: "image", group: "other", label: "Docker image", names: ["Docker image"], keywords: ["container", "registry", "ghcr", "pull"], icon: Box, meta: "any registry" },
+  { value: "image", step: "image", group: "other", label: "Docker image", names: ["Docker image"], keywords: ["container", "registry", "ghcr", "pull"], icon: Box, meta: "from any registry" },
   { value: "compose", step: "compose", group: "other", label: "Docker Compose", names: ["Docker Compose"], keywords: ["stack", "yaml", "services"], icon: Layers, meta: "paste or from a repository" },
-  { value: "git", step: "git", group: "other", label: "Git URL", names: ["Git URL"], keywords: ["gitlab", "gitea", "bitbucket", "ssh", "repository"], icon: GitBranch, meta: "any Git host" },
-  { value: "volume", step: "volume", group: "other", label: "Volume", names: ["Volume"], keywords: ["storage", "disk", "data"], icon: HardDrive, meta: "storage apps can share" },
+  { value: "git", step: "git", group: "other", label: "Git URL", names: ["Git URL"], keywords: ["gitlab", "gitea", "bitbucket", "ssh", "repository"], icon: GitBranch, meta: "from any Git host" },
+  { value: "volume", step: "volume", group: "other", label: "Storage", names: ["Storage", "Volume"], keywords: ["volume", "storage", "disk", "data"], icon: HardDrive, meta: "shared by apps" },
 ]
 
 const engineKeywords: Record<string, string[]> = {
@@ -111,7 +111,7 @@ function Row({ item, disabled, environment }: { item: AddItem; disabled: boolean
       </span>
       {item.tag ? (
         <span className={styles.rowTag}>
-          in {environment}: {item.tag}
+          in {environment} as {item.tag}
         </span>
       ) : null}
       {item.meta ? <span className={item.group === "database" || item.step === "all-repos" ? `${styles.rowMeta} mono` : styles.rowMeta}>{item.meta}</span> : null}
@@ -120,7 +120,7 @@ function Row({ item, disabled, environment }: { item: AddItem; disabled: boolean
   )
 }
 
-const groupLabels: Record<AddItem["group"], string> = { github: "Deploy from GitHub", database: "Database", other: "Other sources" }
+const groupLabels: Record<AddItem["group"], string> = { github: "Deploy from GitHub", database: "Databases", other: "Other ways to add" }
 
 export function AddList({
   items,
@@ -194,7 +194,7 @@ export function AddList({
       </div>
       <div className={styles.listBody}>
         {notice}
-        <CommandEmpty className={styles.empty}>Nothing matches “{query.trim()}”. Try a repository, an engine or “image”.</CommandEmpty>
+        <CommandEmpty className={styles.empty}>Nothing matches “{query.trim()}”. Try a repository name, a database or “image”.</CommandEmpty>
         <CommandList className={styles.listbox} aria-label="Things you can add" data-add-list="">
           {ranked ? (
             <CommandGroup className={styles.group}>

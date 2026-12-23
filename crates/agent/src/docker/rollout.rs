@@ -287,7 +287,7 @@ pub(crate) fn check_host_mounts(w: &pb::Workload) -> Result<(), RuntimeError> {
                 return Err(RuntimeError::new(
                     "host_path_forbidden",
                     format!(
-                        "{} ({p}) is under /proc, /sys or /dev and is never mounted",
+                        "Kubeify can’t use {} ({p}) because it’s under /proc, /sys or /dev.",
                         m.host_path
                     ),
                 ));
@@ -301,7 +301,7 @@ pub(crate) fn check_host_mounts(w: &pb::Workload) -> Result<(), RuntimeError> {
             return Err(RuntimeError::new(
                 "host_path_forbidden",
                 format!(
-                    "{} resolves to {resolved}, which exposes a container runtime socket",
+                    "{} points to {resolved}, which would let the app control how the server runs other apps.",
                     m.host_path
                 ),
             ));
@@ -319,7 +319,12 @@ pub(crate) fn write_files(
     w: &pb::Workload,
 ) -> Result<Vec<Mount>, RuntimeError> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let io = |e: std::io::Error| RuntimeError::new("files_failed", format!("file mounts: {e}"));
+    let io = |e: std::io::Error| {
+        RuntimeError::new(
+            "files_failed",
+            format!("Kubeify couldn’t make the files available in the app. Details: {e}"),
+        )
+    };
     let mut entries: Vec<(String, Vec<u8>, u32, u32, u32)> = w
         .files
         .iter()
@@ -602,7 +607,7 @@ async fn create_and_start(
         )
         .await
         .map_err(|e| {
-            RuntimeError::docker("container_create_failed", &format!("creating {name}"), &e)
+            RuntimeError::docker("container_create_failed", &format!("Creating {name}"), &e)
         })?;
     // A compose service also joins its stack's network (as itself; the
     // service name is added at the traffic switch).
@@ -618,7 +623,7 @@ async fn create_and_start(
         )
         .await
         .map_err(|e| {
-            RuntimeError::docker("container_start_failed", &format!("starting {name}"), &e)
+            RuntimeError::docker("container_start_failed", &format!("Starting {name}"), &e)
         })
 }
 
@@ -639,7 +644,7 @@ fn probe_setup_outcome(explicit: bool, setup: Result<(), RuntimeError>) -> Probe
         Ok(()) => ProbeSetup::Ready,
         Err(e) if explicit => ProbeSetup::Fatal(e),
         Err(e) => ProbeSetup::LivenessOnly(format!(
-            "[health] warning: the probe helper could not start ({}); without a health check the new replicas are gated on running only (set a health check to gate on readiness)",
+            "[health] Warning: The connection check couldn’t start. Kubeify will switch as soon as the new copies are running. Set a health check to wait until they’re ready. Details: {}",
             e.message
         )),
     }
@@ -693,9 +698,9 @@ async fn run_hook(
             // bollard reports non-zero exits as an error carrying the code.
             Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => Ok(code),
             Some(Err(e)) => Err(RuntimeError::docker(code, &format!("{which} hook"), &e)),
-            None => Err(RuntimeError::new(code, format!("{which} hook: no exit status"))),
+            None => Err(RuntimeError::new(code, format!("The {which} command didn’t report a result."))),
         },
-        () = tokio::time::sleep(timeout) => Err(RuntimeError::new(code, format!("the {which} hook ran longer than {} s", timeout.as_secs()))),
+        () = tokio::time::sleep(timeout) => Err(RuntimeError::new(code, format!("The {which} command ran for more than {} seconds.", timeout.as_secs()))),
         () = cancel.cancelled() => Err(RuntimeError::new("cancelled", "cancelled")),
     };
     for line in super::tail_logs(docker, &name, 200).await {
@@ -706,7 +711,7 @@ async fn run_hook(
         0 => Ok(()),
         status => Err(RuntimeError::new(
             code,
-            format!("the {which} hook exited with status {status}"),
+            format!("The {which} command finished with an error (code {status})."),
         )),
     }
 }
@@ -770,7 +775,7 @@ pub async fn rollout(
 ) -> Result<pb::DockerRolloutResult, (RuntimeError, pb::DockerRolloutResult)> {
     let Some(w) = cmd.workload.as_ref() else {
         return Err((
-            RuntimeError::new("invalid_command", "rollout without a workload"),
+            RuntimeError::new("invalid_command", "There’s no app to update."),
             pb::DockerRolloutResult::default(),
         ));
     };
@@ -829,7 +834,7 @@ pub async fn rollout(
             .await
         {
             return Err(fail(
-                RuntimeError::docker("volume_failed", &format!("volume {}", v.name), &e),
+                RuntimeError::docker("volume_failed", &format!("Storage volume {}", v.name), &e),
                 true,
                 stages,
             ));
@@ -865,7 +870,7 @@ pub async fn rollout(
     };
 
     // Pull.
-    progress.stage(10, "pull", &format!("pulling {}", w.image));
+    progress.stage(10, "pull", &format!("Downloading {}", w.image));
     stages.begin("pull");
     // Scaling a compose service that was removed to zero pulls nothing.
     if w.replicas > 0
@@ -889,7 +894,7 @@ pub async fn rollout(
     if cmd.run_hooks
         && let Some(hook) = w.pre_deploy.as_ref().filter(|h| !h.command.is_empty())
     {
-        progress.stage(25, "pre_deploy", "running the pre-deploy command");
+        progress.stage(25, "pre_deploy", "Running the command before deploy");
         stages.begin("pre_deploy");
         if let Err(e) = run_hook(&docker, rt, w, "pre_deploy", hook, &report, cancel).await {
             stages.end(false, &e.message);
@@ -927,14 +932,17 @@ pub async fn rollout(
         // the host ports). Databases (`stop_first`) never run two server
         // processes on one data volume.
         let why = if progress.strategy == Strategy::StopFirstData {
-            "a database runs one server per data volume"
+            "only one database server can use each storage volume"
         } else {
-            "host-network replicas hold the host's ports"
+            "the current copies use the server’s network ports directly"
         };
         progress.stage(
             35,
             "stop_old",
-            &format!("stopping {} old replica(s) first: {why}", old.len()),
+            &format!(
+                "Stopping the old copies first ({}) because {why}",
+                old.len()
+            ),
         );
         stages.begin("stop_old");
         // Every old replica must be confirmed stopped before a new one
@@ -962,7 +970,7 @@ pub async fn rollout(
         progress.old_serving = keep.len();
         stages.end(true, "");
     }
-    progress.stage(40, "start", &format!("starting {needed} new replica(s)"));
+    progress.stage(40, "start", &format!("Starting new copies ({needed})"));
     stages.begin("start");
     for i in 0..needed {
         let idx = first_index + u32::try_from(i).unwrap_or(0);
@@ -993,7 +1001,7 @@ pub async fn rollout(
             55,
             "health",
             &format!(
-                "waiting for the new replicas to become healthy (0/{})",
+                "Waiting for the new copies to pass their health checks (0/{})",
                 new_names.len()
             ),
         );
@@ -1037,7 +1045,7 @@ pub async fn rollout(
                         report.log(
                             pb::log_chunk::Stream::System,
                             &format!(
-                                "[health] {name} runs but did not accept connections on port {} within {} s; switching anyway (set a health check to gate on readiness)",
+                                "[health] {name} is running but didn’t accept connections on port {} within {} seconds. Kubeify will switch anyway. Set a health check to wait until it’s ready.",
                                 check.port,
                                 super::probe::READINESS_WAIT.as_secs()
                             ),
@@ -1048,7 +1056,7 @@ pub async fn rollout(
                         55,
                         "health",
                         &format!(
-                            "{name} is healthy ({}/{})",
+                            "{name} passed its health check ({}/{})",
                             progress.new_healthy,
                             new_names.len()
                         ),
@@ -1064,7 +1072,10 @@ pub async fn rollout(
         if let Some((name, why)) = failed {
             report.log(
                 pb::log_chunk::Stream::System,
-                &format!("[health] {name}: {why}; last log lines:"),
+                &format!(
+                    "[health] {name}: {}. Last log lines:",
+                    why.trim_end().trim_end_matches('.')
+                ),
             );
             for l in super::tail_logs(&docker, &name, 50).await {
                 report.log(pb::log_chunk::Stream::Stderr, &l);
@@ -1076,7 +1087,7 @@ pub async fn rollout(
             } else {
                 (
                     "health_check_failed",
-                    format!("{name} did not become healthy: {why}"),
+                    format!("{name} didn’t pass its health check. Details: {why}"),
                 )
             };
             return Err(fail(RuntimeError::new(code, msg), old_running, stages));
@@ -1093,7 +1104,7 @@ pub async fn rollout(
     }
 
     // Switch traffic (point of no return for cancellation).
-    progress.stage(70, "switch", "switching traffic to the new replicas");
+    progress.stage(70, "switch", "Sending traffic to the new copies");
     stages.begin("switch");
     let mut serving: Vec<String> = keep.iter().map(|c| c.name.clone()).collect();
     serving.extend(new_names.iter().cloned());
@@ -1130,14 +1141,14 @@ pub async fn rollout(
     if cmd.run_hooks
         && let Some(hook) = w.post_deploy.as_ref().filter(|h| !h.command.is_empty())
     {
-        progress.stage(80, "post_deploy", "running the post-deploy command");
+        progress.stage(80, "post_deploy", "Running the command after deploy");
         stages.begin("post_deploy");
         let never = CancellationToken::new();
         if let Err(e) = run_hook(&docker, rt, w, "post_deploy", hook, &report, &never).await {
             stages.end(false, &e.message);
             report.log(
                 pb::log_chunk::Stream::System,
-                "[post_deploy] failed: switching traffic back to the previous replicas",
+                "[post_deploy] The command failed. Sending traffic back to the previous copies.",
             );
             let back: Vec<String> = keep
                 .iter()
@@ -1165,7 +1176,10 @@ pub async fn rollout(
         progress.stage(
             90,
             "drain",
-            &format!("draining {} old replica(s)", old.len()),
+            &format!(
+                "Letting old copies finish requests before stopping them ({})",
+                old.len()
+            ),
         );
         stages.begin("drain");
         if old.iter().any(|c| c.running) {
@@ -1179,7 +1193,7 @@ pub async fn rollout(
     progress.stage(
         100,
         "healthy",
-        &format!("{} replica(s) serving", serving.len()),
+        &format!("Copies serving traffic: {}", serving.len()),
     );
     Ok(pb::DockerRolloutResult {
         containers: statuses(&docker, &w.resource_id).await,
@@ -1221,14 +1235,14 @@ async fn liveness(docker: &Docker, name: &str) -> Liveness {
 /// missing `State` or `Running` is indeterminate (Sol R2, R1 #4).
 fn liveness_of(s: Option<&bollard::models::ContainerState>) -> Liveness {
     let Some(s) = s else {
-        return Liveness::Unknown("Docker reported no state for the container".into());
+        return Liveness::Unknown("Docker didn’t report the copy’s status.".into());
     };
     if s.running == Some(true) || s.restarting == Some(true) || s.paused == Some(true) {
         return Liveness::Running;
     }
     match s.running {
         Some(false) => Liveness::Stopped,
-        _ => Liveness::Unknown("Docker did not say whether the container runs".into()),
+        _ => Liveness::Unknown("Docker didn’t say whether the copy is running.".into()),
     }
 }
 
@@ -1265,7 +1279,7 @@ fn stop_first_verdict(stops: &[StopCheck]) -> Result<(), (RuntimeError, bool)> {
     };
     let msg = if running.is_empty() {
         format!(
-            "could not confirm that the previous replica stopped: {}. No new replica was started, because two servers must never share a data volume; the previous one may still be serving",
+            "Kubeify couldn’t confirm that the previous copy stopped. It may still be serving requests. No new copy started because two servers must never share the same storage volume. Details: {}",
             unknown
                 .iter()
                 .map(|s| why(s))
@@ -1274,7 +1288,7 @@ fn stop_first_verdict(stops: &[StopCheck]) -> Result<(), (RuntimeError, bool)> {
         )
     } else {
         format!(
-            "the previous replica did not stop: {}. No new replica was started, because two servers must never share a data volume; the previous one is still serving",
+            "The previous copy didn’t stop and is still serving requests. No new copy started because two servers must never share the same storage volume. Details: {}",
             running
                 .iter()
                 .chain(&unknown)
@@ -1561,7 +1575,7 @@ mod tests {
         }
         match probe_setup_outcome(false, Err(err())) {
             ProbeSetup::LivenessOnly(w) => {
-                assert!(w.starts_with("[health] warning:"), "{w}");
+                assert!(w.starts_with("[health] Warning:"), "{w}");
                 assert!(w.contains("registry unreachable"), "{w}");
             }
             other => panic!("{other:?}"),

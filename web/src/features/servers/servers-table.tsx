@@ -14,14 +14,14 @@ import styles from "./servers.module.css"
 // What the server is for, when it isn't just running apps: the first words under its name.
 function role(server: Server): string | null {
   if (isBuildServer(server)) return "Build server"
-  if (server.is_control_plane) return "Control plane"
+  if (server.is_control_plane) return "Main Kubeify server"
   return null
 }
 
 function size(server: Server): string | null {
   const facts = server.facts
   if (!facts) return null
-  return `${facts.cpu_cores} vCPU · ${bytes(facts.memory_total_bytes, 0)}`
+  return `${facts.cpu_cores} cores · ${bytes(facts.memory_total_bytes, 0)}`
 }
 
 const none = <span className={styles.faint}>—</span>

@@ -264,9 +264,6 @@
 .rowTag {
   flex: none;
   margin-left: auto;
-  padding: 0 var(--space-2);
-  border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-xs);
   color: var(--color-text-2);
   font-size: var(--text-xs);
   line-height: 1.25rem;
@@ -362,49 +359,6 @@
   padding: var(--space-5) var(--panel-gutter);
 }
 
-.head {
-  display: grid;
-  grid-template-columns: 2.5rem minmax(0, 1fr);
-  gap: var(--space-4);
-  align-items: start;
-}
-
-.headIcon {
-  display: grid;
-  place-items: center;
-  width: 2.5rem;
-  height: 2.5rem;
-  margin-top: 1.375rem;
-  border: 1px dashed var(--color-control-edge);
-  border-radius: var(--radius-md);
-  color: var(--color-text-2);
-}
-
-.headIcon svg {
-  width: 1.125rem;
-  height: 1.125rem;
-}
-
-.headMain {
-  display: grid;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.nameInput {
-  height: 2.5rem;
-  font-size: var(--text-xl);
-  font-weight: var(--weight-semibold);
-  letter-spacing: var(--tracking-title);
-}
-
-.headLine {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-}
-
 .source {
   display: inline-flex;
   align-items: center;
@@ -418,41 +372,11 @@
   white-space: nowrap;
 }
 
-.source svg,
-.branch > svg {
+.source svg {
   flex: none;
   width: 0.875rem;
   height: 0.875rem;
   color: var(--color-text-3);
-}
-
-.branch {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  width: 9rem;
-}
-
-.branch > svg {
-  position: absolute;
-  left: var(--space-2);
-  pointer-events: none;
-}
-
-.branch input {
-  height: 1.875rem;
-  padding-left: 1.625rem;
-  font-size: var(--text-xs);
-}
-
-.chip {
-  display: inline-flex;
-  min-width: 8rem;
-}
-
-.chip > button {
-  height: 1.875rem;
-  font-size: var(--text-xs);
 }
 
 /* Two fields side by side; their inputs line up even when only one has a hint under it. */
@@ -483,10 +407,6 @@
   border-top: 1px solid var(--color-border);
 }
 
-.code {
-  composes: codeEditor from "../../components/ui/forms.module.css";
-  --editor-height: 6rem;
-}
 
 /* Groups of fields that are disabled together (Variables opens again on its own after the server refused it). */
 .group {
@@ -639,7 +559,7 @@
 
 .detectRow {
   display: grid;
-  grid-template-columns: 5rem minmax(0, 1fr) auto;
+  grid-template-columns: 7rem minmax(0, 1fr) auto;
   gap: var(--space-3);
   align-items: baseline;
   padding: var(--space-2) var(--space-4);
@@ -759,19 +679,22 @@
   min-width: 0;
 }
 
+/* The sentence on top at the panel's full width, the action under it with More options at the far end. */
 .footRow {
-  display: flex;
+  display: grid;
+  grid-template-areas: "note note" "submit more";
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: var(--space-4);
+  gap: var(--space-3) var(--space-4);
   min-width: 0;
+}
+
+.submit {
+  grid-area: submit;
 }
 
 .submitKbd {
   margin-left: var(--space-1);
-  border-color: color-mix(in srgb, currentColor 35%, transparent);
-  background: transparent;
-  color: inherit;
-  opacity: 0.8;
 }
 
 .submitKbd svg {
@@ -780,7 +703,7 @@
 }
 
 .footNote {
-  flex: 1;
+  grid-area: note;
   min-width: 0;
   font-size: var(--text-sm);
 }
@@ -831,7 +754,8 @@
 }
 
 .more {
-  flex: none;
+  grid-area: more;
+  justify-self: end;
   font-size: var(--text-sm);
 }
 
@@ -877,12 +801,18 @@
 }
 
 .engine:hover {
-  border-color: var(--color-control-edge);
+  border-color: var(--color-ink);
 }
 
+.engine:active {
+  background: var(--color-fill-current);
+}
+
+/* The chosen engine: the hover fill and the 2px ink rule along the bottom, like the segmented control. */
 .engine[data-checked] {
   border-color: var(--color-ink);
-  box-shadow: 0 0 0 1px var(--color-ink);
+  background: var(--color-fill-hover);
+  box-shadow: inset 0 -2px 0 var(--color-ink);
 }
 
 .engine:focus-visible {
@@ -916,19 +846,50 @@
   font-size: var(--text-sm);
 }
 
+/* The compose editor is the kit's code field: the same frame and states (ink edge on hover, a 2px ink frame inside
+   the bounds on focus, the failing color when a problem points into it, sunken when it can't be edited). */
 .editor {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   height: 17.5rem;
   overflow: hidden;
   border: 1px solid var(--color-control-edge);
-  border-radius: var(--radius-sm);
+  border-radius: 0;
   background: var(--color-surface);
 }
 
+.editor:hover {
+  border-color: var(--color-text-2);
+}
+
 .editor:focus-within {
-  outline: 2px solid var(--color-focus);
-  outline-offset: 1px;
+  border-color: var(--color-ink);
+  box-shadow: inset 0 0 0 1px var(--color-ink);
+}
+
+.editor:has(textarea[aria-invalid]) {
+  border-color: var(--color-bad);
+}
+
+.editor:has(textarea[aria-invalid]):focus-within {
+  box-shadow: inset 0 0 0 1px var(--color-bad);
+}
+
+.editor:has(textarea:disabled) {
+  border-color: var(--color-border-strong);
+  background: var(--color-bg-sunken);
+  cursor: not-allowed;
+}
+
+.editor:has(textarea:disabled) .editorText {
+  color: var(--color-text-2);
+  cursor: not-allowed;
+}
+
+@media (forced-colors: active) {
+  .editor:focus-within {
+    outline: 2px solid Highlight;
+  }
 }
 
 .gutter {
@@ -1223,11 +1184,11 @@
   }
 
   .footRow {
-    flex-wrap: wrap;
+    grid-template-areas: "note" "submit" "more";
+    grid-template-columns: minmax(0, 1fr);
   }
 
-  .footRow > button {
-    order: 3;
+  .submit {
     width: 100%;
     min-height: 2.75rem;
     justify-content: center;
@@ -1237,22 +1198,12 @@
     display: none;
   }
 
-  .submitKbd svg {
-  width: 0.625rem;
-  height: 0.625rem;
-}
-
-.footNote {
-    flex-basis: 100%;
-    order: 1;
-  }
-
   .more {
-    order: 2;
+    justify-self: start;
   }
 
   .detectRow {
-    grid-template-columns: 4rem minmax(0, 1fr);
+    grid-template-columns: 6rem minmax(0, 1fr);
   }
 
   .detectNote {

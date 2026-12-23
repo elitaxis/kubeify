@@ -116,19 +116,19 @@ impl ErrorCode {
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
-            Self::InvalidInput => "Invalid input",
+            Self::InvalidInput => "Check your entries",
             Self::NotFound => "Not found",
             Self::AlreadyExists => "Already exists",
             Self::Conflict => "Conflict",
-            Self::Unauthenticated => "Authentication required",
+            Self::Unauthenticated => "Sign in required",
             Self::PermissionDenied => "Permission denied",
-            Self::PolicyViolation => "Blocked by policy",
-            Self::PreconditionFailed => "Precondition failed",
+            Self::PolicyViolation => "Blocked by safety rules",
+            Self::PreconditionFailed => "Action required",
             Self::RateLimited => "Too many requests",
             Self::Cancelled => "Cancelled",
             Self::Timeout => "Timed out",
             Self::Unavailable => "Temporarily unavailable",
-            Self::Internal => "Internal error",
+            Self::Internal => "Kubeify error",
         }
     }
 }
@@ -178,11 +178,11 @@ impl fmt::Display for FieldError {
 #[non_exhaustive]
 pub enum Error {
     /// One or more fields failed validation.
-    #[error("invalid input: {}", join_fields(.0))]
+    #[error("Check these fields: {}", join_fields(.0))]
     InvalidInput(Vec<FieldError>),
 
     /// Entity not found.
-    #[error("{kind} not found")]
+    #[error("Kubeify couldn’t find this {kind}.")]
     NotFound {
         /// Entity kind, e.g. `"project"`.
         kind: &'static str,
@@ -191,7 +191,7 @@ pub enum Error {
     },
 
     /// Unique key collision.
-    #[error("{kind} '{key}' already exists")]
+    #[error("A {kind} named “{key}” already exists. Choose another name.")]
     AlreadyExists {
         /// Entity kind.
         kind: &'static str,
@@ -200,22 +200,22 @@ pub enum Error {
     },
 
     /// Request conflicts with current state.
-    #[error("conflict: {0}")]
+    #[error("{0}")]
     Conflict(String),
 
     /// Missing or invalid credentials.
-    #[error("authentication required")]
+    #[error("Sign in to continue.")]
     Unauthenticated,
 
     /// Caller lacks a permission.
-    #[error("permission denied: requires '{permission}'")]
+    #[error("You need the “{permission}” permission.")]
     PermissionDenied {
         /// The permission string that was required, e.g. `"deploy:create"`.
         permission: String,
     },
 
     /// A runtime/deploy policy blocked the request.
-    #[error("blocked by policy '{rule}': {message}")]
+    #[error("Safety rule “{rule}” blocked this change. {message}")]
     PolicyViolation {
         /// Stable identifier of the violated rule, e.g. `"block_privileged"`.
         rule: String,
@@ -224,26 +224,26 @@ pub enum Error {
     },
 
     /// A precondition is not met.
-    #[error("precondition failed: {0}")]
+    #[error("{0}")]
     PreconditionFailed(String),
 
     /// Rate limited.
-    #[error("too many requests")]
+    #[error("Too many requests. Try again later.")]
     RateLimited {
         /// Seconds after which the client may retry, if known.
         retry_after_secs: Option<u64>,
     },
 
     /// Operation cancelled.
-    #[error("operation cancelled")]
+    #[error("This action was cancelled.")]
     Cancelled,
 
     /// Operation timed out.
-    #[error("operation timed out")]
+    #[error("This action took too long. Try again.")]
     Timeout,
 
     /// A dependency is unavailable.
-    #[error("service unavailable: {0}")]
+    #[error("Kubeify can’t do this right now. Details: {0}")]
     Unavailable(String),
 
     /// Unexpected internal failure. The source is logged, never exposed.
@@ -256,7 +256,7 @@ fn join_fields(errors: &[FieldError]) -> String {
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
-        .join("; ")
+        .join(" ")
 }
 
 impl Error {
@@ -287,7 +287,9 @@ impl Error {
     #[must_use]
     pub fn public_message(&self) -> String {
         match self {
-            Self::Internal(_) => "An unexpected error occurred. It has been logged.".to_owned(),
+            Self::Internal(_) => {
+                "Kubeify ran into a problem and recorded the error. Try again.".to_owned()
+            }
             other => other.to_string(),
         }
     }

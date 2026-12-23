@@ -393,7 +393,7 @@ pub fn provider_kinds() -> Vec<ProviderKindView> {
                 "API token",
                 "credentials",
                 true,
-                "Stored as a Cloudflare connection (Settings, Cloudflare), which checks the token and lists its zones.",
+                "Kubeify saves this connection in Settings → Cloudflare, checks the token and lists the domains it can manage.",
             )],
         },
         ProviderKindView {
@@ -405,7 +405,7 @@ pub fn provider_kinds() -> Vec<ProviderKindView> {
                     "Access key ID",
                     "credentials",
                     true,
-                    "IAM user (or the user that assumes the role).",
+                    "Use the IAM user’s key, or the key of the user that assumes the role.",
                 ),
                 field(
                     "secret_access_key",
@@ -426,28 +426,28 @@ pub fn provider_kinds() -> Vec<ProviderKindView> {
                     "Hosted zone ID",
                     "config",
                     false,
-                    "Found by name when empty.",
+                    "Leave empty to find the zone by name.",
                 ),
                 field(
                     "role_arn",
                     "Role ARN",
                     "config",
                     false,
-                    "Assume this role (STS) for every change.",
+                    "Kubeify uses this role for each change (STS).",
                 ),
                 field(
                     "external_id",
                     "External ID",
                     "config",
                     false,
-                    "If the role requires one.",
+                    "Enter this only if the role requires it.",
                 ),
                 field(
                     "region",
                     "Signing region",
                     "config",
                     false,
-                    "us-east-1 unless you use another partition.",
+                    "Use us-east-1 unless you use another partition.",
                 ),
             ],
         },
@@ -460,14 +460,14 @@ pub fn provider_kinds() -> Vec<ProviderKindView> {
                     "Primary server",
                     "config",
                     true,
-                    "IP address and port of the zone's primary, e.g. 192.0.2.53:53.",
+                    "Enter the main DNS server’s IP address and port, such as 192.0.2.53:53.",
                 ),
                 field(
                     "tsig_key_name",
                     "TSIG key name",
                     "config",
                     true,
-                    "As configured on the server.",
+                    "Match the name on the DNS server.",
                 ),
                 field(
                     "tsig_algorithm",
@@ -481,7 +481,7 @@ pub fn provider_kinds() -> Vec<ProviderKindView> {
                     "TSIG secret",
                     "credentials",
                     true,
-                    "Base64, as in the server's key file.",
+                    "Copy the Base64 value from the server’s key file.",
                 ),
             ],
         },
@@ -531,7 +531,7 @@ const PRESETS: [(&str, &str, bool); 3] = [
         false,
     ),
     (
-        "Let's Encrypt (staging)",
+        "Let's Encrypt (testing)",
         "https://acme-staging-v02.api.letsencrypt.org/directory",
         false,
     ),
@@ -689,7 +689,7 @@ fn parse_domains(
         return Err(ApiError::invalid_field(
             field,
             "domains_count",
-            "1 to 100 names",
+            "Enter 1 to 100 domain names.",
         ));
     }
     let policy = if allow_wildcard {
@@ -715,7 +715,9 @@ fn parse_domains(
             return Err(ApiError::invalid_field(
                 field,
                 "domain_not_public",
-                format!("{name} is not a public name a CA can issue for"),
+                format!(
+                    "Choose a public domain instead of {name}. A certificate provider can’t issue a certificate for this address."
+                ),
             ));
         }
         if !out.contains(&name) {
@@ -748,7 +750,7 @@ pub(crate) fn clean_name(name: &str) -> Result<String, ApiError> {
         return Err(ApiError::invalid_field(
             "name",
             "name_invalid",
-            "1 to 100 characters",
+            "Use 1 to 100 characters.",
         ));
     }
     Ok(n.to_owned())
@@ -768,7 +770,7 @@ fn clean_zones(zones: &[String]) -> Result<Vec<String>, ApiError> {
         return Err(ApiError::invalid_field(
             "zones",
             "zones_count",
-            "at most 50 zones",
+            "Choose up to 50 zones.",
         ));
     }
     Ok(out)
@@ -795,7 +797,7 @@ async fn check_provider_target(
             tracing::warn!(error = %e, "cannot load Kubeify's private networks for the RFC 2136 check");
             ApiError::new(
                 ErrorCode::Unavailable,
-                "Kubeify's private networks could not be loaded to check the DNS server; try again",
+                "Kubeify couldn’t check the DNS server against its private networks. Try again.",
             )
         })?;
     if let Some(why) = kubeify_core::validate::net::refused_reason(settings.server.ip(), &internal)
@@ -803,7 +805,7 @@ async fn check_provider_target(
         return Err(ApiError::invalid_field(
             "config",
             "address_not_allowed",
-            format!("the DNS server is {why}"),
+            format!("Choose a different DNS server. This one is {why}."),
         ));
     }
     Ok(())
@@ -872,13 +874,18 @@ pub async fn put_acme_settings(
 ) -> Result<Json<AcmeSettingsView>, ApiError> {
     caller.authorize_instance(InstancePermission::Settings)?;
     let url = req.directory_url.trim().trim_end_matches('/');
-    let parsed = url::Url::parse(url)
-        .map_err(|_| ApiError::invalid_field("directory_url", "url_invalid", "an https URL"))?;
+    let parsed = url::Url::parse(url).map_err(|_| {
+        ApiError::invalid_field(
+            "directory_url",
+            "url_invalid",
+            "Enter a web address starting with https://.",
+        )
+    })?;
     if parsed.scheme() != "https" || parsed.host_str().is_none() {
         return Err(ApiError::invalid_field(
             "directory_url",
             "url_invalid",
-            "an https URL",
+            "Enter a web address starting with https://.",
         ));
     }
     let contact = req
@@ -894,7 +901,7 @@ pub async fn put_acme_settings(
         return Err(ApiError::invalid_field(
             "contact_email",
             "email_invalid",
-            "an email address",
+            "Enter an email address.",
         ));
     }
     let key_type = match req.key_type.as_deref() {
@@ -903,7 +910,7 @@ pub async fn put_acme_settings(
             ApiError::invalid_field(
                 "key_type",
                 "key_type_invalid",
-                "ecdsa_p256, ecdsa_p384, rsa2048, rsa3072 or rsa4096",
+                "Choose a key type: ecdsa_p256, ecdsa_p384, rsa2048, rsa3072 or rsa4096.",
             )
         })?,
     };
@@ -912,7 +919,7 @@ pub async fn put_acme_settings(
         return Err(ApiError::invalid_field(
             "renew_before_days",
             "out_of_range",
-            "1 to 60 days",
+            "Choose 1 to 60 days.",
         ));
     }
     let kid = req
@@ -932,7 +939,7 @@ pub async fn put_acme_settings(
                         ApiError::invalid_field(
                             "eab_hmac_key",
                             "eab_invalid",
-                            "base64url, as the CA shows it",
+                            "Copy the key exactly as your certificate provider shows it (base64url).",
                         )
                     })?,
             );
@@ -1012,15 +1019,20 @@ pub async fn forget_acme_account(
         .await
         .map_err(kubeify_db::DbError::from)?;
     let Some(account) = db::get_acme_account(&mut *m.conn(), &eff.directory_url).await? else {
-        return Err(
-            CoreError::Conflict("no ACME account is registered at this directory".into()).into(),
-        );
+        return Err(CoreError::Conflict(
+            "No account is registered at this certificate provider address.".into(),
+        )
+        .into());
     };
     db::delete_acme_account(&mut *m.conn(), &eff.directory_url).await?;
     m.commit(
         AuditEntry::new(
             "acme_account.forget",
-            AuditTarget::instance("acme_account", Some(account.id.to_string()), "ACME account"),
+            AuditTarget::instance(
+                "acme_account",
+                Some(account.id.to_string()),
+                "certificate provider account",
+            ),
         )
         .metadata(json!({
             "directory_url": eff.directory_url,
@@ -1097,14 +1109,14 @@ async fn create_acme(
             return Err(ApiError::invalid_field(
                 "challenge",
                 "wildcard_needs_dns01",
-                "wildcard names can only be validated with dns-01",
+                "Verify wildcard domains by DNS record at your domain provider.",
             ));
         }
         _ => {
             return Err(ApiError::invalid_field(
                 "challenge",
                 "challenge_invalid",
-                "http-01 or dns-01",
+                "Choose verification by web request or by DNS record.",
             ));
         }
     };
@@ -1114,7 +1126,11 @@ async fn create_acme(
             .await?
             .filter(|p| p.org_id().is_none() || p.org_id() == owner.org())
             .ok_or_else(|| {
-                ApiError::invalid_field("dns_provider_id", "not_found", "no such DNS provider")
+                ApiError::invalid_field(
+                    "dns_provider_id",
+                    "not_found",
+                    "Choose an existing DNS provider.",
+                )
             })?;
         if p.org_id().is_none() && owner.org().is_some() {
             // Instance providers serve org certificates only through the
@@ -1122,7 +1138,7 @@ async fn create_acme(
             return Err(ApiError::invalid_field(
                 "dns_provider_id",
                 "not_found",
-                "no such DNS provider in this organization",
+                "Choose a DNS provider in this organization.",
             ));
         }
     }
@@ -1135,7 +1151,7 @@ async fn create_acme(
             ApiError::invalid_field(
                 "key_type",
                 "key_type_invalid",
-                "ecdsa_p256, ecdsa_p384, rsa2048, rsa3072 or rsa4096",
+                "Choose a key type: ecdsa_p256, ecdsa_p384, rsa2048, rsa3072 or rsa4096.",
             )
         })?,
     };
@@ -1420,7 +1436,7 @@ pub async fn update_certificate(
             return Err(ApiError::invalid_field(
                 "domains",
                 "domains_fixed",
-                "an ACME certificate's names are fixed; order a new one",
+                "You can’t change the domains on this certificate. Request a new certificate.",
             ));
         }
         Some(d) => {
@@ -1486,9 +1502,10 @@ pub async fn delete_certificate(
                     - time::Duration::seconds(crate::certs::issue::STALE_CLAIM_SECS)
             })
         {
-            return Err(
-                CoreError::Conflict("an order for this certificate is running".into()).into(),
-            );
+            return Err(CoreError::Conflict(
+                "Kubeify is already requesting this certificate. Wait for it to finish.".into(),
+            )
+            .into());
         }
         db::queue_origin_revocation(m.conn(), id, None).await?;
     }
@@ -1528,13 +1545,15 @@ pub async fn renew_certificate(
     let owner = owner_of(c.org_id);
     authorize_certs(&caller, owner)?;
     if c.source != "acme" && c.source != crate::certs::select::ORIGIN_CA {
-        return Err(CoreError::Conflict(
-            "uploaded certificates are renewed by uploading a new one".into(),
-        )
-        .into());
+        return Err(
+            CoreError::Conflict("Upload a new certificate to renew this one.".into()).into(),
+        );
     }
     if c.issue_state == "issuing" {
-        return Err(CoreError::Conflict("an order for this certificate is running".into()).into());
+        return Err(CoreError::Conflict(
+            "Kubeify is already requesting this certificate. Wait for it to finish.".into(),
+        )
+        .into());
     }
     // Every forced order (a renewal, or a retry of a first issuance that
     // has no material yet) goes to the instance's shared ACME account: at
@@ -1552,14 +1571,14 @@ pub async fn renew_certificate(
     {
         return Err(ApiError::new(
             ErrorCode::RateLimited,
-            "this certificate was ordered or changed less than a minute ago; try again shortly",
+            "Wait a minute after requesting or changing this certificate, then try again.",
         ));
     }
     if recent >= FORCED_PER_DAY {
         return Err(ApiError::new(
             ErrorCode::RateLimited,
             format!(
-                "\"Renew now\" was used {FORCED_PER_DAY} times for this certificate in the last 24 hours; it renews (or retries) on its own schedule"
+                "You’ve used “Renew now” {FORCED_PER_DAY} times in the last 24 hours. Kubeify will keep trying automatically."
             ),
         ));
     }
@@ -1587,7 +1606,7 @@ fn parse_hostnames(q: &str) -> Result<Vec<String>, ApiError> {
         return Err(ApiError::invalid_field(
             "hostnames",
             "hostnames_count",
-            "1 to 100 names",
+            "Enter 1 to 100 domain names.",
         ));
     }
     Ok(names)
@@ -1919,7 +1938,7 @@ pub async fn update_provider(
     let p = load_provider(&state, &caller, id).await?;
     let owner = owner_of(p.org_id);
     let kind = Kind::parse(&p.kind)
-        .ok_or_else(|| ApiError::new(ErrorCode::Internal, "unknown provider kind"))?;
+        .ok_or_else(|| ApiError::new(ErrorCode::Internal, "Choose a supported provider."))?;
     let name = match &req.name {
         Some(n) => clean_name(n)?,
         None => p.name.clone(),
@@ -2047,8 +2066,13 @@ pub async fn test_provider(
         let names = crate::cloudflare::connections::zone_names(&u);
         let message = match (&u.last_check_error, ok) {
             (Some(e), _) => e.clone(),
-            (None, true) if names.is_empty() => "token valid; it can see no zones".to_owned(),
-            (None, true) => format!("token valid; zones: {}", names.join(", ")),
+            (None, true) if names.is_empty() => {
+                "The token works but can’t access any domains.".to_owned()
+            }
+            (None, true) => format!(
+                "The token works. Domains it can access: {}",
+                names.join(", ")
+            ),
             (None, false) => u.status.clone(),
         };
         return Ok(Json(ProviderTestResult { ok, message }));
@@ -2061,7 +2085,10 @@ pub async fn test_provider(
     let (ok, message) = match outcome {
         Ok(Ok(m)) => (true, m),
         Ok(Err(e)) => (false, e.to_string()),
-        Err(_) => (false, "the provider did not answer within 45 s".to_owned()),
+        Err(_) => (
+            false,
+            "The provider didn’t respond within 45 seconds. Try again.".to_owned(),
+        ),
     };
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     db::set_dns_provider_test(&mut *m.conn(), id, ok, (!ok).then_some(message.as_str())).await?;

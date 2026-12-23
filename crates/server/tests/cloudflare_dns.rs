@@ -895,7 +895,7 @@ async fn single_org_names_through_the_instance_connection() {
         notices[0]["message"]
             .as_str()
             .unwrap()
-            .contains("own Cloudflare token")
+            .contains("own token")
     );
     let own = expect(
         &api.get(&format!("/api/v1/orgs/{org}/cloudflare-connections"))
@@ -1191,13 +1191,18 @@ async fn installations_adoption_bulk_take_over_and_rule_order() {
     );
     // Authenticated Origin Pulls switched off at Cloudflare.
     m.set_setting(&zone, "tls_client_auth", json!("off"));
-    let before: Option<time::OffsetDateTime> = sqlx::query_scalar(
-        "UPDATE cloudflare_zone_state SET refreshed_at = now() - interval '1 hour'
-         RETURNING refreshed_at",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    // The zone was read long ago, so the next pass reads it again. Marked
+    // until the rules move: a pass already under way saves the time it
+    // loaded, which would put the refresh off.
+    let before = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let read_long_ago = || async {
+        sqlx::query("UPDATE cloudflare_zone_state SET refreshed_at = $1")
+            .bind(before)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+    read_long_ago().await;
     wait_for("Kubeify's rules last", || async {
         let r = m.phase_rules(&zone, PHASE);
         let last_other = r
@@ -1206,17 +1211,25 @@ async fn installations_adoption_bulk_take_over_and_rule_order() {
         let first_mine = r
             .iter()
             .position(|x| x["ref"].as_str().unwrap_or_default().starts_with(&prefix))?;
-        (first_mine > last_other).then_some(())
+        if first_mine > last_other {
+            return Some(());
+        }
+        read_long_ago().await;
+        None
     })
     .await;
     // Switched off by someone else: Kubeify turns it on again only while
     // a live name relies on Cloudflare's shared certificate.
-    let after: Option<time::OffsetDateTime> =
-        sqlx::query_scalar("SELECT refreshed_at FROM cloudflare_zone_state")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert!(after > before, "a real read moves refreshed_at");
+    // The pass saves what it read after it wrote the rules.
+    wait_for("a real read moves refreshed_at", || async {
+        let after: Option<time::OffsetDateTime> =
+            sqlx::query_scalar("SELECT refreshed_at FROM cloudflare_zone_state")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        (after > Some(before)).then_some(())
+    })
+    .await;
     let rules = m.phase_rules(&zone, PHASE);
     let theirs_now = rules
         .iter()
@@ -1320,7 +1333,10 @@ async fn names_use_their_own_connection_and_deletion_says_what_stays() {
     })
     .await;
     assert!(
-        na["warning"].as_str().unwrap().contains("IP allowlists"),
+        na["warning"]
+            .as_str()
+            .unwrap()
+            .contains("Allowed IP addresses"),
         "{na}"
     );
     let doc = document(&s, node).await;
@@ -2611,7 +2627,13 @@ async fn round3_paused_zones_and_unverifiable_strict() {
         (n["state"] == "blocked").then_some(n)
     })
     .await;
-    assert!(n["detail"].as_str().unwrap().contains("zone paused"), "{n}");
+    assert!(
+        n["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Cloudflare is paused for this zone"),
+        "{n}"
+    );
     // Sol H8: a strict zone whose rules the token cannot read: blocked.
     let n = wait_for("the unverifiable strict zone", || async {
         let n = name_state(&api, &d_strict, "app.strict.net").await?;
@@ -2710,7 +2732,13 @@ async fn round3_paused_zones_and_unverifiable_strict() {
         (n["state"] == "blocked").then_some(n)
     })
     .await;
-    assert!(n["detail"].as_str().unwrap().contains("zone paused"), "{n}");
+    assert!(
+        n["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Cloudflare is paused for this zone"),
+        "{n}"
+    );
     assert_eq!(n["proxied_live"], false, "{n}");
     assert!(!protected(&db).await, "a paused zone protects nothing");
     assert_eq!(
@@ -3139,7 +3167,7 @@ async fn round4_orange_rewrites_need_a_fresh_active_zone() {
         n["detail"]
             .as_str()
             .unwrap()
-            .contains("before changing this name's proxied records"),
+            .contains("before changing the records that send traffic through it"),
         "{n}"
     );
     assert_eq!(n["proxied_live"], true, "the live name stays live: {n}");
@@ -3305,7 +3333,8 @@ async fn round4_associations_are_read_with_a_read_only_token() {
     let n = name_state(&fx.api, &did, "app.kbtest.net").await.unwrap();
     let w = n["warning"].as_str().unwrap_or_default();
     assert!(
-        w.contains("Origin pull unverified") && w.contains("SSL and Certificates → Read"),
+        w.contains("Kubeify can’t check Cloudflare’s client certificate")
+            && w.contains("SSL and Certificates → Read"),
         "{n}"
     );
     fx.s.shutdown().await;
@@ -4025,7 +4054,7 @@ async fn taken_over_grey_record_is_not_rewritten_with_the_origin_while_held() {
     );
     assert_eq!(recs[0]["proxied"], false);
     assert!(
-        n["detail"].as_str().unwrap().contains("stay as they are"),
+        n["detail"].as_str().unwrap().contains("stay in place"),
         "{n}"
     );
     let ids: Value = sqlx::query_scalar(
@@ -4389,7 +4418,7 @@ async fn taken_over_proxied_record_waits_for_the_cutover_ordering() {
     assert_eq!(recs[0]["proxied"], true);
     assert_ne!(n["state"], "ok", "{n}");
     assert!(
-        n["detail"].as_str().unwrap().contains("stay as they are"),
+        n["detail"].as_str().unwrap().contains("stay in place"),
         "{n}"
     );
     // An automatic DNS-01 order can finish during the conflict. Its

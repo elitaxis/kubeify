@@ -184,7 +184,7 @@ pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) 
             Ok(true) => {
                 return reject(
                     ErrorCode::PermissionDenied,
-                    "This Kubeify instance requires two-factor authentication. The token's owner must set up an authenticator app or a passkey before the token can be used.",
+                    "This Kubeify requires two-factor authentication. The token owner must add an authenticator app or passkey before using the token.",
                     "two_factor_setup_required",
                 );
             }
@@ -237,7 +237,7 @@ pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) 
             if ctx.two_factor_setup_required && !allowed_without_two_factor(req.uri().path()) {
                 return reject(
                     ErrorCode::PermissionDenied,
-                    "This Kubeify instance requires two-factor authentication. Set up an authenticator app or a passkey first.",
+                    "This Kubeify requires two-factor authentication. Add an authenticator app or a passkey.",
                     "two_factor_setup_required",
                 );
             }

@@ -11,13 +11,14 @@ import { canBackUp } from "./schedules"
 import styles from "./backups.module.css"
 
 // Resource → Settings: where its backups are configured, in one line, with the way there.
-export function ResourceBackupsSettings({ resource, canRead }: { resource: Resource; canRead: boolean }) {
+// `level` is 3 where it sits under a heading of its own (the resource Settings tab's Backups group).
+export function ResourceBackupsSettings({ resource, canRead, level }: { resource: Resource; canRead: boolean; level?: 2 | 3 }) {
   const policies = useApi<PolicyList>(canRead && canBackUp(resource) ? `/resources/${resource.id}/backup-policies` : null)
   if (!canRead || !canBackUp(resource)) return null
   const items = policies.data?.items ?? []
   const active = items.filter((item) => item.enabled && item.schedule).length
   return (
-    <Section id="backups" title="Backups" description="Schedules, retention, history and restores live under Backups." layout="aside">
+    <Section id="backups" title="Backup schedules" layout="aside" level={level}>
       <div className={styles.stack}>
         <p className={styles.muted}>{!policies.data ? "Loading…" : items.length === 0 ? "No schedules yet." : `${plural(items.length, "schedule")}, ${active} running on a schedule.`}</p>
         <p>

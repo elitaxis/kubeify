@@ -1,10 +1,9 @@
 "use client"
 
-import { RotateCw } from "lucide-react"
 import { useRouter } from "next/navigation"
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
-import { FormField } from "@/components/ui/forms"
+import { FormField, CodeEditor } from "@/components/ui/forms"
 import type { Refusal } from "@/features/deploy-controls/model"
 import { RefusalNotice } from "@/features/deploy-controls/trigger"
 import { useResourceLinks } from "@/features/resources/links"
@@ -76,17 +75,16 @@ export function ResumeStrip() {
               {resource.name} hasn’t been deployed yet, and {plural(variablesLeft.length, "variable")} {variablesLeft.length === 1 ? "wasn’t" : "weren’t"} set:
             </strong>{" "}
             <span className="mono">{variablesLeft.join(", ")}</span>.{" "}
-            {pending?.permanent ? "The server refused them as they were; correct them below." : "Their values weren’t kept after the page reloaded."}
+            {pending?.permanent ? "The server refused them as they were. Correct them below." : "Their values weren’t kept after the page reloaded."}
           </p>
           {canWrite ? (
-            <FormField label="Paste them again (KEY=value, one per line)">
-              <textarea className={styles.code} value={text} onChange={(event) => setPasted(event.target.value)} spellCheck={false} name="resume-variables" rows={3} placeholder={variablesLeft.map((name) => `${name}=`).join("\n")} />
+            <FormField label="Paste them again, one NAME=value per line">
+              <CodeEditor value={text} onChange={(event) => setPasted(event.target.value)} spellCheck={false} name="resume-variables" rows={3} placeholder={variablesLeft.map((name) => `${name}=`).join("\n")} />
             </FormField>
           ) : null}
           <div className={styles.resumeActions}>
             {canWrite ? (
-              <Button variant="secondary" onClick={() => run("variables", repasted)} disabled={state.running || !repasted || unchanged} aria-busy={state.running || undefined} data-resume-button="">
-                <RotateCw aria-hidden="true" />
+              <Button variant="secondary" onClick={() => run("variables", repasted)} disabled={!repasted || unchanged} pending={state.running} data-resume-button="">
                 Set {repasted ? plural(repasted.count, "variable") : "them"} and deploy #1
               </Button>
             ) : null}
@@ -99,16 +97,14 @@ export function ResumeStrip() {
         <>
           <p className={styles.resumeText}>
             <strong>{resource.name} hasn’t been deployed yet.</strong>{" "}
-            {variablesLeft.length ? "Setting its variables failed; Resume sets them, then starts deploy #1." : `Resume starts deploy #1${environment?.protected ? ", which waits for approval" : ""}.`}
+            {variablesLeft.length ? "Setting its variables failed. Resume sets them, then starts deploy #1." : `Resume starts deploy #1${environment?.protected ? ", which then waits for approval" : ""}.`}
           </p>
           <Button
             variant="secondary"
             onClick={() => run(variablesLeft.length ? "variables" : "deploy", variablesLeft.length ? (pending?.variables ?? null) : null)}
-            disabled={state.running}
-            aria-busy={state.running || undefined}
+            pending={state.running}
             data-resume-button=""
           >
-            <RotateCw aria-hidden="true" />
             {variablesLeft.length ? `Resume: set ${plural(variablesLeft.length, "variable")}` : "Resume: start deploy #1"}
           </Button>
         </>

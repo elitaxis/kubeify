@@ -23,10 +23,31 @@ export const kindOptions = (Object.keys(kindLabels) as ChannelKind[]).map((kind)
 
 export const severityOptions: { value: NotificationSeverity; label: string }[] = [
   { value: "info", label: "Everything" },
-  { value: "warning", label: "Warnings and worse" },
-  { value: "error", label: "Errors and worse" },
+  { value: "warning", label: "Warnings and above" },
+  { value: "error", label: "Errors and above" },
   { value: "critical", label: "Critical only" },
 ]
+
+// The catalogue's labels come from the API; these few read better in plain words.
+const kindWords: Record<string, string> = {
+  "backup.partial": "Backup missing a copy",
+  "certificate.expiring": "HTTPS certificate expiring",
+  "certificate.issue_failed": "HTTPS certificate not issued",
+  "update.available": "Server updates available",
+  "update.succeeded": "Server update succeeded",
+  "update.failed": "Server update failed",
+  "cloudflare.policy_conflict": "Cloudflare name has a conflict",
+  "cloudflare.custom_hostnames_ssl_full": "Customer domains use looser HTTPS checks",
+}
+const groupWords: Record<string, string> = { certificate: "HTTPS certificates" }
+
+export function kindName(kind: { kind: string; label: string }): string {
+  return kindWords[kind.kind] ?? kind.label
+}
+
+export function groupName(group: { group: string; label: string }): string {
+  return groupWords[group.group] ?? group.label
+}
 
 export function severityLabel(s: NotificationSeverity): string {
   return severityOptions.find((o) => o.value === s)?.label ?? s
@@ -70,7 +91,7 @@ export function compress(kinds: ReadonlySet<string>, catalogue: CatalogueView, a
   return out
 }
 
-// "Deploys, backup failed" — groups by name when whole, kinds by label otherwise.
+// "Deploys, backup failed": groups by name when whole, kinds by label otherwise.
 export function summarize(selectors: readonly string[], catalogue: CatalogueView | undefined): string {
   if (selectors.length === 0) return "Nothing"
   if (selectors.includes("*")) return "All events"
@@ -83,9 +104,32 @@ export function summarize(selectors: readonly string[], catalogue: CatalogueView
   return [...selectors]
     .sort((a, b) => position(a) - position(b))
     .map((s) => {
-      if (s.endsWith(".*")) return catalogue.groups.find((g) => `${g.group}.*` === s)?.label ?? s
-      return catalogue.kinds.find((k) => k.kind === s)?.label ?? s
+      if (s.endsWith(".*")) {
+        const group = catalogue.groups.find((g) => `${g.group}.*` === s)
+        return group ? groupName(group) : s
+      }
+      const kind = catalogue.kinds.find((k) => k.kind === s)
+      return kind ? kindName(kind) : s
     })
     .map((label, i) => (i === 0 ? label : label.charAt(0).toLowerCase() + label.slice(1)))
     .join(", ")
+}
+
+// A delivery's error as the API words it ("the receiver answered 404: no such hook"), in plain words.
+export function deliveryError(text: string): string {
+  const answered = /^the receiver answered (\d{3})(?:: (.*))?$/i.exec(text.trim())
+  if (!answered) return text
+  const code = Number(answered[1])
+  const detail = answered[2]
+  const what =
+    code === 404 || code === 410
+      ? "couldn’t find that address"
+      : code === 401 || code === 403
+        ? "refused the message"
+        : code === 429
+          ? "is blocking messages for now"
+          : code >= 500
+            ? "had a server error"
+            : `answered with code ${code}`
+  return `The receiver ${what}${detail ? `: ${detail}` : ""}`.replace(/([^.!?…])\.*$/, "$1.")
 }

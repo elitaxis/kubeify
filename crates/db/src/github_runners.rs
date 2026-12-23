@@ -62,14 +62,14 @@ pub async fn get<'e>(
                   COALESCE(g.allow_public, false) AS "allow_public!",
                   CASE WHEN s.status='online' AND (g.enabled OR g.cleanup_requested)
                          AND NOT ('github_runner'=ANY(s.agent_capabilities))
-                       THEN 'Runners unavailable. Check Docker and upgrade the agent on this server.'
+                       THEN 'GitHub runners are unavailable. Check Docker and update the Kubeify agent on this server.'
                        WHEN s.status='online' AND (g.docker_cache_enabled OR g.cleanup_requested)
                          AND NOT ('github_runner_maintenance'=ANY(s.agent_capabilities))
-                       THEN 'Upgrade the agent on this server for Docker builds and cache maintenance.'
+                       THEN 'Update the Kubeify agent on this server to build with Docker and clean up saved build files.'
                        WHEN s.status='online' AND g.services_enabled AND NOT ('github_runner_services_probe'=ANY(s.agent_capabilities))
-                       THEN 'Upgrade the agent to run Docker service containers.'
+                       THEN 'Update the Kubeify agent to run background services with Docker.'
                        WHEN s.status='online' AND g.shared_cache_enabled AND NOT ('github_runner_shared_cache'=ANY(s.agent_capabilities))
-                       THEN 'Upgrade the agent to share dependency caches.'
+                       THEN 'Update the Kubeify agent to reuse downloaded dependencies between jobs.'
                        ELSE COALESCE(g.services_error,g.maintenance_error,g.last_error) END AS "last_error?",
                   COALESCE(g.cleanup_requested OR (g.maintenance_command IS NOT NULL AND NOT g.maintenance_probe),false) AS "cleanup_pending!",
                   COALESCE(s.status='online' AND 'github_runner_buildkit'=ANY(s.agent_capabilities)
@@ -260,7 +260,7 @@ pub async fn set(
     // already started drains, but a revoked pending command never runs.
     sqlx::query!(
         "UPDATE agent_commands c SET state = 'cancelled', finished_at = now(),
-            error_code = 'cancelled', error_message = 'GitHub runner settings changed'
+            error_code = 'cancelled', error_message = 'The GitHub runner settings changed.'
          WHERE c.server_id = $1 AND c.kind = 'github_runner' AND c.state = 'pending'
            AND NOT EXISTS (SELECT 1 FROM github_runner_deliverable d WHERE d.command_id = c.id)",
         server as ServerId,
@@ -402,7 +402,7 @@ pub async fn finish_maintenance(pool: &sqlx::PgPool) -> Result<(), DbError> {
     // probe may still be running, so let it finish before probing again.
     sqlx::query!(
         "UPDATE agent_commands c SET state='cancelled', finished_at=now(),
-                error_code='cancelled', error_message='Agent session changed'
+                error_code='cancelled', error_message='The server connection changed.'
          FROM github_runner_servers g JOIN servers s ON s.id=g.server_id
          WHERE c.id=g.maintenance_command AND c.state='pending' AND g.maintenance_probe
            AND g.maintenance_session IS DISTINCT FROM s.session_id"
@@ -431,16 +431,16 @@ pub async fn finish_maintenance(pool: &sqlx::PgPool) -> Result<(), DbError> {
                 WHEN d.ok THEN 0 ELSE least(g.services_failures+1,4) END,
             services_error=CASE WHEN NOT d.maintenance_services THEN g.services_error
                 WHEN d.ok OR NOT g.services_enabled THEN NULL
-                WHEN d.error_code='image_pull_failed' THEN 'Cannot pull the rootless Docker image. Check registry access.'
-                ELSE 'Docker service probe failed. Check user namespaces, /dev/net/tun and Docker settings.' END,
+                WHEN d.error_code='image_pull_failed' THEN 'Kubeify couldn’t download the rootless Docker image. Check access to the image registry.'
+                ELSE 'Docker couldn’t run the test service. Check user namespaces, /dev/net/tun and Docker settings.' END,
             maintenance_after=CASE WHEN d.maintenance_services THEN g.maintenance_after WHEN d.ok OR g.cleanup_requested THEN now()
                 WHEN d.maintenance_probe THEN now()+make_interval(mins => 5 * (1 << least(g.probe_failures,4)))
                 ELSE now()+interval '5 minutes' END,
             probe_failures=CASE WHEN d.maintenance_services THEN g.probe_failures WHEN d.maintenance_probe AND NOT d.ok
                 THEN least(g.probe_failures+1,4) ELSE 0 END,
             maintenance_error=CASE WHEN d.maintenance_services THEN g.maintenance_error WHEN d.ok THEN NULL
-                WHEN d.error_code='buildkit_unavailable' THEN 'Rootless BuildKit could not start. Check Linux user namespaces and Docker security settings.'
-                WHEN d.error_code='image_pull_failed' THEN 'Cannot pull the rootless BuildKit image. Check the server’s registry access.'
+                WHEN d.error_code='buildkit_unavailable' THEN 'BuildKit couldn’t start without administrator access. Check Linux user namespaces and Docker security settings.'
+                WHEN d.error_code='image_pull_failed' THEN 'Kubeify couldn’t download the rootless BuildKit image. Check the server’s access to the image registry.'
                 ELSE 'Runner maintenance failed. Check Docker and disk space. Kubeify will retry.' END,
             cleanup_requested=g.cleanup_requested OR (NOT d.maintenance_probe AND NOT d.ok),
             purge_requested=g.purge_requested OR (d.maintenance_purge AND NOT d.ok)

@@ -4,6 +4,27 @@
   border-bottom: 1px solid var(--color-border);
 }
 
+/* Under a Section's own title and rule: no second title and no second rule. */
+.empty[data-untitled] {
+  padding-top: var(--space-4);
+  border-top: 0;
+}
+
+.empty[data-untitled] .body {
+  margin-top: 0;
+}
+
+/* The first thing under a page head or a tab strip: the head's or the tabs' own rule is already there, so the band draws
+   no top rule of its own. */
+:global([data-page-head]) + .empty,
+:global([data-page-head]) + * > .empty:first-child,
+:global([role="tabpanel"]) > .empty:first-child,
+:global([role="tabpanel"]) > :first-child > .empty:first-child,
+:global([role="tabpanel"]) > :first-child > :first-child > .empty:first-child {
+  border-top: 0;
+  padding-top: var(--space-4);
+}
+
 .title {
   letter-spacing: var(--tracking-title);
   font-size: var(--text-md);

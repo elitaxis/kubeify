@@ -545,7 +545,7 @@ pub async fn pull(
         .ok_or_else(|| {
             RuntimeError::new(
                 "image_digest_unknown",
-                format!("the registry reported no digest for {image}"),
+                format!("The image registry didn’t report the exact version of {image}."),
             )
         })?;
     Ok(pb::DockerPulledImage {

@@ -135,8 +135,13 @@ pub struct LogQuery {
 
 fn time_param(field: &str, v: Option<&str>) -> Result<Option<OffsetDateTime>, ApiError> {
     v.map(|s| {
-        OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
-            .map_err(|_| ApiError::invalid_field(field, "invalid_time", "an RFC 3339 timestamp"))
+        OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).map_err(|_| {
+            ApiError::invalid_field(
+                field,
+                "invalid_time",
+                "Enter a date and time with a time zone, such as 2026-01-01T12:00:00Z.",
+            )
+        })
     })
     .transpose()
 }
@@ -175,7 +180,7 @@ impl Filter {
                 return Err(ApiError::invalid_field(
                     "stream",
                     "invalid_stream",
-                    "stdout or stderr",
+                    "Choose Output or Errors.",
                 ));
             }
         };
@@ -188,7 +193,7 @@ impl Filter {
                 return Err(ApiError::invalid_field(
                     "q",
                     "pattern_too_long",
-                    "at most 256 characters",
+                    "Use up to 256 characters.",
                 ));
             }
             if q.regex {
@@ -202,7 +207,7 @@ impl Filter {
                         ApiError::invalid_field(
                             "q",
                             "regex_invalid",
-                            format!("not a valid regular expression: {e}"),
+                            format!("Check the regular expression. Details: {e}"),
                         )
                     })?;
                 f.regex = Some(re);
@@ -281,7 +286,7 @@ pub async fn search_logs(
         if e.to_string().contains("statement timeout") {
             ApiError::new(
                 ErrorCode::Timeout,
-                "The search took too long; narrow the time range or the filters.",
+                "The search took too long. Narrow the time range or add filters.",
             )
         } else {
             e.into()
@@ -425,7 +430,7 @@ pub fn check_origin(state: &AppState, headers: &HeaderMap, browser: bool) -> Res
     } else {
         Err(ApiError::new(
             ErrorCode::PermissionDenied,
-            "WebSocket connections are only accepted from the Kubeify dashboard's own origin.",
+            "Open the connection from the Kubeify dashboard.",
         ))
     }
 }
@@ -632,7 +637,7 @@ pub async fn set_log_settings(
         return Err(ApiError::invalid_field(
             "retention_days",
             "out_of_range",
-            "between 1 and 90",
+            "Enter a number from 1 to 90.",
         ));
     }
     if req
@@ -642,7 +647,7 @@ pub async fn set_log_settings(
         return Err(ApiError::invalid_field(
             "max_bytes",
             "out_of_range",
-            "between 1 MiB and 1 TiB",
+            "Choose a size from 1 MiB to 1 TiB.",
         ));
     }
     let before = db::resource_log_limits(&state.pool, r.id.as_uuid()).await?;

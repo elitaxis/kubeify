@@ -82,23 +82,23 @@ permissions! {
     /// See members, roles and invites.
     MemberRead = "member:read", Org, "View members, their roles and pending invites.";
     /// Add/remove members, change roles, invite.
-    MemberManage = "member:manage", Org, "Add, remove and invite members and change their roles (never beyond the caller's own permissions).";
+    MemberManage = "member:manage", Org, "Invite, add and remove members and grant roles up to your own level of access.";
     /// Custom roles.
     RoleManage = "role:manage", Org, "Create, edit and delete custom roles.";
     /// Read the org audit log.
-    AuditRead = "audit:read", Org, "View and export the organization's audit log.";
+    AuditRead = "audit:read", Org, "View and export the organization’s audit log.";
     /// Notification channels.
-    NotificationManage = "notification:manage", Org, "Manage notification channels and org-wide notification rules.";
+    NotificationManage = "notification:manage", Org, "Manage where the organization sends notifications and when.";
     /// Deploy controls and org settings.
-    SettingsManage = "settings:manage", Org, "Manage deploy controls: runtime policies, quotas, protected environments, approvals, freeze windows and allowed sources.";
+    SettingsManage = "settings:manage", Org, "Manage safety rules, limits, protected environments, deploy approvals, deploy freezes and allowed sources.";
     /// Integrations with stored credentials.
-    ProviderManage = "provider:manage", Org, "Manage integrations and their credentials: GitHub App installations, registries, DNS providers and backup destinations.";
+    ProviderManage = "provider:manage", Org, "Manage GitHub Apps, image registries, DNS providers, backup destinations and their sign-in details.";
     /// See servers.
     ServerRead = "server:read", Org, "View servers available to the organization and their health.";
     /// Manage servers.
-    ServerManage = "server:manage", Org, "Manage servers used by the organization: labels, maintenance, updates, prune.";
+    ServerManage = "server:manage", Org, "Label and maintain the organization’s servers, install updates and free up disk space.";
     /// Host shell.
-    HostShellOpen = "host_shell:open", Org, "Open a root shell on a server's host (recorded in the audit log).";
+    HostShellOpen = "host_shell:open", Org, "Open a server terminal with full administrator access. Kubeify records this in the audit log.";
 
     // Projects and environments
     /// Create projects.
@@ -108,65 +108,65 @@ permissions! {
     /// Edit projects.
     ProjectUpdate = "project:update", Project, "Rename and edit the project.";
     /// Delete/restore projects.
-    ProjectDelete = "project:delete", Project, "Delete the project (soft delete) and restore it within the recovery window.";
+    ProjectDelete = "project:delete", Project, "Delete projects and restore them before the recovery period ends.";
     /// Create environments.
     EnvironmentCreate = "environment:create", Project, "Create environments in the project.";
     /// Edit environments.
-    EnvironmentUpdate = "environment:update", Environment, "Rename and edit the environment (protection needs settings:manage).";
+    EnvironmentUpdate = "environment:update", Environment, "Rename and edit environments. Changing protection also requires settings:manage.";
     /// Delete/restore environments.
-    EnvironmentDelete = "environment:delete", Environment, "Delete the environment (soft delete) and restore it within the recovery window.";
+    EnvironmentDelete = "environment:delete", Environment, "Delete environments and restore them before the recovery period ends.";
 
     // Resources
     /// See resources.
-    ResourceRead = "resource:read", Resource, "View apps, databases, services, cron jobs and volumes, their status and deployment history.";
+    ResourceRead = "resource:read", Resource, "View apps, databases, background services, scheduled jobs and storage, including their status and deploy history.";
     /// Create resources.
-    ResourceCreate = "resource:create", Environment, "Create apps, databases, services, cron jobs and volumes.";
+    ResourceCreate = "resource:create", Environment, "Create apps, databases, background services, scheduled jobs and storage.";
     /// Edit resources.
-    ResourceUpdate = "resource:update", Resource, "Change resource configuration (source, build, health checks, limits, replicas).";
+    ResourceUpdate = "resource:update", Resource, "Change sources, builds, health checks, limits and the number of copies.";
     /// Delete resources.
-    ResourceDelete = "resource:delete", Resource, "Delete resources (soft delete) and restore them.";
+    ResourceDelete = "resource:delete", Resource, "Delete and restore resources.";
     /// Start/stop/restart/scale.
-    ResourceOperate = "resource:operate", Resource, "Start, stop, restart and scale resources.";
+    ResourceOperate = "resource:operate", Resource, "Start, stop and restart resources and change how many copies run.";
     /// Read env vars (secrets masked).
-    EnvRead = "env:read", Resource, "View environment variables; secret values are masked.";
+    EnvRead = "env:read", Resource, "View variables with secret values hidden.";
     /// Reveal secret values.
-    EnvReadSecret = "env:read_secret", Resource, "Reveal secret environment variable values and credentials (every read is audited).";
+    EnvReadSecret = "env:read_secret", Resource, "Reveal secrets and sign-in details. Kubeify records each view in the audit log.";
     /// Change env vars.
-    EnvWrite = "env:write", Resource, "Create, change and delete environment variables and variable groups.";
+    EnvWrite = "env:write", Resource, "Create, change and delete variables and groups of variables.";
     /// Deploy.
-    DeployCreate = "deploy:create", Resource, "Trigger deploys and redeploys.";
+    DeployCreate = "deploy:create", Resource, "Deploy and redeploy resources.";
     /// Approve deploys to protected environments.
-    DeployApprove = "deploy:approve", Environment, "Approve deploys into protected environments (never one's own).";
+    DeployApprove = "deploy:approve", Environment, "Approve other people’s deploys to protected environments.";
     /// Roll back.
     DeployRollback = "deploy:rollback", Resource, "Roll back to a previous successful deployment.";
     /// Cancel deploys.
     DeployCancel = "deploy:cancel", Resource, "Cancel running or queued deploys.";
     /// Domains.
-    DomainManage = "domain:manage", Resource, "Manage domains, redirects, middlewares and certificates.";
+    DomainManage = "domain:manage", Resource, "Manage domains, redirects, access rules and HTTPS certificates.";
     /// Customer domains (Cloudflare for SaaS).
-    CustomHostnameManage = "custom_hostname:manage", Resource, "Add and remove the customer domains of a resource (Cloudflare for SaaS); what an app's own API token needs to let its customers bring their domains.";
+    CustomHostnameManage = "custom_hostname:manage", Resource, "Add and remove customer domains through Cloudflare for SaaS. An app needs this permission on its API token to manage its customers’ domains.";
     /// Logs.
     LogRead = "log:read", Resource, "View live and historical logs.";
     /// Container terminal.
-    TerminalOpen = "terminal:open", Resource, "Open a terminal in a container or pod (recorded in the audit log).";
+    TerminalOpen = "terminal:open", Resource, "Open a terminal in a running copy. Kubeify records this in the audit log.";
     /// Browse volumes.
-    VolumeRead = "volume:read", Resource, "Browse volume files (read-only).";
+    VolumeRead = "volume:read", Resource, "View files in storage.";
     /// Write volume files.
-    VolumeWrite = "volume:write", Resource, "Upload, edit and delete volume files.";
+    VolumeWrite = "volume:write", Resource, "Upload, edit and delete files in storage.";
     /// See backups.
     BackupRead = "backup:read", Resource, "View backups and their status.";
     /// Run backups.
     BackupCreate = "backup:create", Resource, "Run backups on demand.";
     /// Restore backups.
-    BackupRestore = "backup:restore", Resource, "Restore backups, including over live data.";
+    BackupRestore = "backup:restore", Resource, "Restore backups, even if this overwrites live data.";
     /// Backup schedules and retention.
-    BackupManage = "backup:manage", Resource, "Manage backup schedules and retention, and delete backups.";
+    BackupManage = "backup:manage", Resource, "Schedule and delete backups and choose how long to keep them.";
 
     // Deploy controls (Phase 4)
     /// Deploy during a freeze window.
-    DeployOverrideFreeze = "deploy:override_freeze", Environment, "Deploy during a freeze window (a reason is required; recorded in the audit log).";
+    DeployOverrideFreeze = "deploy:override_freeze", Environment, "Deploy during a deploy freeze. You must give a reason, which Kubeify records in the audit log.";
     /// Roll back a protected environment without approval.
-    DeployEmergencyRollback = "deploy:emergency_rollback", Environment, "Roll back without waiting for approval and despite freeze windows (a reason is required; recorded in the audit log).";
+    DeployEmergencyRollback = "deploy:emergency_rollback", Environment, "Roll back without approval, even during a deploy freeze. You must give a reason, which Kubeify records in the audit log.";
 }
 
 impl Permission {
@@ -209,7 +209,7 @@ impl<'de> Deserialize<'de> for Permission {
 
 /// A string that is not a known permission.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("unknown permission '{0}'")]
+#[error("Kubeify doesn’t recognize the permission “{0}”.")]
 pub struct UnknownPermission(pub String);
 
 impl crate::error::ValidationFailure for UnknownPermission {
@@ -414,15 +414,15 @@ impl InstancePermission {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Settings => {
-                "Change instance settings: registration mode, recovery window, audit retention."
+                "Choose who can sign up, how long deleted items can be restored and how long to keep the audit log."
             }
-            Self::AuthProviders => "Configure sign-in providers (password, passkeys, OAuth/OIDC).",
-            Self::Mail => "Configure the mail provider and send test mail.",
+            Self::AuthProviders => "Set up passwords, passkeys and other sign-in providers.",
+            Self::Mail => "Set up email and send test messages.",
             Self::Update => "Update Kubeify and choose the update channel.",
-            Self::Servers => "Manage the server pool: join tokens, adding and removing servers.",
-            Self::Orgs => "Create organizations and see every organization.",
-            Self::Users => "Manage user accounts and instance admins.",
-            Self::Audit => "View and export instance-level audit events.",
+            Self::Servers => "Add and remove servers and manage tokens for joining.",
+            Self::Orgs => "Create organizations and view all organizations.",
+            Self::Users => "Manage user accounts and Kubeify admins.",
+            Self::Audit => "View and export the Kubeify audit log.",
             Self::Keys => "Rotate encryption keys.",
         }
     }

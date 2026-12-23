@@ -1,10 +1,10 @@
 "use client"
 
 import { Plus, X } from "lucide-react"
-import type { CSSProperties } from "react"
+import { useState, type ComponentProps, type CSSProperties } from "react"
 import { Button } from "@/components/ui/button"
 import { ApiError } from "@/lib/api"
-import { CheckboxField, FormField, NumberField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
+import { CheckboxField, FormField, NumberField, Segmented, SelectInput, TextInput, CodeEditor } from "@/components/ui/forms"
 import type { FileMount, HealthCheck, Hook, PortConfig, RestartPolicy, VolumeMount } from "@/lib/api/types"
 import { joinCommand, splitCommand } from "./model"
 import styles from "./resources.module.css"
@@ -39,7 +39,7 @@ export function PortsEditor({ value, onChange, errors = {}, allocated = [] }: { 
         const assigned = allocated.find((item) => item.container_port === port.container_port)
         return (
           <div key={index} className={styles.listRow} style={cols(3)}>
-            <FormField label="Container port" error={errorAt(errors, `ports/${index}/container_port`)}>
+            <FormField label="Port in the app" error={errorAt(errors, `ports/${index}/container_port`)}>
               <NumberField value={port.container_port || null} onValueChange={(next: number | null) => update(index, { container_port: num(next) ?? 0 })} min={1} max={65535} format={{ useGrouping: false }} />
             </FormField>
             <FormField label="Protocol">
@@ -53,8 +53,8 @@ export function PortsEditor({ value, onChange, errors = {}, allocated = [] }: { 
               />
             </FormField>
             <FormField
-              label="Host port"
-              description={port.publish ? (assigned ? `Assigned ${assigned.host_port}` : "Empty: assigned from the server’s range") : "Not published"}
+              label="Port on the server"
+              description={port.publish ? (assigned ? `Using ${assigned.host_port}` : "Leave empty to pick one automatically") : "Not open to the internet"}
               error={errorAt(errors, `ports/${index}/publish/host_port`)}
             >
               <NumberField
@@ -71,8 +71,8 @@ export function PortsEditor({ value, onChange, errors = {}, allocated = [] }: { 
             </Button>
             <div className={styles.fullRow}>
               <CheckboxField
-                label="Publish on the server"
-                description="Opens a host port for traffic from outside the environment. Other resources reach it by name without this. Turning it on or off, or changing the host port, restarts the server’s edge router, so sites on that server are unreachable for a few seconds."
+                label="Open to the internet"
+                description="Anyone can connect on the server’s address. Turning this on or off, or changing the port, briefly interrupts websites on that server."
                 checked={Boolean(port.publish)}
                 onCheckedChange={(checked) => update(index, { publish: checked ? { host_port: null } : null })}
               />
@@ -107,15 +107,15 @@ export function HealthEditor({ value, onChange, errors = {}, defaultPort }: { va
   const timing = (patch: Partial<HealthCheck>) => value && onChange({ ...value, ...patch })
   return (
     <div className={styles.form}>
-      <FormField label="Check">
+      <FormField label="How to check">
         <Segmented
           aria-label="Health check type"
           value={kind}
           onValueChange={(next) => setKind(next as ProbeKind)}
           options={[
             { value: "none", label: "None" },
-            { value: "http", label: "HTTP" },
-            { value: "tcp", label: "TCP" },
+            { value: "http", label: "HTTP request" },
+            { value: "tcp", label: "TCP connection" },
             { value: "command", label: "Command" },
           ]}
         />
@@ -133,27 +133,27 @@ export function HealthEditor({ value, onChange, errors = {}, defaultPort }: { va
         </div>
       ) : null}
       {probe?.type === "command" ? (
-        <FormField label="Command" description="Runs inside the container; exit code 0 means healthy." error={errorAt(errors, "health_check/probe/command")}>
-          <TextInput mono value={joinCommand(probe.command)} onValueChange={(next: string) => value && onChange({ ...value, probe: { type: "command", command: splitCommand(next) } })} placeholder="pg_isready -U app" spellCheck={false} />
+        <FormField label="Command" description="Runs inside the app. It is healthy when the command finishes without an error." error={errorAt(errors, "health_check/probe/command")}>
+          <CommandInput command={probe.command} onCommand={(command) => value && onChange({ ...value, probe: { type: "command", command } })} placeholder="pg_isready -U app" />
         </FormField>
       ) : null}
       {value ? (
-        <div className={styles.formRow}>
-          <FormField label="Every (s)">
-            <NumberField value={value.interval_seconds ?? 5} onValueChange={(next: number | null) => timing({ interval_seconds: num(next) })} min={1} max={300} />
+        <div className={styles.formPair}>
+          <FormField label="Check every">
+            <NumberField unit="seconds" value={value.interval_seconds ?? 5} onValueChange={(next: number | null) => timing({ interval_seconds: num(next) })} min={1} max={300} />
           </FormField>
-          <FormField label="Timeout (s)">
-            <NumberField value={value.timeout_seconds ?? 3} onValueChange={(next: number | null) => timing({ timeout_seconds: num(next) })} min={1} max={60} />
+          <FormField label="Give up after">
+            <NumberField unit="seconds" value={value.timeout_seconds ?? 3} onValueChange={(next: number | null) => timing({ timeout_seconds: num(next) })} min={1} max={60} />
           </FormField>
-          <FormField label="Failures">
-            <NumberField value={value.retries ?? 3} onValueChange={(next: number | null) => timing({ retries: num(next) })} min={1} max={20} />
+          <FormField label="Failures before unhealthy">
+            <NumberField unit="checks" value={value.retries ?? 3} onValueChange={(next: number | null) => timing({ retries: num(next) })} min={1} max={20} />
           </FormField>
-          <FormField label="Grace (s)">
-            <NumberField value={value.start_period_seconds ?? 0} onValueChange={(next: number | null) => timing({ start_period_seconds: num(next) })} min={0} max={600} />
+          <FormField label="Startup grace period" description="Failed checks don’t count during this time.">
+            <NumberField unit="seconds" value={value.start_period_seconds ?? 0} onValueChange={(next: number | null) => timing({ start_period_seconds: num(next) })} min={0} max={600} />
           </FormField>
         </div>
       ) : (
-        <p className={styles.note}>Without a check, a replica counts as healthy once it runs and accepts connections on its port (at most a minute).</p>
+        <p className={styles.note}>Without a check, a copy counts as healthy once it accepts connections on its port (it waits up to a minute).</p>
       )}
     </div>
   )
@@ -166,38 +166,42 @@ export interface RuntimeLimits {
   restart: RestartPolicy
 }
 
-export function LimitsEditor({ value, onChange, errors = {}, showReplicas = true }: { value: RuntimeLimits; onChange: (next: RuntimeLimits) => void; errors?: FieldErrors; showReplicas?: boolean }) {
+export function LimitsEditor({ value, onChange, errors = {}, showReplicas = true, showRestart = true }: { value: RuntimeLimits; onChange: (next: RuntimeLimits) => void; errors?: FieldErrors; showReplicas?: boolean; showRestart?: boolean }) {
   return (
-    <div className={styles.formRow}>
+    <div className={styles.formPair}>
       {showReplicas ? (
-        <FormField label="Replicas" description="All on one server." error={errorAt(errors, "replicas")}>
+        <FormField label="Copies" description="All run on one server." error={errorAt(errors, "replicas")}>
           <NumberField value={value.replicas} onValueChange={(next: number | null) => onChange({ ...value, replicas: num(next) ?? 1 })} min={0} max={50} />
         </FormField>
       ) : null}
-      <FormField label="CPU (cores)" description="Per replica. Empty: no limit." error={errorAt(errors, "limits/cpu_millicores")}>
+      <FormField label="CPU" description="Per copy. Leave empty for no limit." error={errorAt(errors, "limits/cpu_millicores")}>
         <NumberField
+          unit="cores"
           value={value.cpu_millicores === null ? null : value.cpu_millicores / 1000}
           onValueChange={(next: number | null) => onChange({ ...value, cpu_millicores: next === null ? null : Math.round(next * 1000) })}
           min={0.05}
-          step={0.25}
-          format={{ maximumFractionDigits: 2 }}
+          step={0.001}
+          buttonStep={0.25}
+          format={{ useGrouping: false, maximumFractionDigits: 3 }}
         />
       </FormField>
-      <FormField label="Memory (MB)" description="Per replica. Empty: no limit." error={errorAt(errors, "limits/memory_mb")}>
-        <NumberField value={value.memory_mb} onValueChange={(next: number | null) => onChange({ ...value, memory_mb: num(next) ?? null })} min={16} step={64} format={{ useGrouping: false }} />
+      <FormField label="Memory" description="Per copy. Leave empty for no limit." error={errorAt(errors, "limits/memory_mb")}>
+        <NumberField unit="MB" value={value.memory_mb} onValueChange={(next: number | null) => onChange({ ...value, memory_mb: num(next) ?? null })} min={16} step={1} buttonStep={64} format={{ useGrouping: false }} />
       </FormField>
+      {showRestart ? (
       <FormField label="Restart">
         <SelectInput
           options={[
             { value: "unless_stopped", label: "Unless stopped" },
             { value: "always", label: "Always" },
-            { value: "on_failure", label: "On failure" },
+            { value: "on_failure", label: "After a failure" },
             { value: "no", label: "Never" },
           ]}
           value={value.restart}
           onValueChange={(next) => onChange({ ...value, restart: (next ?? "unless_stopped") as RestartPolicy })}
         />
       </FormField>
+      ) : null}
     </div>
   )
 }
@@ -208,25 +212,25 @@ export function VolumesEditor({ value, onChange, errors = {} }: { value: VolumeM
     <div className={styles.listEditor}>
       {value.map((volume, index) => (
         <div key={index} className={styles.listRow} style={cols(2)}>
-          <FormField label="Volume name" error={errorAt(errors, `volumes/${index}/name`)} description={volume.shared ? "Slug of a volume resource here" : undefined}>
+          <FormField label="Storage name" error={errorAt(errors, `volumes/${index}/name`)} description={volume.shared ? "The short name of a storage resource in this environment" : undefined}>
             <TextInput mono value={volume.name} onValueChange={(next: string) => update(index, { name: next })} spellCheck={false} autoCapitalize="off" placeholder="data" />
           </FormField>
-          <FormField label="Mounted at" error={errorAt(errors, `volumes/${index}/path`)}>
+          <FormField label="Folder in the app" error={errorAt(errors, `volumes/${index}/path`)}>
             <TextInput mono value={volume.path} onValueChange={(next: string) => update(index, { path: next })} spellCheck={false} placeholder="/var/lib/app" />
           </FormField>
-          <Button variant="ghost" size="sm" iconOnly aria-label={`Remove volume ${volume.name || index + 1}`} onClick={() => onChange(value.filter((_, at) => at !== index))}>
+          <Button variant="ghost" size="sm" iconOnly aria-label={`Remove storage ${volume.name || index + 1}`} onClick={() => onChange(value.filter((_, at) => at !== index))}>
             <X aria-hidden="true" />
           </Button>
           <div className={`${styles.inline} ${styles.fullRow}`}>
             <CheckboxField label="Read-only" checked={Boolean(volume.read_only)} onCheckedChange={(checked) => update(index, { read_only: checked })} />
-            <CheckboxField label="Shared volume resource" checked={Boolean(volume.shared)} onCheckedChange={(checked) => update(index, { shared: checked })} />
+            <CheckboxField label="Use a storage resource" checked={Boolean(volume.shared)} onCheckedChange={(checked) => update(index, { shared: checked })} />
           </div>
         </div>
       ))}
       <div>
         <Button size="sm" onClick={() => onChange([...value, { name: "", path: "", read_only: false, shared: false }])}>
           <Plus aria-hidden="true" />
-          Add volume
+          Add storage
         </Button>
       </div>
     </div>
@@ -245,7 +249,7 @@ export interface FileDraft extends FileMount {
 export function unsealedWithoutContent(files: FileDraft[]): FieldErrors {
   const out: FieldErrors = {}
   files.forEach((file, index) => {
-    if (file.storedSecret && !file.secret && file.content === "") out[`files/${index}/content`] = "Type the new contents: a secret file’s stored contents stay sealed when it stops being secret."
+    if (file.storedSecret && !file.secret && file.content === "") out[`files/${index}/content`] = "Enter the new contents: a file that stops being secret doesn’t keep its old contents."
   })
   return out
 }
@@ -257,12 +261,12 @@ export function FilesEditor({ value, onChange, errors = {} }: { value: FileDraft
       {value.map((file, index) => (
         <div key={index} className={styles.listRow} style={cols(1)}>
           <div className={styles.form}>
-            <FormField label="Path in the container" error={errorAt(errors, `files/${index}/path`)}>
+            <FormField label="File path in the app" error={errorAt(errors, `files/${index}/path`)}>
               <TextInput mono value={file.path} onValueChange={(next: string) => update(index, { path: next })} spellCheck={false} placeholder="/etc/app/config.toml" />
             </FormField>
-            <CheckboxField label="Secret" description="Encrypted, delivered through memory, never shown again." checked={Boolean(file.secret)} onCheckedChange={(checked) => update(index, { secret: checked })} />
-            <FormField label="Contents" description={file.secret && file.stored ? "Leave empty to keep the stored contents." : file.storedSecret ? "Required: the stored secret contents aren’t carried over to a non-secret file." : undefined} error={errorAt(errors, `files/${index}/content`) ?? errorAt(errors, `files/${index}/secret`)}>
-              <textarea className={styles.code} value={file.content} onChange={(event) => update(index, { content: event.target.value })} spellCheck={false} name={`file-${index}`} />
+            <CheckboxField label="Secret" description="Stored encrypted. Only people allowed to reveal secrets can read it back." checked={Boolean(file.secret)} onCheckedChange={(checked) => update(index, { secret: checked })} />
+            <FormField label="Contents" description={file.secret && file.stored ? "Leave empty to keep the stored contents." : file.storedSecret ? "Required: a file that stops being secret doesn’t keep its old contents." : undefined} error={errorAt(errors, `files/${index}/content`) ?? errorAt(errors, `files/${index}/secret`)}>
+              <CodeEditor rows={10} value={file.content} onChange={(event) => update(index, { content: event.target.value })} spellCheck={false} name={`file-${index}`} />
             </FormField>
           </div>
           <Button variant="ghost" size="sm" iconOnly aria-label={`Remove file ${file.path || index + 1}`} onClick={() => onChange(value.filter((_, at) => at !== index))}>
@@ -280,22 +284,37 @@ export function FilesEditor({ value, onChange, errors = {} }: { value: FileDraft
   )
 }
 
-export function HookEditor({ label, description, placeholder = 'sh -c "./migrate up"', value, onChange, errors = {}, path }: { label: string; description: string; placeholder?: string; value: Hook | null; onChange: (next: Hook | null) => void; errors?: FieldErrors; path: string }) {
-  const text = joinCommand(value?.command)
+const sameWords = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((word, at) => word === b[at])
+
+// A command as it is typed. What's stored is its words, so the text itself is kept here: written back from the words
+// after every key, a space at the end would vanish before the next word.
+function CommandInput({ command, onCommand, ...props }: { command: readonly string[] | null | undefined; onCommand: (command: string[]) => void } & Omit<ComponentProps<typeof TextInput>, "value" | "defaultValue" | "onValueChange" | "mono">) {
+  const [text, setText] = useState(() => joinCommand(command))
+  // Changed from outside (Discard).
+  if (!sameWords(splitCommand(text), command ?? [])) setText(joinCommand(command))
   return (
-    <div className={styles.formRow}>
+    <TextInput
+      mono
+      spellCheck={false}
+      value={text}
+      onValueChange={(next: string) => {
+        setText(next)
+        onCommand(splitCommand(next))
+      }}
+      {...props}
+    />
+  )
+}
+
+export function HookEditor({ label, description, placeholder = 'sh -c "./migrate up"', value, onChange, errors = {}, path }: { label: string; description: string; placeholder?: string; value: Hook | null; onChange: (next: Hook | null) => void; errors?: FieldErrors; path: string }) {
+  return (
+    <div className={styles.hookRow}>
       <FormField label={label} description={description} error={errorAt(errors, `${path}/command`)}>
-        <TextInput
-          mono
-          value={text}
-          onValueChange={(next: string) => onChange(next.trim() ? { command: splitCommand(next), timeout_seconds: value?.timeout_seconds ?? 300 } : null)}
-          placeholder={placeholder}
-          spellCheck={false}
-        />
+        <CommandInput command={value?.command} onCommand={(command) => onChange(command.length ? { command, timeout_seconds: value?.timeout_seconds ?? 300 } : null)} placeholder={placeholder} />
       </FormField>
       {value ? (
-        <FormField label="Timeout (s)">
-          <NumberField value={value.timeout_seconds ?? 300} onValueChange={(next: number | null) => onChange({ ...value, timeout_seconds: num(next) ?? 300 })} min={1} max={3600} />
+        <FormField label="Time limit">
+          <NumberField unit="seconds" value={value.timeout_seconds ?? 300} onValueChange={(next: number | null) => onChange({ ...value, timeout_seconds: num(next) ?? 300 })} min={1} max={3600} />
         </FormField>
       ) : null}
     </div>

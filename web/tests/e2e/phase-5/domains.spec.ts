@@ -6,7 +6,7 @@ import { Api, defaultOrg, ownerStatePath, sql, unique } from "../support/backend
 import { review, settledPage } from "../support/ui"
 
 // Domains (Phase 5) against the real API: the resource Domains tab, the instance Domains settings (panel domain,
-// bootstrap port, generated names), an environment's generated domains and a server's edge routing. There is no
+// installer’s address, generated addresses), an environment's generated domains and a server's edge routing. There is no
 // agent in this suite, so routing pushes stay pending ("Applying") or fail honestly.
 test.describe.configure({ mode: "serial" })
 
@@ -58,7 +58,7 @@ test.beforeAll(async () => {
 test("Domains tab: list, add with options, field errors, edit and remove", async ({ page }) => {
   await open(page, `/resources/${webId}/domains`)
   const table = page.getByRole("table", { name: "Domains of web" })
-  await expect(table.getByRole("row", { name: /shop\.larchwood\.dev/ })).toContainText("basic auth (1)")
+  await expect(table.getByRole("row", { name: /shop\.larchwood\.dev/ })).toContainText("password prompt (1)")
   await expect(table.getByRole("row", { name: /shop\.larchwood\.dev/ })).toContainText("1 allowed range")
   await review(page, "domains-tab", shots)
 
@@ -67,13 +67,14 @@ test("Domains tab: list, add with options, field errors, edit and remove", async
   await dialog.getByLabel("Domain", { exact: true }).fill("larchwood.dev")
   await dialog.getByLabel("Path prefix").fill("/api")
   await dialog.getByRole("switch", { name: "Remove the prefix" }).click()
-  await dialog.getByLabel("Container port").click()
+  await dialog.getByLabel("Port in the app").click()
   await page.getByRole("option", { name: "9090" }).click()
-  await dialog.getByLabel("Allowed client addresses").fill("not-an-address")
+  await dialog.getByText("Who can visit", { exact: true }).click()
+  await dialog.getByLabel("Allowed IP addresses").fill("not-an-address")
   await review(page, "domains-add-dialog", shots)
   await dialog.getByRole("button", { name: "Add domain" }).click()
-  await expect(dialog.getByText(/an IP address or CIDR/)).toBeVisible()
-  await dialog.getByLabel("Allowed client addresses").fill("")
+  await expect(dialog.getByText(/Enter an IP address or range/)).toBeVisible()
+  await dialog.getByLabel("Allowed IP addresses").fill("")
   await dialog.getByRole("button", { name: "Add domain" }).click()
   await expect(dialog).toBeHidden()
   const added = table.getByRole("row", { name: /larchwood\.dev\/api/ })
@@ -92,7 +93,7 @@ test("Domains tab: list, add with options, field errors, edit and remove", async
   await table.getByRole("row", { name: /shop\.larchwood\.dev/ }).getByRole("button", { name: /Actions for shop\.larchwood\.dev/ }).click()
   await page.getByRole("menuitem", { name: "Edit…" }).click()
   const edit = page.getByRole("dialog", { name: "Edit shop.larchwood.dev" })
-  await expect(edit.getByLabel("Password")).toHaveAttribute("placeholder", "Unchanged")
+  await expect(edit.getByLabel("Password for ops")).toHaveAttribute("placeholder", "Unchanged")
   await review(page, "domains-edit-dialog", shots)
   await edit.getByRole("button", { name: "Cancel" }).click()
 
@@ -102,32 +103,33 @@ test("Domains tab: list, add with options, field errors, edit and remove", async
   await expect(added).toBeHidden()
 })
 
-test("instance settings: panel domain, bootstrap port guard and generated names", async ({ page }) => {
+test("Kubeify settings: dashboard address, installer’s address guard and generated addresses", async ({ page }) => {
   await open(page, "/settings/instance/domains")
-  await expect(page.getByRole("heading", { level: 1, name: "Domains" })).toBeVisible()
-  await page.getByLabel("Domain", { exact: true }).fill("kubeify.larchwood.dev")
-  await page.getByRole("button", { name: "Save panel domain" }).click()
-  await expect(page.getByText("The bootstrap port still serves the dashboard")).toBeVisible()
-  // Disabling the bootstrap port needs a passing check first.
-  await expect(page.getByRole("button", { name: "Disable bootstrap port" })).toHaveAttribute("aria-disabled", "true")
-  await page.getByLabel("Wildcard base").fill("apps.larchwood.dev")
+  await expect(page.getByRole("heading", { level: 1, name: "Addresses" })).toBeVisible()
+  await page.getByLabel("Address", { exact: true }).fill("kubeify.larchwood.dev")
+  await page.getByRole("button", { name: "Save dashboard address" }).click()
+  await page.getByText("Installer’s address", { exact: true }).click()
+  await expect(page.getByText("The installer’s address still serves the dashboard")).toBeVisible()
+  // Turning off the installer’s address needs a passing check first.
+  await expect(page.getByRole("button", { name: "Turn off installer’s address" })).toHaveAttribute("aria-disabled", "true")
+  await page.getByLabel("Domain for generated addresses").fill("apps.larchwood.dev")
   // Apps other suites left waiting for a name (an environment that publishes every app) would be published by the
   // base: then saving asks first, naming how many.
   const owner = await Api.as(ownerStatePath, baseURL)
   const waiting = (await owner.get<{ preview_base_domain: string | null; would_publish: { base: { resources: number } } }>("/instance/routing")).would_publish.base.resources
   await owner.dispose()
-  await page.getByRole("button", { name: "Save generated names" }).click()
+  await page.getByRole("button", { name: "Save generated addresses" }).click()
   if (waiting > 0) await page.getByRole("alertdialog").getByRole("button", { name: "Save and publish" }).click()
-  await expect(page.getByRole("button", { name: "Save generated names" })).toBeDisabled()
+  await expect(page.getByRole("button", { name: "Save generated addresses" })).toHaveCount(0)
   await review(page, "settings-domains", shots)
   // An app's domain cannot become the panel domain.
-  await page.getByLabel("Domain", { exact: true }).fill("shop.larchwood.dev")
-  await page.getByRole("button", { name: "Save panel domain" }).click()
-  await expect(page.getByText(/already routed to an app/)).toBeVisible()
+  await page.getByLabel("Address", { exact: true }).fill("shop.larchwood.dev")
+  await page.getByRole("button", { name: "Save dashboard address" }).click()
+  await expect(page.getByRole("region", { name: "Dashboard address" }).getByText(/An app uses “shop\.larchwood\.dev”/)).toBeVisible()
   // Clean up: no panel domain for later suites.
-  await page.getByLabel("Domain", { exact: true }).fill("")
-  await page.getByRole("button", { name: "Save panel domain" }).click()
-  await expect(page.getByText("The bootstrap port still serves the dashboard")).toBeHidden()
+  await page.getByLabel("Address", { exact: true }).fill("")
+  await page.getByRole("button", { name: "Save dashboard address" }).click()
+  await expect(page.getByText("The installer’s address still serves the dashboard")).toBeHidden()
 })
 
 // Decision n56: every app is private until someone publishes it. Even an environment created after the wildcard
@@ -148,7 +150,7 @@ test("Domains tab: a private app gets a generated name in one click", async ({ p
   await owner.dispose()
   await open(page, `/resources/${appId}/domains`)
   const domains = page.getByRole("region", { name: "Domains" })
-  await expect(domains.getByText(/^Private\. Only resources in staging can reach backoffice/)).toBeVisible()
+  await expect(domains.getByText(/^Private\. Only other apps in staging can reach backoffice/)).toBeVisible()
   await expect(domains.getByText("backoffice:8080", { exact: true })).toBeVisible()
   // One row of actions, one primary; no edge status while the app has no names.
   const generate = domains.getByRole("button", { name: "Generate domain" })
@@ -181,11 +183,11 @@ test("environment settings: generated domains; server settings: edge routing", a
   await expect(toggle).not.toBeChecked()
 
   await open(page, `/servers/${serverId}/settings`)
-  const section = page.getByRole("region", { name: "Domains and edge router" })
+  const section = page.getByRole("region", { name: "Web traffic" })
   await expect(section).toBeVisible()
   await section.getByLabel("Public address").fill("198.51.99.40")
   await section.getByRole("button", { name: "Save address" }).click()
-  await expect(section.getByRole("button", { name: "Save address" })).toBeDisabled()
+  await expect(section.getByRole("button", { name: "Save address" })).toHaveCount(0)
   await review(page, "server-routing", shots)
 })
 
@@ -206,10 +208,10 @@ test("Domains tab: a published port is public, not private", async ({ page }) =>
   await open(page, `/resources/${appId}/domains`)
   const domains = page.getByRole("region", { name: "Domains" })
   await expect(domains.getByText(new RegExp(`^Public on port ${hostPort}\\. Anyone who can reach ${serverName}’s address`))).toBeVisible()
-  await expect(domains.getByText(/Only resources in/)).toHaveCount(0)
+  await expect(domains.getByText(/Only other apps in/)).toHaveCount(0)
   await expect(page.getByText(`Public on port ${hostPort}`, { exact: true }).first()).toBeVisible()
   await open(page, `/resources/${appId}`)
-  await expect(page.getByText(new RegExp(`^Public on port ${hostPort} · at ${serverName}’s address`))).toBeVisible()
+  await expect(page.getByText(new RegExp(`^Public on port ${hostPort} \\(at ${serverName}’s address`))).toBeVisible()
 })
 
 // A compose stack whose service runs on the host's network is public at the server's address, though the stack's
@@ -232,9 +234,9 @@ test("Domains tab: a compose service on the host's network is public", async ({ 
   await owner.dispose()
   await open(page, `/resources/${appId}/domains`)
   const domains = page.getByRole("region", { name: "Domains" })
-  await expect(domains.getByText(new RegExp(`^Public \\(host network\\)\\. The agent service shares the server’s network, so every port it listens on is open at ${serverName}’s address`))).toBeVisible()
-  await expect(domains.getByText(/Only resources in/)).toHaveCount(0)
-  await expect(page.getByText("Public (host network)", { exact: true }).first()).toBeVisible()
+  await expect(domains.getByText(new RegExp(`^Public \\(uses the server’s network\\)\\. The agent service shares the server’s network, so every port it listens on is open at ${serverName}’s address`))).toBeVisible()
+  await expect(domains.getByText(/Only other apps in/)).toHaveCount(0)
+  await expect(page.getByText("Public (uses the server’s network)", { exact: true }).first()).toBeVisible()
 })
 
 // Generating a name can be undone from its toast: the name is removed and the app is private again.
@@ -254,7 +256,7 @@ test("Domains tab: undo a generated name", async ({ page }) => {
   const table = page.getByRole("table", { name: "Domains of drafts" })
   await expect(table.getByRole("row", { name: /^drafts-production-/ })).toBeVisible()
   await page.getByRole("button", { name: "Undo" }).click()
-  await expect(domains.getByText(/^Private\. Only resources in production can reach drafts/)).toBeVisible()
+  await expect(domains.getByText(/^Private\. Only other apps in production can reach drafts/)).toBeVisible()
   expect((await owner.get<{ domains: unknown[] }>(`/resources/${appId}/domains`)).domains).toEqual([])
   await owner.dispose()
 })
@@ -293,21 +295,21 @@ test("Domains tab: an instance admin turns on sslip.io names, after a plain conf
     // The example is the name this app would get: <resource>-<environment>-<project>.
     const storefront = (await owner.get<{ project: { slug: string } }>(`/projects/${projectId}`)).project.slug
     await expect(domains.getByText(`notes-production-${storefront}.203-0-113-7.sslip.io`, { exact: true })).toBeVisible()
-    const useSslip = domains.getByRole("button", { name: "Use sslip.io names" })
+    const useSslip = domains.getByRole("button", { name: "Use instant addresses (sslip.io)" })
     await expect(useSslip).toHaveClass(/primary/)
     await expect(domains.getByRole("button", { name: "Add custom domain" })).not.toHaveClass(/primary/)
     await expect(useSslip.locator("xpath=..").getByRole("button")).toHaveCount(2)
     await review(page, "domains-no-base-admin", shots)
-    await domains.getByRole("button", { name: "Use sslip.io names" }).click()
+    await domains.getByRole("button", { name: "Use instant addresses (sslip.io)" }).click()
     const confirm = page.getByRole("alertdialog")
-    await expect(confirm.getByRole("heading", { name: /^Publish \d+ apps? now\?$/ })).toBeVisible()
+    await expect(confirm.getByRole("heading", { name: /^Make \d+ apps? public now\?$/ })).toBeVisible()
     await expect(confirm).toContainText(`${waitingProject.project.slug} / production / ${waitingApp.slug}`)
     // Cancel changes nothing.
     await confirm.getByRole("button", { name: "Cancel" }).click()
     await expect(confirm).toBeHidden()
     expect((await owner.get<{ sslip_enabled: boolean }>("/instance/routing")).sslip_enabled).toBe(false)
-    await domains.getByRole("button", { name: "Use sslip.io names" }).click()
-    await page.getByRole("alertdialog").getByRole("button", { name: "Use sslip.io names" }).click()
+    await domains.getByRole("button", { name: "Use instant addresses (sslip.io)" }).click()
+    await page.getByRole("alertdialog").getByRole("button", { name: "Use instant addresses" }).click()
     await expect(domains.getByRole("button", { name: "Generate domain" })).toBeVisible()
     expect((await owner.get<{ sslip_enabled: boolean }>("/instance/routing")).sslip_enabled).toBe(true)
     // This app stays private; the waiting one gets its name within seconds.

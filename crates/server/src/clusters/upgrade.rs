@@ -43,8 +43,7 @@ pub async fn plan(
         })?;
     if ClusterKind::parse(&c.kind) != Some(ClusterKind::K3s) {
         return Err(CoreError::Conflict(
-            "imported clusters are upgraded by whoever runs them; Kubeify only reads their nodes"
-                .into(),
+            "Upgrade an imported cluster where it runs. Kubeify can only view its servers.".into(),
         ));
     }
     if k3s::release(version).is_none() {
@@ -138,7 +137,7 @@ pub async fn run(run: &Run, version: &str, steps: &[UpgradeStep]) -> Result<(), 
         pool,
         run.cluster,
         "upgrading",
-        &format!("upgrading to {version}"),
+        &format!("Updating to {version}"),
     )
     .await?;
     let total = steps.len().max(1);
@@ -150,7 +149,7 @@ pub async fn run(run: &Run, version: &str, steps: &[UpgradeStep]) -> Result<(), 
             .ok_or_else(|| OpError("the cluster no longer exists".into()))?;
         let rec = db::get_node(pool, run.cluster, &step.node)
             .await?
-            .ok_or_else(|| OpError(format!("no node {}", step.node)))?;
+            .ok_or_else(|| OpError(format!("Kubeify couldn’t find server {}.", step.node)))?;
         let client = kube_access::client(&run.state, run.cluster).await?;
         // Already there (a resumed upgrade).
         let api: Api<Node> = Api::all(client.clone());
@@ -163,7 +162,7 @@ pub async fn run(run: &Run, version: &str, steps: &[UpgradeStep]) -> Result<(), 
         run.step(
             Some(percent),
             Some(&step.node),
-            &format!("Draining {}", step.node),
+            &format!("Moving apps off {}", step.node),
         )
         .await;
         let cancel = run.cancel_token();
@@ -174,7 +173,7 @@ pub async fn run(run: &Run, version: &str, steps: &[UpgradeStep]) -> Result<(), 
             return Err(stop(
                 run,
                 &step.node,
-                &format!("draining {} failed: {e}", step.node),
+                &format!("Kubeify couldn’t move apps off {}. Details: {e}", step.node),
             )
             .await);
         }
@@ -195,8 +194,17 @@ pub async fn run(run: &Run, version: &str, steps: &[UpgradeStep]) -> Result<(), 
         if let Err(e) = upgraded {
             let rolled = rollback(run, &cluster, &rec, step.from.as_deref()).await;
             let msg = match rolled {
-                Ok(v) => format!("{}: {} — rolled back to {v}", step.node, e.0),
-                Err(r) => format!("{}: {} — rollback failed too: {}", step.node, e.0, r.0),
+                Ok(v) => format!(
+                    "{}: {}. Rolled back to {v}.",
+                    step.node,
+                    e.0.trim_end().trim_end_matches('.')
+                ),
+                Err(r) => format!(
+                    "{}: {}. The rollback also failed. Details: {}",
+                    step.node,
+                    e.0.trim_end().trim_end_matches('.'),
+                    r.0
+                ),
             };
             return Err(stop(run, &step.node, &msg).await);
         }
@@ -250,7 +258,7 @@ async fn stop(run: &Run, node: &str, msg: &str) -> OpError {
         &run.state.pool,
         run.cluster,
         "degraded",
-        &format!("upgrade stopped: {msg}"),
+        &format!("Update stopped: {msg}"),
     )
     .await;
     run.event(

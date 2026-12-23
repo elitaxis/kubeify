@@ -26,12 +26,12 @@ export interface EnvironmentSummary {
 export function summarize(resources: readonly Resource[] | undefined): EnvironmentSummary {
   if (!resources) return { tone: "idle", status: "Loading…" }
   const live = resources.filter((item) => item.kind !== "volume")
-  if (live.length === 0) return { tone: "idle", status: resources.length ? "Volumes only" : "No resources", detail: resources.length ? plural(resources.length, "resource") : undefined }
+  if (live.length === 0) return { tone: "idle", status: resources.length ? "Storage only" : "No resources", detail: resources.length ? plural(resources.length, "resource") : undefined }
   const states = live.map((item) => item.status?.state)
   const count = (state: string) => states.filter((value) => value === state).length
   const detail = plural(resources.length, "resource")
   if (count("failed")) return { tone: "danger", status: `${count("failed")} failing`, detail }
-  if (count("degraded")) return { tone: "warning", status: `${count("degraded")} degraded`, detail }
+  if (count("degraded")) return { tone: "warning", status: `${count("degraded")} partly working`, detail }
   if (count("running") === live.length) return { tone: "success", status: "All running", detail }
   const notDeployed = live.filter((item) => !item.current_deployment_id).length
   if (notDeployed === live.length) return { tone: "idle", status: "Not deployed yet", detail }

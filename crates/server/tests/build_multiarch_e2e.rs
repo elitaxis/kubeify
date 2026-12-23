@@ -447,14 +447,8 @@ async fn two_platforms_build_natively_on_two_servers_into_one_index() {
     let dep = &d["deployment"];
     assert_eq!(dep["state"], "succeeded", "{d}\n{log}");
     // Two builds, one per server, logged with their platform; then the index.
-    assert!(
-        log.contains("building linux/amd64 on server app-amd64"),
-        "{log}"
-    );
-    assert!(
-        log.contains("building linux/386 on server builder-386"),
-        "{log}"
-    );
+    assert!(log.contains("Building linux/amd64 on app-amd64"), "{log}");
+    assert!(log.contains("Building linux/386 on builder-386"), "{log}");
     assert!(log.contains("[linux/386] "), "{log}");
     assert!(log.contains("[linux/amd64] "), "{log}");
     let index_line = log

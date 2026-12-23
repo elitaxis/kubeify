@@ -304,13 +304,18 @@ pub(super) fn check_cache_ref(
     r: &str,
     registry: &pb::BuildRegistry,
 ) -> Result<(), super::RuntimeError> {
-    let bad = |m: &str| super::RuntimeError::new("invalid_command", format!("cache ref: {m}"));
+    let bad = |m: &str| {
+        super::RuntimeError::new(
+            "invalid_command",
+            format!("Check the image for shared build files. {m}"),
+        )
+    };
     let parsed = kubeify_core::validate::ImageRef::parse(r).map_err(|e| bad(&e.to_string()))?;
     if parsed.registry() != registry.address {
-        return Err(bad("not on the registry the build pushes to"));
+        return Err(bad("Use the same image registry as the build."));
     }
     if parsed.digest().is_some() || r.contains('@') {
-        return Err(bad("pinned by digest"));
+        return Err(bad("Choose a version tag instead of an exact version."));
     }
     Ok(())
 }
@@ -409,7 +414,7 @@ pub(super) async fn local_args(
                 args.extend(["--import-cache".into(), format!("type=local,src={fdir}")]);
                 report.log(
                     pb::log_chunk::Stream::System,
-                    "[cache] no cache for this branch yet: starting from the default branch's",
+                    "[cache] No saved files for this branch yet. Using files from the default branch.",
                 );
                 imported = true;
             }
@@ -456,15 +461,15 @@ pub(super) async fn finish_image(
     let warn = |what: &str, why: &str| {
         report.log(
             pb::log_chunk::Stream::System,
-            &format!("[cache] warning{label}: {what}: {why}; the build went on without it"),
+            &format!("[cache] Warning{label}: {what}. The build continued without shared files. Details: {why}"),
         );
     };
     if let Some(plan) = registry_plan {
         if let Some(e) = &import_err {
-            warn("the shared build cache could not be read", e);
+            warn("Kubeify couldn’t read the shared build files", e);
         }
         if let Some(e) = &export_err {
-            warn("the shared build cache could not be saved", e);
+            warn("Kubeify couldn’t save the shared build files", e);
         }
         let exported = plan.export.is_some() && export_err.is_none();
         let size = match (&plan.export, exported) {

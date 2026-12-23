@@ -189,7 +189,7 @@ pub fn on_start(paths: &Paths, stop: CancellationToken) -> Option<String> {
             format!(": {}", m.error)
         };
         return Some(format!(
-            "the agent update from {} to {} was rolled back; the agent runs {VERSION} again{why}",
+            "The Kubeify agent update from {} to {} rolled back. The server runs {VERSION} again{why}",
             m.from, m.to
         ));
     }
@@ -250,7 +250,7 @@ fn arm_watchdog(paths: &Paths, stop: CancellationToken) {
                 continue;
             }
             let error = format!(
-                "the new agent did not reach the control plane within {} s",
+                "the new Kubeify agent didn’t connect to the main Kubeify server within {} seconds",
                 CONFIRM_WITHIN.as_secs()
             );
             tracing::error!("{error}; restoring the previous agent binary");
@@ -318,8 +318,7 @@ pub fn guard(
         &Marker {
             state: "rolled_back".into(),
             error: format!(
-                "the new agent did not reach the control plane within {} s (it may crash at \
-                 start); the update guard restored the previous binary",
+                "The new Kubeify agent didn’t connect to the main Kubeify server within {} seconds. It may have crashed on startup. Kubeify restored the previous version.",
                 CONFIRM_WITHIN.as_secs()
             ),
             ..m
@@ -517,9 +516,12 @@ impl SelfUpdater {
         version: &str,
         source: &str,
     ) -> Result<manifest::Manifest, Failure> {
-        let version: Version = version
-            .parse()
-            .map_err(|_| fail("invalid_command", format!("'{version}' is not a version")))?;
+        let version: Version = version.parse().map_err(|_| {
+            fail(
+                "invalid_command",
+                format!("Enter a valid version instead of “{version}”."),
+            )
+        })?;
         let key = self.key(Some(source))?;
         manifest::verify(bytes, signature, &key, Some(&version))
             .map_err(|e| fail("release_untrusted", e.to_string()))
@@ -585,15 +587,14 @@ impl SelfUpdater {
         if !self.systemd {
             return Err(fail(
                 "unsupported",
-                "this host has no systemd: run `kubeify update` on it instead",
+                "This server doesn’t have systemd. Run `kubeify update` on the server.",
             ));
         }
         if !self.cli.is_file() {
             return Err(fail(
                 "cli_missing",
                 format!(
-                    "{} is not installed on this host (install it with install.sh), so the \
-                     control plane cannot be updated from here",
+                    "Install {} on this server with install.sh before updating the main Kubeify server from here.",
                     self.cli.display()
                 ),
             ));
@@ -721,7 +722,7 @@ impl SelfUpdater {
         Ok(pb::SelfUpdateHostReport {
             run_id: c.run_id.clone(),
             state: "succeeded".into(),
-            detail: format!("recorded that the contract migrations of {v} ran"),
+            detail: format!("Recorded the final database changes for {v}."),
             version: v.to_string(),
             ..Default::default()
         })
@@ -764,7 +765,7 @@ impl SelfUpdater {
             if started_long_ago {
                 r.state = "failed".into();
                 if r.detail.is_empty() {
-                    r.detail = "the update process ended without reporting a result".into();
+                    r.detail = "The update ended without reporting a result.".into();
                 }
             }
         }
@@ -830,7 +831,7 @@ impl SelfUpdater {
             if std::time::Instant::now() >= deadline {
                 return Err(fail(
                     "busy",
-                    "another agent update or rollback is in progress on this host",
+                    "Wait for the current agent update or rollback to finish.",
                 ));
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -851,9 +852,7 @@ impl SelfUpdater {
             return Err(fail(
                 "busy",
                 format!(
-                    "the agent update from {} to {} has not confirmed yet (the new agent \
-                     confirms when it reaches the control plane, or the previous one comes back \
-                     within {} s); try again after that",
+                    "The Kubeify agent is still updating from {} to {}. Try again once it connects to the main Kubeify server or the previous version returns within {} seconds.",
                     m.from,
                     m.to,
                     CONFIRM_WITHIN.as_secs()
@@ -912,7 +911,7 @@ impl SelfUpdater {
             return Err(fail(
                 "spawn_failed",
                 format!(
-                    "cannot arm the update guard (systemd-run: {}); the update was not applied",
+                    "Kubeify skipped the update because it couldn’t set up automatic rollback. Details from systemd-run: {}",
                     String::from_utf8_lossy(&out.stderr).trim()
                 ),
             ));
@@ -927,7 +926,7 @@ impl SelfUpdater {
         if !prev.is_file() {
             return Err(fail(
                 "not_found",
-                "no previous agent binary is kept on this host",
+                "This server has no previous agent version to restore.",
             ));
         }
         restore_previous(&self.paths, &self.binary).map_err(|e| fail("io", e))?;
@@ -953,8 +952,7 @@ fn check_not_older(to: &Version) -> Result<(), Failure> {
         return Err(fail(
             "downgrade_refused",
             format!(
-                "release {to} is older than this agent ({running}); an agent update never \
-                 installs an older release (roll back with the explicit rollback command)"
+                "Version {to} is older than the installed agent ({running}). Use the rollback command to restore an older version."
             ),
         ));
     }

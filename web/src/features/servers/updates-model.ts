@@ -31,13 +31,30 @@ const stepLabels: Record<string, Tone> = {
   cancelled: "idle",
 }
 
+const stepNames: Record<string, string> = {
+  pending: "Waiting",
+  running: "Running",
+  succeeded: "Done",
+  failed: "Failed",
+  rolled_back: "Rolled back",
+  skipped: "Skipped",
+  cancelled: "Cancelled",
+}
+
+export function stepLabel(state: string): string {
+  return stepNames[state] ?? state.replaceAll("_", " ")
+}
+
 export function stepTone(state: string): Tone {
   return stepLabels[state] ?? "idle"
 }
 
+// An item's label after another word: "Update web router", but "Update Docker".
+export const inSentence = (label: string) => (/^(Operating system|Kernel|Web router|Main Kubeify)/.test(label) ? label.charAt(0).toLowerCase() + label.slice(1) : label)
+
 export function runSummary(run: Pick<HostUpdateRun, "kind" | "items">): string {
-  if (run.kind === "reboot") return "Reboot"
-  const labels = run.items.map((i) => (i.component === "os" && i.packages.length > 0 ? `${i.packages.length === 1 ? i.packages[0]?.name : `${i.packages.length} OS packages`}` : i.label))
+  if (run.kind === "reboot") return "Restart"
+  const labels = run.items.map((i) => (i.component === "os" && i.packages.length > 0 ? `${i.packages.length === 1 ? i.packages[0]?.name : `${i.packages.length} operating system packages`}` : i.label))
   return labels.join(", ")
 }
 
@@ -70,6 +87,13 @@ export function updatable(items: readonly UpdateItem[]): UpdateItem[] {
   return items.filter((i) => i.action === "update" && i.update_available)
 }
 
+const pruneKinds: Record<string, string> = { image: "Image", container: "Container", volume: "Storage volume", build_cache: "Build cache" }
+
+// What kind of Docker object a disk clean-up candidate is, in words.
+export function kindLabel(kind: string): string {
+  return pruneKinds[kind] ?? kind.replaceAll("_", " ")
+}
+
 export function volumePhrase(n: number): string {
   return n === 1 ? "delete 1 volume" : `delete ${n} volumes`
 }
@@ -77,4 +101,10 @@ export function volumePhrase(n: number): string {
 export function shortVersion(v: string | null | undefined): string {
   if (!v) return "—"
   return v
+}
+
+// The plan's notes arrive as plain sentences from the API and are shown as they are; the planned outage is left out
+// because the dialog lists what stops.
+export function planNote(note: string): string | null {
+  return note.startsWith("Planned outage") ? null : note
 }

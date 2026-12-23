@@ -29,15 +29,16 @@ test("instance admins change the key rotation interval on the Private network pa
   await page.goto("/settings")
   await settledPage(page)
   // Instance settings are their own group, below the organization's in the same list.
-  await page.getByRole("navigation", { name: "Settings" }).getByRole("list", { name: "Instance" }).getByRole("link", { name: "Private network" }).click()
+  await page.getByRole("navigation", { name: "Settings" }).getByRole("list", { name: "Kubeify" }).getByRole("link", { name: "Private network" }).click()
   await expect(page).toHaveURL(/\/settings\/instance\/network$/)
   await expect(page.getByRole("heading", { level: 1, name: "Private network" })).toBeVisible()
   await expect(page.getByRole("definition").filter({ hasText: "WireGuard (built in)" })).toBeVisible()
   // No server has an address yet, so the range is still editable.
-  await expect(page.getByLabel("Overlay range")).toHaveValue(before.overlay_cidr ?? "")
+  await expect(page.getByLabel("Address range")).toHaveValue(before.overlay_cidr ?? "")
 
+  // Nothing changed yet, so there is no Save to press.
   const save = page.getByRole("button", { name: "Save" })
-  await expect(save).toBeDisabled()
+  await expect(save).toHaveCount(0)
   await expect(page.getByRole("switch", { name: "Rotate keys automatically" })).toBeChecked()
   await review(page, "instance-network", phaseTwoShots)
 
@@ -46,7 +47,7 @@ test("instance admins change the key rotation interval on the Private network pa
   await every.blur()
   await expect(save).toBeEnabled()
   await save.click()
-  await expect(page.getByText("Private network settings saved")).toBeVisible()
+  await expect(page.locator("[data-save-bar]").getByText("Saved. Servers pick up the change within seconds.")).toBeVisible()
   await expect.poll(async () => (await owner.get<MeshSettings>("/mesh")).rotation_interval_secs).toBe(14 * DAY)
 
   await page.reload()
@@ -103,7 +104,7 @@ test("a Tailscale mesh shows its login server, tags and a write-only auth key", 
   await expect(page.getByLabel("Login server")).toHaveValue("https://headscale.larchwood.example")
   await expect(page.getByText("tag:prod")).toBeVisible()
   await expect(page.getByRole("switch", { name: "Rotate keys automatically" })).toHaveCount(0)
-  await expect(page.getByLabel("Overlay range")).toHaveCount(0)
+  await expect(page.getByLabel("Address range")).toHaveCount(0)
   await expect(page.getByText("Set", { exact: true })).toBeVisible()
   await expect(page.getByLabel("Auth key", { exact: true })).toHaveCount(0)
   await review(page, "instance-network-tailscale", phaseTwoShots)
@@ -138,7 +139,7 @@ test("the stored Tailscale auth key can be removed, after a confirmation", async
   await settledPage(page)
   await page.getByRole("button", { name: "Remove auth key" }).click()
   const confirm = page.getByRole("alertdialog", { name: "Remove the stored auth key?" })
-  await expect(confirm).toContainText("New servers can’t join the tailnet")
+  await expect(confirm).toContainText("New servers can’t join it until you set a key again.")
   // Cancelling sends nothing.
   await confirm.getByRole("button", { name: "Cancel" }).click()
   await expect(confirm).toBeHidden()
@@ -146,7 +147,7 @@ test("the stored Tailscale auth key can be removed, after a confirmation", async
   await page.getByRole("button", { name: "Remove auth key" }).click()
   await review(page, "instance-network-remove-key", phaseTwoShots)
   await confirm.getByRole("button", { name: "Remove key" }).click()
-  await expect(page.getByText("Removed the Tailscale auth key")).toBeVisible()
+  await expect(confirm).toBeHidden()
   expect(sent).toEqual([{ tailscale_auth_key: "" }])
   // No key stored now: the field to set one is shown instead of "Set".
   await expect(page.getByLabel("Auth key", { exact: true })).toBeVisible()
@@ -174,7 +175,7 @@ for (const theme of ["light", "dark"] as const) {
     await useSavedTheme(page, theme, "/settings/instance/network")
     await settledPage(page)
     // The bootstrap fallback is called out.
-    await expect(page.getByText("The control endpoint is still public")).toBeVisible()
+    await expect(page.getByText("Servers still connect over the public join port")).toBeVisible()
     await page.getByRole("button", { name: "Remove auth key" }).click()
     await expect(page.getByRole("alertdialog")).toBeVisible()
     await page.waitForTimeout(300)
@@ -209,7 +210,7 @@ test("people who aren't instance admins don't get the page", async ({ browser },
   await settledPage(page)
   // The gate follows the effective instance:servers permission and says why in one line.
   await expect(page.getByText("You can’t change the private network.")).toBeVisible()
-  await expect(page.getByText("Instance admins manage it.")).toBeVisible()
+  await expect(page.getByText("Kubeify admins manage it.")).toBeVisible()
   await expect(page.getByRole("button", { name: "Save" })).toHaveCount(0)
   const response = await page.request.get("/api/v1/mesh")
   expect(response.status()).toBe(403)
@@ -240,6 +241,6 @@ test("people who aren't instance admins don't get the page", async ({ browser },
   await page.reload()
   await settledPage(page)
   await expect(page.getByText("You can’t change the private network.")).toHaveCount(0)
-  await expect(page.getByRole("button", { name: "Save" })).toBeVisible()
+  await expect(page.getByRole("switch", { name: "Rotate keys automatically" })).toBeVisible()
   await context.close()
 })

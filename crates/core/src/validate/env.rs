@@ -28,19 +28,19 @@ pub const RESERVED_PREFIX: &str = "KUBEIFY_";
 #[non_exhaustive]
 pub enum EnvVarNameError {
     /// Empty input.
-    #[error("variable name is empty")]
+    #[error("Enter a variable name.")]
     Empty,
     /// Too long.
-    #[error("variable name is {0} characters long; the maximum is 255")]
+    #[error("This variable name has {0} characters. Shorten it to 255 or fewer.")]
     TooLong(usize),
     /// Starts with a digit.
-    #[error("variable name must not start with a digit")]
+    #[error("Start the variable name with a letter or underscore.")]
     LeadingDigit,
     /// Invalid character.
-    #[error("variable name contains '{0}'; only letters, digits and '_' are allowed")]
+    #[error("Remove “{0}” from the variable name. Use only letters, numbers and underscores.")]
     InvalidChar(char),
     /// Uses the reserved prefix.
-    #[error("variable names starting with KUBEIFY_ are reserved for the platform")]
+    #[error("Kubeify reserves names starting with KUBEIFY_. Choose another variable name.")]
     Reserved,
 }
 

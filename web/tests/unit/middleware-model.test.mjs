@@ -40,7 +40,8 @@ test("every kind sends typed fields only", () => {
   assert.equal(summary(headers), "2 headers")
   const redirect = configFrom({ ...emptyDraft("redirect_regex"), regex: "^https://old/(.*)", replacement: "https://new/${1}" })
   assert.equal(redirect.permanent, true)
-  assert.equal(kindLabel("ip_allow_list"), "IP allowlist")
+  assert.equal(kindLabel("ip_allow_list"), "Allowed IP addresses")
+  assert.equal(summary({ type: "rate_limit", average: 5, burst: 10 }), "5 requests per second per visitor, short bursts up to 10")
 })
 
 test("middlewares are reordered without losing any", () => {
@@ -52,9 +53,9 @@ test("middlewares are reordered without losing any", () => {
 
 test("backend and DNS copy", () => {
   assert.equal(upstreamLabel("http", false), null)
-  assert.equal(upstreamLabel("https", false), "HTTPS backend")
-  assert.equal(upstreamLabel("https", true), "HTTPS backend (certificate not checked)")
-  assert.match(dnsInstruction("prod.example.com", true), /CNAME record; every Kubeify server routes it/)
+  assert.equal(upstreamLabel("https", false), "HTTPS to the app")
+  assert.equal(upstreamLabel("https", true), "HTTPS to the app (certificate not checked)")
+  assert.match(dnsInstruction("prod.example.com", true), /CNAME record for the name pointing at prod\.example\.com\. Every Kubeify server then routes it/)
   assert.match(dnsInstruction(null, true), /any Kubeify server/)
-  assert.match(dnsInstruction(null, false), /this resource’s server/)
+  assert.match(dnsInstruction(null, false), /this app’s server/)
 })

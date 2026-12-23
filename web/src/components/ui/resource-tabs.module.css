@@ -19,7 +19,9 @@
   flex: none;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-3) 0;
+  /* The fill reaches past the label without moving it: the strip keeps its left edge. */
+  padding: var(--space-3) var(--space-2);
+  margin-inline: calc(var(--space-2) * -1);
   border: 0;
   background: transparent;
   color: var(--color-text-2);
@@ -28,12 +30,22 @@
   text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
-  transition: color var(--duration-fast) ease;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
 }
 
 .tab:hover,
 .tab[data-selected] {
   color: var(--color-text);
+}
+
+.tab:hover:not([data-selected]) {
+  background: var(--color-fill-hover);
+}
+
+.tab:active {
+  background: var(--color-fill-current);
 }
 
 .tab[data-selected] {
@@ -58,8 +70,8 @@
 .indicator {
   position: absolute;
   bottom: 0;
-  left: var(--active-tab-left);
-  width: var(--active-tab-width);
+  left: calc(var(--active-tab-left) + var(--space-2));
+  width: calc(var(--active-tab-width) - var(--space-2) * 2);
   z-index: 1;
   height: 2px;
   background: var(--color-ink);

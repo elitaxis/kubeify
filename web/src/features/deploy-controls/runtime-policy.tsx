@@ -1,5 +1,7 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
+import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import Link from "next/link"
 import { useState } from "react"
@@ -9,7 +11,7 @@ import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { notify } from "@/components/ui/toast"
+import { startSave } from "@/components/ui/save-result"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
@@ -34,14 +36,14 @@ export function OrgRuntimePolicyScreen() {
           id="runtime-policy"
           title="Defaults for every project"
           layout="aside"
-          description="Checked before any workload starts; a deploy that breaks a rule is refused and names it. Projects can be stricter; only people who can change these settings can loosen a rule for one project."
+          description="Checked before an app starts. A deploy that breaks a rule is blocked and names the rule. Projects can add stricter rules."
         >
           {policy.error && !policy.data ? (
-            <LoadError error={policy.error} onRetry={() => policy.reload()} what="the runtime policy" />
+            <LoadError error={policy.error} onRetry={() => policy.reload()} what="the safety rules" />
           ) : !policy.data || perms.loading ? (
-            <SkeletonLines lines={6} label="Loading the runtime policy…" />
+            <SkeletonLines lines={6} label="Loading the safety rules…" />
           ) : (
-            <OrgPolicyForm key={JSON.stringify(policy.data)} data={policy.data} path={path} canEdit={perms.can("settings:manage")} />
+            <KeepDraft version={JSON.stringify(policy.data)}><OrgPolicyForm data={policy.data} path={path} canEdit={perms.can("settings:manage")} /></KeepDraft>
           )}
         </Section>
       </SettingsBody>
@@ -56,24 +58,25 @@ function OrgPolicyForm({ data, path, canEdit }: { data: RuntimePolicy; path: str
   return (
     <form
       className={styles.form}
-      aria-label="Organization runtime policy"
+      aria-label="Organization safety rules"
       onSubmit={async (event) => {
         event.preventDefault()
+        const attempt = startSave(event)
         setPending(true)
         try {
           await api.put(path, draft)
-          notify.success("Runtime policy saved", { description: "It applies from the next deploy." })
+          attempt.saved("They apply from the next deploy.")
           await invalidate(path, (key) => key.endsWith("/runtime-policy"))
         } catch (caught) {
-          notify.error("Couldn’t save the runtime policy", { description: errorMessage(caught) })
+          attempt.failed(errorMessage(caught))
         } finally {
           setPending(false)
         }
       }}
     >
-      {!canEdit ? <p className={styles.note}>Ask an admin to change it.</p> : null}
+      {!canEdit ? <p className={styles.note}>Ask an organization admin to change them.</p> : null}
       <p className={styles.note}>
-        Privileged containers, the host network, host paths and runtime sockets give root on the machine, so turning those rules off takes effect only on servers and clusters an instance admin made exclusive to this organization (Exclusive use, in the server’s settings). On shared ones they always apply. Paths under /proc, /sys and /dev are never mounted.
+        The first four rules protect the server itself. Turning one off only takes effect on servers and clusters a Kubeify admin has set aside for this organization (“Exclusive use” in the server’s settings). On shared ones they always apply.
       </p>
       <ul className={styles.policyList} aria-label="Rules">
         {policyRules.map((rule) => (
@@ -82,13 +85,7 @@ function OrgPolicyForm({ data, path, canEdit }: { data: RuntimePolicy; path: str
           </li>
         ))}
       </ul>
-      {canEdit ? (
-        <div className={styles.actions}>
-          <Button type="submit" variant="primary" disabled={!dirty || pending} aria-busy={pending || undefined}>
-            Save runtime policy
-          </Button>
-        </div>
-      ) : null}
+      <SaveBar canEdit={canEdit} dirty={dirty} pending={pending} primary saveLabel="Save safety rules" />
     </form>
   )
 }
@@ -103,14 +100,14 @@ export function ProjectPolicyScreen({ projectId }: { projectId: string }) {
     const missing = detail.error instanceof ApiError && detail.error.status === 404
     return (
       <>
-        <PageHeader title="Runtime policy and quota" trail={trail} />
+        <PageHeader title="Safety rules and limits" trail={trail} />
         {missing ? <Notice title="This project doesn’t exist, or you don’t have access to it." /> : <LoadError error={detail.error} onRetry={() => detail.reload()} what="the project" />}
       </>
     )
   }
   return (
     <>
-      <PageHeader title="Runtime policy and quota" trail={trail} description={project ? `Rules and limits for every environment of ${project.name}.` : undefined} />
+      <PageHeader title="Safety rules and limits" trail={trail} description={project ? `For every environment of ${project.name}.` : undefined} />
       {!project || perms.loading ? (
         <SkeletonLines lines={8} label="Loading…" />
       ) : (
@@ -129,7 +126,7 @@ function ProjectPolicySection({ projectId, canEdit, canLoosen }: { projectId: st
   return (
     <Section
       id="runtime-policy"
-      title="Runtime policy"
+      title="Safety rules"
       layout="aside"
       description={
         <>
@@ -137,16 +134,16 @@ function ProjectPolicySection({ projectId, canEdit, canLoosen }: { projectId: st
           <Link href={"/settings/runtime-policy" as Route} className="link">
             organization’s defaults
           </Link>
-          . This project can be stricter; loosening a rule the organization blocks needs an organization admin.
+          . Rules that differ from them are marked. This project can be stricter, and only an organization admin can allow what the organization blocks.
         </>
       }
     >
       {policy.error && !policy.data ? (
-        <LoadError error={policy.error} onRetry={() => policy.reload()} what="the runtime policy" />
+        <LoadError error={policy.error} onRetry={() => policy.reload()} what="the safety rules" />
       ) : !policy.data ? (
-        <SkeletonLines lines={6} label="Loading the runtime policy…" />
+        <SkeletonLines lines={6} label="Loading the safety rules…" />
       ) : (
-        <ProjectPolicyForm key={JSON.stringify(policy.data.overrides)} data={policy.data} path={path} canEdit={canEdit} canLoosen={canLoosen} />
+        <KeepDraft version={JSON.stringify(policy.data.overrides)}><ProjectPolicyForm data={policy.data} path={path} canEdit={canEdit} canLoosen={canLoosen} /></KeepDraft>
       )}
     </Section>
   )
@@ -160,23 +157,24 @@ function ProjectPolicyForm({ data, path, canEdit, canLoosen }: { data: ProjectPo
   return (
     <form
       className={styles.form}
-      aria-label="Project runtime policy"
+      aria-label="Project safety rules"
       onSubmit={async (event) => {
         event.preventDefault()
+        const attempt = startSave(event)
         setPending(true)
         try {
           const body = Object.fromEntries(policyRules.map((rule) => [rule.key, overrides[rule.key] ?? null]))
           await api.put(path, body)
-          notify.success("Runtime policy saved", { description: "It applies from the next deploy." })
+          attempt.saved("They apply from the next deploy.")
           await invalidate(path)
         } catch (caught) {
-          notify.error("Couldn’t save the runtime policy", { description: errorMessage(caught) })
+          attempt.failed(errorMessage(caught))
         } finally {
           setPending(false)
         }
       }}
     >
-      {!canEdit ? <p className={styles.note}>Ask an admin to change it.</p> : null}
+      {!canEdit ? <p className={styles.note}>Ask an organization admin to change them.</p> : null}
       <ul className={styles.policyList} aria-label="Rules">
         {policyRules.map((rule) => {
           const orgValue = data.org[rule.key]
@@ -188,7 +186,7 @@ function ProjectPolicyForm({ data, path, canEdit, canLoosen }: { data: ProjectPo
           const lockedOn = effective && orgValue && !canLoosen
           const disabled = !canEdit || Boolean(lockedOn)
           return (
-            <li key={rule.key} className={styles.policyRow}>
+            <li key={rule.key} className={`${styles.policyRow} ${styles.policyRowReset}`}>
               <div>
                 <SwitchField
                   label={rule.label}
@@ -196,10 +194,9 @@ function ProjectPolicyForm({ data, path, canEdit, canLoosen }: { data: ProjectPo
                     <>
                       {rule.help}
                       <span className={styles.policyMeta}>
-                        <span>Organization: {orgValue ? "on" : "off"}</span>
-                        <span>{override === null ? "Inherited" : override === orgValue ? "Set here (same as organization)" : override ? "Stricter here" : "Loosened here"}</span>
-                        {loosens || wasLoosened ? <span className={styles.loosened}>Loosened: only organization admins can keep or change this.</span> : null}
-                        {lockedOn && canEdit && !loosens ? <span>Turning it off needs an organization admin.</span> : null}
+                        {override === null ? null : <span>{override === orgValue ? `Set here, same as the organization (${orgValue ? "on" : "off"})` : override ? "Stricter here than in the organization" : "Looser here than in the organization"}</span>}
+                        {loosens || wasLoosened ? <span className={styles.loosened}>Only an organization admin can keep or change this.</span> : null}
+                        {lockedOn && canEdit && !loosens ? <span>Only an organization admin can turn it off.</span> : null}
                       </span>
                     </>
                   }
@@ -217,13 +214,7 @@ function ProjectPolicyForm({ data, path, canEdit, canLoosen }: { data: ProjectPo
           )
         })}
       </ul>
-      {canEdit ? (
-        <div className={styles.actions}>
-          <Button type="submit" variant="primary" disabled={!dirty || pending} aria-busy={pending || undefined}>
-            Save runtime policy
-          </Button>
-        </div>
-      ) : null}
+      <SaveBar canEdit={canEdit} dirty={dirty} pending={pending} primary saveLabel="Save safety rules" />
     </form>
   )
 }

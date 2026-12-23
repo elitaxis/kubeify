@@ -505,7 +505,8 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   instance_permissions?: [...], expires_in_days, current_password? |
   totp_code?}` → `201 {token, ...}` (show `token` once; re-authentication
   as for TOTP; offer only `GET /me/permissions` → `held_anywhere`, others
-  get `422` with code `permission_not_held`; `resource_id` limits the token
+  get `422` with code `permission_not_held`; the dashboard shows permissions
+  as phrases, their names are in `GET /permissions` and `docs/security.md`; `resource_id` limits the token
   to one resource, see "Customer domains" below); `DELETE /me/tokens/{id}`. While the instance requires
   2FA, the tokens of a user without TOTP or a passkey are refused with
   `403 reason: two_factor_setup_required` until they enroll.

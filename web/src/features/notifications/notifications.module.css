@@ -86,3 +86,31 @@
     padding-left: 0;
   }
 }
+
+.nowrap {
+  white-space: nowrap;
+}
+
+/* The time of a message sits under its title on phones, where the Time column is gone. */
+.narrowTime {
+  display: none;
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}
+
+@media (max-width: 56.25rem) {
+  .narrowTime {
+    display: block;
+    margin-top: var(--space-1);
+  }
+
+  .wrapStatus[data-tone] {
+    align-items: flex-start;
+    white-space: normal;
+  }
+
+  .wrapStatus > [data-status-dot] {
+    margin-top: calc((var(--leading-sm) - 6px) / 2);
+  }
+}

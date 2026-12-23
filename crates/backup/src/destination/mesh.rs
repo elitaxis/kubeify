@@ -180,8 +180,11 @@ fn chain(tls: &MeshTls) -> Vec<CertificateDer<'static>> {
 }
 
 fn key(tls: &MeshTls) -> Result<PrivateKeyDer<'static>, DestinationError> {
-    PrivateKeyDer::try_from(tls.key.to_vec())
-        .map_err(|e| DestinationError::Config(format!("node key: {e}")))
+    PrivateKeyDer::try_from(tls.key.to_vec()).map_err(|e| {
+        DestinationError::Config(format!(
+            "Kubeify couldn’t read the server key. Details: {e}"
+        ))
+    })
 }
 
 /// URI SANs of a certificate.
@@ -345,8 +348,9 @@ impl std::fmt::Debug for ReloadingIdentity {
 impl ReloadingIdentity {
     /// Loads the identity once (`Err` when it cannot be loaded now).
     pub fn new(load: IdentityLoader) -> Result<Self, DestinationError> {
-        let tls = load()
-            .ok_or_else(|| DestinationError::Config("the node identity cannot be loaded".into()))?;
+        let tls = load().ok_or_else(|| {
+            DestinationError::Config("Kubeify couldn’t load this server’s identity.".into())
+        })?;
         Ok(Self {
             current: RwLock::new(Self::build(&tls)?),
             load,
@@ -660,7 +664,7 @@ impl MeshClient {
     pub fn new(cfg: &MeshConfig, ctx: &OpenContext) -> Result<Self, DestinationError> {
         let tls = ctx.mesh_tls.as_ref().ok_or_else(|| {
             DestinationError::Config(
-                "mesh destinations can only be used by a Kubeify agent (no node identity here)"
+                "Only a server with a Kubeify agent can use a private network backup destination."
                     .into(),
             )
         })?;
@@ -721,7 +725,10 @@ impl MeshClient {
 #[async_trait]
 impl Destination for MeshClient {
     fn describe(&self) -> String {
-        format!("mesh {} ({})", self.cfg.endpoint, self.cfg.server_uri)
+        format!(
+            "Private network {} ({})",
+            self.cfg.endpoint, self.cfg.server_uri
+        )
     }
 
     async fn put(&self, key: &str, mut body: ObjectReader) -> Result<u64, DestinationError> {

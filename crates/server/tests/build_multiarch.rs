@@ -302,16 +302,13 @@ async fn platforms_fan_out_one_build_per_native_server() {
     let log = logs(&c, &id).await;
     assert!(
         log.contains(
-            "building for linux/amd64, linux/arm64, linux/386 (the resource's build platforms)"
+            "Building for linux/amd64, linux/arm64, linux/386 (the resource's build platforms)"
         ),
         "{log}"
     );
+    assert!(log.contains("Building linux/arm64 on build-arm"), "{log}");
     assert!(
-        log.contains("building linux/arm64 on server build-arm"),
-        "{log}"
-    );
-    assert!(
-        log.contains("building linux/amd64+linux/386 on server app-amd"),
+        log.contains("Building linux/amd64+linux/386 on app-amd"),
         "{log}"
     );
 
@@ -578,7 +575,7 @@ async fn full_build_servers_queue_race_free_then_time_out_or_cancel() {
     }
     let (holder, waiter) = (holder.expect("no slot claimed"), waiter.unwrap());
     let d = wait_for(&c, &waiter, "the queue position", |d| {
-        build_stage(d).contains("waiting for a build server (0 ahead)")
+        build_stage(d).contains("Waiting for a build server (0 ahead)")
     })
     .await;
     assert_eq!(d["state"], "building", "{d}");
@@ -592,7 +589,7 @@ async fn full_build_servers_queue_race_free_then_time_out_or_cancel() {
         d["error_message"]
             .as_str()
             .unwrap()
-            .contains("build concurrency"),
+            .contains("allow more simultaneous builds"),
         "{d}"
     );
 
@@ -600,7 +597,7 @@ async fn full_build_servers_queue_race_free_then_time_out_or_cancel() {
     let r3 = create_app(&c, app, &[]).await;
     let w = deploy(&c, &r3).await;
     wait_for(&c, &w, "the queue", |d| {
-        build_stage(d).contains("waiting for a build server")
+        build_stage(d).contains("Waiting for a build server")
     })
     .await;
     cancel(&c, &w).await;
@@ -775,7 +772,7 @@ async fn a_busy_org_never_holds_up_another_orgs_idle_server() {
     wait_slots(&c, &d1, 1).await;
     let d2 = deploy(&c, &a2).await;
     wait_for(&c, &d2, "A's second build to wait", |d| {
-        build_stage(d).contains("waiting for a build server")
+        build_stage(d).contains("Waiting for a build server")
     })
     .await;
     // Org B: its own idle build server takes its build at once.
@@ -797,7 +794,7 @@ async fn a_busy_org_never_holds_up_another_orgs_idle_server() {
     let s = wait_slots(&c, &db, 1).await;
     assert_eq!(s[0].1, Some(build_b), "{s:?}");
     let d = deployment(&c, &db).await;
-    assert!(!build_stage(&d).contains("waiting"), "{d}");
+    assert!(!build_stage(&d).contains("Waiting"), "{d}");
     // A's waiter still waits for build-a.
     assert!(slots(&c, &d2).await.iter().all(|x| x.1.is_none()));
     for id in [&db, &d2, &d1] {
@@ -838,7 +835,7 @@ async fn inferred_platforms_no_server_builds_are_left_out() {
     assert_eq!(s, vec![(String::new(), Some(b), false, false)]);
     let log = logs(&c, &id).await;
     assert!(
-        log.contains("warning: the servers it deploys to also run linux/arm64"),
+        log.contains("Warning: Some servers use linux/arm64"),
         "{log}"
     );
     cancel(&c, &id).await;
@@ -918,7 +915,7 @@ async fn a_waiter_for_a_full_server_never_holds_up_a_free_one() {
     assert_eq!(wait_slots(&c, &w, 1).await[0].1, Some(bs1));
     let x = deploy(&c, &app_built_on(&c, app, Some(bs1)).await).await;
     wait_for(&c, &x, "X to wait for BS1", |d| {
-        build_stage(d).contains("waiting for a build server")
+        build_stage(d).contains("Waiting for a build server")
     })
     .await;
     let y = deploy(&c, &app_built_on(&c, app, None).await).await;
@@ -1008,14 +1005,10 @@ async fn a_build_names_its_server_before_the_registry_is_prepared() {
     assert_eq!(d["error_code"], "registry_unavailable", "{d}");
     let log = logs(&c, &id).await;
     let named = log
-        .find("building on server app-amd")
+        .find("Building on app-amd")
         .unwrap_or_else(|| panic!("{log}"));
     // Said once, and before the failure.
-    assert_eq!(
-        log.matches("building on server app-amd").count(),
-        1,
-        "{log}"
-    );
+    assert_eq!(log.matches("Building on app-amd").count(), 1, "{log}");
     let failed = log.find("registry").unwrap_or(usize::MAX);
     assert!(named < failed, "{log}");
 }

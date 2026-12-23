@@ -189,7 +189,7 @@ fn validate(fields: &mut Fields, j: &db::CronJob) {
         fields.push(
             "timezone",
             "timezone_unknown",
-            "an IANA time zone such as UTC or Europe/Berlin",
+            "Enter a time zone such as UTC or Europe/Berlin.",
         );
     }
     if j.command.is_empty()
@@ -199,17 +199,21 @@ fn validate(fields: &mut Fields, j: &db::CronJob) {
         fields.push(
             "command",
             "command_invalid",
-            "1–256 arguments of at most 8192 bytes, no NUL",
+            "Enter 1 to 256 arguments of up to 8192 bytes each, without null characters.",
         );
     }
     if !(1..=3600).contains(&j.timeout_seconds) {
-        fields.push("timeout_seconds", "out_of_range", "between 1 and 3600");
+        fields.push(
+            "timeout_seconds",
+            "out_of_range",
+            "Enter a number from 1 to 3600.",
+        );
     }
     if !(0..=86_400).contains(&j.starting_deadline_seconds) {
         fields.push(
             "starting_deadline_seconds",
             "out_of_range",
-            "between 0 and 86400",
+            "Enter a number from 0 to 86400.",
         );
     }
     if j.name.trim().is_empty() || j.name.len() > 100 {
@@ -226,7 +230,7 @@ async fn load_app(
     let r = load_authorized(state, caller, ResourceId::from_uuid(id), permission).await?;
     if !matches!(r.kind.as_str(), "app" | "service") {
         return Err(ApiError::from(CoreError::Conflict(
-            "scheduled jobs belong to apps and services".into(),
+            "Schedule jobs for apps or background services.".into(),
         )));
     }
     Ok(r)
@@ -347,7 +351,7 @@ pub async fn create_cron_job(
     fields.finish()?;
     if db::list_cron_jobs(&state.pool, r.id.as_uuid()).await?.len() >= MAX_JOBS {
         return Err(ApiError::from(CoreError::Conflict(format!(
-            "at most {MAX_JOBS} scheduled jobs per app"
+            "Each app can have up to {MAX_JOBS} scheduled jobs."
         ))));
     }
     job.next_run_at = if job.enabled {
@@ -542,7 +546,11 @@ pub async fn run_cron_job(
         caller.user_id().map(|u| u.as_uuid()),
     )
     .await?
-    .ok_or_else(|| ApiError::from(CoreError::Conflict("the run could not be queued".into())))?;
+    .ok_or_else(|| {
+        ApiError::from(CoreError::Conflict(
+            "Kubeify couldn’t schedule this run. Try again.".into(),
+        ))
+    })?;
     m.commit(
         AuditEntry::new("cron_job.run", resource_audit(&r))
             .metadata(json!({"cron_job_id": id, "run_id": run})),
@@ -698,7 +706,7 @@ pub async fn cancel_cron_run(
     let (run, r) = load_run(&state, &caller, id, Permission::ResourceOperate).await?;
     if let (Some(cmd), Some(hub)) = (run.agent_command_id, state.agents.as_ref()) {
         let _ = hub
-            .cancel(AgentCommandId::from_uuid(cmd), "cancelled by a user")
+            .cancel(AgentCommandId::from_uuid(cmd), "A user cancelled this run.")
             .await;
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
@@ -707,7 +715,7 @@ pub async fn cancel_cron_run(
         id,
         "cancelled",
         None,
-        &format!("cancelled by {}", caller.label),
+        &format!("Cancelled by {}.", caller.label),
     )
     .await?;
     m.commit(

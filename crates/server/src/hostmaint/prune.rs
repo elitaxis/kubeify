@@ -235,12 +235,21 @@ pub async fn plan(
     let o = hub
         .run(server.id, &AgentCommand::DockerInventory, &opts)
         .await
-        .map_err(|e| CoreError::Unavailable(format!("cannot reach the agent: {e}")))?;
+        .map_err(|e| {
+            CoreError::Unavailable(format!(
+                "Kubeify couldn’t reach the server. Check its connection. Details: {e}"
+            ))
+        })?;
     let inv = match (o.state, o.output) {
         (CommandState::Succeeded, Some(CommandOutput::DockerInventory(i))) => i,
         (s, _) => {
             return Err(CoreError::Unavailable(o.error_message.unwrap_or_else(
-                || format!("listing Docker objects ended {}", s.as_str()),
+                || {
+                    format!(
+                        "Docker couldn’t list what’s on disk. Result: {}",
+                        s.as_str()
+                    )
+                },
             )));
         }
     };
@@ -260,8 +269,9 @@ pub async fn plan(
         protected: p.protected.clone(),
         usage: usage.clone(),
     };
-    let value = serde_json::to_value(&stored)
-        .map_err(|e| CoreError::Internal(format!("cannot store the plan: {e}").into()))?;
+    let value = serde_json::to_value(&stored).map_err(|e| {
+        CoreError::Internal(format!("Kubeify couldn’t save the cleanup plan. Details: {e}").into())
+    })?;
     db::insert_prune_plan(
         &state.pool,
         id,
@@ -316,8 +326,9 @@ pub struct Checked {
 ///
 /// `422`: unknown IDs, volumes through `ids`, expired or executed plan.
 pub fn check(plan: &db::PrunePlan, sel: &Selection) -> Result<Checked, CoreError> {
-    let stored: Stored = serde_json::from_value(plan.plan.clone())
-        .map_err(|e| CoreError::Internal(format!("unreadable plan: {e}").into()))?;
+    let stored: Stored = serde_json::from_value(plan.plan.clone()).map_err(|e| {
+        CoreError::Internal(format!("Kubeify couldn’t read the cleanup plan. Details: {e}").into())
+    })?;
     let by_id = |kind: ObjectKind, id: &str| {
         stored
             .candidates
@@ -347,14 +358,16 @@ pub fn check(plan: &db::PrunePlan, sel: &Selection) -> Result<Checked, CoreError
                         return Err(invalid(
                             "ids",
                             "volume_needs_explicit_listing",
-                            format!("{id} is a volume: list it under `volumes`"),
+                            format!("Select {id} under storage volumes."),
                         ));
                     }
                     None => {
                         return Err(invalid(
                             "ids",
                             "not_in_plan",
-                            format!("{id} is not in this plan (it may be protected or in use)"),
+                            format!(
+                                "You can’t remove {id} with this plan. It may be protected or in use."
+                            ),
                         ));
                     }
                 }
@@ -368,7 +381,9 @@ pub fn check(plan: &db::PrunePlan, sel: &Selection) -> Result<Checked, CoreError
                 return Err(invalid(
                     "volumes",
                     "not_in_plan",
-                    format!("volume {v} is not in this plan (it is mounted, protected or gone)"),
+                    format!(
+                        "You can’t remove storage volume {v}. It’s in use, protected or already gone."
+                    ),
                 ));
             }
         }
@@ -379,7 +394,7 @@ pub fn check(plan: &db::PrunePlan, sel: &Selection) -> Result<Checked, CoreError
         return Err(invalid(
             "ids",
             "nothing_selected",
-            "nothing selected to remove".into(),
+            "Select something to remove first.".into(),
         ));
     }
     let pick = |kind: ObjectKind| -> Vec<String> {
@@ -447,14 +462,17 @@ pub async fn execute(
             &opts,
         )
         .await
-        .map_err(|e| CoreError::Unavailable(format!("cannot reach the agent: {e}")))?;
+        .map_err(|e| {
+            CoreError::Unavailable(format!(
+                "Kubeify couldn’t reach the server. Check its connection. Details: {e}"
+            ))
+        })?;
     let r = match (o.state, o.output) {
         (CommandState::Succeeded, Some(CommandOutput::DockerPrune(r))) => r,
         (s, _) => {
-            return Err(CoreError::Unavailable(
-                o.error_message
-                    .unwrap_or_else(|| format!("the prune ended {}", s.as_str())),
-            ));
+            return Err(CoreError::Unavailable(o.error_message.unwrap_or_else(
+                || format!("Disk cleanup ended with this result: {}", s.as_str()),
+            )));
         }
     };
     let conv = |v: &[pb::docker_prune_result::Item]| -> Vec<PruneItemResult> {

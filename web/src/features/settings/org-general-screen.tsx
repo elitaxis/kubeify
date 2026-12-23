@@ -1,14 +1,16 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
+import { SaveBar } from "@/components/ui/save-bar"
 import { useRouter } from "next/navigation"
 import { useState } from "react"
 import { HOME_ROUTE } from "@/components/shell/nav-items"
-import { Button } from "@/components/ui/button"
 import { DestructiveConfirm } from "@/components/ui/dialog"
 import { FormField, TextInput } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import type { Org } from "@/lib/api/types"
@@ -25,7 +27,7 @@ export function OrgGeneralScreen() {
   return (
     <>
       <PageHeader title="Organization" trail={[{ label: "Settings", href: "/settings" }]} />
-      <SettingsBody>{!org ? <SkeletonLines lines={4} label="Loading organization…" /> : <OrgSettings key={org.updated_at} org={org} />}</SettingsBody>
+      <SettingsBody>{!org ? <SkeletonLines lines={4} label="Loading organization…" /> : <KeepDraft version={org.updated_at}><OrgSettings org={org} /></KeepDraft>}</SettingsBody>
     </>
   )
 }
@@ -33,6 +35,7 @@ export function OrgGeneralScreen() {
 function OrgSettings({ org }: { org: Org }) {
   const router = useRouter()
   const { permissions, projects, instanceAdmin } = useWorkspace()
+  const [saving, setSaving] = useState(false)
   const [name, setName] = useState(org.name)
   const [slug, setSlug] = useState(org.slug)
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -54,43 +57,41 @@ function OrgSettings({ org }: { org: Org }) {
   const deleteBlocked = org.is_default
     ? instanceAdmin
       ? "This is the default organization. Make another organization the default first, under Settings → Organizations."
-      : "This is the default organization. Ask an instance admin to make another organization the default first."
+      : "This is the default organization. Ask a Kubeify admin to make another organization the default first."
     : projects.length > 0
       ? `Delete its ${plural(projects.length, "project")} first.`
       : undefined
 
   return (
           <div>
-            <Section id="org-details" title="Name and slug" description={canManage ? "The slug identifies this organization in URLs and the API." : "Only org admins can change these."} layout="aside">
+            <Section id="org-details" title="Name and short name" description={canManage ? "The short name is used in web addresses and commands." : "Only organization admins can change these."} layout="aside">
               <form
                 className={styles.form}
                 onSubmit={async (event) => {
                   event.preventDefault()
                   setErrors({})
+                  const attempt = startSave(event)
+                  setSaving(true)
                   try {
                     await api.patch(`/orgs/${org.id}`, { name: name.trim(), slug: slug.trim() })
-                    notify.success("Organization saved")
+                    attempt.saved()
                     await invalidate("/orgs")
                   } catch (caught) {
                     const byField = fieldErrors(caught)
                     setErrors(byField)
-                    if (Object.keys(byField).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
+                    attempt.failed(errorMessage(caught), byField)
+                  } finally {
+                    setSaving(false)
                   }
                 }}
               >
                 <FormField label="Name" error={errors.name} disabled={!canManage}>
                   <TextInput name="org-name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!canManage} />
                 </FormField>
-                <FormField label="Slug" error={errors.slug} disabled={!canManage}>
+                <FormField label="Short name" error={errors.slug} disabled={!canManage}>
                   <TextInput name="org-slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} disabled={!canManage} />
                 </FormField>
-                {canManage ? (
-                  <div className={styles.formActions}>
-                    <Button type="submit" variant="primary" disabled={!dirty}>
-                      Save
-                    </Button>
-                  </div>
-                ) : null}
+                <SaveBar canEdit={canManage} dirty={dirty} pending={saving} primary />
               </form>
             </Section>
             {canDelete ? (
@@ -101,7 +102,7 @@ function OrgSettings({ org }: { org: Org }) {
                     resourceKind="organization"
                     actionLabel="Delete organization"
                     disabledReason={deleteBlocked}
-                    consequences={["Every member loses access to it right away.", "Its roles, invites and settings are deleted.", "This can’t be restored."]}
+                    consequences={["Every member loses access to it right away.", "Its roles, invites and settings are deleted.", "This can’t be undone."]}
                     onConfirm={async () => {
                       try {
                         await api.delete(`/orgs/${org.id}`, { confirm: org.slug })
@@ -122,7 +123,7 @@ function OrgSettings({ org }: { org: Org }) {
                           Delete <span translate="no">{org.name}</span> anyway?
                         </>
                       }
-                      description="Kubeify still keeps these at Cloudflare for this organization. Its connections and their tokens go with it, so nothing can clean them up later:"
+                      description="These are still at Cloudflare for this organization. Deleting it also removes its Cloudflare connections and their tokens, so nothing can clean them up later:"
                       resourceName={org.slug}
                       resourceKind="organization"
                       actionLabel="Delete anyway"

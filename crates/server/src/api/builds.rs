@@ -148,13 +148,13 @@ async fn git_status(
     };
     let hint = match (&parsed, &creds) {
         (Some(p), None) if p.transport == GitTransport::Ssh => Some(
-            "Generate a deploy key and add its public key to the repository (read access) — or use a public HTTPS URL.".to_owned(),
+            "Create a deploy key and give its public key read access to the repository, or use a public HTTPS address.".to_owned(),
         ),
         (Some(p), Some(c)) if p.transport == GitTransport::Ssh && c.kind != "deploy_key" => {
-            Some("This SSH URL needs a deploy key; the stored HTTPS token is not used.".to_owned())
+            Some("Add a deploy key for this SSH address. The saved HTTPS token won’t work here.".to_owned())
         }
         (Some(p), Some(c)) if p.transport == GitTransport::Https && c.kind == "deploy_key" => {
-            Some("This HTTPS URL needs a token (or none for public repositories); the deploy key is not used.".to_owned())
+            Some("For HTTPS, use a token or leave it empty for a public repository. The deploy key won’t work here.".to_owned())
         }
         _ => None,
     };
@@ -336,7 +336,7 @@ pub async fn set_git_token(
         return Err(ApiError::invalid_field(
             "token",
             "required",
-            "1–4096 characters, no control characters",
+            "Use 1 to 4096 characters without control characters.",
         ));
     }
     let user = req
@@ -351,7 +351,7 @@ pub async fn set_git_token(
         return Err(ApiError::invalid_field(
             "username",
             "invalid",
-            "up to 128 characters, no spaces or ':'",
+            "Use up to 128 characters without spaces or colons.",
         ));
     }
     let ct = state
@@ -463,12 +463,12 @@ pub async fn check_resource_git(
     let spec = spec_of(&r)?;
     let (url, git_ref) = dbuild::repository_of(&spec).ok_or_else(|| {
         ApiError::from(CoreError::Conflict(
-            "the resource has no Git repository".into(),
+            "Choose a Git repository for this resource.".into(),
         ))
     })?;
     let app = r.server_id.ok_or_else(|| {
         ApiError::from(CoreError::Conflict(
-            "the resource is not placed on a server".into(),
+            "Choose a server for this resource first.".into(),
         ))
     })?;
     let parsed = GitUrl::parse(&url).ok();
@@ -998,7 +998,7 @@ pub async fn set_org_registry(
                 fields.push(
                     "external_url",
                     "registry_invalid",
-                    "a registry host[:port][/namespace], e.g. ghcr.io/acme",
+                    "Enter the image registry address with an optional port and folder, such as ghcr.io/acme.",
                 );
             }
             let user = req
@@ -1037,7 +1037,11 @@ pub async fn set_org_registry(
             }
         }
         _ => {
-            fields.push("mode", "invalid", "managed or external");
+            fields.push(
+                "mode",
+                "invalid",
+                "Choose Kubeify’s image registry or an external one.",
+            );
             return Err(fields
                 .finish()
                 .err()
@@ -1167,7 +1171,7 @@ pub async fn set_managed_registry(
         return Err(ApiError::invalid_field(
             "port",
             "port_invalid",
-            "1024–65535, not a port Kubeify reserves",
+            "Choose an unreserved port from 1024 to 65535.",
         ));
     }
     let server = req.server_id.map(ServerId::from_uuid);
@@ -1179,7 +1183,7 @@ pub async fn set_managed_registry(
         return Err(ApiError::invalid_field(
             "server_id",
             "server_unknown",
-            "no such server",
+            "Choose an available server.",
         ));
     }
     if i32::from(port)
@@ -1190,7 +1194,7 @@ pub async fn set_managed_registry(
         return Err(ApiError::invalid_field(
             "port",
             "port_in_use",
-            "the mesh backup store uses this port on the mesh address",
+            "Backup storage already uses this port on the private network. Choose another port.",
         ));
     }
     let before = db::managed_registry(&state.pool).await?;

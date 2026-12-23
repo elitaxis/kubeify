@@ -17123,7 +17123,7 @@ export interface components {
          * @description Registration mode.
          * @enum {string}
          */
-        RegistrationMode: "disabled" | "invite_only" | "email_domain" | "open";
+        RegistrationMode: "disabled" | "email_domain" | "open";
         /** @description Credentials for a private registry. */
         RegistryCredentials: {
             /** @description Password or access token (stored encrypted, never returned). */

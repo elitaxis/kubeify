@@ -199,7 +199,7 @@ async fn check(state: &AppState, c: &db::Cluster, rbac: bool) -> Result<Observed
     let list = api
         .list(&ListParams::default())
         .await
-        .map_err(|e| format!("listing nodes: {e}"))?;
+        .map_err(|e| format!("Kubeify couldn’t list the servers. Details: {e}"))?;
     let imported = ClusterKind::parse(&c.kind) == Some(ClusterKind::Imported);
     let mut not_ready = Vec::new();
     let mut names = Vec::new();

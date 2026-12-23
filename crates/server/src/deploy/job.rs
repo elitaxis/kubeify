@@ -148,10 +148,11 @@ pub enum Relay {
 }
 
 fn hub(state: &AppState) -> Result<&AgentHub, JobError> {
-    state
-        .agents
-        .as_ref()
-        .ok_or_else(|| JobError::permanent("agents are disabled on this control plane"))
+    state.agents.as_ref().ok_or_else(|| {
+        JobError::permanent(
+            "Server connections are turned off. Ask a Kubeify admin to enable them.",
+        )
+    })
 }
 
 pub(crate) async fn log(state: &AppState, id: DeploymentId, stream: &str, line: &str) {
@@ -201,13 +202,13 @@ async fn finish_with(
                 stages,
                 Stage::RollOut,
                 StageState::Skipped,
-                Some("build only"),
+                Some("Build only"),
             );
             set_stage(
                 stages,
                 Stage::Healthy,
                 StageState::Skipped,
-                Some("build only"),
+                Some("Build only"),
             );
         }
         DeploymentState::Succeeded => {
@@ -216,7 +217,7 @@ async fn finish_with(
                 stages,
                 Stage::Healthy,
                 StageState::Succeeded,
-                Some("serving"),
+                Some("Serving traffic"),
             );
         }
         DeploymentState::Failed => {
@@ -295,13 +296,13 @@ async fn finish_with(
         return Ok(());
     }
     let summary = match end.state {
-        DeploymentState::Succeeded => "deployment succeeded".to_owned(),
+        DeploymentState::Succeeded => "Deploy finished.".to_owned(),
         s => format!(
             "deployment {}: {}{}",
             s.as_str(),
             end.message.as_deref().unwrap_or(""),
             if end.kept_previous {
-                " (the previous release keeps serving)"
+                " (the previous version is still live)"
             } else {
                 ""
             }
@@ -473,12 +474,16 @@ pub(crate) async fn relay(
             last_progress.clone_from(&outcome.progress_message);
             if let Some(msg) = &outcome.progress_message {
                 let parsed: Value = serde_json::from_str(msg).unwrap_or(json!({"detail": msg}));
-                let detail = parsed["detail"].as_str().unwrap_or_default();
+                let detail = parsed["detail"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_end()
+                    .trim_end_matches('.');
                 let stage = parsed["stage"].as_str().unwrap_or("roll_out");
                 let text = format!("{stage}: {detail}");
                 let dstate = match mode {
                     Relay::Rollout => {
-                        set_stage(stages, Stage::RollOut, StageState::Running, Some(&text));
+                        set_stage(stages, Stage::RollOut, StageState::Running, Some(detail));
                         if let Some(update) = super::rollout_update(&parsed) {
                             super::set_rollout(stages, &update);
                         }
@@ -512,8 +517,8 @@ pub(crate) async fn relay(
                 match ctx.cancel_reason() {
                     Some(CancelReason::Requested) => {
                         cancel_sent = true;
-                        log(state, d.id, "system", "cancellation requested").await;
-                        let _ = hub.cancel(cmd, "deployment cancelled").await;
+                        log(state, d.id, "system", "Cancellation requested.").await;
+                        let _ = hub.cancel(cmd, "Deploy cancelled.").await;
                     }
                     // Shutdown or lost lease: the job resumes elsewhere and
                     // re-attaches to the same command.
@@ -553,7 +558,7 @@ async fn first_line(state: &AppState, d: &Deployment, trigger: Trigger) -> Strin
         .flatten()
         .map_or_else(|| format!("server {}", d.server_id), |s| s.name);
     format!(
-        "deployment #{} ({}) by {} on {server}",
+        "Deploy #{} ({}) by {} on {server}",
         d.number,
         trigger.as_str(),
         d.requested_label,
@@ -575,9 +580,12 @@ fn command_failure(o: &CommandOutcome) -> (String, String) {
         o.error_code
             .clone()
             .unwrap_or_else(|| o.state.as_str().to_owned()),
-        o.error_message
-            .clone()
-            .unwrap_or_else(|| format!("the agent command ended {}", o.state.as_str())),
+        o.error_message.clone().unwrap_or_else(|| {
+            format!(
+                "The server finished the command with this result: {}",
+                o.state.as_str()
+            )
+        }),
     )
 }
 
@@ -602,7 +610,7 @@ impl DeployHandler {
                 state,
                 &d,
                 &mut stages,
-                End::failed("resource_deleted", "the resource no longer exists", false),
+                End::failed("resource_deleted", "This resource no longer exists.", false),
             )
             .await;
         };
@@ -614,7 +622,7 @@ impl DeployHandler {
                 End {
                     state: DeploymentState::Cancelled,
                     code: Some("resource_deleted".into()),
-                    message: Some("the resource was deleted".into()),
+                    message: Some("This resource was deleted.".into()),
                     kept_previous: false,
                     result: None,
                 },
@@ -648,7 +656,7 @@ impl DeployHandler {
                 &mut stages,
                 End::failed(
                     "source_not_buildable",
-                    "this deployment has nothing to build",
+                    "This deploy has nothing to build.",
                     true,
                 ),
             )
@@ -659,7 +667,7 @@ impl DeployHandler {
                 &mut stages,
                 Stage::RollOut,
                 StageState::Running,
-                Some("starting"),
+                Some("Starting"),
             );
             db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages)
                 .await?;
@@ -807,7 +815,7 @@ impl DeployHandler {
                 &mut stages,
                 Stage::RollOut,
                 StageState::Running,
-                Some("starting"),
+                Some("Starting"),
             );
             db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages)
                 .await?;
@@ -819,7 +827,11 @@ impl DeployHandler {
             async move {
                 super::build::own_auth_for(state, &resource, &image)
                     .await
-                    .map_err(|e| JobError::permanent(format!("registry credentials: {e}")))
+                    .map_err(|e| {
+                        JobError::permanent(format!(
+                            "Kubeify couldn’t use the image registry sign-in details. Details: {e}"
+                        ))
+                    })
             }
         };
         // An image update: only while the release it was made from is
@@ -858,7 +870,7 @@ impl DeployHandler {
             let image = d
                 .image
                 .clone()
-                .ok_or_else(|| JobError::permanent("the deployment has no image"))?;
+                .ok_or_else(|| JobError::permanent("Choose an image for this deploy."))?;
             // An image update pulls the digest it checked.
             let pin = image_pins
                 .iter()
@@ -866,9 +878,8 @@ impl DeployHandler {
                 .find(|p| p.service.is_none())
                 .cloned();
             let pull = match &pin {
-                Some(p) => super::image_updates::pinned_reference(p).ok_or_else(|| {
-                    JobError::permanent("the checked image reference is not valid")
-                })?,
+                Some(p) => super::image_updates::pinned_reference(p)
+                    .ok_or_else(|| JobError::permanent("Check the image name and version."))?,
                 None => image.clone(),
             };
             let auth = own_auth(image.clone()).await?;
@@ -876,7 +887,7 @@ impl DeployHandler {
                 &mut stages,
                 Stage::RollOut,
                 StageState::Running,
-                Some(&format!("pulling {image}")),
+                Some(&format!("Downloading {image}")),
             );
             db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages)
                 .await?;
@@ -913,7 +924,7 @@ impl DeployHandler {
                 && !pinned.ends_with(&format!("@{}", p.digest))
             {
                 let m = format!(
-                    "the server pulled {pinned}, not the checked digest {}",
+                    "The server downloaded {pinned} instead of the version Kubeify checked ({}).",
                     p.digest
                 );
                 return finish(
@@ -930,7 +941,13 @@ impl DeployHandler {
             let secrets = d.secrets_ciphertext.clone().unwrap_or_default();
             db::set_deployment_snapshot(&state.pool, d.id, &pinned, &config, &hash, &secrets)
                 .await?;
-            log(state, d.id, "system", &format!("pinned {pinned}")).await;
+            log(
+                state,
+                d.id,
+                "system",
+                &format!("Exact image version: {pinned}"),
+            )
+            .await;
             d.image_digest = Some(pinned);
             d.config = config;
             d.config_hash = hash;
@@ -938,7 +955,7 @@ impl DeployHandler {
         let image = d
             .image_digest
             .clone()
-            .ok_or_else(|| JobError::permanent("no pinned image"))?;
+            .ok_or_else(|| JobError::permanent("No exact image version selected."))?;
         let spec = snapshot::spec_of(&d.config).map_err(|e| JobError::permanent(e.to_string()))?;
         // Built images live in the managed (or the org's external) registry.
         let auth = own_auth(image.clone()).await?;
@@ -973,15 +990,19 @@ impl DeployHandler {
         let secrets = d
             .secrets_ciphertext
             .as_deref()
-            .ok_or_else(|| JobError::permanent("the deployment has no snapshot"))?;
+            .ok_or_else(|| JobError::permanent("This deploy has no saved settings."))?;
         let bundle = snapshot::open_bundle(&state.keyring, resource.org_id, resource.id, secrets)
             .await
-            .map_err(|e| JobError::permanent(format!("cannot open the snapshot: {e}")))?;
+            .map_err(|e| {
+                JobError::permanent(format!(
+                    "Kubeify couldn’t open the saved settings. Details: {e}"
+                ))
+            })?;
         if let Some(t) = k8s_target {
             let end = if d.config["compose"]["services"].is_array() {
                 End::failed(
                     "compose_not_supported",
-                    "compose stacks run in Docker mode only; deploy each service as its own resource in a Kubernetes environment",
+                    "Compose needs Docker mode. In a Kubernetes environment, deploy each service separately.",
                     true,
                 )
             } else {
@@ -1203,7 +1224,10 @@ impl DeployHandler {
                     &self.state,
                     d.id,
                     "system",
-                    &format!("attempt {} failed, retrying: {e}", ctx.attempt()),
+                    &format!(
+                        "Attempt {} failed. Trying again. Details: {e}",
+                        ctx.attempt()
+                    ),
                 )
                 .await;
                 Err(e)
@@ -1266,14 +1290,14 @@ pub async fn reconcile_interrupted(state: &AppState) -> Result<(), kubeify_db::D
             End {
                 state: DeploymentState::Cancelled,
                 code: Some("cancelled".into()),
-                message: Some("cancelled before it ran".into()),
+                message: Some("Cancelled before starting.".into()),
                 kept_previous: true,
                 result: None,
             }
         } else {
             End::failed(
                 "interrupted",
-                "the deployment job ended without finishing",
+                "The deploy ended before it could finish.",
                 true,
             )
         };
@@ -1291,7 +1315,11 @@ pub async fn cancel(state: &AppState, d: &Deployment) -> Result<(), kubeify_core
     let Some(job) = d.job_id else {
         return Ok(());
     };
-    match state.queue.cancel(job, Some("cancelled by user")).await? {
+    match state
+        .queue
+        .cancel(job, Some("Cancelled by a user."))
+        .await?
+    {
         kubeify_db::queue::CancelOutcome::Cancelled
         | kubeify_db::queue::CancelOutcome::NotFound => {
             let mut stages = d.stages.clone();
@@ -1302,7 +1330,7 @@ pub async fn cancel(state: &AppState, d: &Deployment) -> Result<(), kubeify_core
                 End {
                     state: DeploymentState::Cancelled,
                     code: Some("cancelled".into()),
-                    message: Some("cancelled before it ran".into()),
+                    message: Some("Cancelled before starting.".into()),
                     kept_previous: true,
                     result: None,
                 },
@@ -1313,7 +1341,7 @@ pub async fn cancel(state: &AppState, d: &Deployment) -> Result<(), kubeify_core
         kubeify_db::queue::CancelOutcome::Requested
         | kubeify_db::queue::CancelOutcome::AlreadyFinished(_) => {
             if let (Some(cmd), Some(hub)) = (d.agent_command_id, state.agents.as_ref()) {
-                let _ = hub.cancel(cmd, "deployment cancelled").await;
+                let _ = hub.cancel(cmd, "Deploy cancelled.").await;
             }
         }
     }

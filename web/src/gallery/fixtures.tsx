@@ -47,14 +47,14 @@ function sampleAttention(): AttentionEntry[] {
   const at = (ago: number) => new Date(now - ago).toISOString()
   const r = (path: string) => path as Route
   return [
-    { id: "server_offline:lon-1", kind: "server_offline", section: r("/servers"), href: r("/_gallery/screens/server-host"), tone: "danger", title: "lon-1 is offline", detail: "Its agent isn’t connected.", at: at(12 * 60_000) },
+    { id: "server_offline:lon-1", kind: "server_offline", section: r("/servers"), href: r("/_gallery/screens/server-host"), tone: "danger", title: "lon-1 is offline", detail: "The server isn’t connected.", at: at(12 * 60_000) },
     { id: "resource_failed:worker", kind: "resource_failed", section: r("/projects"), href: mockRoutes.app, tone: "danger", title: "worker is failing", detail: "larchwood · production", at: null },
     { id: "backup_failed:redis", kind: "backup_failed", section: r("/backups"), href: r("/_gallery/screens/resource-backups-sample"), tone: "danger", title: "The last backup of redis failed", at: at(5 * 3_600_000) },
     { id: "approvals_waiting", kind: "approvals_waiting", section: r("/projects"), href: mockRoutes.project, tone: "warning", title: "1 deploy waiting for your approval", at: null },
-    { id: "security_updates:fra-1", kind: "security_updates", section: r("/servers"), href: r("/_gallery/screens/server-host"), tone: "warning", title: "2 security updates on fra-1", detail: "9 packages in all", at: at(3_600_000) },
-    { id: "backup_partial:postgres", kind: "backup_partial", section: r("/backups"), href: r("/_gallery/screens/resource-backups-sample"), tone: "warning", title: "The last backup of postgres is missing a copy", detail: "Stored on some destinations only.", at: at(2 * 3_600_000) },
-    { id: "certificate_expiring:docs", kind: "certificate_expiring", section: r("/settings"), href: r("/settings/certificates"), tone: "warning", title: "Certificate docs.larchwood.example expires soon", at: at(-5 * 86_400_000) },
-    { id: "mail_not_configured:instance", kind: "mail_not_configured", section: r("/settings"), href: r("/settings/instance/mail"), tone: "warning", title: "Mail isn’t set up", detail: "Invites, sign-up verification and password resets can’t be sent.", at: null },
+    { id: "security_updates:fra-1", kind: "security_updates", section: r("/servers"), href: r("/_gallery/screens/server-host"), tone: "warning", title: "2 security updates on fra-1", detail: "9 updates in all", at: at(3_600_000) },
+    { id: "backup_partial:postgres", kind: "backup_partial", section: r("/backups"), href: r("/_gallery/screens/resource-backups-sample"), tone: "warning", title: "The last backup of postgres is missing a copy", detail: "Saved to some destinations only.", at: at(2 * 3_600_000) },
+    { id: "certificate_expiring:docs", kind: "certificate_expiring", section: r("/settings"), href: r("/settings/certificates"), tone: "warning", title: "The HTTPS certificate for docs.larchwood.example expires soon", at: at(-5 * 86_400_000) },
+    { id: "mail_not_configured:instance", kind: "mail_not_configured", section: r("/settings"), href: r("/settings/instance/mail"), tone: "warning", title: "Email isn’t set up", detail: "Invites, sign-up verification and password resets can’t be sent.", at: null },
     { id: "kubeify_update:instance", kind: "kubeify_update", section: r("/settings"), href: r("/settings/instance/updates"), tone: "warning", title: "Kubeify 1.3.0 is available", at: null },
   ]
 }
@@ -94,7 +94,7 @@ export const resources: SampleResource[] = [
   { id: "api", name: "api", kind: "App", image: "ghcr.io/larchwood/api:4.12.1", tone: "success", status: "Running", detail: "3 of 3 healthy", deployedMinutesAgo: 42, deployedLabel: "42 min ago" },
   { id: "web", name: "web", kind: "App", image: "ghcr.io/larchwood/web:2.8.0", tone: "success", status: "Running", detail: "2 of 2 healthy", deployedMinutesAgo: 180, deployedLabel: "3 h ago" },
   { id: "worker", name: "worker", kind: "App", image: "ghcr.io/larchwood/worker:4.12.1", tone: "warning", status: "Degraded", detail: "1 of 2 healthy", deployedMinutesAgo: 42, deployedLabel: "42 min ago" },
-  { id: "postgres", name: "postgres", kind: "Database", image: "PostgreSQL 17.2", tone: "success", status: "Running", detail: "primary + 1 replica", deployedMinutesAgo: 20160, deployedLabel: "14 days ago" },
+  { id: "postgres", name: "postgres", kind: "Database", image: "PostgreSQL 17.2", tone: "success", status: "Running", detail: "main copy + 1 standby", deployedMinutesAgo: 20160, deployedLabel: "14 days ago" },
   { id: "nightly-report", name: "nightly-report", kind: "Cron job", image: "0 2 * * *", imageMono: true, tone: "idle", status: "Idle", detail: "next run 02:00 UTC", deployedMinutesAgo: Number.POSITIVE_INFINITY, deployedLabel: "—" },
 ]
 
@@ -221,7 +221,7 @@ export const activity: ActivityDay[] = [
     label: "Today",
     entries: [
       { id: "a1", tone: "pending", actor: "mira", action: <>requested a deploy of <b>api 4.12.1</b> to production</>, time: "2026-12-01T14:21:00Z", timeLabel: "14:21" },
-      { id: "a2", tone: "warning", actor: "worker", action: "marked degraded", detail: "1 of 2 replicas failing health check", time: "2026-12-01T13:58:00Z", timeLabel: "13:58" },
+      { id: "a2", tone: "warning", actor: "worker", action: "marked degraded", detail: "1 of 2 copies failing health check", time: "2026-12-01T13:58:00Z", timeLabel: "13:58" },
       { id: "a3", tone: "success", actor: "tomasz", action: <>deployed <b>api 4.12.1</b> to staging</>, time: "2026-12-01T13:40:00Z", timeLabel: "13:40" },
       { id: "a4", actor: "ade", action: <>changed 2 variables on <b>api</b> in staging</>, time: "2026-12-01T13:31:00Z", timeLabel: "13:31" },
     ],

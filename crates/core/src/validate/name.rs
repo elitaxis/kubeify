@@ -43,10 +43,10 @@ pub const RESERVED_SLUGS: &[&str] = &[
 #[non_exhaustive]
 pub enum NameError {
     /// Empty input.
-    #[error("name is empty")]
+    #[error("Enter a name.")]
     Empty,
     /// Too long.
-    #[error("name is {len} characters long; the maximum is {max}")]
+    #[error("This name has {len} characters. Shorten it to {max} or fewer.")]
     TooLong {
         /// Actual length.
         len: usize,
@@ -54,22 +54,22 @@ pub enum NameError {
         max: usize,
     },
     /// Invalid slug character.
-    #[error("'{0}' is not allowed; use lowercase letters, digits and '-'")]
+    #[error("Remove “{0}”. Use only lowercase letters, numbers and hyphens.")]
     InvalidChar(char),
     /// Slug starts with something other than a letter.
-    #[error("name must start with a lowercase letter")]
+    #[error("Start the name with a lowercase letter.")]
     BadStart,
     /// Slug ends with a hyphen.
-    #[error("name must end with a letter or digit")]
+    #[error("End the name with a letter or number.")]
     BadEnd,
     /// Slug contains `--`.
-    #[error("name must not contain consecutive hyphens")]
+    #[error("Use only one hyphen at a time.")]
     DoubleHyphen,
     /// Reserved slug.
-    #[error("'{0}' is reserved; choose another name")]
+    #[error("Kubeify reserves “{0}”. Choose another name.")]
     Reserved(String),
     /// Display name contains a control character.
-    #[error("name must not contain control characters")]
+    #[error("Remove control characters from the name.")]
     ControlChar,
 }
 

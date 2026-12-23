@@ -12,11 +12,11 @@ export function backupsTabs(instanceAdmin: boolean): ResourceTab[] {
   return [
     { value: "overview", label: "Overview", href: backupRoutes.overview },
     { value: "destinations", label: "Destinations", href: backupRoutes.destinations },
-    ...(instanceAdmin ? [{ value: "kubeify", label: "Kubeify itself", href: backupRoutes.kubeify }] : []),
+    ...(instanceAdmin ? [{ value: "kubeify", label: "Kubeify", href: backupRoutes.kubeify }] : []),
   ]
 }
 
-// The sidebar's Backups section: one header, then Overview, Destinations and (instance admins) Kubeify itself.
+// The sidebar's Backups section: one header, then Overview, Destinations and (Kubeify admins) Kubeify, which holds Kubeify’s own backups.
 export function BackupsFrame({ tab, status, actions, children }: { tab: BackupsTab; status?: ReactNode; actions?: ReactNode; children: ReactNode }) {
   const { instanceAdmin } = useWorkspace()
   return (

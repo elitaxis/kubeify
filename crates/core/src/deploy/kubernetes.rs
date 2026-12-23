@@ -429,7 +429,7 @@ impl KubernetesSettings {
             p.push(
                 &f("rollout"),
                 "strategy_not_supported",
-                "blue-green and canary rollouts are for apps and services",
+                "Only apps and background services support blue-green and canary updates.",
             );
         }
         match &self.rollout {
@@ -451,7 +451,7 @@ impl KubernetesSettings {
                     p.push(
                         &f("rollout"),
                         "rollout_stuck",
-                        "max_surge_percent and max_unavailable_percent cannot both be 0",
+                        "Set max_surge_percent or max_unavailable_percent above 0 so the update can start.",
                     );
                 }
             }
@@ -468,7 +468,7 @@ impl KubernetesSettings {
             p.push(
                 &f("storage_class"),
                 "storage_class_invalid",
-                "a StorageClass name (lowercase letters, digits, '-' and '.')",
+                "Enter a storage class name using lowercase letters, digits, hyphens and dots.",
             );
         }
     }
@@ -479,7 +479,7 @@ fn check_canary(c: &Canary, spec: &ResourceSpec, p: &mut Problems) {
         p.push(
             "kubernetes/rollout/steps",
             "steps_count",
-            format!("1–{MAX_CANARY_STEPS} steps"),
+            format!("Add 1 to {MAX_CANARY_STEPS} steps."),
         );
     }
     let mut last = 0;
@@ -489,13 +489,13 @@ fn check_canary(c: &Canary, spec: &ResourceSpec, p: &mut Problems) {
             p.push(
                 &format!("{field}/weight_percent"),
                 "out_of_range",
-                "between 1 and 99",
+                "Choose a traffic share from 1% to 99%.",
             );
         } else if s.weight_percent <= last {
             p.push(
                 &format!("{field}/weight_percent"),
                 "weights_not_increasing",
-                "each step must send more traffic than the one before",
+                "Send more traffic to the new version at each step.",
             );
         }
         last = s.weight_percent;
@@ -503,7 +503,7 @@ fn check_canary(c: &Canary, spec: &ResourceSpec, p: &mut Problems) {
             p.push(
                 &format!("{field}/pause_seconds"),
                 "out_of_range",
-                format!("between 0 and {MAX_CANARY_PAUSE_SECONDS}"),
+                format!("Choose a pause of 0 to {MAX_CANARY_PAUSE_SECONDS} seconds."),
             );
         }
     }
@@ -513,21 +513,21 @@ fn check_canary(c: &Canary, spec: &ResourceSpec, p: &mut Problems) {
         p.push(
             "kubernetes/rollout/max_error_rate_percent",
             "out_of_range",
-            "between 1 and 100",
+            "Enter a percentage from 1 to 100.",
         );
     }
     if c.min_requests > 1_000_000 {
         p.push(
             "kubernetes/rollout/min_requests",
             "out_of_range",
-            "at most 1000000",
+            "Enter up to 1000000 requests.",
         );
     }
     if spec.ports.is_empty() {
         p.push(
             "kubernetes/rollout",
             "canary_needs_port",
-            "a canary splits HTTP traffic: the resource needs a port (and a domain)",
+            "To try a version with some web traffic, add a port and a domain.",
         );
     }
 }
@@ -538,28 +538,28 @@ fn check_autoscaling(a: &Autoscaling, kind: ResourceKind, spec: &ResourceSpec, p
         p.push(
             "kubernetes/autoscaling",
             "autoscaling_not_supported",
-            "only apps and services autoscale",
+            "Only apps and background services can change the number of copies automatically.",
         );
     }
     if !(1..=MAX_REPLICAS).contains(&a.min_replicas) {
         p.push(
             &f("min_replicas"),
             "out_of_range",
-            format!("between 1 and {MAX_REPLICAS}"),
+            format!("Choose 1 to {MAX_REPLICAS} copies."),
         );
     }
     if a.max_replicas < a.min_replicas || a.max_replicas > MAX_REPLICAS {
         p.push(
             &f("max_replicas"),
             "out_of_range",
-            format!("between min_replicas and {MAX_REPLICAS}"),
+            format!("Choose a value between the minimum number of copies and {MAX_REPLICAS}."),
         );
     }
     if a.cpu_percent.is_none() && a.memory_percent.is_none() && a.custom_metrics.is_empty() {
         p.push(
             "kubernetes/autoscaling",
             "no_metric",
-            "set a CPU or memory target or a custom metric",
+            "Choose a CPU or memory target or a custom measurement.",
         );
     }
     for (name, v, limit) in [
@@ -568,33 +568,41 @@ fn check_autoscaling(a: &Autoscaling, kind: ResourceKind, spec: &ResourceSpec, p
     ] {
         if let Some(v) = v {
             if !(1..=100).contains(&v) {
-                p.push(&f(name), "out_of_range", "between 1 and 100");
+                p.push(
+                    &f(name),
+                    "out_of_range",
+                    "Enter a percentage from 1 to 100.",
+                );
             }
             if limit.is_none() {
                 p.push(
                     &f(name),
                     "limit_required",
-                    "a utilization target needs the matching limit (limits/cpu_millicores or limits/memory_mb)",
+                    "To use a percentage target, set the matching CPU or memory limit.",
                 );
             }
         }
     }
     if a.custom_metrics.len() > MAX_SCHEDULING_ENTRIES {
-        p.push(&f("custom_metrics"), "too_many", "at most 32 metrics");
+        p.push(
+            &f("custom_metrics"),
+            "too_many",
+            "Add up to 32 measurements.",
+        );
     }
     for (i, m) in a.custom_metrics.iter().enumerate() {
         if !is_label_name(&m.name) && !is_dns_subdomain(&m.name) {
             p.push(
                 &f(&format!("custom_metrics/{i}/name")),
                 "metric_name_invalid",
-                "letters, digits, '-', '_' and '.'",
+                "Use letters, digits, hyphens, underscores and dots.",
             );
         }
         if !is_quantity(&m.target_average_value) {
             p.push(
                 &f(&format!("custom_metrics/{i}/target_average_value")),
                 "quantity_invalid",
-                "a Kubernetes quantity such as 100 or 500m",
+                "Enter an amount in Kubernetes format, such as 100 or 500m.",
             );
         }
     }
@@ -602,21 +610,21 @@ fn check_autoscaling(a: &Autoscaling, kind: ResourceKind, spec: &ResourceSpec, p
 
 fn check_labels(map: &BTreeMap<String, String>, field: &str, p: &mut Problems) {
     if map.len() > MAX_SCHEDULING_ENTRIES {
-        p.push(field, "too_many", "at most 32 entries");
+        p.push(field, "too_many", "Add up to 32 entries.");
     }
     for (k, v) in map {
         if !is_label_key(k) {
             p.push(
                 &format!("{field}/{k}"),
                 "label_key_invalid",
-                "a Kubernetes label key ([prefix/]name, ≤ 63 characters)",
+                "Enter a Kubernetes label name of up to 63 characters, with an optional prefix followed by /.",
             );
         }
         if !is_label_value(v) {
             p.push(
                 &format!("{field}/{k}"),
                 "label_value_invalid",
-                "a Kubernetes label value (≤ 63 letters, digits, '-', '_', '.')",
+                "Use up to 63 letters, digits, hyphens, underscores or dots for the label value.",
             );
         }
     }
@@ -639,7 +647,7 @@ pub const NODE_IDENTITY_KEYS: [&str; 5] = [
 #[must_use]
 pub fn refused_toleration(key: &str, exists: bool) -> Option<String> {
     if key.is_empty() {
-        return exists.then(|| "a toleration of every taint is not allowed".to_owned());
+        return exists.then(|| "Choose which scheduling restriction the app can ignore. You can’t ignore all restrictions.".to_owned());
     }
     let lower = key.to_ascii_lowercase();
     (lower.starts_with("node-role.kubernetes.io/")
@@ -648,8 +656,7 @@ pub fn refused_toleration(key: &str, exists: bool) -> Option<String> {
         || lower.contains("kubeify"))
     .then(|| {
         format!(
-            "tolerating {key} is not allowed (control-plane, critical-addon, cordoned and \
-             Kubeify taints)"
+            "You can’t override {key}. This protects cluster managers, essential services, paused servers and servers reserved by Kubeify."
         )
     })
 }
@@ -664,14 +671,11 @@ pub fn refused_toleration(key: &str, exists: bool) -> Option<String> {
 pub fn refused_node_key(key: &str, required: bool) -> Option<String> {
     let lower = key.to_ascii_lowercase();
     if lower.starts_with("node-role.kubernetes.io/") || lower == "node-role.kubernetes.io" {
-        return Some(format!(
-            "selecting nodes by {key} (control-plane placement) is not allowed"
-        ));
+        return Some(format!("You can’t select cluster managers with {key}."));
     }
     (required && NODE_IDENTITY_KEYS.contains(&lower.as_str())).then(|| {
         format!(
-            "a required selection on {key} pins pods to particular nodes and is not allowed \
-             (a preferred one is)"
+            "Requiring {key} would restrict copies to specific servers. Set it as a preference instead."
         )
     })
 }
@@ -701,7 +705,7 @@ fn check_scheduling(s: &Scheduling, p: &mut Problems) {
         p.push(
             "kubernetes/scheduling/tolerations",
             "too_many",
-            "at most 32 tolerations",
+            "Allow up to 32 exceptions to scheduling restrictions.",
         );
     }
     for (i, t) in s.tolerations.iter().enumerate() {
@@ -713,19 +717,19 @@ fn check_scheduling(s: &Scheduling, p: &mut Problems) {
             p.push(
                 &format!("{field}/key"),
                 "label_key_invalid",
-                "a taint key ([prefix/]name)",
+                "Enter the name of the scheduling restriction, with an optional prefix followed by /.",
             );
         }
         match t.operator {
             TolerationOperator::Exists if !t.value.is_empty() => p.push(
                 &format!("{field}/value"),
                 "value_with_exists",
-                "operator exists takes no value",
+                "Remove the value when using exists.",
             ),
             TolerationOperator::Equal if t.key.is_empty() => p.push(
                 &format!("{field}/key"),
                 "required",
-                "operator equal needs a key",
+                "Enter a key when using equal.",
             ),
             _ => {}
         }
@@ -733,14 +737,14 @@ fn check_scheduling(s: &Scheduling, p: &mut Problems) {
             p.push(
                 &format!("{field}/value"),
                 "label_value_invalid",
-                "a taint value (≤ 63 letters, digits, '-', '_', '.')",
+                "Use up to 63 letters, digits, hyphens, underscores or dots for the scheduling restriction’s value.",
             );
         }
         if t.toleration_seconds.is_some() && t.effect != Some(TaintEffect::NoExecute) {
             p.push(
                 &format!("{field}/toleration_seconds"),
                 "needs_no_execute",
-                "only with effect no_execute",
+                "Set a time limit only when the effect is no_execute.",
             );
         }
     }

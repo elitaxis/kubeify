@@ -113,30 +113,30 @@ pub struct GitUrl {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GitUrlError {
     /// Empty or too long.
-    #[error("a Git URL of 1–2048 characters is required")]
+    #[error("Enter a Git address of 1 to 2048 characters.")]
     Length,
     /// `http://`, `git://`, `file://` and other transports.
     #[error(
-        "use an ssh:// or user@host:path URL (deploy key) or https:// (token); '{0}' is not allowed"
+        "Replace “{0}” with ssh:// or user@host:path for a deploy key, or https:// for a token."
     )]
     Transport(String),
     /// Credentials in the URL.
-    #[error("do not put credentials in the URL; use a deploy key or an HTTPS token")]
+    #[error("Remove sign-in details from the address. Use a deploy key or HTTPS token.")]
     Credentials,
     /// Bad host.
-    #[error("'{0}' is not a valid host name or IP address")]
+    #[error("Check the server name or IP address “{0}”.")]
     Host(String),
     /// Bad port.
-    #[error("the port must be between 1 and 65535")]
+    #[error("Enter a port from 1 to 65535.")]
     Port,
     /// Bad user.
-    #[error("the SSH user may only contain letters, digits, '.', '_' and '-'")]
+    #[error("Use only letters, numbers, dots, underscores and hyphens in the SSH username.")]
     User,
     /// Bad path.
-    #[error("the repository path is missing or contains spaces, control characters or '..'")]
+    #[error("Enter the repository path without spaces, control characters or “..”.")]
     Path,
     /// Query or fragment.
-    #[error("the URL must not contain a query string or fragment")]
+    #[error("Remove the query and fragment from the address.")]
     Query,
 }
 
@@ -362,7 +362,7 @@ pub fn check_git_ref(r: &str) -> Result<(), &'static str> {
 /// Checks a path inside the repository (`Dockerfile`, `.`, `docker/api`):
 /// relative, no `..`, no control characters.
 pub fn check_repo_path(p: &str) -> Result<(), &'static str> {
-    let msg = "a relative path inside the repository (no leading '/', no '..')";
+    let msg = "Enter a path inside the repository without a leading / or any “..”.";
     if p.is_empty() || p.len() > 1024 || p.starts_with('/') || p.starts_with('-') {
         return Err(msg);
     }
@@ -464,14 +464,14 @@ impl BuildSettings {
             p.push(
                 "build/cache_mb",
                 "out_of_range",
-                format!("between 0 and {MAX_CACHE_MB}"),
+                format!("Choose a size from 0 to {MAX_CACHE_MB}."),
             );
         }
         if !(60..=MAX_BUILD_TIMEOUT).contains(&self.timeout_seconds) {
             p.push(
                 "build/timeout_seconds",
                 "out_of_range",
-                format!("between 60 and {MAX_BUILD_TIMEOUT}"),
+                format!("Choose a time from 60 to {MAX_BUILD_TIMEOUT} seconds."),
             );
         }
         for (field, code, message) in check_platforms(&self.platforms) {
@@ -492,7 +492,7 @@ pub fn check_platforms(platforms: &[String]) -> Vec<(String, &'static str, Strin
         out.push((
             "platforms".to_owned(),
             "too_many",
-            "too many platforms".to_owned(),
+            "Choose fewer platforms.".to_owned(),
         ));
     }
     for (i, pl) in platforms.iter().enumerate() {
@@ -500,14 +500,14 @@ pub fn check_platforms(platforms: &[String]) -> Vec<(String, &'static str, Strin
             out.push((
                 format!("platforms/{i}"),
                 "platform_unknown",
-                format!("one of {}", PLATFORMS.join(", ")),
+                format!("Choose one of these: {}", PLATFORMS.join(", ")),
             ));
         }
         if !seen.insert(pl) {
             out.push((
                 format!("platforms/{i}"),
                 "duplicate",
-                "listed twice".to_owned(),
+                "Remove the duplicate entry.".to_owned(),
             ));
         }
     }
@@ -528,33 +528,32 @@ pub struct BuilderCandidate {
 }
 
 /// Where to change what decides the build server, for messages.
-const REQUIRE_SETTING: &str = "turn off \"Require a build server\" in the environment's settings";
+const REQUIRE_SETTING: &str = "turn off “Require a build server” in the environment settings";
 /// How to make a build server, for messages.
-const MAKE_BUILD_SERVER: &str =
-    "make a server a dedicated build server (Servers, the server, Settings, Purpose)";
+const MAKE_BUILD_SERVER: &str = "reserve a server for builds in Servers → Settings → Purpose";
 
 /// Why no build server could be chosen.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BuilderError {
     /// The chosen server is not usable.
     #[error(
-        "the build server chosen for this resource is offline or has no Docker; bring it back, or set Build server to Automatic in the resource's settings"
+        "The chosen build server is offline or missing Docker. Reconnect it with Docker running or choose Automatic in this resource’s build settings."
     )]
     ChosenUnavailable,
     /// The environment requires a build server and the chosen server is
     /// not one.
     #[error(
-        "this environment requires a dedicated build server, and the server chosen for this resource's builds is not one; choose a build server or Automatic in the resource's settings, or {REQUIRE_SETTING}"
+        "This environment needs a server reserved for builds. Choose one, select Automatic or {REQUIRE_SETTING}."
     )]
     ChosenNotBuildServer,
     /// The environment requires a build server and none is ready.
     #[error(
-        "this environment requires a dedicated build server, and none is online; {MAKE_BUILD_SERVER}, or {REQUIRE_SETTING}"
+        "No dedicated build server is online. To continue, {MAKE_BUILD_SERVER} or {REQUIRE_SETTING}."
     )]
     BuildServerRequired,
     /// No build server, and the app's own server cannot build.
     #[error(
-        "nothing can build this resource: its server is offline or has no Docker, and there is no dedicated build server; bring the server back online or {MAKE_BUILD_SERVER}"
+        "This resource’s server is offline or missing Docker and there’s no dedicated build server. Reconnect the server with Docker running or {MAKE_BUILD_SERVER}."
     )]
     NoneAvailable,
 }
@@ -644,44 +643,42 @@ pub struct DetectCandidate {
 pub enum DetectServerError {
     /// The chosen server is offline, unknown or has no Docker.
     #[error(
-        "the chosen build server is offline or has no Docker; bring it back or choose Automatic"
+        "The build server is offline or missing Docker. Reconnect it with Docker running or choose Automatic."
     )]
     ChosenUnavailable,
     /// The environment requires a build server and the chosen server is
     /// not one.
     #[error(
-        "this environment requires a dedicated build server, and the chosen server is not one; choose a build server or Automatic, or {REQUIRE_SETTING}"
+        "This environment needs a server reserved for builds. Choose one, select Automatic or {REQUIRE_SETTING}."
     )]
     ChosenNotBuilder,
     /// The chosen server's agent predates Railpack.
     #[error(
-        "the chosen server's agent is too old to check repositories; update its agent (Servers, Update agent)"
+        "Update the Kubeify agent on the selected server to check repositories. Go to Servers → Update agent."
     )]
     ChosenOutdated,
     /// The chosen server runs as many detections as it may.
     #[error(
-        "the chosen server is already checking {MAX_DETECTIONS_PER_SERVER} repositories; try again in a minute"
+        "The server is already checking {MAX_DETECTIONS_PER_SERVER} repositories. Try again in a minute."
     )]
     ChosenBusy,
     /// Every eligible server's agent predates Railpack.
     #[error(
-        "every server that could check the repository runs an agent too old for it; update the agents (Servers, Update agent)"
+        "All available servers need a newer Kubeify agent to check repositories. Go to Servers → Update agent."
     )]
     Outdated,
     /// Every eligible server runs as many detections as it may.
     #[error(
-        "every server that could check the repository is already checking {MAX_DETECTIONS_PER_SERVER}; try again in a minute"
+        "Each available server is already checking {MAX_DETECTIONS_PER_SERVER} repositories. Try again in a minute."
     )]
     Busy,
     /// The environment requires a build server and none is ready.
     #[error(
-        "this environment requires a dedicated build server, and none is online; {MAKE_BUILD_SERVER}, or {REQUIRE_SETTING}"
+        "No dedicated build server is online. To continue, {MAKE_BUILD_SERVER} or {REQUIRE_SETTING}."
     )]
     BuildServerRequired,
     /// No server is ready at all.
-    #[error(
-        "no server is online with Docker running to check the repository; bring a server online (Servers)"
-    )]
+    #[error("Connect a server with Docker running to check the repository.")]
     NoneAvailable,
 }
 
@@ -906,9 +903,7 @@ pub const MIN_SCRUB_LEN: usize = 4;
 /// every line is masked whole.
 /// The log line that says why every other line is `[redacted]`
 /// ([`Scrubber::masks_everything`]). It names no value.
-pub const MASKED_WHOLE_NOTICE: &str = "This release's secret values come to more than 4 MiB, \
-     too many to look for in log lines, so its build, hook and container output is shown as \
-     [redacted] line by line. Fewer or smaller secret values make it readable again.";
+pub const MASKED_WHOLE_NOTICE: &str = "Secrets for this version exceed 4 MiB. Kubeify can’t safely hide individual secrets, so it shows [redacted] for every build, deploy command and app log line. Use fewer or smaller secrets to see the logs.";
 
 #[derive(Debug, Clone, Default)]
 pub struct Scrubber {

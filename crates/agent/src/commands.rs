@@ -541,7 +541,7 @@ impl Executor {
             {
                 r.status = pb::command_result::Status::TimedOut.into();
                 r.error_code = "timed_out".to_owned();
-                r.error_message = "the command ran past its timeout".to_owned();
+                r.error_message = "The command timed out.".to_owned();
             }
             if let Ok(mut s) = exec.state.lock() {
                 drop(runner);
@@ -707,10 +707,18 @@ impl Executor {
             }
             Some(Kind::ApplyMesh(a)) => {
                 let Some(mesh) = &self.mesh else {
-                    return result(Status::Failed, "no mesh on this agent", "mesh_unavailable");
+                    return result(
+                        Status::Failed,
+                        "This server has no private network.",
+                        "mesh_unavailable",
+                    );
                 };
                 let Some(assignment) = a.assignment else {
-                    return result(Status::Failed, "empty mesh assignment", "invalid_command");
+                    return result(
+                        Status::Failed,
+                        "Kubeify didn’t receive private network settings.",
+                        "invalid_command",
+                    );
                 };
                 // Where the control plane is now (persisted even if the
                 // assignment itself cannot be applied).
@@ -736,7 +744,11 @@ impl Executor {
                     Ok(s) => ok(Output::MeshStatus(s)),
                     Err(e) => result(Status::Failed, &e.to_string(), "mesh_unavailable"),
                 },
-                None => result(Status::Failed, "no mesh on this agent", "mesh_unavailable"),
+                None => result(
+                    Status::Failed,
+                    "This server has no private network.",
+                    "mesh_unavailable",
+                ),
             },
             Some(Kind::GetFirewallStatus(_)) => match &self.firewall {
                 Some(f) => ok(Output::FirewallStatus(f.status().await)),
@@ -800,7 +812,7 @@ impl Executor {
             Some(Kind::ImageScan(c)) => self.execute_image_scan(request_id, &c, cancel).await,
             None => result(
                 Status::Unsupported,
-                "this agent does not support the command (update the agent)",
+                "Update the Kubeify agent on this server to run this command.",
                 "unsupported_command",
             ),
         }
@@ -813,7 +825,7 @@ impl Executor {
         let Some(u) = self.selfupdate.clone() else {
             return result(
                 Status::Unsupported,
-                "self-update is not enabled on this agent",
+                "This server can’t update its own Kubeify agent.",
                 "unsupported_command",
             );
         };
@@ -852,7 +864,7 @@ impl Executor {
         let Some(hm) = self.hostmaint.clone() else {
             return result(
                 pb::command_result::Status::Unsupported,
-                "host maintenance is not enabled on this agent",
+                "Maintenance is turned off on this server.",
                 "unsupported_command",
             );
         };
@@ -880,7 +892,7 @@ impl Executor {
         let Some(rt) = &self.docker else {
             return result(
                 Status::Failed,
-                "Docker is not available on this agent",
+                "The Kubeify agent can’t reach Docker on this server.",
                 "docker_unavailable",
             );
         };
@@ -913,7 +925,7 @@ impl Executor {
         let Some(backup) = self.backup.clone() else {
             return result(
                 Status::Unsupported,
-                "backups are not enabled on this agent",
+                "Backups are turned off on this server.",
                 "unsupported_command",
             );
         };
@@ -931,7 +943,7 @@ impl Executor {
                     .map(Output::BackupRun),
                 None => Err(crate::docker::RuntimeError::new(
                     "docker_unavailable",
-                    "Docker is not available on this agent",
+                    "The Kubeify agent can’t reach Docker on this server.",
                 )),
             },
             Kind::BackupRestore(c) => backup
@@ -983,7 +995,7 @@ impl Executor {
         let Some(k3s) = &self.k3s else {
             return result(
                 Status::Failed,
-                "k3s is not managed by this agent",
+                "The Kubeify agent doesn’t manage k3s on this server.",
                 "k3s_unavailable",
             );
         };
@@ -1043,13 +1055,13 @@ impl Executor {
                     ),
                     None => Err(crate::docker::RuntimeError::new(
                         "control_plane_traefik_missing",
-                        "no control-plane Traefik on this server",
+                        "This server doesn’t have the main Kubeify web router.",
                     )),
                 }
             }
             None => Err(crate::docker::RuntimeError::new(
                 "docker_unavailable",
-                "Docker is not available on this agent",
+                "The Kubeify agent can’t reach Docker on this server.",
             )),
         };
         match outcome {
@@ -1089,7 +1101,9 @@ impl Executor {
                     if let Err(e) = refresh_for_networks(fw, FIREWALL_RETRY).await {
                         return result(
                             pb::command_result::Status::Failed,
-                            &format!("cannot update the host firewall for the new network: {e}"),
+                            &format!(
+                                "Kubeify couldn’t update the server firewall for the new network. Details: {e}"
+                            ),
                             "firewall_refresh_failed",
                         );
                     }
@@ -1111,7 +1125,9 @@ impl Executor {
                         Err(e) => {
                             return result(
                                 pb::command_result::Status::Failed,
-                                &format!("cannot confirm the build network's firewall rules: {e}"),
+                                &format!(
+                                    "Kubeify couldn’t check the firewall rules for the build network. Details: {e}"
+                                ),
                                 "firewall_refresh_failed",
                             );
                         }
@@ -1121,7 +1137,7 @@ impl Executor {
                 Err(e) => {
                     return result(
                         pb::command_result::Status::Failed,
-                        &format!("cannot prepare the build network: {e}"),
+                        &format!("Kubeify couldn’t prepare the build network. Details: {e}"),
                         "firewall_refresh_failed",
                     );
                 }
@@ -1166,7 +1182,7 @@ impl Executor {
         let Some(rt) = &self.docker else {
             return result(
                 Status::Failed,
-                "Docker is not available on this agent",
+                "The Kubeify agent can’t reach Docker on this server.",
                 "docker_unavailable",
             );
         };

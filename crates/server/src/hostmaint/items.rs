@@ -335,17 +335,17 @@ pub fn build(report: &ScanReport, ctx: &Context) -> Vec<UpdateItemView> {
         };
         let note = match component {
             Component::Kernel if available => Some(
-                "Installing a kernel only stages it; it runs after a reboot, which you confirm separately."
+                "The new kernel takes effect after a restart. You confirm the restart separately."
                     .into(),
             ),
             Component::Docker | Component::Containerd if available => Some(
-                "Restarts the Docker Engine: workloads on this server stop (apps first, databases last) and start again (databases first)."
+                "Docker restarts. Apps stop first, then databases. Databases start again before apps."
                     .into(),
             ),
             Component::Tailscale if available => Some(
-                "Restarts tailscaled: the private network blips for a few seconds.".into(),
+                "Restarting Tailscale interrupts the private network for a few seconds.".into(),
             ),
-            _ if !has_pm => Some("No supported package manager (apt or dnf) on this server.".into()),
+            _ if !has_pm => Some("This server needs apt or dnf to install updates.".into()),
             _ => None,
         };
         items.push(UpdateItemView {
@@ -386,7 +386,7 @@ pub fn build(report: &ScanReport, ctx: &Context) -> Vec<UpdateItemView> {
             (
                 ItemAction::None,
                 Some(format!(
-                    "Cluster {} was imported: whoever runs it upgrades it.",
+                    "The people who manage the imported cluster {} must upgrade it.",
                     c.name
                 )),
             )
@@ -394,7 +394,7 @@ pub fn build(report: &ScanReport, ctx: &Context) -> Vec<UpdateItemView> {
             (
                 ItemAction::Update,
                 Some(format!(
-                    "Upgrades every node of cluster {}, one at a time (drain, upgrade, verify, uncordon), one minor version at a time.",
+                    "Each server in cluster {} moves up one minor version at a time. Kubeify moves apps off each server before updating it and checks it before allowing new apps.",
                     c.name
                 )),
             )
@@ -447,11 +447,11 @@ pub fn build(report: &ScanReport, ctx: &Context) -> Vec<UpdateItemView> {
                 ItemAction::Update
             },
             note: if ahead {
-                Some("The running edge router is newer than the configured image.".into())
+                Some("The web router is newer than the version selected for this server.".into())
             } else if up_to_date {
                 None
             } else {
-                Some("Recreating the edge router pauses HTTP traffic for a few seconds.".into())
+                Some("Replacing the web router pauses web traffic for a few seconds.".into())
             },
             packages: Vec::new(),
             target: None,
@@ -468,7 +468,7 @@ pub fn build(report: &ScanReport, ctx: &Context) -> Vec<UpdateItemView> {
             .filter(|image| !matches_image(proxy, &[], image) && !newer_image(proxy, image));
         items.push(UpdateItemView {
             component: "control_plane_traefik".into(),
-            label: "Traefik (control plane)".into(),
+            label: "Main Kubeify web router".into(),
             current: Some(image_label(proxy, &[])),
             latest: Some(image_label(target.unwrap_or(proxy), &[])),
             update_available: target.is_some(),
@@ -484,7 +484,8 @@ pub fn build(report: &ScanReport, ctx: &Context) -> Vec<UpdateItemView> {
                 ItemAction::None
             },
             note: Some(
-                "The control-plane proxy updates with Kubeify in Settings → Updates.".into(),
+                "Update the main Kubeify server’s web router with Kubeify in Settings → Updates."
+                    .into(),
             ),
             packages: Vec::new(),
             target: None,
@@ -512,8 +513,9 @@ pub fn build(report: &ScanReport, ctx: &Context) -> Vec<UpdateItemView> {
         } else {
             ItemAction::None
         },
-        note: agent_newer
-            .then(|| "Agents update with Kubeify itself, in batches (Settings → Updates).".into()),
+        note: agent_newer.then(|| {
+            "Kubeify updates its agents in groups of servers. Go to Settings → Updates.".into()
+        }),
         packages: Vec::new(),
         target: None,
     });
@@ -624,7 +626,7 @@ mod tests {
         assert_eq!(containerd.current.as_deref(), Some("2.1.5-1"));
         let kernel = items.iter().find(|i| i.component == "kernel").unwrap();
         assert_eq!(kernel.security_updates, 1);
-        assert!(kernel.note.as_deref().unwrap().contains("reboot"));
+        assert!(kernel.note.as_deref().unwrap().contains("restart"));
         let traefik = items.iter().find(|i| i.component == "traefik").unwrap();
         assert!(traefik.update_available);
         assert_eq!(traefik.latest.as_deref(), Some("v3.5 (new)"));

@@ -305,8 +305,9 @@ fn package_name(provider: &str) -> &str {
 ///
 /// When the info file is not Railpack's JSON.
 pub fn parse_prepare(info: &[u8], plan: Option<&[u8]>) -> Result<PrepareOutcome, String> {
-    let info: Info = serde_json::from_slice(info)
-        .map_err(|e| format!("Railpack's build info is not readable: {e}"))?;
+    let info: Info = serde_json::from_slice(info).map_err(|e| {
+        format!("Kubeify couldn’t read the automatic build details. Details from Railpack: {e}")
+    })?;
     let m = &info.metadata;
     let flag = |k: &str| m.get(k).is_some_and(|v| v == "true");
     let framework = m
@@ -418,10 +419,10 @@ pub fn summarize(
         None => {
             let hint = match railpack {
                 Some(r) if r.success && !r.detected.providers.is_empty() => format!(
-                    "Fix the Dockerfile path or the root directory, or set the builder to auto: Railpack can build this {} app without a Dockerfile.",
+                    "Check the Dockerfile path and folder to build from, or choose Automatic (Railpack) to build this {} app without a Dockerfile.",
                     r.detected.providers.join(" + ")
                 ),
-                _ => "Fix the Dockerfile path or the root directory, or set the builder to auto so Railpack can try to build it without one.".to_owned(),
+                _ => "Check the Dockerfile path and folder to build from, or choose Automatic (Railpack) to try building without a Dockerfile.".to_owned(),
             };
             problems.push(Problem {
                 code: "dockerfile_missing",
@@ -443,9 +444,9 @@ pub fn summarize(
             problems.push(Problem {
                 code: "nothing_to_build",
                 message: format!(
-                    "{no_dockerfile} could not tell what language this code is written in, so there is nothing to build."
+                    "{no_dockerfile} couldn’t identify the programming language."
                 ),
-                hint: "Point the root directory at the folder that holds your app (the one with package.json, requirements.txt, go.mod, Gemfile, composer.json or similar), or add a Dockerfile.".to_owned(),
+                hint: "Choose the app’s folder, which contains package.json, requirements.txt, go.mod, Gemfile, composer.json or a similar file, or add a Dockerfile.".to_owned(),
             });
             (None, problems)
         }
@@ -458,7 +459,7 @@ pub fn summarize(
             problems.push(Problem {
                 code: "railpack_failed",
                 message: format!(
-                    "Railpack detected {} but cannot build it: {why}",
+                    "Automatic builds (Railpack) detected {} but couldn’t build it. Details: {why}",
                     r.detected.providers.join(" + ")
                 ),
                 hint: "Set a build or start command for it, add a railpack.json to the repository, or add a Dockerfile.".to_owned(),
@@ -468,8 +469,8 @@ pub fn summarize(
         None => {
             problems.push(Problem {
                 code: "railpack_failed",
-                message: "Railpack did not run, so Kubeify cannot tell how to build this code.".to_owned(),
-                hint: "Try again; if it keeps failing, check the build server's logs or add a Dockerfile.".to_owned(),
+                message: "Kubeify couldn’t check how to build this code because Railpack didn’t run.".to_owned(),
+                hint: "Try again. If it keeps failing, check the build server’s logs or add a Dockerfile.".to_owned(),
             });
             (None, problems)
         }
@@ -699,11 +700,12 @@ mod tests {
         assert_eq!(p[0].code, "dockerfile_missing");
         assert_eq!(p[0].message, "There is no Dockerfile at web/Dockerfile.");
         assert!(
-            p[0].hint.contains("Railpack can build this node app"),
+            p[0].hint
+                .contains("Automatic (Railpack) to build this node app"),
             "{p:?}"
         );
         let (_, p) = summarize(Builder::Dockerfile, "Dockerfile", false, None);
-        assert!(p[0].hint.contains("set the builder to auto"));
+        assert!(p[0].hint.contains("choose Automatic (Railpack)"));
     }
 
     #[test]

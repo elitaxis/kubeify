@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_previews SET secrets_included = FALSE, updated_at = now(),\n                  note = 'Kubeify removed the secret values because the template no longer copies secrets.'\n           WHERE id = $1 AND state = 'active' AND secrets_included",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "12601aa30e2f8a6b63068568f9bd5a52639479d518bc8121736c86a59cf7ad86"
+}

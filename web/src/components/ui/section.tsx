@@ -8,19 +8,22 @@ export interface SectionProps {
   description?: ReactNode
   actions?: ReactNode
   layout?: "stack" | "aside"
+  // The heading level, for rows grouped under a heading of their own (3), else 2.
+  level?: 2 | 3
   children?: ReactNode
   className?: string
 }
 
 // A titled region of a page. Stacked sections are spaced, not boxed; aside sections are settings rows.
-export function Section({ id, title, description, actions, layout = "stack", children, className }: SectionProps) {
+export function Section({ id, title, description, actions, layout = "stack", level = 2, children, className }: SectionProps) {
   const titleId = `${id}-title`
+  const Heading = level === 3 ? "h3" : "h2"
   return (
     <section aria-labelledby={titleId} data-layout={layout} className={className ? `${styles.section} ${className}` : styles.section}>
       <div className={styles.head}>
-        <h2 id={titleId} className={styles.title}>
+        <Heading id={titleId} className={styles.title}>
           {title}
-        </h2>
+        </Heading>
         {description ? <span className={styles.description}>{description}</span> : null}
         {actions ? <div className={styles.actions}>{actions}</div> : null}
       </div>

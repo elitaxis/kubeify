@@ -216,7 +216,7 @@ export function TerminalSession({ target, open, connectLabel, disabledReason, fo
         target={target}
         connection={connection}
         height={height}
-        note={recorded ? undefined : "Audited"}
+        note={recorded ? undefined : "Recorded in the audit log"}
         hostRef={setHost}
         actions={
           <>

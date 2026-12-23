@@ -109,19 +109,19 @@ impl Capability {
     pub const fn unlocks(self) -> &'static str {
         match self {
             Self::DnsRecords => {
-                "DNS-01 certificates (wildcards) and DNS records Kubeify creates for your domains, proxied through Cloudflare"
+                "Verify domains, including wildcards, by DNS record and create records that send web traffic through Cloudflare."
             }
             Self::SslCertificates => {
-                "Cloudflare Origin CA certificates for proxied domains (instead of Let's Encrypt)"
+                "Use Cloudflare Origin CA certificates instead of Let’s Encrypt for domains served through Cloudflare."
             }
             Self::ConfigRules => {
-                "SSL \"Full (strict)\" for each proxied host name only, leaving the zone's own SSL mode alone"
+                "Use SSL “Full (strict)” for individual domains served through Cloudflare without changing the zone’s SSL setting."
             }
             Self::ZoneSettings => {
-                "Authenticated origin pulls (servers accept only Cloudflare's connections for proxied names)"
+                "Accept only connections from Cloudflare for these domains (Authenticated Origin Pulls)."
             }
             Self::CustomHostnames => {
-                "Customer domains: your app's customers bring their own domains (needs Cloudflare for SaaS on the zone)"
+                "Let customers use their own domains with your app. The zone needs Cloudflare for SaaS."
             }
         }
     }

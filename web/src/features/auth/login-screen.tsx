@@ -6,7 +6,7 @@ import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { Button } from "@/components/ui/button"
-import { FormField, TextInput } from "@/components/ui/forms"
+import { FormField, TextInput, FieldGroup } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
@@ -128,7 +128,7 @@ export function LoginScreen() {
       <div className={styles.form}>
         <AuthHeading title="Sign in" />
         {options.error ? (
-          <Notice tone="danger" title="Couldn’t reach the Kubeify API" action={<Button size="sm" onClick={() => options.reload()}>Try again</Button>} />
+          <Notice tone="danger" title="Couldn’t reach Kubeify" action={<Button size="sm" onClick={() => options.reload()}>Try again</Button>} />
         ) : (
           <SkeletonLines lines={4} label="Loading sign-in options…" />
         )}
@@ -150,7 +150,7 @@ export function LoginScreen() {
       ) : null}
       {passwordOn ? (
         <form onSubmit={submit}>
-          <div className={styles.credentials}>
+          <FieldGroup>
             <FormField label="Email">
               <TextInput
                 type="email"
@@ -182,9 +182,9 @@ export function LoginScreen() {
                 onValueChange={(value: string) => setPassword(value)}
               />
             </FormField>
-          </div>
-          <Button variant="primary" type="submit" size="lg" block className={styles.signIn} disabled={pending} aria-busy={pending || undefined}>
-            {pending ? "Signing in…" : "Sign in"}
+          </FieldGroup>
+          <Button variant="primary" type="submit" size="lg" block className={styles.signIn} pending={pending}>
+            Sign in
             <BarTrail enter />
           </Button>
         </form>

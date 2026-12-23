@@ -1274,13 +1274,13 @@ impl AgentHub {
             .map(|s| s.values().cloned().collect())
             .unwrap_or_default();
         for h in &handles {
-            h.close("the control-plane instance is shutting down");
+            h.close("The main Kubeify server is shutting down.");
             if let Ok(true) = db::close_session(&self.pool, h.server_id, h.session_id).await {
                 let _ = db::insert_event(
                     &self.pool,
                     h.server_id,
                     "offline",
-                    "the control-plane instance holding the connection shut down",
+                    "The main Kubeify server handling this connection stopped.",
                     Some(self.instance_id),
                 )
                 .await;

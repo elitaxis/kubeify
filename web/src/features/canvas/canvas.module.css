@@ -43,8 +43,10 @@
   padding: var(--space-6);
 }
 
+/* On the page's own left edge, like every other page's content. */
 .pageNotice {
   margin-top: var(--space-6);
+  padding: 0;
 }
 
 .quiet {
@@ -331,7 +333,11 @@
 }
 
 .tile:hover {
-  border-color: var(--color-control-edge);
+  border-color: var(--color-ink);
+}
+
+.tile:active {
+  background: var(--color-fill-current);
 }
 
 .tile[data-open] {
@@ -467,7 +473,6 @@
   min-height: 2rem;
   padding: 0 var(--space-3);
   border-top: 1px solid var(--color-border);
-  border-radius: 0 0 5px 5px;
   background: color-mix(in srgb, var(--color-warn) 7%, transparent);
   color: var(--color-warn-text);
   font-size: var(--text-xs);
@@ -512,7 +517,7 @@
 
 .bars i {
   height: 3px;
-  border-radius: 2px;
+  border-radius: 0;
   background: var(--color-border-strong);
 }
 

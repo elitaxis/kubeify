@@ -295,7 +295,7 @@ pub async fn set_server_github_runners(
             "slots",
             "insufficient_memory",
             format!(
-                "This configuration requires {} GiB of host memory (4 GiB per worker).",
+                "This setup needs {} GiB of server memory (4 GiB per worker).",
                 req.slots * 4
             ),
         ));
@@ -318,7 +318,7 @@ pub async fn set_server_github_runners(
             return Err(ApiError::invalid_field(
                 "repositories",
                 "unavailable",
-                "Choose active repositories from unsuspended installations.",
+                "Choose active repositories from connected GitHub App installations that aren’t suspended.",
             ));
         }
         for (org_id, private) in repos {

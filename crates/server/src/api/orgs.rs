@@ -133,7 +133,7 @@ async fn change_default_org(
         // A concurrent change committed first.
         if e.unique_violation() == Some("orgs_default_key") {
             ApiError::from(CoreError::Conflict(
-                "the default organization was changed at the same time; reload and try again"
+                "Someone changed the default organization. Reload the page and try again."
                     .to_owned(),
             ))
         } else {
@@ -145,7 +145,7 @@ async fn change_default_org(
         tenancy::SetDefaultOrg::NoSuchOrg => return Ok(None),
         tenancy::SetDefaultOrg::ChangedConcurrently => {
             return Err(CoreError::Conflict(
-                "the default organization was changed at the same time; reload and try again"
+                "Someone changed the default organization. Reload the page and try again."
                     .to_owned(),
             )
             .into());
@@ -198,7 +198,7 @@ pub async fn set_default_org(
         return Err(ApiError::invalid_field(
             "org_id",
             "not_found",
-            "no such organization",
+            "Choose an existing organization.",
         ));
     };
     m.commit_many(entries).await?;
@@ -448,13 +448,13 @@ pub async fn delete_org(
         return Err(ApiError::invalid_field(
             "new_default_org_id",
             "not_default_org",
-            "only the default organization needs a successor",
+            "Only choose a replacement for the default organization.",
         ));
     }
     if tenancy::count_orgs(&mut *m.conn()).await? <= 1 {
         return Err(crate::auth::with_reason(
             CoreError::Conflict(
-                "the only organization of this instance cannot be deleted".to_owned(),
+                "You can’t delete the only organization in this Kubeify.".to_owned(),
             ),
             "only_org",
         ));
@@ -467,8 +467,7 @@ pub async fn delete_org(
             None => {
                 return Err(crate::auth::with_reason(
                     CoreError::Conflict(
-                        "this is the default organization (sign-in group mappings apply to it); \
-                         choose another default organization first"
+                        "Sign-in groups use this default organization. Choose another default organization first."
                             .to_owned(),
                     ),
                     "default_org",
@@ -478,7 +477,7 @@ pub async fn delete_org(
                 return Err(ApiError::invalid_field(
                     "new_default_org_id",
                     "same_org",
-                    "choose a different organization",
+                    "Choose a different organization.",
                 ));
             }
             Some(next) => {
@@ -488,7 +487,7 @@ pub async fn delete_org(
                     return Err(ApiError::invalid_field(
                         "new_default_org_id",
                         "not_found",
-                        "no such organization",
+                        "Choose an existing organization.",
                     ));
                 };
                 entries.extend(changed);
@@ -499,7 +498,7 @@ pub async fn delete_org(
     if live > 0 {
         return Err(crate::auth::with_reason(
             CoreError::Conflict(format!(
-                "the organization still has {live} project(s); delete them first"
+                "Delete the organization’s remaining projects first ({live})."
             )),
             "projects_remain",
         ));
@@ -513,8 +512,7 @@ pub async fn delete_org(
     if !dedicated.is_empty() {
         return Err(crate::auth::with_reason(
             CoreError::Conflict(format!(
-                "{} are dedicated to this organization; an instance admin must return them to \
-                 the shared pool (or dedicate them to another org) first",
+                "{} are reserved for this organization. Ask a Kubeify admin to share them or reserve them for another organization first.",
                 dedicated.join(", ")
             )),
             "dedicated_targets_remain",
@@ -576,7 +574,7 @@ pub async fn delete_org(
         let _ = crate::agents::commands::request_cancel(
             &state.pool,
             id,
-            "the organization was deleted",
+            "This organization was deleted.",
         )
         .await;
     }

@@ -428,7 +428,7 @@ impl MeshManager {
         match self.ts.down().await {
             Ok(true) => out
                 .actions
-                .push("left the tailnet (tailscale logout)".to_owned()),
+                .push("Left the private network (tailscale logout).".to_owned()),
             Ok(false) => {}
             Err(e) => out.errors.push(format!("cannot leave the tailnet: {e}")),
         }
@@ -839,7 +839,10 @@ mod tests {
         );
         let d = m.down().await;
         assert!(!d.ok());
-        assert_eq!(d.actions, vec!["left the tailnet (tailscale logout)"]);
+        assert_eq!(
+            d.actions,
+            vec!["Left the private network (tailscale logout)."]
+        );
         assert!(
             d.error()
                 .is_some_and(|e| e.contains("kubeify0") && e.contains("not permitted")),

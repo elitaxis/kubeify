@@ -2,6 +2,7 @@
 
 import type { Route } from "next"
 import { useState } from "react"
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { Button } from "@/components/ui/button"
 import { DestructiveConfirm } from "@/components/ui/dialog"
 import { FormField, NumberField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
@@ -10,7 +11,9 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
+import { SaveBar } from "@/components/ui/save-bar"
+import { startSave } from "@/components/ui/save-result"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -27,7 +30,7 @@ const trail = [{ label: "Settings", href: "/settings" as Route }]
 export function MailScreen() {
   return (
     <>
-      <PageHeader title="Mail" trail={trail} />
+      <PageHeader title="Email" trail={trail} />
       <SettingsBody>
         <RequireInstanceAdmin>
           <MailSettings />
@@ -39,9 +42,9 @@ export function MailScreen() {
 
 function MailSettings() {
   const mail = useApi<MailSettingsView>("/instance/mail")
-  if (mail.error) return <LoadError error={mail.error} onRetry={() => mail.reload()} what="mail settings" />
-  if (!mail.data) return <SkeletonLines lines={6} label="Loading mail settings…" />
-  return <MailForm key={JSON.stringify(mail.data)} data={mail.data} reload={() => mail.reload()} />
+  if (mail.error) return <LoadError error={mail.error} onRetry={() => mail.reload()} what="email settings" />
+  if (!mail.data) return <SkeletonLines lines={6} label="Loading email settings…" />
+  return <KeepDraft version={JSON.stringify(mail.data)}><MailForm data={mail.data} reload={() => mail.reload()} /></KeepDraft>
 }
 
 function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Promise<void> }) {
@@ -60,8 +63,18 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [testTo, setTestTo] = useState(me.email)
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [testing, setTesting] = useState(false)
 
   const configured = data.configured
+  const dirty =
+    !configured ||
+    provider !== data.provider ||
+    fromAddress !== (data.from_address ?? "") ||
+    fromName !== (data.from_name ?? "") ||
+    (provider === "smtp"
+      ? host !== (configuredSmtp?.host ?? "") || port !== (configuredSmtp?.port ?? 587) || security !== (configuredSmtp?.security ?? "starttls") || username !== (configuredSmtp?.username ?? "") || Boolean(password)
+      : Boolean(apiKey))
   const secretSet = provider === "smtp" ? Boolean(data.smtp?.password_set) && data.provider === "smtp" : Boolean(data.resend_api_key_set) && data.provider === "resend"
 
   return (
@@ -70,6 +83,8 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
         onSubmit={async (event) => {
           event.preventDefault()
           setErrors({})
+          const attempt = startSave(event)
+          setSaving(true)
           try {
             const next = await api.put<MailSettingsView>("/instance/mail", {
               provider,
@@ -82,20 +97,25 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
               resend: provider === "resend" ? (apiKey ? { api_key: apiKey } : {}) : null,
             })
             setCached("/instance/mail", next)
-            notify.success("Mail settings saved")
+            setPassword("")
+            setApiKey("")
+            setReplacing(false)
+            attempt.saved()
           } catch (caught) {
             const byField = fieldErrors(caught)
             setErrors(byField)
-            if (Object.keys(byField).length === 0) notify.error("Couldn’t save mail settings", { description: errorMessage(caught) })
+            attempt.failed(errorMessage(caught), byField)
+          } finally {
+            setSaving(false)
           }
         }}
       >
         {!configured ? (
-          <Notice tone="warning" title="Mail isn’t set up">
+          <Notice tone="warning" title="Email isn’t set up">
             Invites, password resets and security alerts can’t be emailed until it is.
           </Notice>
         ) : null}
-        <Section id="sender" title="Sender" description="Who the email comes from." layout="aside">
+        <Section id="sender" title="Sender" layout="aside">
           <div className={styles.form}>
             <FormField label="From address" error={errors.from_address}>
               <TextInput type="email" name="from-address" spellCheck={false} autoCapitalize="off" required placeholder="kubeify@example.com" value={fromAddress} onValueChange={(value: string) => setFromAddress(value)} />
@@ -105,7 +125,7 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
             </FormField>
           </div>
         </Section>
-        <Section id="delivery" title="Delivery" description="SMTP works with any mail server; Resend is an email API." layout="aside">
+        <Section id="delivery" title="Delivery" description="Use your own mail server (SMTP) or the Resend service." layout="aside">
           <div className={styles.form}>
             <FormField label="Send with">
               <Segmented
@@ -124,18 +144,18 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
             {provider === "smtp" ? (
               <>
                 <div className={styles.split}>
-                  <FormField label="Host" error={errors.host}>
+                  <FormField label="Mail server" error={errors.host}>
                     <TextInput name="smtp-host" mono spellCheck={false} autoCapitalize="off" required placeholder="smtp.example.com" value={host} onValueChange={(value: string) => setHost(value)} />
                   </FormField>
                   <FormField label="Port" error={errors.port}>
                     <NumberField value={port} onValueChange={(value: number | null) => setPort(value)} min={1} max={65535} name="smtp-port" format={{ useGrouping: false }} />
                   </FormField>
                 </div>
-                <FormField label="Security">
+                <FormField label="Encryption">
                   <SelectInput
                     options={[
-                      { value: "starttls", label: "STARTTLS (usually port 587)" },
-                      { value: "tls", label: "TLS (usually port 465)" },
+                      { value: "starttls", label: "Upgrade after connecting (STARTTLS, usually port 587)" },
+                      { value: "tls", label: "Always encrypted (TLS, usually port 465)" },
                       { value: "none", label: "None (local relays only)" },
                     ]}
                     value={security}
@@ -159,26 +179,25 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
                 </FormField>
               </WriteOnly>
             )}
-            <div className={styles.formActions}>
-              <Button type="submit" variant="primary">
-                Save
-              </Button>
-            </div>
+            <SaveBar primary dirty={dirty} pending={saving} />
           </div>
         </Section>
       </form>
       {configured ? (
-        <Section id="test" title="Test" description="Sends a message right away and reports what the provider said." layout="aside">
+        <Section id="test" title="Test email" description="Sends one now and shows what the provider said." layout="aside">
           <form
             className={styles.form}
             onSubmit={async (event) => {
               event.preventDefault()
               setTestResult(null)
+              setTesting(true)
               try {
                 await api.post("/instance/mail/test", { to: testTo.trim() })
                 setTestResult({ ok: true, text: `Sent to ${testTo.trim()}.` })
               } catch (caught) {
                 setTestResult({ ok: false, text: errorMessage(caught) })
+              } finally {
+                setTesting(false)
               }
             }}
           >
@@ -186,7 +205,9 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
               <TextInput type="email" name="test-to" spellCheck={false} autoCapitalize="off" required value={testTo} onValueChange={(value: string) => setTestTo(value)} />
             </FormField>
             <div className={styles.formActions}>
-              <Button type="submit">Send test email</Button>
+              <Button type="submit" pending={testing}>
+                Send test email
+              </Button>
               {testResult ? (
                 <span role="status">
                   <Status tone={testResult.ok ? "success" : "danger"} label={testResult.text} />
@@ -197,16 +218,16 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
         </Section>
       ) : null}
       {configured ? (
-        <Section id="remove-mail" title="Remove mail settings" description="Kubeify stops sending email." layout="aside">
+        <Section id="remove-mail" title="Remove email settings" description="Kubeify stops sending email." layout="aside">
           <div>
             <DestructiveConfirm
               resourceName={data.provider ?? "smtp"}
               resourceKind="provider"
-              actionLabel="Remove mail settings"
+              actionLabel="Remove email settings"
               consequences={["Invites, password resets and alerts stop being emailed.", "The stored password or API key is deleted."]}
               onConfirm={async () => {
                 await api.delete("/instance/mail")
-                notify.success("Mail settings removed")
+                announce("Email settings removed")
                 await reload()
               }}
             />

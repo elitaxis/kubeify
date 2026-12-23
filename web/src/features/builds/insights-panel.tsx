@@ -27,7 +27,7 @@ export function BuildInsightsSection({ deploymentId, live }: { deploymentId: str
     <Section
       id="build-insights"
       title="Build"
-      description={data ? `${backendLabel(data.cache_backend)} cache · ${data.arch || "native"}` : undefined}
+      description={data ? `Cache: ${backendLabel(data.cache_backend).toLowerCase()}${data.arch ? `. Built for ${data.arch}.` : ""}` : undefined}
     >
       {error ? (
         <LoadError error={error} onRetry={() => void reload()} what="the build" />
@@ -51,11 +51,11 @@ function Insights({ data }: { data: BuildInsights }) {
           <dd>{formatMs(data.duration_ms)}</dd>
         </div>
         <div>
-          <dt>Steps cached</dt>
+          <dt>Steps reused</dt>
           <dd>{data.total_steps ? `${data.cached_steps} of ${data.total_steps}` : "—"}</dd>
         </div>
         <div>
-          <dt>Cache hit rate</dt>
+          <dt>Reused from earlier builds</dt>
           <dd>{formatRate(data.cache_hit_rate)}</dd>
         </div>
         <div>
@@ -68,8 +68,8 @@ function Insights({ data }: { data: BuildInsights }) {
       ) : !data.steps.length ? (
         <p className={styles.legend}>
           {data.state === "succeeded"
-            ? "This build server’s agent reports no steps; update it to see them."
-            : "A build that fails reports no steps; its log has the details."}
+            ? "The build server didn’t report any steps. Update its Kubeify agent to see them."
+            : "A failed build doesn’t report steps. The deploy log has the details."}
         </p>
       ) : (
         <>
@@ -86,13 +86,13 @@ function Insights({ data }: { data: BuildInsights }) {
           <p className={styles.legend}>
             <span>
               <span className={styles.swatch} aria-hidden="true" />
-              Ran (its duration)
+              Ran (how long it took)
             </span>
             <span>
               <span className={styles.swatch} data-state="cached" aria-hidden="true" />
-              Cached (the time it took when it last ran)
+              Reused (how long it took when it last ran)
             </span>
-            {data.steps_truncated ? <span>Only the first 1,000 steps are kept.</span> : null}
+            {data.steps_truncated ? <span>Only the first 1,000 steps are shown.</span> : null}
           </p>
         </>
       )}
@@ -114,7 +114,7 @@ function StepList({ group, multi }: { group: StepGroup; multi: boolean }) {
       <div className={styles.groupHead}>
         <h4>{title || "Steps"}</h4>
         <span className={styles.time}>
-          {plural(group.counted, "step")}, {group.cached} cached
+          {plural(group.counted, "step")}, {group.cached} reused
           {group.savedMs > 0 ? ` · ${formatMs(group.savedMs)} saved` : ""}
         </span>
       </div>
@@ -124,7 +124,7 @@ function StepList({ group, multi }: { group: StepGroup; multi: boolean }) {
           return (
             <li key={`${step.index}-${step.name}`} className={styles.step} data-internal={step.internal ? "" : undefined}>
               <span className={styles.stepName}>
-                {step.cached ? <span className={styles.badge}>Cached</span> : null}
+                {step.cached ? <span className={styles.badge}>Reused</span> : null}
                 {step.state === "error" ? (
                   <span className={styles.badge} data-tone="danger">
                     Failed

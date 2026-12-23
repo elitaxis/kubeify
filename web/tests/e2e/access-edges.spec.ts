@@ -24,7 +24,7 @@ async function openCreateToken(page: Page, name: string) {
   await page.getByRole("button", { name: /Create token/ }).first().click()
   const dialog = page.getByRole("dialog", { name: "Create API token" })
   await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(name)
-  await dialog.getByLabel("org:read").check()
+  await dialog.getByLabel("See the organization").check()
   await dialog.getByRole("button", { name: "Create token" }).click()
 }
 
@@ -93,7 +93,7 @@ test("a passkey-only account sets a password after its sign-in is no longer rece
   const prompt = page.getByRole("dialog", { name: "Confirm it’s you" })
   await expect(prompt.getByText("Use your passkey to continue.")).toBeVisible()
   await prompt.getByRole("button", { name: "Use passkey" }).click()
-  await expect(page.getByText("Password changed")).toBeVisible()
+  await expect(page.getByText("Password changed", { exact: true })).toBeVisible()
   expect(sql(`SELECT count(*) FROM user_passwords WHERE user_id = ${userWhere(member.email)}`)).toBe("1")
   await expect(section.getByLabel("Current password")).toBeVisible()
   await page.context().close()

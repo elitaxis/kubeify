@@ -305,7 +305,7 @@ fn check_key(k: Option<&String>) -> Result<(), ApiError> {
         return Err(ApiError::invalid_field(
             "idempotency_key",
             "invalid_length",
-            "1–200 printable characters",
+            "Use 1 to 200 printable characters.",
         ));
     }
     Ok(())
@@ -550,7 +550,7 @@ pub async fn scale_resource(
         return Err(ApiError::invalid_field(
             "replicas",
             "replicas_out_of_range",
-            "between 0 and 50",
+            "Choose 0 to 50 copies.",
         ));
     }
     let r = load_authorized(
@@ -565,13 +565,13 @@ pub async fn scale_resource(
     // One-click databases run a single server (one data directory), also
     // when the replicas are stored for a stopped database.
     if r.kind == ResourceKind::Database.as_str() && req.replicas > 1 {
-        return Err(CoreError::Conflict("databases run a single replica".into()).into());
+        return Err(CoreError::Conflict("Databases run one copy.".into()).into());
     }
     if spec.host_network && req.replicas > 1 {
         return Err(ApiError::invalid_field(
             "replicas",
             "replicas_with_host_network",
-            "only one replica can use the host network",
+            "Only one copy can use the server’s network directly.",
         ));
     }
     if r.current_deployment_id.is_none() || r.desired_state == "stopped" {
@@ -1132,7 +1132,7 @@ pub async fn cancel_deployment(
     let (d, r) = load_deployment(&state, &caller, deployment_id, Permission::DeployCancel).await?;
     if d.state()?.is_terminal() {
         return Err(
-            CoreError::Conflict(format!("deployment #{} already {}", d.number, d.state)).into(),
+            CoreError::Conflict(format!("Deploy #{} is already {}.", d.number, d.state)).into(),
         );
     }
     // Record the request first (the audit entry must not depend on the
@@ -1207,7 +1207,7 @@ pub async fn deployment_events(
     if !allowed {
         return Err(ApiError::new(
             kubeify_core::ErrorCode::PermissionDenied,
-            "WebSocket connections are only accepted from the Kubeify dashboard's own origin.",
+            "Open the connection from the Kubeify dashboard.",
         ));
     }
     let ws = ws.map_err(|r| ApiError::http(r.status(), Some(r.body_text())))?;

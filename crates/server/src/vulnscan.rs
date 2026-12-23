@@ -195,18 +195,18 @@ pub async fn request_resource(
 ) -> Result<usize, kubeify_core::Error> {
     if !db::policy(&state.pool).await?.enabled {
         return Err(kubeify_core::Error::PreconditionFailed(
-            "vulnerability scanning is turned off for this instance".into(),
+            "Vulnerability scanning is off for this Kubeify.".into(),
         ));
     }
     let releases = db::current_releases(&state.pool, None, Some(resource)).await?;
     let Some(r) = releases.first() else {
         return Err(kubeify_core::Error::PreconditionFailed(
-            "the resource has no release to scan; deploy it first".into(),
+            "Deploy this resource before scanning it.".into(),
         ));
     };
     if is_kubernetes(&r.config) {
         return Err(kubeify_core::Error::PreconditionFailed(
-            "images of Kubernetes deployments are not scanned".into(),
+            "Kubeify doesn’t scan images deployed to Kubernetes.".into(),
         ));
     }
     let images = release_images(r.image_digest.as_deref(), &r.config);
@@ -346,12 +346,12 @@ fn not_scanning(
     online: bool,
 ) -> Option<(&'static str, &'static str)> {
     if !online {
-        return Some(("server_offline", "the server is offline"));
+        return Some(("server_offline", "The server is offline."));
     }
     if !capable || !verified {
         return Some((
             "agent_outdated",
-            "the scanner needs a newer agent on this server: update the agent",
+            "Scanning needs a newer Kubeify agent on this server. Update the agent.",
         ));
     }
     None
@@ -418,11 +418,11 @@ async fn scan_server(state: &AppState, server: Uuid) -> Result<(), kubeify_core:
         let result = match outcome {
             Ok(o) => match o.output {
                 Some(CommandOutput::ImageScan(r)) => Ok(*r),
-                _ => Err(o
-                    .error_message
-                    .unwrap_or_else(|| format!("the scan ended {}", o.state.as_str()))),
+                _ => Err(o.error_message.unwrap_or_else(|| {
+                    format!("The scan ended with this result: {}", o.state.as_str())
+                })),
             },
-            Err(e) => Err(format!("cannot reach the agent: {e}")),
+            Err(e) => Err(format!("Kubeify couldn’t reach the server. Details: {e}")),
         };
         match result {
             Err(msg) => {
@@ -453,7 +453,7 @@ async fn scan_server(state: &AppState, server: Uuid) -> Result<(), kubeify_core:
                             let o = Stored::problem(
                                 "failed",
                                 None,
-                                "the agent did not report this image",
+                                "The server didn’t report this image.",
                             );
                             store(state, server, batch.id, w, &o, Some(meta)).await?;
                         }
@@ -497,7 +497,7 @@ fn scanned<'a>(
     {
         return Err((
             "failed",
-            "the agent did not report the platform image it scanned".to_owned(),
+            "The server didn’t say which platform image it scanned.".to_owned(),
         ));
     }
     let base = |p: &str| p.split('/').take(2).collect::<Vec<_>>().join("/");
@@ -505,14 +505,19 @@ fn scanned<'a>(
         return Err((
             "failed",
             format!(
-                "the agent scanned an image for {}, not {platform}",
+                "The server scanned an image for {} instead of {platform}.",
                 x.platform
             ),
         ));
     }
     serde_json::from_str::<Summary>(&x.summary_json)
         .map(|s| (x, s))
-        .map_err(|e| ("failed", format!("unreadable scan summary: {e}")))
+        .map_err(|e| {
+            (
+                "failed",
+                format!("Kubeify couldn’t read the scan summary. Details: {e}"),
+            )
+        })
 }
 
 /// An outcome to store.
@@ -570,7 +575,7 @@ pub async fn store_ok(
         tracing::info!(
             scan_key = %x.platform_digest,
             %server,
-            "kept the stored scan results: this scan used an older vulnerability database"
+            "Kubeify kept the earlier results because this scan used an older vulnerability database."
         );
         announce_stored(state, &x.platform_digest).await;
     }

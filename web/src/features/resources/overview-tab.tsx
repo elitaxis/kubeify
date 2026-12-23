@@ -17,6 +17,7 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { SecretValue } from "@/components/ui/secret-value"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -111,7 +112,7 @@ export function OverviewView({
   if (resource.kind === "volume") {
     return (
       <p className={styles.later}>
-        A shared volume. Mount it from an app’s settings (Volumes, “shared”); browse its files under Settings.
+        Storage that apps in this environment can share. To use it, add it under an app’s Storage volumes as a storage resource. You can browse its files under Settings.
       </p>
     )
   }
@@ -148,7 +149,7 @@ function ActiveDeploy({ deployment, now }: { deployment: Deployment; now: number
       description={<Status tone={status.tone} label={status.label} detail={`${formatDuration(deploymentDuration(deployment, now))} elapsed`} />}
       actions={
         <Link href={links.deployment(resource.id, deployment.id)} className="link">
-          View log
+          View deploy log
         </Link>
       }
     >
@@ -159,7 +160,7 @@ function ActiveDeploy({ deployment, now }: { deployment: Deployment; now: number
         </div>
       ) : null}
       {deployment.state === "queued" ? (
-        <p className={`${styles.note} ${styles.after}`}>{deployment.stages[0]?.message || "Waiting for the server’s agent to pick it up."}</p>
+        <p className={`${styles.note} ${styles.after}`}>{deployment.stages[0]?.message || "Waiting for the server to pick it up."}</p>
       ) : null}
     </Section>
   )
@@ -171,7 +172,7 @@ function CurrentRelease({ deployment, now }: { deployment: Deployment | undefine
   const actor = useActorName(resource.org_id)
   if (!deployment) {
     return (
-      <Section id="current-deploy" title="Current release">
+      <Section id="current-deploy" title="Running version">
         <p className={styles.muted}>Not deployed yet.</p>
       </Section>
     )
@@ -192,22 +193,16 @@ function CurrentRelease({ deployment, now }: { deployment: Deployment | undefine
         </span>
       ),
     },
-    ...(commit ? [{ term: "Commit", value: <Ref>{commit}</Ref> }] : []),
-    {
-      term: "Image",
-      value: deployment.image_digest ? (
-        <Copyable value={deployment.image_digest} label="image digest" display={shortDigest(deployment.image_digest) ?? undefined} />
-      ) : (
-        <span className="mono">{deployment.image ?? "—"}</span>
-      ),
-    },
     { term: "Took", value: formatDuration(deploymentDuration(deployment, now)) },
-    ...(strategy ? [{ term: "Rollout", value: strategy }] : []),
+    ...(commit ? [{ term: "Commit", value: <Ref>{commit}</Ref> }] : []),
+    ...(deployment.image ? [{ term: "Image", value: <span className="mono">{deployment.image}</span> }] : []),
+    ...(strategy ? [{ term: "How it was updated", value: strategy }] : []),
+    ...(deployment.image_digest ? [{ term: "Exact version (digest)", value: <Copyable value={deployment.image_digest} label="exact image version" display={shortDigest(deployment.image_digest) ?? undefined} /> }] : []),
   ]
   return (
     <Section
       id="current-deploy"
-      title="Current release"
+      title="Running version"
       actions={
         <Link href={links.tab(resource.id, "deployments")} className="link muted">
           All deployments
@@ -230,17 +225,23 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
   const stopped = resource.desired_state === "stopped"
 
   const act = async (container: ContainerView, action: "start" | "stop" | "restart") => {
+    // Stopping one can take as long as it needs to finish what it's doing.
+    const run = api.post(`/resources/${resource.id}/containers/${encodeURIComponent(container.name)}/actions`, { action })
+    notify.promise(run, {
+      loading: `${action === "restart" ? "Restarting" : action === "stop" ? "Stopping" : "Starting"} ${container.name}…`,
+      success: `${action === "restart" ? "Restarted" : action === "stop" ? "Stopped" : "Started"} ${container.name}`,
+      error: (caught) => ({ title: `Couldn’t ${action} ${container.name}`, description: errorMessage(caught) }),
+    })
     try {
-      await api.post(`/resources/${resource.id}/containers/${encodeURIComponent(container.name)}/actions`, { action })
-      notify.success(`${action === "restart" ? "Restarted" : action === "stop" ? "Stopped" : "Started"} ${container.name}`)
+      await run
       await Promise.all([reload(), invalidate(`/resources/${resource.id}/containers`)])
-    } catch (caught) {
-      notify.error(`Couldn’t ${action} ${container.name}`, { description: errorMessage(caught) })
+    } catch {
+      // Said by the toast.
     }
   }
 
   const columns: Column<ContainerView>[] = [
-    { key: "name", header: "Name", cell: (row) => row.name, mono: true, sortValue: (row) => row.name },
+    { key: "name", header: "Container", cell: (row) => row.name, mono: true, muted: true, sortValue: (row) => row.name },
     { key: "state", header: "State", cell: (row) => <Status tone={containerTone(row)} label={containerLabel(row)} /> },
     { key: "restarts", header: "Restarts", cell: (row) => row.restart_count, align: "end", hideOnNarrow: true },
     { key: "cpu", header: "CPU", cell: (row) => `${row.cpu_percent.toFixed(1)}%`, align: "end", hideOnNarrow: true },
@@ -267,10 +268,10 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
               <ActionMenu
                 label={`Actions for ${row.name}`}
                 items={[
-                  { id: "restart", label: stopped ? "Restart (start the resource first)" : "Restart", disabled: stopped, onSelect: () => void act(row, "restart") },
+                  { id: "restart", label: stopped ? "Restart (start it first)" : "Restart", disabled: stopped, onSelect: () => void act(row, "restart") },
                   row.state === "running"
                     ? { id: "stop", label: "Stop", onSelect: () => void act(row, "stop") }
-                    : { id: "start", label: stopped ? "Start (start the resource first)" : "Start", disabled: stopped, onSelect: () => void act(row, "start") },
+                    : { id: "start", label: stopped ? "Start (start it first)" : "Start", disabled: stopped, onSelect: () => void act(row, "start") },
                   { id: "remove", label: "Remove…", danger: true, separated: true, onSelect: () => setRemoving(row) },
                 ]}
               />
@@ -284,23 +285,23 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
   return (
     <Section
       id="replicas"
-      title="Replicas"
+      title="Copies"
       description={containers ? `${ready} of ${containers.length} ready${reportedAt ? ` · reported ${formatRelative(reportedAt).toLowerCase()}` : ""}` : undefined}
     >
       {error && !containers ? (
-        <Notice tone="warning" title="Couldn’t ask the server for its containers">
+        <Notice tone="warning" title="Couldn’t read the containers from the server">
           {errorMessage(error)}
         </Notice>
       ) : loading ? (
-        <SkeletonLines lines={Math.max(1, resource.status?.desired ?? 1)} label="Loading replicas…" />
+        <SkeletonLines lines={Math.max(1, resource.status?.desired ?? 1)} label="Loading copies…" />
       ) : (
         <DataTable
-          label="Replicas"
+          label="Copies"
           dense
           columns={columns}
           rows={containers ?? []}
           rowKey={(row) => row.id || row.name}
-          empty={resource.current_deployment_id ? "No containers reported yet." : "No containers until the first deploy."}
+          empty={resource.current_deployment_id ? "No copies reported yet." : "No copies until the first deploy."}
         />
       )}
       {removing ? (
@@ -311,11 +312,11 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
           resourceName={removing.name}
           resourceKind="container"
           actionLabel="Remove container"
-          description="The container is deleted. Kubeify starts a replacement on the next deploy or restart."
-          consequences={[`${removing.name} stops and is removed from the server.`, "Its writable layer is lost; volumes are kept."]}
+          description="The container is removed. Kubeify starts a replacement on the next deploy or restart."
+          consequences={[`${removing.name} stops and is removed from the server.`, "Anything it wrote outside storage volumes is lost. Storage volumes are kept."]}
           onConfirm={async () => {
             await api.post(`/resources/${resource.id}/containers/${encodeURIComponent(removing.name)}/actions`, { action: "remove", confirm: removing.name })
-            notify.success(`Removed ${removing.name}`)
+            announce(`Removed ${removing.name}`)
             setRemoving(null)
             await invalidate(`/resources/${resource.id}/containers`)
           }}
@@ -338,7 +339,7 @@ function Usage({ containers, loading }: { containers?: ContainerView[]; loading:
   if (running.length === 0) {
     return (
       <Section id="usage" title="Usage">
-        <p className={styles.muted}>Shown once replicas are running.</p>
+        <p className={styles.muted}>Shown once a copy is running.</p>
       </Section>
     )
   }
@@ -354,7 +355,7 @@ function Usage({ containers, loading }: { containers?: ContainerView[]; loading:
         {cores ? (
           <UsageMeter label="CPU" value={Math.round(cpu)} max={Math.round(cores * 100)} capacity={`${cores} ${cores === 1 ? "core" : "cores"}`} />
         ) : (
-          <DetailList items={[{ term: "CPU", value: `${cpu.toFixed(1)}% of one core · no limit` }]} />
+          <DetailList items={[{ term: "CPU", value: `${cpu.toFixed(1)}% of one core, no limit set` }]} />
         )}
         {memoryLimit > 0 ? <UsageMeter label="Memory" value={gb(memory)} max={gb(memoryLimit)} unit="GB" /> : null}
       </div>
@@ -392,42 +393,50 @@ function Networking() {
                 </a>
               ) : reach.kind === "private" ? (
                 <span>
-                  Private <span className={styles.muted}>· only resources in {where} reach it</span>
+                  Private <span className={styles.muted}>(only other apps in {where} can reach it)</span>
                 </span>
               ) : (
                 <span>
-                  {exposureLabel(reach)} <span className={styles.muted}>· at {server ? `${server}’s` : "the server’s"} address, without a domain</span>
+                  {exposureLabel(reach)} <span className={styles.muted}>(at {server ? `${server}’s` : "the server’s"} address, without a domain)</span>
                 </span>
               ),
           },
         ]
       : []),
     ...ports.map((port) => ({
-      term: `Internal ${port.container_port}`,
+      term: "Other apps connect to",
       value: <Copyable value={`${resource.slug}:${port.container_port}`} label={`internal address for port ${port.container_port}`} />,
     })),
     ...resource.ports.map((port) => ({
-      term: `Published ${port.host_port}`,
+      term: "Open to the internet",
       value: (
         <span className={styles.inline}>
           <span className="mono">
             {port.host_port}/{port.protocol}
           </span>
           <span className={styles.muted}>
-            → {port.container_port}
-            {server ? ` on ${server}` : ""}
+            to port {port.container_port} in the app
+            {server ? `, on ${server}` : ""}
           </span>
         </span>
       ),
     })),
     {
-      term: "Health",
+      term: "Health check",
       value: probe ? (
         <span>
-          <span className="mono">
-            {probe.type === "http" ? `GET ${probe.path ?? "/"} :${probe.port}` : probe.type === "tcp" ? `TCP :${probe.port}` : probe.command.join(" ")}
-          </span>{" "}
-          <span className={styles.muted}>every {resource.spec.health_check?.interval_seconds ?? 5} s</span>
+          {probe.type === "http" ? (
+            <>
+              Web request to <span className="mono">{probe.path ?? "/"}</span> on port {probe.port}
+            </>
+          ) : probe.type === "tcp" ? (
+            <>Connection to port {probe.port}</>
+          ) : (
+            <>
+              Runs <span className="mono">{probe.command.join(" ")}</span>
+            </>
+          )}{" "}
+          <span className={styles.muted}>every {resource.spec.health_check?.interval_seconds ?? 5} seconds</span>
         </span>
       ) : (
         <span className={styles.muted}>No health check</span>
@@ -437,7 +446,7 @@ function Networking() {
   return (
     <Section id="networking" title="Networking">
       <DetailList items={items} termWidth="8.5rem" />
-      <p className={`${styles.note} ${styles.after}`}>Other resources in this environment reach it by name. Publish it from the Domains tab.</p>
+      <p className={`${styles.note} ${styles.after}`}>To make it public, add a domain in the Domains tab.</p>
     </Section>
   )
 }
@@ -450,21 +459,21 @@ function Connection({ database }: { database: DatabaseView }) {
     const revealed = await api.post<DatabaseView>(`/databases/${database.id}/connection/reveal`, {})
     return String(revealed.connection[field] ?? "")
   }
-  const denied = "Needs permission to read secrets."
+  const denied = "Your role can’t reveal secrets."
   const items: DetailItem[] = [
     { term: "Host", value: <Copyable value={connection.host} label="host" /> },
     { term: "Port", value: <span className="mono">{connection.port}</span> },
-    ...(connection.user ? [{ term: "User", value: <Copyable value={connection.user} label="user" /> }] : []),
+    ...(connection.user ? [{ term: "Username", value: <Copyable value={connection.user} label="user" /> }] : []),
     ...(connection.database ? [{ term: "Database", value: <Copyable value={connection.database} label="database name" /> }] : []),
     { term: "Password", value: <SecretValue label="password" onReveal={() => reveal("password")} canReveal={canReveal} deniedReason={denied} /> },
-    { term: "URL", value: <SecretValue label="connection URL" onReveal={() => reveal("url")} canReveal={canReveal} deniedReason={denied} /> },
-    { term: "Reference", value: <Copyable value={connection.reference} label="variable reference" /> },
+    { term: "Connection URL", value: <SecretValue label="connection URL" onReveal={() => reveal("url")} canReveal={canReveal} deniedReason={denied} /> },
+    { term: "Variable reference", value: <Copyable value={connection.reference} label="variable reference" /> },
   ]
   return (
-    <Section id="connection" title="Connection" description={canReveal ? "Revealing is recorded in the audit log" : undefined}>
+    <Section id="connection" title="Connection" description={canReveal ? "Revealing a secret is recorded in the audit log." : undefined}>
       <DetailList items={items} termWidth="7rem" />
       <p className={`${styles.note} ${styles.after}`}>
-        Paste the reference as a variable’s value in another resource of this environment; it resolves to the connection URL at deploy.
+        To connect another app, use the reference as the value of one of its variables. It becomes the connection URL when that app deploys.
       </p>
     </Section>
   )
@@ -499,7 +508,7 @@ function PublicAccess({ database }: { database: DatabaseView }) {
     setRenewing(true)
     try {
       await api.post(`/databases/${database.id}/tls/renew`, {})
-      notify.success("Renewing the certificate", { description: "The database loads it without a restart where its engine can; otherwise a short redeploy applies it." })
+      notify.success("Renewing the certificate", { description: "The database loads it without a restart where it can. Otherwise a short redeploy applies it." })
       await reload()
     } catch (caught: unknown) {
       notify.error("Couldn’t renew the certificate", { description: errorMessage(caught) })
@@ -515,15 +524,15 @@ function PublicAccess({ database }: { database: DatabaseView }) {
     if (!database.public || !connection.public_host) return []
     const out: DetailItem[] = [{ term: "Address", value: <Copyable value={`${connection.public_host}:${connection.public_port ?? ""}`} label="public address" /> }]
     if (tls) {
-      out.push({ term: "TLS", value: tls.required ? "Required" : "Offered, not required" })
+      out.push({ term: "Encrypted connections", value: tls.required ? "Required" : "Available, not required" })
       out.push({
-        term: "Issuer",
-        value: tls.issuer === "public" ? `Let’s Encrypt for ${tls.domain ?? "its domain"}; clients verify it with their system’s roots` : "Kubeify’s CA",
+        term: "Certificate from",
+        value: tls.issuer === "public" ? `Let’s Encrypt for ${tls.domain ?? "its domain"}. Clients check it with their system’s trusted certificates.` : "Kubeify’s own certificate authority",
       })
-      if (tls.domain && tls.public_pending) out.push({ term: "Domain", value: `${tls.domain}: ${tls.public_pending}. Kubeify’s certificate serves meanwhile.` })
+      if (tls.domain && tls.public_pending) out.push({ term: "Domain", value: `${tls.domain}: ${tls.public_pending}. Kubeify’s own certificate is used meanwhile.` })
       if (tls.issuer !== "public" && tls.ca_certificate) {
         out.push({
-          term: "CA certificate",
+          term: "Certificate authority file",
           value: (
             <Button
               size="sm"
@@ -547,7 +556,7 @@ function PublicAccess({ database }: { database: DatabaseView }) {
           term: "Certificate",
           value: (
             <span>
-              Expires {new Date(tls.expires_at).toLocaleDateString()}; renewed automatically 30 days ahead
+              Expires {new Date(tls.expires_at).toLocaleDateString()}. Renewed automatically 30 days before
               {tls.last_delivery === "reload" ? ", loaded without a restart" : tls.last_delivery === "approval" ? ", the redeploy waits for approval" : ""}.{" "}
               {canRenew ? (
                 <Button size="sm" variant="ghost" disabled={renewing} onClick={() => void renew()}>
@@ -558,21 +567,21 @@ function PublicAccess({ database }: { database: DatabaseView }) {
           ),
         })
       }
-      if (tls.last_error) out.push({ term: "Last renewal", value: `Failed: ${tls.last_error}. Kubeify retries automatically.` })
+      if (tls.last_error) out.push({ term: "Last renewal", value: `Failed: ${tls.last_error.trimEnd().replace(/([^.!?…])\.*$/, "$1.")} Kubeify retries automatically.` })
     }
     return out
   })()
 
   return (
-    <Section id="public-access" title="Public access">
+    <Section id="public-access" title="Internet access">
       <SwitchField
         label="Reachable from the internet"
         description={
           database.public
             ? tlsOnly
-              ? "Anyone who has the password can connect. Public connections must use TLS."
-              : "Anyone who has the password can connect. TLS is offered, but unencrypted connections are accepted too: use the public URL, which requires TLS and verifies the certificate."
-            : "Off: only resources in this environment can connect."
+              ? "Anyone with the password can connect. Public connections must be encrypted."
+              : "Anyone with the password can connect. Encrypted connections are available, but unencrypted ones are accepted too: use the public URL, which requires encryption and checks the certificate."
+            : "Only apps in this environment can connect."
         }
         checked={database.public}
         disabled={!allowed || pending}
@@ -591,7 +600,7 @@ function PublicAccess({ database }: { database: DatabaseView }) {
         open={confirming}
         onOpenChange={setConfirming}
         title={`Publish ${database.name} on the internet?`}
-        description="The database port opens on the server’s public address. Bots scan for open database ports within minutes; only a strong password stands between them and your data."
+        description="Opens the database port on the server’s public address. Bots find open database ports within minutes, and only a strong password protects your data."
         submitLabel="Publish database"
         submitDisabled={typed.trim() !== database.slug}
         onSubmit={() => apply(true)}
@@ -599,10 +608,10 @@ function PublicAccess({ database }: { database: DatabaseView }) {
         <Notice tone="danger" title="Keep it off unless something outside this environment must connect." />
         <p className={styles.note}>
           {tlsOnly
-            ? "The public port accepts only TLS connections, with a certificate from Kubeify’s CA (or Let’s Encrypt once you link a domain), renewed automatically."
-            : "The database offers TLS with a certificate from Kubeify’s CA, but can’t refuse unencrypted connections on its public port. Clients must require TLS themselves (the public URL does)."}
+            ? "The public port accepts only encrypted connections, with a certificate from Kubeify’s own authority (or Let’s Encrypt once you link a domain), renewed automatically."
+            : "The database offers encrypted connections with a certificate from Kubeify’s own authority, but can’t refuse unencrypted ones on its public port. Clients must require encryption themselves (the public URL does)."}
         </p>
-        <FormField label="Type the database name to confirm" description={<>Enter <span className="mono">{database.slug}</span> exactly.</>}>
+        <FormField label="Type the short name to confirm" description={<>Enter <span className="mono">{database.slug}</span> exactly.</>}>
           <TextInput mono value={typed} onValueChange={(value: string) => setTyped(value)} spellCheck={false} autoCapitalize="off" name="confirm-database" />
         </FormField>
       </TaskDialog>

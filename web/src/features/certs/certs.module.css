@@ -43,19 +43,7 @@
   gap: var(--space-2);
 }
 
-.code {
-  composes: codeEditor from "../../components/ui/forms.module.css";
-  --editor-height: 7rem;
-}
 
-.file {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-  color: var(--color-text-2);
-  font-size: var(--text-xs);
-}
 
 .linkButton {
   padding: 0;
@@ -68,8 +56,15 @@
   cursor: pointer;
 }
 
+.linkButton:hover {
+  text-decoration-thickness: 2px;
+}
+
+.linkButton:active {
+  color: var(--color-text-2);
+}
+
 .linkButton:focus-visible {
-  outline: 2px solid var(--color-ink);
+  outline: 2px solid var(--color-focus);
   outline-offset: 2px;
-  border-radius: var(--radius-xs);
 }

@@ -1010,8 +1010,7 @@ impl Manager {
         }
         if policy.mesh.wg_open {
             notes.push(format!(
-                "a mesh peer has no known public address, so the WireGuard port is open to \
-                 everyone (rate limited to {})",
+                "The WireGuard port is open to everyone because another server’s public address is unknown. The request limit is {}.",
                 plan::WG_OPEN_RATE
             ));
         }

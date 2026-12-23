@@ -81,16 +81,16 @@ pub enum PemError {
     #[error("{0}")]
     Key(String),
     /// The key does not belong to the certificate.
-    #[error("the private key does not match the certificate")]
+    #[error("The private key doesn’t match the HTTPS certificate. Choose the matching key.")]
     KeyMismatch,
     /// The certificate does not cover a name.
-    #[error("the certificate does not cover {0}")]
+    #[error("Choose an HTTPS certificate that covers {0}.")]
     NotCovered(String),
     /// Expired or not yet valid.
     #[error("{0}")]
     Validity(String),
     /// Generating a key or CSR failed.
-    #[error("cannot generate a key or CSR: {0}")]
+    #[error("Kubeify couldn’t create a key or certificate request. Details: {0}")]
     Generate(String),
 }
 
@@ -145,26 +145,29 @@ fn signed_by(child: &X509Certificate<'_>, parent: &X509Certificate<'_>) -> bool 
 /// Parses a PEM chain; reorders it leaf first if needed.
 pub fn parse_chain(pem: &str) -> Result<ParsedChain, PemError> {
     if pem.len() > MAX_PEM_BYTES {
-        return Err(PemError::Chain("the certificate chain is too large".into()));
+        return Err(PemError::Chain(
+            "The certificate chain is too large.".into(),
+        ));
     }
     let ders: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<_, _>>()
-        .map_err(|_| PemError::Chain("the certificate chain is not valid PEM".into()))?;
+        .map_err(|_| PemError::Chain("Upload the certificate chain in PEM format.".into()))?;
     if ders.is_empty() {
         return Err(PemError::Chain(
-            "no certificate found (expected -----BEGIN CERTIFICATE-----)".into(),
+            "No certificate found. Look for a file starting with -----BEGIN CERTIFICATE-----."
+                .into(),
         ));
     }
     if ders.len() > MAX_CHAIN {
         return Err(PemError::Chain(format!(
-            "the chain has more than {MAX_CHAIN} certificates"
+            "Include up to {MAX_CHAIN} certificates in the chain."
         )));
     }
     let mut parsed = Vec::with_capacity(ders.len());
     for (i, d) in ders.iter().enumerate() {
         let (_, c) = X509Certificate::from_der(d.as_ref()).map_err(|_| {
             PemError::Chain(format!(
-                "certificate {} in the chain is not valid X.509",
+                "Certificate {} in the chain isn’t a valid X.509 certificate.",
                 i + 1
             ))
         })?;
@@ -175,7 +178,7 @@ pub fn parse_chain(pem: &str) -> Result<ParsedChain, PemError> {
     let n = parsed.len();
     let leaf = (0..n)
         .find(|&i| !(0..n).any(|j| j != i && signed_by(&parsed[j], &parsed[i])))
-        .ok_or_else(|| PemError::Chain("the chain has no leaf certificate".into()))?;
+        .ok_or_else(|| PemError::Chain("Include the certificate for your domain first.".into()))?;
     let mut order = vec![leaf];
     while order.len() < n {
         let cur = order[order.len() - 1];
@@ -184,7 +187,7 @@ pub fn parse_chain(pem: &str) -> Result<ParsedChain, PemError> {
             Some(j) => order.push(j),
             None => {
                 return Err(PemError::Chain(
-                    "the chain is broken: a certificate is not signed by the next one (include only the leaf and its intermediates)".into(),
+                    "The certificates don’t form a valid chain. Start with your domain certificate and include only its intermediate certificates in order.".into(),
                 ));
             }
         }
@@ -203,9 +206,9 @@ pub fn parse_chain(pem: &str) -> Result<ParsedChain, PemError> {
     }
     let ts = |t: ASN1Time| OffsetDateTime::from_unix_timestamp(t.timestamp()).ok();
     let not_before = ts(leaf_cert.validity().not_before)
-        .ok_or_else(|| PemError::Chain("invalid validity".into()))?;
+        .ok_or_else(|| PemError::Chain("Check the dates on the certificate.".into()))?;
     let not_after = ts(leaf_cert.validity().not_after)
-        .ok_or_else(|| PemError::Chain("invalid validity".into()))?;
+        .ok_or_else(|| PemError::Chain("Check the dates on the certificate.".into()))?;
     let leaf_der = ders[order[0]].as_ref().to_vec();
     Ok(ParsedChain {
         chain_pem: order.iter().map(|&i| to_pem(ders[i].as_ref())).collect(),
@@ -279,8 +282,7 @@ fn sec1_to_pkcs8(sec1: &[u8]) -> Result<Vec<u8>, PemError> {
         OID_P384
     } else {
         return Err(PemError::Key(
-            "unsupported EC key: use P-256 or P-384, in PKCS#8 (openssl pkcs8 -topk8 -nocrypt)"
-                .into(),
+            "Use a P-256 or P-384 key in PKCS#8 format (openssl pkcs8 -topk8 -nocrypt).".into(),
         ));
     };
     let mut alg = OID_EC_PUBLIC_KEY.to_vec();
@@ -295,10 +297,10 @@ fn rsa_pkcs1_to_pkcs8(pkcs1: &[u8]) -> Result<Zeroizing<Vec<u8>>, PemError> {
     use rsa::pkcs1::DecodeRsaPrivateKey;
     use rsa::pkcs8::EncodePrivateKey;
     let k = rsa::RsaPrivateKey::from_pkcs1_der(pkcs1)
-        .map_err(|_| PemError::Key("the RSA private key is not valid".into()))?;
+        .map_err(|_| PemError::Key("Check your RSA private key.".into()))?;
     let doc = k
         .to_pkcs8_der()
-        .map_err(|_| PemError::Key("the RSA private key is not valid".into()))?;
+        .map_err(|_| PemError::Key("Check your RSA private key.".into()))?;
     Ok(Zeroizing::new(doc.as_bytes().to_vec()))
 }
 
@@ -307,33 +309,40 @@ fn key_pair_from_pkcs8(der: &[u8]) -> Result<KeyPair, PemError> {
     // ECDSA and Ed25519 are recognised directly; RSA needs its algorithm.
     KeyPair::try_from(&pk)
         .or_else(|_| KeyPair::from_pkcs8_der_and_sign_algo(&pk, &rcgen::PKCS_RSA_SHA256))
-        .map_err(|_| PemError::Key("unsupported private key (use ECDSA P-256/P-384 or RSA)".into()))
+        .map_err(|_| PemError::Key("Use an ECDSA P-256, ECDSA P-384 or RSA private key.".into()))
 }
 
 /// Parses a private key PEM (PKCS#8, SEC1 or PKCS#1).
 pub fn parse_key(pem: &str) -> Result<ParsedKey, PemError> {
     if pem.len() > MAX_PEM_BYTES {
-        return Err(PemError::Key("the private key is too large".into()));
+        return Err(PemError::Key("The private key file is too large.".into()));
     }
     if pem.contains("ENCRYPTED") {
         return Err(PemError::Key(
-            "the private key is encrypted: upload it without a passphrase".into(),
+            "Upload a private key without a passphrase.".into(),
         ));
     }
     let der = PrivateKeyDer::from_pem_slice(pem.as_bytes()).map_err(|_| {
-        PemError::Key("no private key found (expected -----BEGIN PRIVATE KEY-----)".into())
+        PemError::Key(
+            "No private key found. Look for a file starting with -----BEGIN PRIVATE KEY-----."
+                .into(),
+        )
     })?;
     let pkcs8: Zeroizing<Vec<u8>> = match &der {
         PrivateKeyDer::Pkcs8(k) => Zeroizing::new(k.secret_pkcs8_der().to_vec()),
         PrivateKeyDer::Sec1(k) => Zeroizing::new(sec1_to_pkcs8(k.secret_sec1_der())?),
         PrivateKeyDer::Pkcs1(k) => rsa_pkcs1_to_pkcs8(k.secret_pkcs1_der())?,
-        _ => return Err(PemError::Key("unsupported private key format".into())),
+        _ => {
+            return Err(PemError::Key(
+                "Use an ECDSA P-256, ECDSA P-384 or RSA private key.".into(),
+            ));
+        }
     };
     check_rsa_size(&pkcs8)?;
     let key_pair = key_pair_from_pkcs8(&pkcs8)?;
     if key_pair.algorithm() == &rcgen::PKCS_ED25519 {
         return Err(PemError::Key(
-            "Ed25519 keys are not accepted by browsers for TLS: use ECDSA P-256/P-384 or RSA"
+            "Browsers don’t accept Ed25519 keys for HTTPS. Use ECDSA P-256, ECDSA P-384 or RSA."
                 .into(),
         ));
     }
@@ -356,7 +365,7 @@ fn check_rsa_size(pkcs8: &[u8]) -> Result<(), PemError> {
         let bits = k.n().bits();
         if bits < MIN_RSA_BITS {
             return Err(PemError::Key(format!(
-                "the RSA key has {bits} bits; at least {MIN_RSA_BITS} are required"
+                "This RSA key has {bits} bits. Choose one with at least {MIN_RSA_BITS} bits."
             )));
         }
     }
@@ -438,19 +447,19 @@ pub fn validate_upload(
     }
     if chain.not_after <= now {
         return Err(PemError::Validity(format!(
-            "the certificate expired on {}",
+            "This certificate expired on {}. Upload a renewed certificate.",
             chain.not_after.date()
         )));
     }
     if chain.not_before > now + ::time::Duration::minutes(5) {
         return Err(PemError::Validity(format!(
-            "the certificate is not valid before {}",
+            "This certificate won’t work until {}.",
             chain.not_before.date()
         )));
     }
     if chain.sans.is_empty() {
         return Err(PemError::Chain(
-            "the certificate has no DNS names (subject alternative names)".into(),
+            "Use a certificate that lists domain names (subject alternative names).".into(),
         ));
     }
     let mut assigned: Vec<String> = Vec::new();
@@ -471,7 +480,7 @@ pub fn validate_upload(
     let left = (chain.not_after - now).whole_days();
     if left < WARN_EXPIRY_DAYS {
         warnings.push(format!(
-            "the certificate expires in {left} days; upload a renewed one before then"
+            "This certificate expires in {left} days. Upload a renewed one before then."
         ));
     }
     Ok(ValidUpload {

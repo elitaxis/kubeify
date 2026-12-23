@@ -234,7 +234,7 @@ pub async fn assign_address(
     .rows_affected();
     if affected == 0 {
         return Err(DbError::Conflict(format!(
-            "the mesh address {address} is held by another server"
+            "Another server already uses the private address {address}."
         )));
     }
     Ok(())

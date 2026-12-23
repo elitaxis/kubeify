@@ -305,7 +305,11 @@ pub async fn update_settings(
     let mut fields = Fields::default();
     if let Some(r) = req.retention {
         if !(1..=1000).contains(&r.keep_last) {
-            fields.push("retention/keep_last", "out_of_range", "between 1 and 1000");
+            fields.push(
+                "retention/keep_last",
+                "out_of_range",
+                "Enter a number from 1 to 1000.",
+            );
         }
         for (name, v) in [
             ("retention/keep_daily", r.keep_daily),
@@ -313,7 +317,7 @@ pub async fn update_settings(
             ("retention/keep_monthly", r.keep_monthly),
         ] {
             if !(0..=1000).contains(&v) {
-                fields.push(name, "out_of_range", "between 0 and 1000");
+                fields.push(name, "out_of_range", "Enter a number from 0 to 1000.");
             }
         }
         next.keep_last = r.keep_last;
@@ -334,7 +338,11 @@ pub async fn update_settings(
     if let Some(ids) = &req.destination_ids
         && ids.len() > 8
     {
-        fields.push("destination_ids", "too_many", "at most 8 destinations");
+        fields.push(
+            "destination_ids",
+            "too_many",
+            "Choose up to 8 destinations.",
+        );
     }
     fields.finish()?;
     // Recompute the next slot whenever the schedule could have changed.
@@ -359,13 +367,13 @@ pub async fn update_settings(
         f.push(
             "destination_ids",
             "unknown_destination",
-            "every ID must be an instance-scoped backup destination \
-             (/api/v1/instance/backup-destinations)",
+            "Choose only backup destinations set up for Kubeify itself.",
         );
-        return Err(f
-            .finish()
-            .err()
-            .unwrap_or_else(|| ApiError::from(CoreError::Conflict("unknown destination".into()))));
+        return Err(f.finish().err().unwrap_or_else(|| {
+            ApiError::from(CoreError::Conflict(
+                "Choose an existing backup destination.".into(),
+            ))
+        }));
     }
     m.commit(
         AuditEntry::new(
@@ -432,10 +440,10 @@ pub async fn set_recovery_key(
             f.push(
                 "public_key",
                 "invalid_recovery_key",
-                "a recovery public key (kubeify-rk1-…); never paste the private key here",
+                "Enter your public recovery key (kubeify-rk1-…). Never paste the private key here.",
             );
             f.finish()?;
-            return Err(CoreError::Conflict("invalid key".into()).into());
+            return Err(CoreError::Conflict("Check the recovery key.".into()).into());
         }
     };
     let key_id = key.key_id();
@@ -448,8 +456,7 @@ pub async fn set_recovery_key(
         && !req.rotate
     {
         return Err(CoreError::Conflict(format!(
-            "a recovery key is already set ({prev}); send `rotate: true` to replace it (backups \
-             taken before keep needing the old key)"
+            "A recovery key is already set ({prev}). Use `rotate: true` to replace it. Keep the old key to restore earlier backups."
         ))
         .into());
     }
@@ -526,13 +533,17 @@ pub async fn list(
     let mut fields = Fields::default();
     let limit = q.limit.unwrap_or(50);
     if !(1..=200).contains(&limit) {
-        fields.push("limit", "out_of_range", "between 1 and 200");
+        fields.push("limit", "out_of_range", "Enter a number from 1 to 200.");
     }
     let before = match q.before.as_deref().filter(|s| !s.is_empty()) {
         Some(s) => {
             let t = OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok();
             if t.is_none() {
-                fields.push("before", "invalid_time", "an RFC 3339 time");
+                fields.push(
+                    "before",
+                    "invalid_time",
+                    "Enter a date and time with a time zone, such as 2026-01-01T12:00:00Z.",
+                );
             }
             t
         }
@@ -642,7 +653,7 @@ pub async fn delete(
         f.push(
             "confirm",
             "confirmation_mismatch",
-            "type the backup's ID to confirm",
+            "Type the backup ID to confirm.",
         );
         f.finish()?;
     }
@@ -653,12 +664,12 @@ pub async fn delete(
                     .queue
                     .cancel(
                         kubeify_core::JobId::from_uuid(job),
-                        Some("cancelled by an admin"),
+                        Some("A Kubeify admin cancelled this backup."),
                     )
                     .await?;
             }
             let mut m = Mutation::begin(&state.pool, &caller).await?;
-            db::cancel(&mut *m.conn(), id, "cancelled by an admin").await?;
+            db::cancel(&mut *m.conn(), id, "A Kubeify admin cancelled this backup.").await?;
             m.commit(AuditEntry::new(
                 "self_backup.cancel",
                 AuditTarget::instance("self_backup", Some(id.to_string()), id.to_string()),

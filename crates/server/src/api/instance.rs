@@ -27,11 +27,10 @@ use crate::state::AppState;
 #[serde(rename_all = "snake_case")]
 #[schema(as = RegistrationMode)]
 pub enum RegistrationModeDto {
-    /// No public sign-up (default). A valid invite still lets the invited
-    /// person create an account for the invited address.
+    /// New accounts only through a valid invite (default). `invite_only` is
+    /// accepted as another name for it.
+    #[serde(alias = "invite_only")]
     Disabled,
-    /// New accounts only through a valid invite.
-    InviteOnly,
     /// Sign-up for the listed email domains (and invites).
     EmailDomain,
     /// Anyone may sign up.
@@ -42,7 +41,6 @@ impl From<RegistrationMode> for RegistrationModeDto {
     fn from(m: RegistrationMode) -> Self {
         match m {
             RegistrationMode::Disabled => Self::Disabled,
-            RegistrationMode::InviteOnly => Self::InviteOnly,
             RegistrationMode::EmailDomain => Self::EmailDomain,
             RegistrationMode::Open => Self::Open,
         }
@@ -53,7 +51,6 @@ impl From<RegistrationModeDto> for RegistrationMode {
     fn from(m: RegistrationModeDto) -> Self {
         match m {
             RegistrationModeDto::Disabled => Self::Disabled,
-            RegistrationModeDto::InviteOnly => Self::InviteOnly,
             RegistrationModeDto::EmailDomain => Self::EmailDomain,
             RegistrationModeDto::Open => Self::Open,
         }
@@ -158,7 +155,7 @@ pub async fn update_settings(
             }
         }
         if out.len() > 100 {
-            fields.push("registration_domains", "too_many", "at most 100 domains");
+            fields.push("registration_domains", "too_many", "Add up to 100 domains.");
         }
         next.registration_domains = out;
     }
@@ -168,7 +165,7 @@ pub async fn update_settings(
         fields.push(
             "registration_domains",
             "required",
-            "email_domain registration needs at least one domain",
+            "Add at least one domain to limit sign-ups by email domain.",
         );
     }
     if let Some(d) = req.soft_delete_retention_days {
@@ -176,7 +173,7 @@ pub async fn update_settings(
             fields.push(
                 "soft_delete_retention_days",
                 "out_of_range",
-                "must be between 1 and 365",
+                "Enter a number from 1 to 365.",
             );
         }
         next.soft_delete_retention_days = d;
@@ -186,7 +183,7 @@ pub async fn update_settings(
             fields.push(
                 "audit_retention_days",
                 "out_of_range",
-                "must be 0 (forever) or between 30 and 36500",
+                "Enter 0 to keep records forever or a number from 30 to 36500.",
             );
         }
         next.audit_retention_days = d;
@@ -396,14 +393,18 @@ pub async fn put_mail(
         fields.push(
             "from_name",
             "invalid",
-            "at most 100 characters, no control characters",
+            "Use up to 100 characters without control characters.",
         );
     }
     let mut rekeyed = false;
     let provider = match req.provider {
         MailProviderKind::Smtp => match req.smtp {
             None => {
-                fields.push("smtp", "required", "SMTP settings are required");
+                fields.push(
+                    "smtp",
+                    "required",
+                    "Enter your outgoing email settings (SMTP).",
+                );
                 None
             }
             Some(s) => {
@@ -417,14 +418,14 @@ pub async fn put_mail(
                     fields.push(
                         "smtp/host",
                         "invalid_host",
-                        "expected a host name or IP address",
+                        "Enter a server name or IP address.",
                     );
                 }
                 if s.security == SmtpSecurity::None && !crate::mail::smtp_plaintext_allowed(&host) {
                     fields.push(
                         "smtp/security",
                         "insecure_transport",
-                        "unencrypted SMTP is only allowed to localhost or private addresses; use tls or starttls",
+                        "Only local or private addresses can send unencrypted email. Choose TLS or STARTTLS.",
                     );
                 }
                 let port = s.port.unwrap_or(match s.security {
@@ -433,7 +434,7 @@ pub async fn put_mail(
                     SmtpSecurity::None => 25,
                 });
                 if port == 0 {
-                    fields.push("smtp/port", "out_of_range", "must be 1-65535");
+                    fields.push("smtp/port", "out_of_range", "Enter a port from 1 to 65535.");
                 }
                 let username = s
                     .username
@@ -446,7 +447,7 @@ pub async fn put_mail(
                     fields.push(
                         "smtp/username",
                         "invalid",
-                        "at most 256 characters, no control characters",
+                        "Use up to 256 characters without control characters.",
                     );
                 }
                 let kept = match &existing {
@@ -463,7 +464,7 @@ pub async fn put_mail(
                     fields.push(
                         "smtp/password",
                         "required",
-                        "a password is required with a username",
+                        "Enter a password for this username.",
                     );
                 }
                 Some(ProviderConfig::Smtp {
@@ -490,11 +491,11 @@ pub async fn put_mail(
             match supplied.or(kept) {
                 Some(api_key) if api_key.len() <= 512 => Some(ProviderConfig::Resend { api_key }),
                 Some(_) => {
-                    fields.push("resend/api_key", "too_long", "at most 512 characters");
+                    fields.push("resend/api_key", "too_long", "Use up to 512 characters.");
                     None
                 }
                 None => {
-                    fields.push("resend/api_key", "required", "an API key is required");
+                    fields.push("resend/api_key", "required", "Enter an API key.");
                     None
                 }
             }
@@ -600,7 +601,7 @@ pub async fn test_mail(
     let to = parse_email(&req.to).map_err(CoreError::from)?;
     let instance = state
         .public_base_url()
-        .unwrap_or_else(|| "your Kubeify instance".to_owned());
+        .unwrap_or_else(|| "this Kubeify".to_owned());
     let result = state
         .mail
         .send_now(&to, Template::Test { instance }.render())

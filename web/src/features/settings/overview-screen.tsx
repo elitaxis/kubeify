@@ -7,6 +7,7 @@ import { useAttentionEntries } from "@/components/shell/attention-context"
 import { PageHeader } from "@/components/ui/page-header"
 import { Status } from "@/components/ui/status"
 import type { Certificate } from "@/features/certs/types"
+import type { CloudflareConnectionList } from "@/features/cloudflare/types"
 import type { ChannelList, GithubApp, Invite, ItemList, Membership, OrgRegistry, UpdatesOverview, VersionResponse } from "@/lib/api/types"
 import { useApi, type Snapshot } from "@/lib/data"
 import { plural } from "@/lib/format"
@@ -54,7 +55,7 @@ export function instanceSummary(version: Snapshot<VersionResponse>, updates: Sna
   return joined(running, state)
 }
 
-// Settings' index: each organization page with what's in it now, and the instance for instance admins.
+// Settings' index: each organization page with what's in it now, and Kubeify's own settings for Kubeify admins.
 export function SettingsOverviewScreen() {
   const { org, permissions, instanceAdmin } = useWorkspace()
   const orgId = org?.id
@@ -64,6 +65,7 @@ export function SettingsOverviewScreen() {
   const github = useApi<ItemList<GithubApp>>(orgId ? `/orgs/${orgId}/github/apps` : null)
   const channels = useApi<ChannelList>(orgId && can("notification:manage") ? `/orgs/${orgId}/notification-channels` : null)
   const certs = useApi<{ items: Certificate[] }>(orgId ? `/orgs/${orgId}/certificates` : null)
+  const cloudflare = useApi<CloudflareConnectionList>(orgId && can("provider:manage") ? `/orgs/${orgId}/cloudflare-connections` : null)
   const registry = useApi<OrgRegistry>(orgId && can("provider:manage") ? `/orgs/${orgId}/registry` : null)
   const version = useApi<VersionResponse>(instanceAdmin ? "/version" : null)
   const updates = useApi<UpdatesOverview>(instanceAdmin ? "/instance/updates" : null)
@@ -85,21 +87,26 @@ export function SettingsOverviewScreen() {
       return joined(plural(data.channels.length, "channel"), failing > 0 ? <Status tone="warning" label={`${failing} failing`} /> : null)
     }),
     "/settings/certificates": summarize(certs, (data) => certificatesSummary(data.items)),
+    "/settings/cloudflare": summarize(cloudflare, (data) => {
+      if (data.items.length === 0) return "Not connected"
+      const troubled = data.items.filter((item) => item.status === "failed" || item.status === "error" || item.status === "limited").length
+      return joined(plural(data.items.length, "connection"), troubled > 0 ? <Status tone="warning" label={`${troubled} ${troubled === 1 ? "needs" : "need"} attention`} /> : null)
+    }),
     "/settings/registry": summarize(registry, (data) => (data.mode === "external" && data.external_url ? joined("External registry", <span className="mono">{data.external_url}</span>) : "Kubeify’s registry")),
   }
 
   const rows: OverviewRow[] = [
-    ...(org ? [{ href: "/settings/org" as Route, name: "Organization", summary: joined(<span translate="no">{org.name}</span>, <span className="mono">{org.slug}</span>) }] : []),
+    ...(org ? [{ href: "/settings/org" as Route, name: "Organization", summary: <span translate="no">{org.name}</span> }] : []),
     ...items
       .filter((item) => item.href !== "/settings")
       .map((item) => ({
         href: item.href,
         name: item.label,
         // Pages grouped under one entry say what they hold.
-        summary: item.tabs && !(item.href in summaries) ? joined(...item.tabs.map((tab) => tab.label)) : summaries[item.href],
+        summary: item.href in summaries ? summaries[item.href] : item.tabs ? joined(...item.tabs.map((tab) => tab.label)) : null,
         attention: pathMark(entries, item.href, { also: [...(item.also ?? []), ...(item.tabs ?? []).map((tab) => tab.href)] }),
       })),
-    ...(instanceAdmin ? [{ href: instanceHome, name: "Instance", summary: instanceSummary(version, updates.error ? null : updates), attention: pathMark(entries, "/settings/instance") }] : []),
+    ...(instanceAdmin ? [{ href: instanceHome, name: "Kubeify", summary: instanceSummary(version, updates.error ? null : updates), attention: pathMark(entries, "/settings/instance") }] : []),
   ]
 
   return (

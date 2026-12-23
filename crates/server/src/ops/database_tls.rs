@@ -394,7 +394,7 @@ pub async fn ensure(
 ) -> Result<Option<Change>, ApiError> {
     let hub = state.agents.as_ref().ok_or_else(|| {
         ApiError::from(kubeify_core::Error::Conflict(
-            "a public database needs Kubeify's certificate authority, which runs with the agent listeners (disabled on this control plane)".into(),
+            "A public database needs certificates from Kubeify. Ask a Kubeify admin to turn on server connections first.".into(),
         ))
     })?;
     let now = OffsetDateTime::now_utc();
@@ -670,10 +670,9 @@ async fn reload_live(
     ca: &[u8],
     reload: Vec<String>,
 ) -> Result<(), String> {
-    let hub = state
-        .agents
-        .clone()
-        .ok_or_else(|| "agents are disabled on this instance".to_owned())?;
+    let hub = state.agents.clone().ok_or_else(|| {
+        "Server connections are turned off. Ask a Kubeify admin to enable them.".to_owned()
+    })?;
     let key_plain = state
         .keyring
         .decrypt(

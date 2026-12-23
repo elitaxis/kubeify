@@ -1,15 +1,17 @@
 "use client"
 
-import { Check, ChevronRight, CircleAlert, CornerDownLeft, LoaderCircle, Plus, RotateCw, type LucideIcon } from "lucide-react"
+import { Check, ChevronRight, CircleAlert, CornerDownLeft, LoaderCircle } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
-import { useMemo, useState, useSyncExternalStore, type ReactNode } from "react"
+import { Children, isValidElement, useMemo, useState, useSyncExternalStore, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
-import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
+import { CodeEditor, FieldRow, FieldStack, FormField, SelectInput, TextInput } from "@/components/ui/forms"
+import { wordsFrom } from "@/features/activity/actions"
 import { RefusalNotice } from "@/features/deploy-controls/trigger"
 import { isBuildServer } from "@/features/servers/model"
 import type { Builder, Environment, Server } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
+import { plural } from "@/lib/format"
 import { builderLabel, dotenvNames, PREFILL_KEY } from "./model"
 import type { FlowState, StepView } from "./flow"
 import styles from "./create.module.css"
@@ -25,50 +27,57 @@ export function useModKey(): "⌘" | "Ctrl" {
   )
 }
 
-// The form's head: what it is, its name, and where it comes from and goes to.
-export function StepHead({ icon: Icon, name, onName, nameError, placeholder, children }: { icon: LucideIcon; name: string; onName: (value: string) => void; nameError?: string; placeholder: string; children?: ReactNode }) {
-  return (
-    <div className={styles.head}>
-      <span className={styles.headIcon} aria-hidden="true">
-        <Icon />
-      </span>
-      <div className={styles.headMain}>
-        <FormField label="Name" error={nameError}>
-          <TextInput
-            className={styles.nameInput}
-            value={name}
-            onValueChange={(value: string) => onName(value)}
-            placeholder={placeholder}
-            spellCheck={false}
-            autoCapitalize="off"
-            name="resource-name"
-            data-add-autofocus="name"
-          />
-        </FormField>
-        {children ? <div className={styles.headLine}>{children}</div> : null}
-      </div>
-    </div>
+// The form's head: its name in a normal cell, then (a row of cells) where it comes from and goes to.
+// With nothing else to say about where it comes from, the Environment cell shares the Name's row.
+export function StepHead({ name, onName, nameError, placeholder, children }: { name: string; onName: (value: string) => void; nameError?: string; placeholder: string; children?: ReactNode }) {
+  const cells = Children.toArray(children)
+  const environment = cells.filter((cell) => isValidElement(cell) && cell.type === EnvironmentSelect)
+  const others = cells.filter((cell) => !environment.includes(cell))
+  const nameCell = (
+    <FormField label="Name" error={nameError}>
+      <TextInput value={name} onValueChange={(value: string) => onName(value)} placeholder={placeholder} spellCheck={false} autoCapitalize="off" name="resource-name" data-add-autofocus="name" />
+    </FormField>
+  )
+  return others.length === 0 ? (
+    <FieldRow>
+      {nameCell}
+      {environment}
+    </FieldRow>
+  ) : (
+    <FieldStack>
+      {nameCell}
+      <FieldRow>
+        {others}
+        {environment}
+      </FieldRow>
+    </FieldStack>
   )
 }
 
 export function EnvironmentSelect({ environments, current, onSelect }: { environments: readonly Environment[]; current: Environment; onSelect: (slug: string) => void }) {
   return (
-    <span className={styles.chip}>
+    <FormField label="Environment">
       <SelectInput
-        aria-label="Environment"
         value={current.slug}
         onValueChange={(next) => next && next !== current.slug && onSelect(next)}
         options={environments.map((env) => ({ value: env.slug, label: env.protected ? `${env.name} (protected)` : env.name }))}
       />
-    </span>
+    </FormField>
   )
 }
 
-// "Build and run" folded: "root / · Auto" (the path is the one thing in it people copy).
+// "Build settings" folded: "Automatic · folder web" (the folder is the one thing in it people copy).
 export function BuildSummary({ root, builder }: { root: string; builder: Builder }) {
+  const folder = root.trim().replace(/^\/+|\/+$/g, "")
   return (
     <>
-      root <span className="mono">{root.trim() || "/"}</span> · {builder === "auto" ? "Auto" : builderLabel[builder]}
+      {builder === "auto" ? "Automatic" : builderLabel[builder]}
+      {folder ? (
+        <>
+          {" · folder "}
+          <span className="mono">{folder}</span>
+        </>
+      ) : null}
     </>
   )
 }
@@ -90,13 +99,13 @@ export function Fold({ title, summary, children, defaultOpen = false, id }: { ti
 export function VariablesFold({ value, onChange, canWrite, hint, open = false }: { value: string; onChange: (value: string) => void; canWrite: boolean; hint?: ReactNode; open?: boolean }) {
   const count = useMemo(() => dotenvNames(value).length, [value])
   return (
-    <Fold title="Variables" summary={!canWrite ? "Your role can’t set them" : count ? `${count} to set` : "None yet · paste a .env"} defaultOpen={open} key={open ? "open" : "closed"}>
+    <Fold title="Variables" summary={!canWrite ? "Your role can’t set them" : count ? `${plural(count, "variable")}` : "None"} defaultOpen={open} key={open ? "open" : "closed"}>
       {canWrite ? (
-        <FormField label="KEY=value, one per line" description={hint ?? <>References like <span className="mono">{"${{ postgres.DATABASE_URL }}"}</span> resolve at deploy time.</>}>
-          <textarea className={styles.code} value={value} onChange={(event) => onChange(event.target.value)} spellCheck={false} name="variables" rows={4} placeholder={"DATABASE_URL=${{ postgres.DATABASE_URL }}\nLOG_LEVEL=info"} />
+        <FormField label="One per line, as NAME=value" description={hint ?? <>To use another resource’s value, write <span className="mono">{"${{ postgres.DATABASE_URL }}"}</span>. It’s filled in when the app deploys.</>}>
+          <CodeEditor value={value} onChange={(event) => onChange(event.target.value)} spellCheck={false} name="variables" rows={4} placeholder={"DATABASE_URL=${{ postgres.DATABASE_URL }}\nLOG_LEVEL=info"} />
         </FormField>
       ) : (
-        <p className={styles.note}>Your role can’t set variables here. Ask an admin to add them in its Environment tab later.</p>
+        <p className={styles.note}>Your role can’t set variables here. Ask an organization admin to add them later, on the Variables tab.</p>
       )}
     </Fold>
   )
@@ -107,20 +116,20 @@ export function ServerFold({ value, onChange, error }: { value: string; onChange
   const list = (servers.data ?? []).filter((server) => !server.removed_at)
   const chosen = list.find((server) => server.id === value)
   return (
-    <Fold title="Server" summary={chosen ? chosen.name : "Automatic, most free memory"} defaultOpen={Boolean(error)}>
+    <Fold title="Server" summary={chosen ? chosen.name : "Chosen automatically"} defaultOpen={Boolean(error)}>
       <FormField
         label="Runs on"
-        description={`Each resource runs on one server; its replicas share it. It builds there too unless you have a build server.${list.some(isBuildServer) ? " Dedicated build servers run builds only." : ""}`}
+        description={`The app and its copies run on one server. It also builds there, unless you have a build server.${list.some(isBuildServer) ? " Build servers only build." : ""}`}
         error={error}
       >
         <SelectInput
           value={value}
           onValueChange={(next) => onChange(next ?? "auto")}
           options={[
-            { value: "auto", label: "Automatic (most free memory)" },
+            { value: "auto", label: "Automatic: the server with the most free memory" },
             ...list.map((server) =>
               isBuildServer(server)
-                ? { value: server.id, label: `${server.name} (build server, builds only)`, disabled: true }
+                ? { value: server.id, label: `${server.name} (build server, only builds)`, disabled: true }
                 : { value: server.id, label: `${server.name}${server.status === "online" ? "" : ` (${server.status})`}` },
             ),
           ]}
@@ -128,6 +137,29 @@ export function ServerFold({ value, onChange, error }: { value: string; onChange
       </FormField>
     </Fold>
   )
+}
+
+// What the server's field paths mean to the person filling the form (anything else: the last word of the path).
+const fieldNames: Record<string, string> = {
+  name: "Name",
+  slug: "Short name",
+  context: "Folder to build from",
+  url: "Repository URL",
+  ref: "Branch",
+  dockerfile: "Dockerfile",
+  builder: "Build with",
+  build_command: "Build command",
+  start_command: "Start command",
+  image: "Image",
+  container_port: "Port",
+  server_id: "Server",
+  path: "Path in the repository",
+  inline: "Compose file",
+}
+
+function fieldName(path: string): string {
+  const last = path.split("/").filter(Boolean).pop() ?? path
+  return fieldNames[last] ?? wordsFrom(last)
 }
 
 function StepItem({ step }: { step: StepView }) {
@@ -147,9 +179,8 @@ export interface FooterAction {
   label: string
   // Why it can't run now; shown beside it.
   blocked: string | null
-  // What it will do, when it can.
+  // What it will do, when it can: one short line.
   summary: ReactNode
-  icon?: "deploy" | "create"
 }
 
 // "More options": the full form, with what was entered. Everything goes over in one handoff in this tab's session
@@ -215,10 +246,9 @@ export function FlowFooter({ flow, action, more, environment, resumeBlocked = nu
   const running = flow.phase === "running"
   const blocked = resumable ? resumeBlocked : action.blocked
   const disabled = running || (resumable ? Boolean(resumeBlocked) : created || Boolean(action.blocked))
-  const Icon = action.icon === "create" ? Plus : RotateCw
   const fieldErrors = flow.phase === "failed" && flow.failed === "create" ? Object.entries(flow.fieldErrors) : []
   return (
-    <footer className={styles.foot}>
+    <footer className={styles.foot} data-toast-clear="">
       {flow.outcome?.kind === "refused" ? <RefusalNotice refusal={flow.outcome.refusal} environment={environment} /> : null}
       {flow.error && flow.phase === "failed" ? (
         <div className={styles.failure} role="alert">
@@ -231,11 +261,11 @@ export function FlowFooter({ flow, action, more, environment, resumeBlocked = nu
                     {flow.bound.name} was created, but “{failedStep?.label}” failed.
                   </strong>{" "}
                   {flow.error}{" "}
-                  {flow.refusedVariables !== null ? "Correct the variables above, then Resume; nothing is created twice." : "Resume picks up from that step; nothing is created twice."}
+                  {flow.refusedVariables !== null ? "Correct the variables above, then choose Resume. Nothing is created twice." : "Resume continues from that step. Nothing is created twice."}
                 </>
               ) : (
                 <>
-                  <strong>Couldn’t create it.</strong> {fieldErrors.length ? "The server refused these fields:" : flow.error}
+                  <strong>Couldn’t create it.</strong> {fieldErrors.length ? "These fields need fixing:" : flow.error}
                 </>
               )}
             </p>
@@ -243,7 +273,7 @@ export function FlowFooter({ flow, action, more, environment, resumeBlocked = nu
               <ul className={styles.fieldErrors} aria-label="Fields the server refused">
                 {fieldErrors.map(([field, message]) => (
                   <li key={field}>
-                    <code>{field}</code> {message}
+                    <strong>{fieldName(field)}:</strong> {message}
                   </li>
                 ))}
               </ul>
@@ -252,16 +282,6 @@ export function FlowFooter({ flow, action, more, environment, resumeBlocked = nu
         </div>
       ) : null}
       <div className={styles.footRow}>
-        <Button type="submit" variant="primary" disabled={disabled} aria-busy={running || undefined} aria-keyshortcuts={disabled ? undefined : "Control+Enter Meta+Enter"} aria-describedby="add-foot-note" data-add-submit="">
-          <Icon aria-hidden="true" />
-          {label}
-          {disabled ? null : (
-            <kbd aria-hidden="true" className={styles.submitKbd}>
-              {mod === "⌘" ? "⌘" : "Ctrl+"}
-              <CornerDownLeft />
-            </kbd>
-          )}
-        </Button>
         <div id="add-foot-note" className={styles.footNote} aria-live="polite">
           {flow.steps.length > 0 && (running || flow.phase === "failed" || flow.phase === "done") ? (
             <>
@@ -278,6 +298,15 @@ export function FlowFooter({ flow, action, more, environment, resumeBlocked = nu
             <p className={styles.summary}>{action.summary}</p>
           )}
         </div>
+        <Button type="submit" variant="primary" disabled={disabled} pending={running} aria-keyshortcuts={disabled ? undefined : "Control+Enter Meta+Enter"} aria-describedby="add-foot-note" data-add-submit="" className={styles.submit}>
+          {label}
+          {disabled ? null : (
+            <kbd aria-hidden="true" className={styles.submitKbd}>
+              {mod === "⌘" ? "⌘" : "Ctrl+"}
+              <CornerDownLeft />
+            </kbd>
+          )}
+        </Button>
         {more && !created ? <MoreLink more={more} /> : null}
       </div>
       {more?.note && !created ? <p className={styles.moreNote}>{more.note}</p> : null}

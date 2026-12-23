@@ -7,12 +7,14 @@ import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
-import { FormField, NumberField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
+import { Disclosure } from "@/components/ui/disclosure"
+import { FormField, NumberField, RadioField, SelectInput, TextInput } from "@/components/ui/forms"
 import { LogViewer } from "@/components/ui/log-viewer"
 import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -45,9 +47,9 @@ export function cronProblem(expression: string): string | undefined {
   if (!text) return "Enter a schedule."
   if (text.startsWith("@")) return ALIASES[text] ? undefined : "Unknown shortcut. Use @hourly, @daily, @weekly, @monthly or @yearly."
   const fields = text.split(/\s+/)
-  if (fields.length !== 5) return "Use five fields: minute hour day-of-month month day-of-week."
+  if (fields.length !== 5) return "Use five parts: minute, hour, day of month, month and day of week."
   const [minute, hour, dom, month, dow] = fields as [string, string, string, string, string]
-  if (!FIELD.test(minute) || !FIELD.test(hour) || !FIELD.test(dom) || !FIELD.test(month) || !DOW.test(dow)) return "One of the fields isn’t valid cron syntax."
+  if (!FIELD.test(minute) || !FIELD.test(hour) || !FIELD.test(dom) || !FIELD.test(month) || !DOW.test(dow)) return "One of the five parts isn’t valid."
   const outOf = (value: string, max: number) => value.split(/[,/-]/).some((part) => /^\d+$/.test(part) && Number(part) > max)
   if (outOf(minute, 59)) return "Minutes go from 0 to 59."
   if (outOf(hour, 23)) return "Hours go from 0 to 23."
@@ -84,7 +86,8 @@ function zones(): string[] {
   }
 }
 
-export function CronJobs() {
+// In a settings group that already carries the heading, `bare` leaves out the section around the table.
+export function CronJobs({ bare = false }: { bare?: boolean }) {
   const { resource, perms } = useResource()
   const key = `/resources/${resource.id}/cron-jobs`
   const jobs = useApi<ItemList<CronJob>>(key)
@@ -105,27 +108,22 @@ export function CronJobs() {
   const runNow = async (job: CronJob) => {
     try {
       await api.post(`/cron-jobs/${job.id}/run`)
-      notify.success(`Started ${job.name}`, { description: "See its history for the output." })
+      notify.success(`Started ${job.name}`, { action: { label: "See its runs", onAction: () => setHistory(job) } })
       await invalidate(key)
     } catch (caught) {
       notify.error(`Couldn’t start ${job.name}`, { description: errorMessage(caught) })
     }
   }
 
-  return (
-    <Section
-      id="cron"
-      title="Scheduled jobs"
-      description={jobs.data?.items.length ? String(jobs.data.items.length) : undefined}
-      actions={
-        canEdit ? (
-          <Button size="sm" onClick={() => setEditing("new")}>
-            <Plus aria-hidden="true" />
-            New job
-          </Button>
-        ) : undefined
-      }
-    >
+  const add = canEdit ? (
+    <Button size="sm" onClick={() => setEditing("new")}>
+      <Plus aria-hidden="true" />
+      New job
+    </Button>
+  ) : undefined
+  const content = (
+    <>
+      {bare && add ? <div className={styles.groupActions}>{add}</div> : null}
       {jobs.error ? (
         <LoadError error={jobs.error} onRetry={() => jobs.reload()} what="scheduled jobs" />
       ) : (
@@ -134,7 +132,7 @@ export function CronJobs() {
           rows={jobs.data?.items ?? []}
           rowKey={(row) => row.id}
           loading={jobs.loading && !jobs.data}
-          empty="No scheduled jobs. They run a command from this app’s image on a schedule."
+          empty="No scheduled jobs yet. A job runs a command in this app on a schedule."
           onRowSelect={(row) => setHistory(row)}
           columns={[
             { key: "name", header: "Job", cell: (row) => <StackedCell primary={row.name} secondary={joinCommand(row.command)} mono hideSecondaryOnNarrow /> },
@@ -143,7 +141,7 @@ export function CronJobs() {
             { key: "last", header: "Last run", cell: (row) => (row.last_run ? <Status tone={runTone(row.last_run.state)} label={runLabel(row.last_run.state)} detail={formatRelative(row.last_run.slot_at)} /> : <span className={styles.faint}>Never</span>) },
             {
               key: "enabled",
-              header: "On",
+              header: "Active",
               cell: (row) => (
                 <Switch className={formStyles.switch} checked={row.enabled} disabled={!canEdit} aria-label={`${row.name} enabled`} onCheckedChange={(checked: boolean) => void setEnabled(row, checked)}>
                   <SwitchThumb className={formStyles.thumb} />
@@ -186,20 +184,34 @@ export function CronJobs() {
           tone="danger"
           onConfirm={async () => {
             await api.delete(`/cron-jobs/${deleting.id}`)
-            notify.success(`Deleted ${deleting.name}`)
+            announce(`Deleted ${deleting.name}`)
             setDeleting(null)
             await invalidate(key)
           }}
         />
       ) : null}
+    </>
+  )
+  return bare ? (
+    <div>{content}</div>
+  ) : (
+    <Section id="cron" title="Scheduled jobs" actions={add}>
+      {content}
     </Section>
   )
 }
 
-const concurrencyHelp: Record<Concurrency, string> = {
-  forbid: "Skip a run while the previous one is still going.",
-  allow: "Start it anyway; runs may overlap.",
-  replace: "Stop the previous run and start the new one.",
+const overlapOptions: { value: Concurrency; label: string }[] = [
+  { value: "forbid", label: "Skip the new run" },
+  { value: "allow", label: "Run both at the same time" },
+  { value: "replace", label: "Stop the old run and start the new one" },
+]
+
+// What a schedule means in words, when it is one Kubeify can put into words.
+function echo(schedule: string): string | undefined {
+  const text = schedule.trim()
+  const said = describeCron(text)
+  return said === text ? undefined : `Runs ${said.charAt(0).toLowerCase()}${said.slice(1)}`
 }
 
 export function CronDialog({ job, onClose }: { job: CronJob | null; onClose: () => void }) {
@@ -213,10 +225,12 @@ export function CronDialog({ job, onClose }: { job: CronJob | null; onClose: () 
   const [deadline, setDeadline] = useState<number | null>(job?.starting_deadline_seconds ?? 300)
   const [errors, setErrors] = useState<FieldErrors>({})
   const [touched, setTouched] = useState(false)
+  const [setAtStart] = useState(() => Boolean(job) && (job?.concurrency !== "forbid" || job?.timeout_seconds !== 600 || job?.starting_deadline_seconds !== 300))
   const timezones = useMemo(() => zones().map((zone) => ({ value: zone, label: zone })), [])
   const scheduleProblem = touched || schedule ? cronProblem(schedule) : undefined
   const commandProblem = touched && !command.trim() ? "Enter the command to run." : undefined
   const nameProblem = touched && !name.trim() ? "Enter a name." : undefined
+  const timingWrong = Boolean(errorAt(errors, "timeout_seconds") || errorAt(errors, "starting_deadline_seconds") || errorAt(errors, "concurrency"))
 
   return (
     <TaskDialog
@@ -224,7 +238,7 @@ export function CronDialog({ job, onClose }: { job: CronJob | null; onClose: () 
       onOpenChange={(open) => (open ? undefined : onClose())}
       size="lg"
       title={job ? `Edit ${job.name}` : "New scheduled job"}
-      description="Runs in a one-off container from the app’s current image, with its variables."
+      description="Runs the command in a new copy of the app, with the app’s variables."
       submitLabel={job ? "Save job" : "Create job"}
       onSubmit={async () => {
         setTouched(true)
@@ -234,12 +248,12 @@ export function CronDialog({ job, onClose }: { job: CronJob | null; onClose: () 
           const body = { name: name.trim(), schedule: schedule.trim(), timezone, command: splitCommand(command), concurrency, timeout_seconds: timeout, starting_deadline_seconds: deadline }
           if (job) await api.patch(`/cron-jobs/${job.id}`, body)
           else await api.post(`/resources/${resource.id}/cron-jobs`, body)
-          notify.success(job ? `Saved ${name.trim()}` : `Created ${name.trim()}`)
+          announce(job ? `Saved ${name.trim()}` : `Created ${name.trim()}`)
           await invalidate(`/resources/${resource.id}/cron-jobs`)
         } catch (caught) {
           const byPath = pathErrors(caught)
           setErrors(byPath)
-          if (Object.keys(byPath).length) return false
+          if (Object.keys(byPath).length) return { refused: caught }
           throw caught
         }
       }}
@@ -248,36 +262,33 @@ export function CronDialog({ job, onClose }: { job: CronJob | null; onClose: () 
         <TextInput value={name} onValueChange={(value: string) => setName(value)} autoFocus={!job} name="cron-name" placeholder="nightly-report" />
       </FormField>
       <div className={styles.formRow}>
-        <FormField label="Schedule" description={!scheduleProblem && schedule.trim() ? describeCron(schedule) : "minute hour day month weekday, or @daily"} error={scheduleProblem ?? errorAt(errors, "schedule")}>
+        <FormField
+          label="Schedule"
+          description={!scheduleProblem && schedule.trim() ? (echo(schedule) ?? "Runs on this schedule.") : "Minute, hour, day of month, month, day of week. For example, 0 2 * * * runs every day at 02:00. @daily also works."}
+          error={scheduleProblem ?? errorAt(errors, "schedule")}
+        >
           <TextInput mono value={schedule} onValueChange={(value: string) => setSchedule(value)} placeholder="0 2 * * *" spellCheck={false} name="cron-schedule" />
         </FormField>
         <FormField label="Time zone" error={errorAt(errors, "timezone")}>
           <SelectInput options={timezones} value={timezone} onValueChange={(value) => setTimezone(value ?? "UTC")} />
         </FormField>
       </div>
-      <FormField label="Command" description="Program and arguments; quote arguments with spaces." error={commandProblem ?? errorAt(errors, "command")}>
+      <FormField label="Command" description="The program and its arguments. Put quotes around an argument that has spaces." error={commandProblem ?? errorAt(errors, "command")}>
         <TextInput mono value={command} onValueChange={(value: string) => setCommand(value)} placeholder='sh -c "./report --since yesterday"' spellCheck={false} name="cron-command" />
       </FormField>
-      <FormField label="If the last run is still going" description={concurrencyHelp[concurrency]}>
-        <Segmented
-          aria-label="Concurrency"
-          value={concurrency}
-          onValueChange={(value) => setConcurrency(value as Concurrency)}
-          options={[
-            { value: "forbid", label: "Skip" },
-            { value: "allow", label: "Allow" },
-            { value: "replace", label: "Replace" },
-          ]}
-        />
-      </FormField>
-      <div className={styles.formRow}>
-        <FormField label="Timeout (s)" error={errorAt(errors, "timeout_seconds")}>
-          <NumberField value={timeout} onValueChange={(value: number | null) => setTimeoutSeconds(value)} min={1} max={3600} />
-        </FormField>
-        <FormField label="Skip if late by (s)" error={errorAt(errors, "starting_deadline_seconds")}>
-          <NumberField value={deadline} onValueChange={(value: number | null) => setDeadline(value)} min={0} max={86400} format={{ useGrouping: false }} />
-        </FormField>
-      </div>
+      <Disclosure title="Overlap and time limits" defaultOpen={setAtStart} invalid={timingWrong}>
+        <div className={styles.form}>
+          <RadioField label="If the last run is still going" name="concurrency" value={concurrency} onValueChange={(value) => setConcurrency(value as Concurrency)} options={overlapOptions} />
+          <div className={styles.formPair}>
+            <FormField label="Time limit" description="A run that takes longer is stopped." error={errorAt(errors, "timeout_seconds")}>
+              <NumberField unit="seconds" value={timeout} onValueChange={(value: number | null) => setTimeoutSeconds(value)} min={1} max={3600} />
+            </FormField>
+            <FormField label="Skip if late by" description="A run that can’t start within this time is skipped." error={errorAt(errors, "starting_deadline_seconds")}>
+              <NumberField unit="seconds" value={deadline} onValueChange={(value: number | null) => setDeadline(value)} min={0} max={86400} format={{ useGrouping: false }} />
+            </FormField>
+          </div>
+        </div>
+      </Disclosure>
       {job?.next_run_at ? <p className={styles.note}>Next run {formatDateTime(job.next_run_at)}.</p> : null}
     </TaskDialog>
   )
@@ -305,8 +316,8 @@ function RunHistory({ job, onClose, canCancel }: { job: CronJob; onClose: () => 
             columns={[
               { key: "slot", header: "Started", cell: (row) => formatDateTime(row.started_at ?? row.slot_at) },
               { key: "state", header: "State", cell: (row) => <Status tone={runTone(row.state)} label={runLabel(row.state)} /> },
-              { key: "trigger", header: "By", cell: (row) => (row.trigger === "manual" ? "Manual" : "Schedule"), muted: true },
-              { key: "exit", header: "Exit", cell: (row) => row.exit_code ?? "—", align: "end", mono: true },
+              { key: "trigger", header: "Started by", cell: (row) => (row.trigger === "manual" ? "Manually" : "Schedule"), muted: true },
+              { key: "exit", header: "Result", cell: (row) => (row.exit_code === null || row.exit_code === undefined ? "—" : row.exit_code === 0 ? "No error" : `Error (code ${row.exit_code})`), align: "end" },
               { key: "took", header: "Took", cell: (row) => (row.duration_ms === null || row.duration_ms === undefined ? "—" : `${(row.duration_ms / 1000).toFixed(1)} s`), align: "end", muted: true },
             ]}
           />
@@ -320,7 +331,7 @@ function RunHistory({ job, onClose, canCancel }: { job: CronJob; onClose: () => 
                     onClick={async () => {
                       try {
                         await api.post(`/cron-runs/${run.id}/cancel`)
-                        notify.success("Stopping the run")
+                        announce("Stopping the run")
                         await runs.reload()
                       } catch (caught) {
                         notify.error("Couldn’t stop it", { description: errorMessage(caught) })
@@ -338,7 +349,7 @@ function RunHistory({ job, onClose, canCancel }: { job: CronJob; onClose: () => 
                   label={`Output of the run at ${formatDateTime(run.slot_at)}`}
                   height="20rem"
                   fileName={`${job.slug}-run`}
-                  lines={(logs.data?.lines ?? []).map((line, index) => ({ id: String(index), time: Date.parse(run.started_at ?? run.slot_at), level: "info", text: line.stream === "stderr" ? `stderr  ${line.line}` : line.line }))}
+                  lines={(logs.data?.lines ?? []).map((line, index) => ({ id: String(index), time: Date.parse(run.started_at ?? run.slot_at), level: "info", text: line.stream === "stderr" ? `error  ${line.line}` : line.line }))}
                 />
               )}
             </div>

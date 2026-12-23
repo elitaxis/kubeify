@@ -1,14 +1,15 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
+import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import { useState } from "react"
-import { Button } from "@/components/ui/button"
 import { CheckboxField, FormField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { notify } from "@/components/ui/toast"
+import { startSave } from "@/components/ui/save-result"
 import { AccountBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -36,11 +37,11 @@ export function PersonalNotificationsScreen() {
           <SkeletonLines lines={8} label="Loading your notification settings…" />
         ) : (
           <>
-            <PersonalForm key={JSON.stringify(settings.data)} data={settings.data} catalogue={catalogue.data} />
+            <KeepDraft version={JSON.stringify(settings.data)}><PersonalForm data={settings.data} catalogue={catalogue.data} /></KeepDraft>
             <Section id="security-alerts" title="Security alerts" layout="aside" description="About your own account.">
               <p className={styles.summary}>New sign-ins, two-factor changes, new API tokens and repeated failed sign-ins are always emailed to you.</p>
             </Section>
-            <DeliveryLog path="/me/notification-deliveries" title="Emails sent to you" description="Newest first." showChannel={false} />
+            <DeliveryLog path="/me/notification-deliveries" title="Emails sent to you" showChannel={false} />
           </>
         )}
       </AccountBody>
@@ -65,13 +66,14 @@ function PersonalForm({ data, catalogue }: { data: PersonalNotificationSettings;
     <form
       onSubmit={async (event) => {
         event.preventDefault()
+        const attempt = startSave(event)
         setPending(true)
         try {
           const next = await api.put<PersonalNotificationSettings>(KEY, { email_events: events, min_severity: severity, muted_projects: [...muted] })
           setCached(KEY, next)
-          notify.success("Notification settings saved")
+          attempt.saved()
         } catch (caught) {
-          notify.error("Couldn’t save your notification settings", { description: errorMessage(caught) })
+          attempt.failed(errorMessage(caught))
         } finally {
           setPending(false)
         }
@@ -80,13 +82,13 @@ function PersonalForm({ data, catalogue }: { data: PersonalNotificationSettings;
       <Section id="email" title="Email" layout="aside" description={<>Sent to {data.email}. Only about things you can see.</>}>
         <div className={styles.form}>
           {!data.mail_configured ? (
-            <Notice tone="warning" title="Email isn’t set up on this instance">
-              Nothing is sent until an instance admin sets up mail.
+            <Notice tone="warning" title="Email isn’t set up on this Kubeify">
+              Nothing is sent until a Kubeify admin sets up email.
             </Notice>
           ) : null}
-          {data.defaults ? <p className={styles.note}>You haven’t changed these yet: approvals you can decide and channels that were turned off are emailed by default.</p> : null}
+          {data.defaults ? <p className={styles.note}>You haven’t changed these yet. By default you get an email for approvals you can decide and for channels that were turned off.</p> : null}
           <EventPicker catalogue={catalogue} value={kinds} onChange={setKinds} available={personal} label="Email me about" />
-          <FormField label="Severity">
+          <FormField label="Minimum severity" description="Less serious events are left out.">
             <SelectInput name="personal-severity" options={severityOptions} value={severity} onValueChange={(value) => setSeverity((value ?? "info") as NotificationSeverity)} />
           </FormField>
         </div>
@@ -112,11 +114,7 @@ function PersonalForm({ data, catalogue }: { data: PersonalNotificationSettings;
           </div>
         )}
       </Section>
-      <div className={styles.actions}>
-        <Button type="submit" variant="primary" disabled={!dirty || pending} aria-busy={pending || undefined}>
-          Save notification settings
-        </Button>
-      </div>
+      <SaveBar dirty={dirty} pending={pending} primary saveLabel="Save notification settings" />
     </form>
   )
 }

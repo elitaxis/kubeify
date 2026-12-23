@@ -435,7 +435,7 @@ pub fn instance_findings(settings: &db::RoutingSettings, proxied: &Proxied) -> V
         out.push(finding(
             "panel_unproxied",
             p,
-            format!("the panel domain {p} is not proxied by Cloudflare: it resolves to the control-plane hosts' addresses"),
+            format!("The dashboard domain {p} points directly to the main Kubeify servers instead of going through Cloudflare."),
         ));
     }
     if let Some(h) = &settings.ingress_hostname

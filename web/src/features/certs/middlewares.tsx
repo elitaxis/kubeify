@@ -1,21 +1,21 @@
 "use client"
 
-import { Plus, X } from "lucide-react"
-import { useState, type CSSProperties } from "react"
+import { useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, NumberField, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { FormField, NumberField, SelectInput, SwitchField, TextInput, CodeEditor } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { notify } from "@/components/ui/toast"
+import { announce } from "@/components/ui/announce"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { Middleware, MiddlewareKind, MiddlewareList } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
+import { PasswordUsers } from "@/features/resources/password-users"
 import resourceStyles from "@/features/resources/resources.module.css"
 import { KINDS, configFrom, draftFrom, emptyDraft, kindLabel, summary, type MiddlewareDraft } from "./middleware-model"
 
@@ -27,7 +27,7 @@ interface UserDraft {
   stored: boolean
 }
 
-// The organization's named middlewares (decision n61): defined once (a TinyAuth forward-auth, a shared allowlist…),
+// The organization's access rules, middlewares in the API (decision n61): defined once (a TinyAuth sign-in service, shared allowed IP addresses…),
 // attached to any domain from its Domains tab. Members read them; `domain:manage` at the org changes them.
 export function OrgMiddlewares({ orgId, canManage }: { orgId: string; canManage: boolean }) {
   const list = useApi<MiddlewareList>(middlewaresPath(orgId))
@@ -37,38 +37,37 @@ export function OrgMiddlewares({ orgId, canManage }: { orgId: string; canManage:
   return (
     <Section
       id="middlewares"
-      title="Middlewares"
-      description="Reusable steps a domain runs before the app: forward auth, basic auth, allowlists, headers, rate limits, redirects."
+      title="Access rules"
+      description="Reusable rules that run before a request reaches an app, such as a sign-in service or allowed IP addresses."
       actions={
         canManage && items.length > 0 ? (
           <Button size="sm" onClick={() => setEditing("new")}>
-            <Plus aria-hidden="true" />
-            Add middleware
+            Add access rule
           </Button>
         ) : undefined
       }
     >
       {list.error && !list.data ? (
-        <LoadError error={list.error} onRetry={() => list.reload()} what="middlewares" />
+        <LoadError error={list.error} onRetry={() => list.reload()} what="access rules" />
       ) : !list.data ? (
-        <SkeletonLines lines={2} label="Loading middlewares…" />
+        <SkeletonLines lines={2} label="Loading access rules…" />
       ) : items.length === 0 ? (
         <EmptyState
           id="middlewares-empty"
-          title="No middlewares"
-          action={canManage ? { label: "Add middleware", onAction: () => setEditing("new") } : { label: "Add middleware", unavailableReason: "Ask someone who manages domains to add one." }}
+          label="No access rules"
+          action={canManage ? { label: "Add access rule", onAction: () => setEditing("new"), secondary: true } : { label: "Add access rule", secondary: true, unavailableReason: "Ask someone who manages domains to add one." }}
         >
-          Define one, such as a TinyAuth forward-auth, and attach it to any domain from the app’s Domains tab.
+          No access rules yet. Add one, such as a sign-in service, then attach it to any domain from an app’s Domains tab.
         </EmptyState>
       ) : (
         <DataTable<Middleware>
-          label="Middlewares"
+          label="Access rules"
           rows={items}
           rowKey={(row) => row.id}
           columns={[
             {
               key: "name",
-              header: "Middleware",
+              header: "Access rule",
               cell: (row) => <StackedCell primary={<span className="mono">{row.name}</span>} secondary={row.description || summary(row.config)} />,
             },
             { key: "kind", header: "Type", hideOnNarrow: true, muted: true, cell: (row) => kindLabel(row.kind) },
@@ -112,13 +111,13 @@ export function OrgMiddlewares({ orgId, canManage }: { orgId: string; canManage:
           open
           onOpenChange={(open) => !open && setDeleting(null)}
           resourceName={deleting.name}
-          resourceKind="middleware"
-          actionLabel="Delete middleware"
-          consequences={["No domain uses it; it can’t be attached again."]}
+          resourceKind="access rule"
+          actionLabel="Delete access rule"
+          consequences={["No domain uses it, so nothing changes for visitors.", "This can’t be undone."]}
           onConfirm={async () => {
             await api.delete(`/middlewares/${deleting.id}`)
             await invalidate(middlewaresPath(orgId))
-            notify.success(`Deleted ${deleting.name}`)
+            announce(`Deleted ${deleting.name}`)
             setDeleting(null)
           }}
         />
@@ -140,9 +139,9 @@ function MiddlewareDialog({ orgId, middleware, onClose }: { orgId: string; middl
       open
       onOpenChange={(open) => (open ? undefined : onClose())}
       size="lg"
-      title={middleware ? `Edit ${middleware.name}` : "Add middleware"}
+      title={middleware ? `Edit ${middleware.name}` : "Add access rule"}
       description={KINDS.find((k) => k.value === d.kind)?.hint}
-      submitLabel={middleware ? "Save middleware" : "Add middleware"}
+      submitLabel={middleware ? "Save access rule" : "Add access rule"}
       submitDisabled={!d.name.trim()}
       onSubmit={async () => {
         setErrors({})
@@ -159,9 +158,7 @@ function MiddlewareDialog({ orgId, middleware, onClose }: { orgId: string; middl
           if (middleware) await api.put(`/middlewares/${middleware.id}`, body)
           else await api.post(middlewaresPath(orgId), body)
           await invalidate(middlewaresPath(orgId))
-          notify.success(middleware ? `Saved ${body.name}` : `Added ${body.name}`, {
-            description: middleware && middleware.domains > 0 ? "Every domain using it picks the change up within seconds." : undefined,
-          })
+          announce(middleware ? `Saved ${body.name}` : `Added ${body.name}`)
         } catch (caught) {
           // `config/address` → `config.address`-ish keys the fields below read.
           const byField: Record<string, string> = {}
@@ -176,7 +173,7 @@ function MiddlewareDialog({ orgId, middleware, onClose }: { orgId: string; middl
           const plain = fieldErrors(caught)
           for (const [k, v] of Object.entries(plain)) byField[k] ??= v
           setErrors(byField)
-          if (Object.keys(byField).length > 0) return false
+          if (Object.keys(byField).length > 0) return { refused: caught }
           throw caught
         }
       }}
@@ -201,63 +198,35 @@ function MiddlewareDialog({ orgId, middleware, onClose }: { orgId: string; middl
       {d.kind === "forward_auth" ? (
         <>
           <FormField
-            label="Address"
+            label="Sign-in service address"
             error={err("address")}
-            description="The service’s Traefik endpoint, over HTTPS at a public name, e.g. https://auth.example.com/api/auth/traefik for TinyAuth. Internal names aren’t allowed: the edge runs next to other apps. The service gets the original URL and client address in X-Forwarded-* headers."
+            description="Where the service answers, over HTTPS at a public name, like https://auth.example.com/api/auth/traefik for TinyAuth. Internal addresses aren’t allowed. The service receives the original address and the visitor’s IP address in X-Forwarded-* headers."
           >
             <TextInput mono value={d.address} onValueChange={(address: string) => set({ address })} spellCheck={false} placeholder="https://auth.example.com/api/auth/traefik" />
           </FormField>
           <FormField label="Headers passed to the app" error={err("auth_response_headers")} description="Copied from the service’s answer, one per line.">
-            <textarea className={`${resourceStyles.code} ${resourceStyles.codeShort}`} value={d.responseHeaders} onChange={(e) => set({ responseHeaders: e.target.value })} spellCheck={false} />
+            <CodeEditor rows={3} value={d.responseHeaders} onChange={(e) => set({ responseHeaders: e.target.value })} spellCheck={false} />
           </FormField>
-          <FormField label="Headers sent to the service (optional)" error={err("auth_request_headers")} description="Empty sends all of them.">
-            <textarea className={`${resourceStyles.code} ${resourceStyles.codeShort}`} value={d.requestHeaders} onChange={(e) => set({ requestHeaders: e.target.value })} spellCheck={false} />
+          <FormField label="Headers sent to the service (optional)" error={err("auth_request_headers")} description="Leave empty to send all of them.">
+            <CodeEditor rows={3} value={d.requestHeaders} onChange={(e) => set({ requestHeaders: e.target.value })} spellCheck={false} />
           </FormField>
         </>
       ) : null}
       {d.kind === "basic_auth" ? (
-        <FormField label="Users" error={err("basic_auth", "users")} description={users.some((u) => u.stored) ? "Leave a stored user’s password empty to keep it." : "Passwords are hashed and never shown again."}>
-          <div className={resourceStyles.listEditor}>
-            {users.map((user, index) => (
-              <div key={index} className={resourceStyles.listRow} style={{ "--cols": 2 } as CSSProperties}>
-                <FormField label="User">
-                  <TextInput value={user.username} onValueChange={(username: string) => setUsers(users.map((u, at) => (at === index ? { ...u, username } : u)))} autoCapitalize="off" spellCheck={false} />
-                </FormField>
-                <FormField label="Password">
-                  <TextInput
-                    type="password"
-                    value={user.password}
-                    onValueChange={(password: string) => setUsers(users.map((u, at) => (at === index ? { ...u, password } : u)))}
-                    autoComplete="new-password"
-                    placeholder={user.stored ? "Unchanged" : "8 characters or more"}
-                  />
-                </FormField>
-                <Button variant="ghost" size="sm" iconOnly aria-label={`Remove user ${user.username || index + 1}`} onClick={() => setUsers(users.filter((_, at) => at !== index))}>
-                  <X aria-hidden="true" />
-                </Button>
-              </div>
-            ))}
-            <div>
-              <Button size="sm" onClick={() => setUsers([...users, { username: "", password: "", stored: false }])}>
-                <Plus aria-hidden="true" />
-                Add user
-              </Button>
-            </div>
-          </div>
-        </FormField>
+        <PasswordUsers id="middleware-users" title="Users" users={users} onChange={setUsers} error={err("basic_auth", "users")} />
       ) : null}
       {d.kind === "ip_allow_list" ? (
-        <FormField label="Allowed client addresses" error={err("source_range")} description="IPs or ranges like 203.0.113.0/24, one per line.">
-          <textarea className={`${resourceStyles.code} ${resourceStyles.codeShort}`} value={d.sourceRange} onChange={(e) => set({ sourceRange: e.target.value })} spellCheck={false} />
+        <FormField label="Allowed IP addresses" error={err("source_range")} description="IP addresses or ranges like 203.0.113.0/24, one per line.">
+          <CodeEditor rows={3} value={d.sourceRange} onChange={(e) => set({ sourceRange: e.target.value })} spellCheck={false} />
         </FormField>
       ) : null}
       {d.kind === "headers" ? (
         <>
           <FormField label="Request headers" error={err("request", "config")} description="Name: value, one per line. An empty value removes the header.">
-            <textarea className={`${resourceStyles.code} ${resourceStyles.codeShort}`} value={d.request} onChange={(e) => set({ request: e.target.value })} spellCheck={false} />
+            <CodeEditor rows={3} value={d.request} onChange={(e) => set({ request: e.target.value })} spellCheck={false} />
           </FormField>
           <FormField label="Response headers" error={err("response")}>
-            <textarea className={`${resourceStyles.code} ${resourceStyles.codeShort}`} value={d.response} onChange={(e) => set({ response: e.target.value })} spellCheck={false} />
+            <CodeEditor rows={3} value={d.response} onChange={(e) => set({ response: e.target.value })} spellCheck={false} />
           </FormField>
         </>
       ) : null}
@@ -266,20 +235,20 @@ function MiddlewareDialog({ orgId, middleware, onClose }: { orgId: string; middl
           <FormField label="Requests per second" error={err("config", "average")}>
             <NumberField value={d.average} onValueChange={(average: number | null) => set({ average })} min={1} max={100000} format={{ useGrouping: false }} />
           </FormField>
-          <FormField label="Burst">
+          <FormField label="Short bursts up to">
             <NumberField value={d.burst} onValueChange={(burst: number | null) => set({ burst })} min={1} max={100000} format={{ useGrouping: false }} />
           </FormField>
         </div>
       ) : null}
       {d.kind === "redirect_regex" ? (
         <>
-          <FormField label="Match (regular expression)" error={err("regex")} description="Against the full URL, e.g. ^https://old\.example\.com/(.*)">
+          <FormField label="Match (regular expression)" error={err("regex")} description="Checked against the full URL, like ^https://old\.example\.com/(.*)">
             <TextInput mono value={d.regex} onValueChange={(regex: string) => set({ regex })} spellCheck={false} />
           </FormField>
-          <FormField label="Redirect to" error={err("replacement")} description="Capture groups as ${1}, e.g. https://example.com/${1}">
+          <FormField label="Redirect to" error={err("replacement")} description="Use ${1} for the part matched in brackets, like https://example.com/${1}">
             <TextInput mono value={d.replacement} onValueChange={(replacement: string) => set({ replacement })} spellCheck={false} />
           </FormField>
-          <SwitchField label="Permanent" description="301/308 instead of 302/307." checked={d.permanent} onCheckedChange={(permanent: boolean) => set({ permanent })} />
+          <SwitchField label="Permanent" description="Tells browsers and search engines the move is permanent." checked={d.permanent} onCheckedChange={(permanent: boolean) => set({ permanent })} />
         </>
       ) : null}
     </TaskDialog>

@@ -105,6 +105,17 @@
 
 .linkButton:hover {
   color: var(--color-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.linkButton:active {
+  color: var(--color-ink);
+}
+
+.linkButton:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
 }
 
 /* Statuses in table cells and narrow columns wrap instead of ending in "…" (see wrapping-status.tsx); the element
@@ -123,10 +134,12 @@ span.wrapStatus {
   overflow-wrap: anywhere;
 }
 
+/* Wide enough to read a sentence: on a phone the table scrolls sideways instead of squeezing the reason into a
+   few letters per line. */
 .statusWithReason {
   display: grid;
   gap: 2px;
-  min-width: 0;
+  min-width: 15rem;
 }
 
 /* Lines up with the label after the dot. */

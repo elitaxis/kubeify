@@ -1,18 +1,22 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
+import { SaveBar } from "@/components/ui/save-bar"
 import { Toggle, ToggleGroup } from "@ui-sdk/react/toggle"
-import { Plus, X } from "lucide-react"
+import { X } from "lucide-react"
 import { useMemo, useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { ComboInput } from "@/components/ui/combobox"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
-import { FormField, LabelsInput, NumberField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { FieldRow, FormField, LabelsInput, NumberField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -27,7 +31,7 @@ export function DeployControls({ environment, canEdit }: { environment: Environm
   return (
     <div>
       {!canEdit ? (
-        <Notice title="You can read these settings but not change them.">Ask an admin to change deploy controls.</Notice>
+        <Notice title="You can read these settings but not change them.">Ask an organization admin to change them.</Notice>
       ) : null}
       <ProtectionSection environment={environment} canEdit={canEdit} />
       <FreezeWindowsSection environment={environment} canEdit={canEdit} />
@@ -45,22 +49,23 @@ function BuildsSection({ environment, canEdit }: { environment: Environment; can
   const settings = useApi<EnvironmentBuildSettings>(path)
   const [pending, setPending] = useState(false)
   return (
-    <Section id="builds" title="Builds" layout="aside" description="Builds run on a dedicated build server when you have one, else on the app’s own server.">
+    <Section id="builds" title="Builds" layout="aside" description="Builds use a dedicated build server when one is online, otherwise the app’s own server.">
       {settings.error && !settings.data ? (
         <LoadError error={settings.error} onRetry={() => settings.reload()} what="the build settings" />
       ) : !settings.data ? (
         <SkeletonLines lines={1} label="Loading build settings…" />
       ) : (
+        <div className={styles.form}>
         <SwitchField
           label="Require a build server"
-          description="Builds wait for a dedicated build server and never run on the servers that run your apps."
+          description="Builds wait for a build server instead of running on the servers that run your apps."
           checked={!settings.data.builds_on_app_servers}
           disabled={!canEdit || pending}
           onCheckedChange={async (checked: boolean) => {
             setPending(true)
             try {
               await api.put(path, { builds_on_app_servers: !checked })
-              notify.success(checked ? "Builds here now need a build server" : "Builds here may run on the app’s server")
+              announce(checked ? "Builds here now need a build server" : "Builds here may run on the app’s server")
               await invalidate(path)
             } catch (caught) {
               notify.error("Couldn’t save the build settings", { description: errorMessage(caught) })
@@ -69,6 +74,7 @@ function BuildsSection({ environment, canEdit }: { environment: Environment; can
             }
           }}
         />
+        </div>
       )}
     </Section>
   )
@@ -81,13 +87,13 @@ function ProtectionSection({ environment, canEdit }: { environment: Environment;
   const protection = useApi<ProtectionView>(path)
   const roles = useApi<ItemList<Role>>(`/orgs/${environment.org_id}/roles`)
   return (
-    <Section id="protection" title="Protection" layout="aside" description="Deploys and rollbacks into a protected environment wait for approval. The requester can’t approve their own deploy.">
+    <Section id="protection" title="Protection" layout="aside" description="Have someone approve deploys before they start.">
       {protection.error && !protection.data ? (
         <LoadError error={protection.error} onRetry={() => protection.reload()} what="the protection settings" />
       ) : !protection.data ? (
         <SkeletonLines lines={5} label="Loading protection…" />
       ) : (
-        <ProtectionForm key={JSON.stringify(protection.data)} data={protection.data} roles={roles.data?.items ?? []} path={path} environment={environment} canEdit={canEdit} />
+        <KeepDraft version={JSON.stringify(protection.data)}><ProtectionForm data={protection.data} roles={roles.data?.items ?? []} path={path} environment={environment} canEdit={canEdit} /></KeepDraft>
       )}
     </Section>
   )
@@ -130,49 +136,44 @@ function ProtectionForm({ data, roles, path, environment, canEdit }: { data: Pro
       onSubmit={async (event) => {
         event.preventDefault()
         setErrors({})
+        const attempt = startSave(event)
         setPending(true)
         try {
           await api.put(path, role === "missing" ? { ...body, approver_role_id: undefined } : body)
-          notify.success(isProtected ? `${environment.name} needs approval to deploy` : `${environment.name} deploys without approval`)
+          attempt.saved()
           await invalidate(path, `/projects/${environment.project_id}`)
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) notify.error("Couldn’t save protection", { description: errorMessage(caught) })
+          attempt.failed(errorMessage(caught), byField)
         } finally {
           setPending(false)
         }
       }}
     >
       {data.approver_role_missing ? (
-        <Notice tone="warning" title="The approver role was deleted.">Nobody can approve deploys here until you choose another approver role.</Notice>
+        <Notice tone="warning" title="The approver role was deleted.">Nobody can approve deploys here until you choose who can approve.</Notice>
       ) : null}
       <SwitchField label="Require approval to deploy" description="Applies to deploys and rollbacks. Restart, stop, start and scale never wait." checked={isProtected} onCheckedChange={(checked: boolean) => setProtected(checked)} disabled={!canEdit} />
-      <div className={styles.formRow}>
-        <FormField label="Approvals needed" description="Distinct people, 1–10." error={errors.required_approvals} disabled={!canEdit || !isProtected}>
+      <FieldRow className={styles.pairWide}>
+        <FormField label="Approvals needed" description="Different people, 1 to 10. You can’t approve your own deploy." error={errors.required_approvals} disabled={!canEdit || !isProtected}>
           <NumberField value={required} onValueChange={(value: number | null) => setRequired(value)} min={1} max={10} disabled={!canEdit || !isProtected} />
         </FormField>
         <FormField label="Who can approve" error={errors.approver_role_id} disabled={!canEdit || !isProtected}>
           <SelectInput options={roleOptions} value={role} onValueChange={(value) => setRole(value ?? "any")} disabled={!canEdit || !isProtected} />
         </FormField>
-      </div>
+      </FieldRow>
       <FormField label="Requests expire after" error={errors.request_ttl_seconds} disabled={!canEdit || !isProtected}>
         <SelectInput options={ttlOptions} value={ttl} onValueChange={(value) => setTtl(value ?? "86400")} disabled={!canEdit || !isProtected} />
       </FormField>
       <SwitchField
         label="Newer requests replace older ones"
-        description="A new deploy request for a resource cancels its older open requests, so approvers only see the latest."
+        description="A new request for the same app or database cancels its older open ones, so approvers only see the latest."
         checked={supersede}
         onCheckedChange={(checked: boolean) => setSupersede(checked)}
         disabled={!canEdit || !isProtected}
       />
-      {canEdit ? (
-        <div className={styles.actions}>
-          <Button type="submit" variant="primary" disabled={!dirty || pending} aria-busy={pending || undefined}>
-            Save protection
-          </Button>
-        </div>
-      ) : null}
+      <SaveBar canEdit={canEdit} dirty={dirty} pending={pending} primary saveLabel="Save protection" />
     </form>
   )
 }
@@ -197,19 +198,19 @@ function FreezeWindowsSection({ environment, canEdit }: { environment: Environme
   const setEnabled = async (window: FreezeWindow, enabled: boolean) => {
     try {
       await api.patch(`/freeze-windows/${window.id}`, { enabled })
-      notify.success(enabled ? `${window.name} is on` : `${window.name} is off`)
+      announce(enabled ? `${window.name} is on` : `${window.name} is off`)
       await invalidate(path)
     } catch (caught) {
-      notify.error("Couldn’t change the freeze window", { description: errorMessage(caught) })
+      notify.error("Couldn’t change the deploy freeze", { description: errorMessage(caught) })
     }
   }
 
   return (
     <Section
       id="freeze-windows"
-      title="Freeze windows"
+      title="Deploy freezes"
       layout="aside"
-      description="Times when new releases (deploy, redeploy, rollback) are refused. Restart, stop and scale still work. Approved requests wait for the freeze to end."
+      description="Times when deploys, redeploys and rollbacks are blocked. Restart, stop and scale still work, and approved requests wait for the freeze to end."
     >
       <div className={styles.form}>
         {frozen ? (
@@ -219,14 +220,14 @@ function FreezeWindowsSection({ environment, canEdit }: { environment: Environme
           </Notice>
         ) : null}
         {list.error && !list.data ? (
-          <LoadError error={list.error} onRetry={() => list.reload()} what="freeze windows" />
+          <LoadError error={list.error} onRetry={() => list.reload()} what="deploy freezes" />
         ) : (
           <DataTable<FreezeWindow>
-            label="Freeze windows"
+            label="Deploy freezes"
             rows={list.data?.items ?? []}
             rowKey={(row) => row.id}
             loading={!list.data}
-            empty="No freeze windows. Deploys are allowed at any time."
+            empty="No deploy freezes. Deploys are allowed at any time."
             columns={[
               { key: "name", header: "Name", cell: (row) => <StackedCell primary={row.name} secondary={describeSchedule(row.schedule)} hideSecondaryOnNarrow /> },
               {
@@ -268,10 +269,7 @@ function FreezeWindowsSection({ environment, canEdit }: { environment: Environme
         )}
         {canEdit ? (
           <div className={styles.actions}>
-            <Button onClick={() => setEditing("new")}>
-              <Plus aria-hidden="true" />
-              Add freeze window
-            </Button>
+            <Button onClick={() => setEditing("new")}>Add deploy freeze</Button>
           </div>
         ) : null}
       </div>
@@ -289,12 +287,12 @@ function FreezeWindowsSection({ environment, canEdit }: { environment: Environme
           open
           onOpenChange={(open) => (open ? undefined : setDeleting(null))}
           title={`Delete ${deleting.name}?`}
-          description="Deploys are no longer refused during this window."
-          confirmLabel="Delete freeze window"
+          description="Deploys are no longer blocked during this freeze."
+          confirmLabel="Delete deploy freeze"
           tone="danger"
           onConfirm={async () => {
             await api.delete(`/freeze-windows/${deleting.id}`)
-            notify.success(`Deleted ${deleting.name}`)
+            announce(`Deleted ${deleting.name}`)
             setDeleting(null)
             await invalidate(path)
           }}
@@ -358,9 +356,9 @@ function FreezeWindowDialog({ environment, window, onClose, onSaved }: { environ
       open
       onOpenChange={(open) => (open ? undefined : onClose())}
       size="lg"
-      title={window ? `Edit ${window.name}` : "Add freeze window"}
-      description={`Deploys to ${environment.name} are refused while it’s active, except by people allowed to override a freeze (with a reason).`}
-      submitLabel={window ? "Save" : "Add freeze window"}
+      title={window ? `Edit ${window.name}` : "Add deploy freeze"}
+      description={`Deploys to ${environment.name} are blocked while this is active. People allowed to override a freeze can still deploy, with a reason.`}
+      submitLabel={window ? "Save" : "Add deploy freeze"}
       onSubmit={async () => {
         setErrors({})
         const built = build()
@@ -372,20 +370,20 @@ function FreezeWindowDialog({ environment, window, onClose, onSaved }: { environ
         try {
           if (window) await api.patch(`/freeze-windows/${window.id}`, body)
           else await api.post(`/environments/${environment.id}/freeze-windows`, body)
-          notify.success(window ? `Saved ${body.name}` : `Added ${body.name}`)
+          announce(window ? `Saved ${body.name}` : `Added ${body.name}`)
           await onSaved()
         } catch (caught) {
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
       <FormField label="Name" error={errors.name}>
         <TextInput value={name} onValueChange={(value: string) => setName(value)} placeholder="Weekend freeze" required maxLength={100} />
       </FormField>
-      <FormField label="Reason" description="Shown to anyone whose deploy is refused." error={errors.reason}>
+      <FormField label="Reason" description="Shown to anyone whose deploy is blocked." error={errors.reason}>
         <TextInput value={reason} onValueChange={(value: string) => setReason(value)} placeholder="No releases while the on-call team is off" maxLength={500} />
       </FormField>
       <Segmented
@@ -398,14 +396,14 @@ function FreezeWindowDialog({ environment, window, onClose, onSaved }: { environ
         ]}
       />
       {kind === "one_off" ? (
-        <div className={styles.formRow}>
+        <FieldRow>
           <FormField label="Starts" description="In your time zone." error={errors.starts_at}>
             <TextInput type="datetime-local" value={starts} onValueChange={(value: string) => setStarts(value)} required />
           </FormField>
           <FormField label="Ends" error={errors.ends_at}>
             <TextInput type="datetime-local" value={ends} onValueChange={(value: string) => setEnds(value)} required />
           </FormField>
-        </div>
+        </FieldRow>
       ) : (
         <>
           <fieldset className={styles.days}>
@@ -420,17 +418,17 @@ function FreezeWindowDialog({ environment, window, onClose, onSaved }: { environ
             </ToggleGroup>
           </fieldset>
           {errors.weekdays ? <p className={styles.note}>{errors.weekdays}</p> : null}
-          <div className={styles.formRow}>
+          <FieldRow>
             <FormField label="Start time" error={errors.start_time}>
               <TextInput type="time" value={startTime} onValueChange={(value: string) => setStartTime(value)} required />
             </FormField>
-            <FormField label="Hours" error={errors.duration_minutes}>
+            <FormField label="Lasts for (hours)" error={errors.duration_minutes}>
               <NumberField value={hours} onValueChange={(value: number | null) => setHours(value)} min={0} max={168} />
             </FormField>
-            <FormField label="Minutes">
+            <FormField label="Plus (minutes)">
               <NumberField value={minutes} onValueChange={(value: number | null) => setMinutes(value)} min={0} max={59} step={15} />
             </FormField>
-          </div>
+          </FieldRow>
           <FormField label="Time zone" description="Start times follow this zone, including daylight saving changes." error={errors.timezone}>
             <ComboInput options={zones} value={zone} onValueChange={setZone} placeholder="Europe/Berlin" />
           </FormField>
@@ -450,7 +448,7 @@ function AllowedSourcesSection({ environment, canEdit }: { environment: Environm
       ) : !sources.data ? (
         <SkeletonLines lines={4} label="Loading allowed sources…" />
       ) : (
-        <AllowedSourcesForm key={JSON.stringify(sources.data)} data={sources.data} path={path} canEdit={canEdit} />
+        <KeepDraft version={JSON.stringify(sources.data)}><AllowedSourcesForm data={sources.data} path={path} canEdit={canEdit} /></KeepDraft>
       )}
     </Section>
   )
@@ -493,15 +491,16 @@ function AllowedSourcesForm({ data, path, canEdit }: { data: AllowedSources; pat
       onSubmit={async (event) => {
         event.preventDefault()
         setErrors({})
+        const attempt = startSave(event)
         setPending(true)
         try {
           await api.put(path, body)
-          notify.success("Allowed sources saved")
+          attempt.saved()
           await invalidate(path)
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) notify.error("Couldn’t save allowed sources", { description: errorMessage(caught) })
+          attempt.failed(errorMessage(caught), byField)
         } finally {
           setPending(false)
         }
@@ -509,21 +508,21 @@ function AllowedSourcesForm({ data, path, canEdit }: { data: AllowedSources; pat
     >
       <SwitchField
         label="Only listed repositories"
-        description="Builds and GitHub deploys from other repositories or branches are refused."
+        description="Builds and GitHub deploys from other repositories or branches are blocked."
         checked={restrictRepos}
         onCheckedChange={(checked: boolean) => setRestrictRepos(checked)}
         disabled={!canEdit}
       />
       {restrictRepos ? (
         <>
-          {rules.length === 0 ? <p className={styles.muted}>No repositories listed yet: nothing built from a repository can deploy.</p> : null}
+          {rules.length === 0 ? <p className={styles.muted}>No repositories listed yet, so nothing built from a repository can deploy.</p> : null}
           <ul className={styles.rules} aria-label="Repository rules">
             {rules.map((rule, index) => (
               <li key={rule.id} className={styles.rule}>
                 <FormField label="Repository" error={errors.repository ?? errors[`${index}`]} disabled={!canEdit}>
                   <TextInput mono value={rule.repository} onValueChange={(value: string) => update(rule.id, { repository: value })} placeholder="acme/* or github.com/acme/api" disabled={!canEdit} />
                 </FormField>
-                <FormField label="Branches" description="Empty: any branch. Globs like release/*." disabled={!canEdit}>
+                <FormField label="Branches" description="Leave empty for any branch. Patterns like release/* work." disabled={!canEdit}>
                   <LabelsInput defaultValue={rule.branches ?? []} onValueChange={(branches) => update(rule.id, { branches })} placeholder="main release/*" disabled={!canEdit} />
                 </FormField>
                 {canEdit ? (
@@ -537,7 +536,6 @@ function AllowedSourcesForm({ data, path, canEdit }: { data: AllowedSources; pat
           {canEdit ? (
             <div>
               <Button size="sm" onClick={() => setRules((current) => [...current, { id: `n${Date.now()}`, repository: "", branches: [] }])}>
-                <Plus aria-hidden="true" />
                 Add repository
               </Button>
             </div>
@@ -551,19 +549,13 @@ function AllowedSourcesForm({ data, path, canEdit }: { data: AllowedSources; pat
         onCheckedChange={(checked: boolean) => setForks(checked)}
         disabled={!canEdit}
       />
-      <SwitchField label="Only listed images" description="Applies to pulled images, including compose services’ images." checked={restrictImages} onCheckedChange={(checked: boolean) => setRestrictImages(checked)} disabled={!canEdit} />
+      <SwitchField label="Only listed images" description="Applies to images pulled from a registry, including those used by Docker Compose apps." checked={restrictImages} onCheckedChange={(checked: boolean) => setRestrictImages(checked)} disabled={!canEdit} />
       {restrictImages ? (
-        <FormField label="Image patterns" description="Globs like ghcr.io/acme/*, nginx. managed means Kubeify’s registry." error={errors.images} disabled={!canEdit}>
+        <FormField label="Image patterns" description="Patterns like ghcr.io/acme/* or nginx. Use managed for images in Kubeify’s own registry." error={errors.images} disabled={!canEdit}>
           <LabelsInput defaultValue={images} onValueChange={setImages} placeholder="ghcr.io/acme/* managed" disabled={!canEdit} />
         </FormField>
       ) : null}
-      {canEdit ? (
-        <div className={styles.actions}>
-          <Button type="submit" variant="primary" disabled={!dirty || pending} aria-busy={pending || undefined}>
-            Save allowed sources
-          </Button>
-        </div>
-      ) : null}
+      <SaveBar canEdit={canEdit} dirty={dirty} pending={pending} primary saveLabel="Save allowed sources" />
     </form>
   )
 }

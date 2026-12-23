@@ -1,6 +1,5 @@
 "use client"
 
-import { Plus } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
@@ -8,12 +7,13 @@ import { useMemo, useState } from "react"
 import { Button, buttonClass } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm } from "@/components/ui/dialog"
-import { Tag } from "@/components/ui/tag"
+import { Disclosure } from "@/components/ui/disclosure"
 import { FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
@@ -40,7 +40,7 @@ export function RolesScreen() {
       cell: (row) => <StackedCell primary={row.name} secondary={row.description || undefined} />,
       sortValue: (row) => (row.builtin ? `0${row.name}` : `1${row.name}`),
     },
-    { key: "type", header: "Type", cell: (row) => (row.builtin ? <span className={styles.nowrap}>Built-in</span> : <Tag>Custom</Tag>), muted: true },
+    { key: "type", header: "Type", cell: (row) => <span className={styles.nowrap}>{row.builtin ? "Built-in" : "Custom"}</span>, muted: true },
     { key: "permissions", header: "Permissions", cell: (row) => row.permissions.length, align: "end", sortValue: (row) => row.permissions.length, hideOnNarrow: true },
   ]
 
@@ -53,7 +53,6 @@ export function RolesScreen() {
         actions={
           canManage ? (
             <Link href={"/settings/roles/new" as Route} className={buttonClass({ variant: "primary" })}>
-              <Plus aria-hidden="true" />
               New role
             </Link>
           ) : undefined
@@ -161,7 +160,7 @@ function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; gr
     try {
       if (creating) {
         const created = await api.post<Role>(`/orgs/${orgId}/roles`, body)
-        notify.success(`Created ${created.name}`)
+        announce(`Created ${created.name}`)
         await invalidate(`/orgs/${orgId}/roles`)
         router.replace(`/settings/roles/${created.id}` as Route)
       } else if (roleId) {
@@ -197,7 +196,7 @@ function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; gr
         }
         actions={
           editable ? (
-            <Button variant="primary" onClick={save} disabled={saving} aria-busy={saving || undefined}>
+            <Button variant="primary" onClick={save} pending={saving}>
               {creating ? "Create role" : "Save"}
             </Button>
           ) : undefined
@@ -215,18 +214,20 @@ function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; gr
               <FormField label="Name" error={errors.name} disabled={!editable}>
                 <TextInput name="role-name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!editable} autoFocus={creating} />
               </FormField>
-              {creating ? (
-                <FormField label="Key" description="A stable identifier for the API. Leave empty to derive it from the name. It can’t be changed later." error={errors.key}>
-                  <TextInput name="role-key" mono spellCheck={false} autoCapitalize="off" value={key} onValueChange={(value: string) => setKey(value)} />
-                </FormField>
-              ) : roleData ? (
-                <FormField label="Key" description="Set when the role was created; audit events and the API refer to the role by it." error={errors.key} disabled>
-                  <TextInput name="role-key" mono value={roleData.key} readOnly disabled />
-                </FormField>
-              ) : null}
               <FormField label="Description" error={errors.description} disabled={!editable}>
                 <TextInput name="role-description" value={description} onValueChange={(value: string) => setDescription(value)} disabled={!editable} />
               </FormField>
+              <Disclosure title="Advanced" summary={roleData ? <span className="mono">{roleData.key}</span> : undefined} defaultOpen={Boolean(errors.key)}>
+                {creating ? (
+                  <FormField label="Short name" description="Used by the API and the audit log. Leave empty to use the name. It can’t be changed later." error={errors.key}>
+                    <TextInput name="role-key" mono spellCheck={false} autoCapitalize="off" value={key} onValueChange={(value: string) => setKey(value)} />
+                  </FormField>
+                ) : roleData ? (
+                  <FormField label="Short name" description="Set when the role was created. The API and the audit log refer to the role by it." error={errors.key} disabled>
+                    <TextInput name="role-key" mono value={roleData.key} readOnly disabled />
+                  </FormField>
+                ) : null}
+              </Disclosure>
               <button type="submit" hidden aria-hidden="true" tabIndex={-1} />
             </form>
             <Section id="permissions" title="Permissions" description={`${selected.size} of ${grantable.length}`}>
@@ -247,7 +248,7 @@ function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; gr
                     consequences={["The role is removed from this organization.", "Invites that grant it stop working."]}
                     onConfirm={async () => {
                       await api.delete(`/roles/${roleData!.id}`)
-                      notify.success(`Deleted ${roleData!.name}`)
+                      announce(`Deleted ${roleData!.name}`)
                       if (orgId) await invalidate(`/orgs/${orgId}/roles`)
                       router.replace("/settings/roles" as Route)
                     }}

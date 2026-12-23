@@ -18,13 +18,15 @@ import { DetailList } from "@/components/ui/detail-list"
 import { ChangeList, DiffView } from "@/components/ui/diff-view"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Tag } from "@/components/ui/tag"
-import { CheckboxField, CodeField, FormField, LabelsInput, NumberField, RadioField, ReferenceInput, SearchInput, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { CheckboxField, CodeField, FieldRow, FormField, LabelsInput, NumberField, RadioField, ReferenceInput, SearchInput, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
 import { LogViewer } from "@/components/ui/log-viewer"
 import { UsageMeter } from "@/components/ui/meter"
 import { Sparkline } from "@/components/ui/sparkline"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { RESOURCE_TABS, ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
+import { SaveBar } from "@/components/ui/save-bar"
+import { startSave } from "@/components/ui/save-result"
 import { Section } from "@/components/ui/section"
 import { SecretValue } from "@/components/ui/secret-value"
 import { SidePanel } from "@/components/ui/side-panel"
@@ -35,6 +37,7 @@ import { notify } from "@/components/ui/toast"
 import { Hint } from "@/components/ui/tooltip"
 import { activity, deployments, envAfter, envBefore, mockRoutes, pendingChanges, references, resources, sampleLog, SAMPLE_NOTE, type SampleResource } from "./fixtures"
 import { SampleTag } from "./sample-tag"
+import { ButtonStates, ChoiceStates, FieldStates } from "./states"
 import styles from "./gallery.module.css"
 
 const sections = [
@@ -107,7 +110,7 @@ const legend: { tone: Tone; label: string }[] = [
   { tone: "success", label: "Running, 3 of 3 healthy" },
   { tone: "warning", label: "Degraded, 1 of 2 healthy" },
   { tone: "danger", label: "Failed at build" },
-  { tone: "progress", label: "Deploying, replica 2 of 3" },
+  { tone: "progress", label: "Deploying, copy 2 of 3" },
   { tone: "pending", label: "Waiting for approval" },
   { tone: "idle", label: "Idle, next run 02:00 UTC" },
 ]
@@ -142,12 +145,12 @@ const mocks: { href: string; title: string; note: string }[] = [
   { href: mockRoutes.server, title: "Server overview", note: "Workloads, updates and usage" },
   { href: "/_gallery/screens/server-pool", title: "Servers (Phase 2)", note: "The real list, with sample servers" },
   { href: "/_gallery/screens/server-host", title: "Server (Phase 2)", note: "The real overview: usage, mesh, firewall, events" },
-  { href: "/_gallery/screens/resource-sample", title: "Resource (Phase 3)", note: "The real resource tabs: release timeline, replicas, deployments, logs, terminal" },
+  { href: "/_gallery/screens/resource-sample", title: "Resource (Phase 3)", note: "The real resource tabs: release timeline, copies, deployments, logs, terminal" },
   { href: "/_gallery/screens/deployment-sample", title: "Deploy (Phase 3)", note: "The real deploy page: stages, live build log, config diff" },
   { href: "/_gallery/screens/backups-sample", title: "Backups (Phase 7)", note: "Health by resource, missed schedules, history, destinations" },
   { href: "/_gallery/screens/backup-sample", title: "Backup (Phase 7)", note: "Copies, checksums, restore test, restores" },
   { href: "/_gallery/screens/resource-backups-sample", title: "Resource backups (Phase 7)", note: "Schedules and the point-in-time list" },
-  { href: "/_gallery/screens/self-backup-sample", title: "Kubeify itself (Phase 7)", note: "Recovery key, schedule, history, disaster recovery" },
+  { href: "/_gallery/screens/self-backup-sample", title: "Kubeify’s own backups (Phase 7)", note: "Recovery key, schedule, history, disaster recovery" },
 ]
 
 const sparkStart = Date.UTC(2026, 11, 1, 12)
@@ -157,6 +160,35 @@ const sparkPoints = Array.from({ length: 97 }, (_, index) => ({
 }))
 
 const stableLog = sampleLog(2400)
+
+function SampleSettings() {
+  const [stored, setStored] = useState("api")
+  const [name, setName] = useState(stored)
+  const [saving, setSaving] = useState(false)
+  return (
+    <form
+      aria-label="Sample settings"
+      className={styles.stack}
+      onSubmit={async (event) => {
+        event.preventDefault()
+        const attempt = startSave(event)
+        setSaving(true)
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        if (name === "fail") attempt.failed("Another app has this name.")
+        else {
+          setStored(name)
+          attempt.saved("It applies with the next deploy.")
+        }
+        setSaving(false)
+      }}
+    >
+      <FormField label="Name">
+        <TextInput name="sample-name" value={name} onValueChange={(value: string) => setName(value)} />
+      </FormField>
+      <SaveBar dirty={name !== stored} pending={saving} onDiscard={() => setName(stored)} />
+    </form>
+  )
+}
 
 export function KitGallery() {
   const [code, setCode] = useState("")
@@ -212,7 +244,7 @@ export function KitGallery() {
               </div>
             </div>
           </Specimen>
-          <Specimen name="Space and radius" note="8px grid with a 4px half step; radius 4 for controls, 6 for frames, 8 for popups">
+          <Specimen name="Space and radius" note="8px grid with a 4px half step; every corner is square">
             <div className={styles.spaceScale}>
               {space.map(([token, px]) => (
                 <div key={token} className={styles.spaceRow}>
@@ -222,9 +254,6 @@ export function KitGallery() {
               ))}
             </div>
             <div className={styles.row}>
-              <span className={styles.radius} style={{ borderRadius: "var(--radius-sm)" }}>4</span>
-              <span className={styles.radius} style={{ borderRadius: "var(--radius-md)" }}>6</span>
-              <span className={styles.radius} style={{ borderRadius: "var(--radius-lg)" }}>8</span>
               <BrandMark />
             </div>
           </Specimen>
@@ -265,6 +294,7 @@ export function KitGallery() {
               <Button variant="ghost">View logs</Button>
               <Button variant="danger-secondary">Delete app</Button>
               <Button size="sm">Restart</Button>
+              <Button disabledReason="A clean-up is running now.">Clean up</Button>
               <Button disabled focusableWhenDisabled aria-describedby="rollback-reason">
                 Roll back
               </Button>
@@ -272,6 +302,9 @@ export function KitGallery() {
                 No earlier deploy to roll back to.
               </span>
             </div>
+          </Specimen>
+          <Specimen name="Button states" note="Rest, hover, pressed, focus, disabled and pending for every variant, plus sizes">
+            <ButtonStates />
           </Specimen>
           <Specimen name="Hint" note="A tooltip with the action’s shortcut">
             <div className={styles.row}>
@@ -293,9 +326,23 @@ export function KitGallery() {
             <FormField label="Health check path" error="Start the path with a slash, like /healthz.">
               <TextInput mono defaultValue="healthz" name="health-path" />
             </FormField>
-            <FormField label="Replicas">
+            <FormField label="Copies">
               <NumberField value={replicas} onValueChange={(value: number | null) => setReplicas(value)} min={0} max={20} name="replicas" />
             </FormField>
+            <FormField label="Deleted projects and environments" description="They can be restored until then.">
+              <NumberField defaultValue={30} min={1} unit="days" name="soft-delete-days" />
+            </FormField>
+            <FormField label="Backup must be newer than">
+              <NumberField defaultValue={36} min={1} unit="hours" name="backup-age" />
+            </FormField>
+            <FieldRow>
+              <FormField label="Keep backups for">
+                <NumberField defaultValue={7} min={1} unit="days" name="keep-days" />
+              </FormField>
+              <FormField label="Time limit">
+                <NumberField defaultValue={600} min={1} unit="seconds" name="limit-seconds" />
+              </FormField>
+            </FieldRow>
             <FormField label="Region">
               <SelectInput
                 name="region"
@@ -311,7 +358,7 @@ export function KitGallery() {
           </div>
           <div className={styles.stack}>
             <SwitchField label="Require approval for production" description="A Maintainer approves each deploy before it starts." defaultChecked />
-            <SwitchField label="Zero-downtime deploys" description="Wait for health checks before stopping old replicas." />
+            <SwitchField label="Zero-downtime deploys" description="Wait for health checks before stopping old copies." />
             <FormField label="Build source">
               <Segmented
                 aria-label="Build source"
@@ -342,7 +389,7 @@ export function KitGallery() {
               value={registration}
               onValueChange={setRegistration}
               options={[
-                { value: "disabled", label: "Closed", description: "Only admins add people, by invite." },
+                { value: "disabled", label: "Invite only", description: "New accounts come only from an invite." },
                 { value: "open", label: "Open", description: "Anyone who can reach this instance can sign up." },
               ]}
             />
@@ -351,6 +398,17 @@ export function KitGallery() {
             <CheckboxField label="deploy:create" mono description="Trigger deploys." checked={deployCreate} onCheckedChange={setDeployCreate} />
             <CheckboxField label="deploy:approve" mono description="Approve deploys to protected environments." checked={false} onCheckedChange={() => notify("Sample only")} disabled />
           </div>
+        </div>
+        <div className={styles.specimens}>
+          <Specimen name="SaveBar" note="Appears with a change; says how the save went in its own place. Name it “fail” to see a refusal.">
+            <SampleSettings />
+          </Specimen>
+          <Specimen name="Field states" note="Every field type in every state; hover and focus are forced on this page">
+            <FieldStates />
+          </Specimen>
+          <Specimen name="Choice states" note="Switch, checkbox, radio and segmented control">
+            <ChoiceStates />
+          </Specimen>
         </div>
       </Section>
 
@@ -405,10 +463,10 @@ export function KitGallery() {
             <DeployStages
               label="Deploy #1483 stages"
               stages={[
-                { name: "Queued", tone: "success", duration: "0:04" },
+                { name: "Waiting", tone: "success", duration: "0:04" },
                 { name: "Build", tone: "progress", duration: "1:12" },
-                { name: "Push", tone: "idle" },
-                { name: "Roll out", tone: "idle" },
+                { name: "Upload", tone: "idle" },
+                { name: "Start", tone: "idle" },
                 { name: "Healthy", tone: "idle" },
               ]}
             />
@@ -418,10 +476,10 @@ export function KitGallery() {
               label="Deploy #1482 stages"
               layout="proportional"
               stages={[
-                { name: "Queued", tone: "success", duration: "0:02" },
+                { name: "Waiting", tone: "success", duration: "0:02" },
                 { name: "Build", tone: "success", duration: "1:48" },
-                { name: "Push", tone: "success", duration: "0:21" },
-                { name: "Roll out", tone: "success", duration: "1:12" },
+                { name: "Upload", tone: "success", duration: "0:21" },
+                { name: "Start", tone: "success", duration: "1:12" },
                 { name: "Healthy", tone: "success", duration: "0:30" },
               ]}
             />
@@ -432,10 +490,10 @@ export function KitGallery() {
                 label="Deploy #1484 stages"
                 layout="proportional"
                 stages={[
-                  { name: "Queued", tone: "success", duration: "0:01" },
+                  { name: "Waiting", tone: "success", duration: "0:01" },
                   { name: "Build", tone: "idle", duration: "Skipped", skipped: true },
-                  { name: "Push", tone: "idle", duration: "Skipped", skipped: true },
-                  { name: "Roll out", tone: "success", duration: "0:48" },
+                  { name: "Upload", tone: "idle", duration: "Skipped", skipped: true },
+                  { name: "Start", tone: "success", duration: "0:48" },
                   { name: "Healthy", tone: "success", duration: "0:20" },
                 ]}
               />
@@ -443,10 +501,10 @@ export function KitGallery() {
                 label="Deploy #1485 stages"
                 layout="proportional"
                 stages={[
-                  { name: "Queued", tone: "success", duration: "0:02" },
+                  { name: "Waiting", tone: "success", duration: "0:02" },
                   { name: "Build", tone: "danger", duration: "0:54" },
-                  { name: "Push", tone: "idle" },
-                  { name: "Roll out", tone: "idle" },
+                  { name: "Upload", tone: "idle" },
+                  { name: "Start", tone: "idle" },
                   { name: "Healthy", tone: "idle" },
                 ]}
               />
@@ -470,7 +528,7 @@ export function KitGallery() {
               </Notice>
             </div>
           </Specimen>
-          <Specimen name="Toast">
+          <Specimen name="Toast" note="A status mark, what happened, one line of detail, one action. The same words twice stay one toast.">
             <div className={styles.row}>
               <Button onClick={() => notify.success("Deploy queued", { description: "api 4.12.1 to staging, #1483" })}>Show success</Button>
               <Button
@@ -482,6 +540,20 @@ export function KitGallery() {
                 }
               >
                 Show error
+              </Button>
+              <Button onClick={() => notify.success("Backup finished", { description: "postgres, 14.2 GB", action: { label: "View backup", href: "#feedback-title" } })}>Show an action</Button>
+              <Button onClick={() => notify.warning("Created api, not deployed", { description: "A deploy freeze is on until Monday 08:00." })}>Show warning</Button>
+              <Button onClick={() => notify("Restart requested")}>Show plain</Button>
+              <Button
+                onClick={() =>
+                  notify.promise(() => new Promise((resolve) => setTimeout(resolve, 1800)), {
+                    loading: "Testing the connection…",
+                    success: "The connection works",
+                    error: "Couldn’t connect",
+                  })
+                }
+              >
+                Show loading
               </Button>
             </div>
           </Specimen>
@@ -563,7 +635,7 @@ export function KitGallery() {
             resourceKind="database"
             actionLabel="Delete database"
             consequences={[
-              "Stops postgres and removes its 2 replicas.",
+              "Stops postgres and removes both copies of it.",
               "Deletes the volume with 14.2 GB of data. Backups are kept for 30 days.",
               "api and worker lose their DATABASE_URL reference.",
             ]}
@@ -623,7 +695,7 @@ export function KitGallery() {
             <DiffView label="api · production · environment" before={envBefore} after={envAfter} />
           </Specimen>
           <Specimen name="LogViewer" note="2,400 lines, virtualized; Enter finds the next match; follows until you scroll up">
-            <LogViewer label="Runtime log for api" lines={stableLog} height="22rem" status="api in production, all replicas" fileName="api-production" />
+            <LogViewer label="Runtime log for api" lines={stableLog} height="22rem" status="api in production, all copies" fileName="api-production" />
           </Specimen>
           <Specimen name="TerminalFrame" note="xterm.js mounts into the host later">
             <TerminalFrame target={["api", "production", "ams-1"]} connection={{ tone: "success", label: "Connected" }} height="12rem" note="Audited" actions={<Button size="sm" variant="ghost">Disconnect</Button>}>

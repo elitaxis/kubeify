@@ -842,7 +842,7 @@ async fn forged_revocation_alert_does_not_decommission() {
     );
     let checks = kubeify_agent::selfcheck::run(&p).await;
     assert!(
-        checks.iter().any(|c| c.name == "agent state" && !c.ok),
+        checks.iter().any(|c| c.name == "Kubeify agent" && !c.ok),
         "{checks:?}"
     );
 
@@ -2117,7 +2117,7 @@ async fn stale_listening_ports_are_checked_live() {
         refused["detail"]
             .as_str()
             .unwrap()
-            .contains("another program"),
+            .contains("Another program"),
         "{refused}"
     );
 
@@ -2215,7 +2215,10 @@ async fn join_address_avoids_a_cloudflare_proxied_panel_domain() {
     assert_eq!(t["join_address"], format!("{host}:443"), "{t}");
     let reason = t["join_address_reason"].as_str().unwrap();
     assert!(reason.contains("Cloudflare"), "{reason}");
-    assert!(reason.contains("public address is not known"), "{reason}");
+    assert!(
+        reason.contains("Set the main Kubeify server’s public address"),
+        "{reason}"
+    );
 
     // With the control-plane host's public address known, that is the
     // default.
@@ -2241,7 +2244,7 @@ async fn join_address_avoids_a_cloudflare_proxied_panel_domain() {
     assert_eq!(t["join_address_source"], "public_address", "{t}");
     let reason = t["join_address_reason"].as_str().unwrap();
     assert!(
-        reason.contains(host) && reason.contains("Cloudflare's proxy"),
+        reason.contains(host) && reason.contains("goes through Cloudflare"),
         "{reason}"
     );
     assert!(

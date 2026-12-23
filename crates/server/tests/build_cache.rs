@@ -446,7 +446,7 @@ async fn shared_build_cache_across_build_servers() {
     assert_eq!(i1["cached_steps"], 0, "{i1}\n{log1}");
     assert!(i1["total_steps"].as_i64().unwrap() >= 3, "{i1}");
     assert!(log1.contains("exporting cache to registry"), "{log1}");
-    assert!(!log1.contains("[cache] warning"), "{log1}");
+    assert!(!log1.contains("[cache] Warning"), "{log1}");
     let cache = expect(
         &api.get(&format!("/api/v1/resources/{rid}/build-cache"))
             .await,
@@ -585,7 +585,7 @@ async fn shared_build_cache_across_build_servers() {
     wipe_buildkit(&b, &org.to_string());
     let (d4, log4, i4) = deploy(&api, &rid).await;
     assert_eq!(d4["deployment"]["state"], "succeeded", "{d4}\n{log4}");
-    assert!(log4.contains("[cache] warning"), "{log4}");
+    assert!(log4.contains("[cache] Warning"), "{log4}");
     assert_eq!(i4["cached_steps"], 0, "{i4}");
     let after = expect(
         &api.get(&format!("/api/v1/resources/{rid}/build-cache"))

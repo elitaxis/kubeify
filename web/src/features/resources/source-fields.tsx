@@ -2,12 +2,14 @@
 
 import { useEffect, useState } from "react"
 import { DataTable } from "@/components/ui/data-table"
-import { FormField, Segmented, TextInput } from "@/components/ui/forms"
+import { Disclosure } from "@/components/ui/disclosure"
+import { FormField, Segmented, TextInput, CodeEditor } from "@/components/ui/forms"
 import { Status } from "@/components/ui/status"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { Builder, ComposeService, ComposeValidation, ResourceSource } from "@/lib/api/types"
 import { GithubRepositoryPicker, type GithubSourceValue } from "@/features/github/github-source"
+import { problemLine } from "./compose-problems"
 import { errorAt, type FieldErrors } from "./spec-fields"
 import styles from "./resources.module.css"
 
@@ -179,6 +181,9 @@ export function SourceEditor({
   lockType?: boolean
 }) {
   const set = (patch: Partial<SourceDraft>) => onChange({ ...value, ...patch })
+  // Folded away unless something in it is set when the form opens, or is wrong.
+  const [setAtStart] = useState(() => value.dockerfile !== "Dockerfile" || value.context !== "." || Boolean(value.target || value.buildArgs.trim()))
+  const dockerfileWrong = ["dockerfile", "context", "target", "build_args"].some((field) => errorAt(errors, `source/${field}`))
   const repoErrors = (field: string) => errorAt(errors, `source/repository/${field}`) ?? errorAt(errors, `source/${field}`)
   return (
     <div className={styles.form}>
@@ -190,8 +195,8 @@ export function SourceEditor({
             onValueChange={(next) => set({ type: next as SourceType })}
             options={[
               { value: "image", label: "Image" },
-              { value: "dockerfile", label: "Git + Dockerfile" },
-              { value: "compose", label: "Compose" },
+              { value: "dockerfile", label: "Git repository" },
+              { value: "compose", label: "Compose file" },
               { value: "github", label: "GitHub" },
             ]}
           />
@@ -200,32 +205,32 @@ export function SourceEditor({
       {value.type === "github" ? (
         <>
           <GithubRepositoryPicker value={value.github} onChange={(patch) => set({ github: { ...value.github, ...patch } })} errorAt={repoErrors} />
-          <FormField label="Build with">
+          <FormField label="The repository has">
             <Segmented
-              aria-label="Build with"
+              aria-label="The repository has"
               value={value.githubBuild}
               onValueChange={(next) => set({ githubBuild: next as SourceDraft["githubBuild"] })}
               options={[
-                { value: "dockerfile", label: "Dockerfile" },
-                { value: "compose", label: "Compose file" },
+                { value: "dockerfile", label: "A Dockerfile" },
+                { value: "compose", label: "A Compose file" },
               ]}
             />
           </FormField>
           {value.githubBuild === "compose" ? (
-            <FormField label="Path in the repository" description="Empty: compose.yaml, compose.yml or docker-compose.y(a)ml, the first that exists." error={errorAt(errors, "source/path")}>
+            <FormField label="Compose file path" description="Leave empty to use compose.yaml, compose.yml or docker-compose.yml, whichever exists." error={errorAt(errors, "source/path")}>
               <TextInput mono value={value.composePath} onValueChange={(next: string) => set({ composePath: next })} spellCheck={false} placeholder="deploy/compose.yaml" />
             </FormField>
           ) : null}
         </>
       ) : null}
       {value.type === "image" ? (
-        <FormField label="Image" description="Any registry. Pin a digest to deploy exactly that build." error={errorAt(errors, "source/image")}>
+        <FormField label="Image" description="From any image registry. Add the exact version (digest) to deploy exactly that build." error={errorAt(errors, "source/image")}>
           <TextInput mono value={value.image} onValueChange={(next: string) => set({ image: next })} placeholder="ghcr.io/acme/api:1.4" spellCheck={false} autoCapitalize="off" name="image" />
         </FormField>
       ) : null}
       {value.type === "dockerfile" || (value.type === "compose" && value.composeFrom === "repository") ? (
         <div className={styles.formRow}>
-          <FormField label="Repository URL" description="SSH (deploy key) or HTTPS (token). You set up access after creating it." error={repoErrors("url")}>
+          <FormField label="Repository URL" description="An SSH or HTTPS address. You set up access after creating it." error={repoErrors("url")}>
             <TextInput mono value={value.url} onValueChange={(next: string) => set({ url: next })} placeholder="git@git.example.com:acme/api.git" spellCheck={false} autoCapitalize="off" name="repository-url" />
           </FormField>
           <FormField label="Branch, tag or commit" error={repoErrors("ref")}>
@@ -235,59 +240,67 @@ export function SourceEditor({
       ) : null}
       {value.type === "dockerfile" || (value.type === "github" && value.githubBuild === "dockerfile") ? (
         <>
-          <FormField label="Build with" description="Auto: the Dockerfile when the repository has one, else Railpack, which needs no configuration." error={errorAt(errors, "source/builder")}>
+          <FormField label="Build method" description="“Choose for me” uses the Dockerfile when the repository has one, otherwise Railpack." error={errorAt(errors, "source/builder")}>
             <Segmented
-              aria-label="Build with"
+              aria-label="Build method"
               value={value.builder ?? "dockerfile"}
               onValueChange={(next) => next && set({ builder: next as Builder })}
               options={[
-                { value: "auto", label: "Auto" },
+                { value: "auto", label: "Choose for me" },
                 { value: "dockerfile", label: "Dockerfile" },
-                { value: "railpack", label: "Railpack" },
+                { value: "railpack", label: "Automatic (Railpack)" },
               ]}
             />
           </FormField>
           {value.builder === "auto" || value.builder === "railpack" ? (
             <div className={styles.formRow}>
-              <FormField label="Build command" description="Railpack only. Empty: detected." error={errorAt(errors, "source/build_command")}>
+              <FormField label="Build command" description="Leave empty to detect it. Used when Railpack builds." error={errorAt(errors, "source/build_command")}>
                 <TextInput mono value={value.buildCommand} onValueChange={(next: string) => set({ buildCommand: next })} spellCheck={false} placeholder="pnpm build" name="build-command" />
               </FormField>
-              <FormField label="Start command" description="Railpack only. Empty: detected." error={errorAt(errors, "source/start_command")}>
+              <FormField label="Start command" description="Leave empty to detect it. Used when Railpack builds." error={errorAt(errors, "source/start_command")}>
                 <TextInput mono value={value.startCommand} onValueChange={(next: string) => set({ startCommand: next })} spellCheck={false} placeholder="pnpm start" name="start-command" />
               </FormField>
             </div>
           ) : null}
-          <div className={styles.formRow}>
-            <FormField label="Dockerfile" error={errorAt(errors, "source/dockerfile")}>
-              <TextInput mono value={value.dockerfile} onValueChange={(next: string) => set({ dockerfile: next })} spellCheck={false} />
-            </FormField>
-            <FormField label="Build context" error={errorAt(errors, "source/context")}>
-              <TextInput mono value={value.context} onValueChange={(next: string) => set({ context: next })} spellCheck={false} />
-            </FormField>
-            <FormField label="Target stage" error={errorAt(errors, "source/target")}>
-              <TextInput mono value={value.target} onValueChange={(next: string) => set({ target: next })} spellCheck={false} placeholder="Last stage" />
-            </FormField>
-          </div>
-          <FormField label="Build arguments" description="NAME=value, one per line. Secret build values belong in variables marked for build time." error={errorAt(errors, "source/build_args")}>
-            <textarea className={`${styles.code} ${styles.codeShort}`} value={value.buildArgs} onChange={(event) => set({ buildArgs: event.target.value })} spellCheck={false} name="build-args" />
-          </FormField>
+          <Disclosure
+            title="Dockerfile and build settings"
+            defaultOpen={setAtStart}
+            invalid={dockerfileWrong}
+          >
+            <div className={styles.form}>
+              <div className={styles.formRow}>
+                <FormField label="Dockerfile" error={errorAt(errors, "source/dockerfile")}>
+                  <TextInput mono value={value.dockerfile} onValueChange={(next: string) => set({ dockerfile: next })} spellCheck={false} />
+                </FormField>
+                <FormField label="Folder to build from" error={errorAt(errors, "source/context")}>
+                  <TextInput mono value={value.context} onValueChange={(next: string) => set({ context: next })} spellCheck={false} />
+                </FormField>
+                <FormField label="Build stage" error={errorAt(errors, "source/target")}>
+                  <TextInput mono value={value.target} onValueChange={(next: string) => set({ target: next })} spellCheck={false} placeholder="Last stage" />
+                </FormField>
+              </div>
+              <FormField label="Build settings" description="One NAME=value per line. Put secrets in variables that are available during the build instead." error={errorAt(errors, "source/build_args")}>
+                <CodeEditor rows={3} value={value.buildArgs} onChange={(event) => set({ buildArgs: event.target.value })} spellCheck={false} name="build-args" />
+              </FormField>
+            </div>
+          </Disclosure>
         </>
       ) : null}
       {value.type === "compose" ? (
         <>
-          <FormField label="Compose file">
+          <FormField label="Where the file is">
             <Segmented
               aria-label="Compose file from"
               value={value.composeFrom}
               onValueChange={(next) => set({ composeFrom: next as SourceDraft["composeFrom"] })}
               options={[
-                { value: "inline", label: "Paste it" },
-                { value: "repository", label: "From the repository" },
+                { value: "inline", label: "Paste it here" },
+                { value: "repository", label: "In the repository" },
               ]}
             />
           </FormField>
           {value.composeFrom === "repository" ? (
-            <FormField label="Path in the repository" description="Empty: compose.yaml, compose.yml or docker-compose.y(a)ml, the first that exists." error={errorAt(errors, "source/path")}>
+            <FormField label="Compose file path" description="Leave empty to use compose.yaml, compose.yml or docker-compose.yml, whichever exists." error={errorAt(errors, "source/path")}>
               <TextInput mono value={value.composePath} onValueChange={(next: string) => set({ composePath: next })} spellCheck={false} placeholder="deploy/compose.yaml" />
             </FormField>
           ) : (
@@ -333,11 +346,10 @@ export function ComposeEditor({ environmentId, value, onChange, error }: { envir
   return (
     <div className={styles.form}>
       <FormField label="compose.yaml" error={error}>
-        <textarea
-          className={styles.code}
+        <CodeEditor
+          rows={14}
           value={value}
           onChange={(event) => onChange(event.target.value)}
-          spellCheck={false}
           aria-invalid={invalid || undefined}
           aria-describedby="compose-check"
           name="compose"
@@ -350,22 +362,20 @@ export function ComposeEditor({ environmentId, value, onChange, error }: { envir
         ) : !shown ? (
           <p className={styles.note}>{checking ? "Checking…" : ""}</p>
         ) : shown.valid ? (
-          <Status tone="success" label={`Valid · ${shown.services.length} ${shown.services.length === 1 ? "service" : "services"}`} />
+          <Status tone="success" label={`Valid: ${shown.services.length} ${shown.services.length === 1 ? "service" : "services"}`} />
         ) : (
           <>
             <Status tone="danger" label={shown.errors.length === 1 ? "1 problem" : `${shown.errors.length} problems`} />
             <ul className={styles.errors} aria-label="Problems in the compose file">
               {shown.errors.map((problem) => (
-                <li key={`${problem.field}-${problem.code}`}>
-                  <code>{problem.field.replace(/^compose\//, "")}</code> {problem.message}
-                </li>
+                <li key={`${problem.field}-${problem.code}`}>{problemLine(problem)}</li>
               ))}
             </ul>
           </>
         )}
         {shown?.unknown_variables.length ? (
           <p className={styles.warning}>
-            Not defined (empty): <span className="mono">{shown.unknown_variables.join(", ")}</span>
+            Variables used but not set (they are empty): <span className="mono">{shown.unknown_variables.join(", ")}</span>
           </p>
         ) : null}
       </div>
@@ -378,7 +388,7 @@ export function ComposeEditor({ environmentId, value, onChange, error }: { envir
           columns={[
             { key: "name", header: "Service", cell: (row) => row.name, mono: true },
             { key: "image", header: "Image", cell: (row) => (row.build ? "Built" : (row.image ?? "—")), mono: true, muted: true },
-            { key: "replicas", header: "Replicas", cell: (row) => row.replicas, align: "end" },
+            { key: "replicas", header: "Copies", cell: (row) => row.replicas, align: "end" },
             { key: "ports", header: "Ports", cell: (row) => row.ports.join(", ") || "—", mono: true, muted: true, hideOnNarrow: true },
             { key: "depends", header: "Depends on", cell: (row) => row.depends_on.join(", ") || "—", muted: true, hideOnNarrow: true },
           ]}

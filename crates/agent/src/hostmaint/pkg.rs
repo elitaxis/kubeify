@@ -1480,7 +1480,7 @@ fn apt_kept_back(kept: u64, planned: &[Upgradable], mut candidates: Vec<Upgradab
         message.push_str(&format!(" including {}", skipped.join(", ")));
     }
     message
-        .push_str(". Check package holds, phased rollouts and dependency conflicts on the server.");
+        .push_str(". Check whether the server is holding back packages, waiting for an update to become available or reporting conflicting requirements.");
     message
 }
 

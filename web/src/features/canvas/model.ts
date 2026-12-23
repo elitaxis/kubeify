@@ -32,10 +32,10 @@ export interface CanvasNode {
 export type StageKey = "queued" | "build" | "push" | "roll_out" | "healthy"
 
 export const STAGES: readonly { key: StageKey; label: string }[] = [
-  { key: "queued", label: "Queued" },
+  { key: "queued", label: "Waiting" },
   { key: "build", label: "Build" },
-  { key: "push", label: "Push" },
-  { key: "roll_out", label: "Roll out" },
+  { key: "push", label: "Upload" },
+  { key: "roll_out", label: "Start" },
   { key: "healthy", label: "Healthy" },
 ]
 

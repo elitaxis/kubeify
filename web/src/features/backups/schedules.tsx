@@ -1,17 +1,18 @@
 "use client"
 
-import { Plus } from "lucide-react"
 import { useMemo, useState } from "react"
 import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { ComboInput } from "@/components/ui/combobox"
+import { Disclosure } from "@/components/ui/disclosure"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
 import { CheckboxField, FormField, NumberField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import formStyles from "@/components/ui/forms.module.css"
 import { api } from "@/lib/api"
@@ -19,6 +20,7 @@ import { errorMessage } from "@/lib/api/messages"
 import type { Resource } from "@/lib/api/types"
 import { invalidate } from "@/lib/data"
 import { formatDateTime, formatRelative } from "@/lib/format"
+import { useIsPhone } from "@/lib/media"
 import { cronProblem, describeCron } from "@/features/resources/cron-jobs"
 import { pathErrors, type FieldErrors } from "@/features/resources/spec-fields"
 import {
@@ -36,7 +38,7 @@ import {
 } from "./model"
 import styles from "./backups.module.css"
 
-export const SNAPSHOT_NOTE = "Snapshots stay in the cluster, usually on the same storage. They are quick restore points, not off-site backups."
+export const SNAPSHOT_NOTE = "A cluster snapshot stays in the Kubernetes cluster, usually on the same storage. It restores quickly but isn’t an off-site backup."
 
 function zones(): string[] {
   try {
@@ -65,15 +67,15 @@ export function canBackUp(resource: Resource): boolean {
 }
 
 export function policyWhat(policy: Pick<Policy, "source" | "volume" | "method">): string {
-  if (policy.source === "database") return "Database dump"
-  return `${policy.method === "snapshot" ? "Snapshot" : "Archive"} of ${policy.volume ?? "volume"}`
+  if (policy.source === "database") return "Database export"
+  return `${policy.method === "snapshot" ? "Cluster snapshot" : "Copy of the files"} in ${policy.volume ?? "the volume"}`
 }
 
 function LastBackup({ policy, now }: { policy: Policy; now?: number }) {
   const backup = policy.last_backup
   if (!backup) return <span className={styles.faint}>Never</span>
   const status = backupStatus({ status: backup.status, method: policy.method, copies: [], kubernetes: null, error: null, pruned_at: null })
-  const label = backup.status === "succeeded" ? "Stored" : backup.status === "partial" ? "Partly stored" : status.label
+  const label = backup.status === "succeeded" ? "Stored" : backup.status === "partial" ? "Missing a copy" : status.label
   return <Status className={styles.scheduleStatus} tone={status.tone} label={label} detail={formatRelative(backup.created_at, now)} />
 }
 
@@ -81,7 +83,7 @@ function ScheduleTime({ policy }: { policy: Policy }) {
   const { schedule, enabled, next_run_at, timezone } = policy
   return (
     <StackedCell
-      primary={schedule ? describeCron(schedule) : "On demand only"}
+      primary={schedule ? describeCron(schedule) : "Only when started by hand"}
       secondary={schedule ? (enabled && next_run_at ? `Next ${formatDateTime(next_run_at)} · ${timezone}` : enabled ? timezone : "Paused") : undefined}
     />
   )
@@ -118,7 +120,7 @@ export function SchedulesSection({ resource, policies, loading, destinations, ku
   const runNow = async (policy: Policy) => {
     try {
       await api.post(`/backup-policies/${policy.id}/run`)
-      notify.success(`Backing up ${resource.name}`, { description: `${policy.name} started. Progress shows in the history below.` })
+      announce(`Backing up ${resource.name}`)
       await invalidate(key, `/resources/${resource.id}/backups`)
     } catch (caught) {
       notify.error(`Couldn’t start ${policy.name}`, { description: errorMessage(caught) })
@@ -133,7 +135,6 @@ export function SchedulesSection({ resource, policies, loading, destinations, ku
       actions={
         canManage ? (
           <Button size="sm" onClick={() => onCreatingChange(true)}>
-            <Plus aria-hidden="true" />
             New schedule
           </Button>
         ) : undefined
@@ -169,7 +170,7 @@ export function SchedulesSection({ resource, policies, loading, destinations, ku
             hideOnNarrow: true,
             cell: (row) => <ScheduleTime policy={row} />,
           },
-          { key: "keep", header: "Retention", cell: (row) => retentionWords(row.retention), muted: true, hideOnNarrow: true },
+          { key: "keep", header: "Keeps", cell: (row) => retentionWords(row.retention), muted: true, hideOnNarrow: true },
           { key: "where", header: "Destinations", cell: (row) => (row.method === "snapshot" ? "In the cluster" : names(row.destination_ids)), muted: true, hideOnNarrow: true },
           {
             key: "last",
@@ -179,7 +180,7 @@ export function SchedulesSection({ resource, policies, loading, destinations, ku
           },
           {
             key: "enabled",
-            header: "On",
+            header: "Active",
             cell: (row) => (
               <Switch className={[formStyles.switch, styles.scheduleSwitch].join(" ")} checked={row.enabled} disabled={!canManage || !row.schedule} aria-label={`${row.name} on schedule`} onCheckedChange={(checked: boolean) => void setEnabled(row, checked)}>
                 <SwitchThumb className={formStyles.thumb} />
@@ -226,12 +227,12 @@ export function SchedulesSection({ resource, policies, loading, destinations, ku
           open
           onOpenChange={(open) => (open ? undefined : setDeleting(null))}
           title={`Delete ${deleting.name}?`}
-          description="It stops running. Backups it made stay until you delete them; retention no longer removes them."
+          description="It stops running. Backups it made stay until you delete them; they are no longer cleaned up automatically."
           confirmLabel="Delete schedule"
           tone="danger"
           onConfirm={async () => {
             await api.delete(`/backup-policies/${deleting.id}`)
-            notify.success(`Deleted ${deleting.name}`)
+            announce(`Deleted ${deleting.name}`)
             setDeleting(null)
             await invalidate(key)
           }}
@@ -299,12 +300,12 @@ export function scheduleProblems(form: ScheduleForm, resource: Resource): FieldE
     if (cron) out.schedule = cron
   }
   if (!form.timezone) out.timezone = "Choose a time zone."
-  if (form.source === "volume" && resource.kind !== "volume" && !form.volume) out.volume = "Choose the volume to archive."
+  if (form.source === "volume" && resource.kind !== "volume" && !form.volume) out.volume = "Choose the storage volume to back up."
   if (form.method === "archive" && form.destinationIds.length === 0) out.destination_ids = "Choose at least one destination."
   if (form.destinationIds.length > 10) out.destination_ids = "At most 10 destinations."
   const retention = retentionProblem(form.retention)
   for (const [key, message] of Object.entries(retention)) out[`retention/${key}`] = message
-  if (form.missedMinutes === null || form.missedMinutes < 1 || form.missedMinutes > 1440) out.missed_after_seconds = "1–1440 minutes."
+  if (form.missedMinutes === null || form.missedMinutes < 1 || form.missedMinutes > 1440) out.missed_after_seconds = "Enter 1 to 1440 minutes."
   return out
 }
 
@@ -346,7 +347,7 @@ export function ScheduleDialog({
   const live = touched ? scheduleProblems(form, resource) : {}
   const error = (key: string) => live[key] ?? errors[key]
   const snapshot = form.source === "volume" && form.method === "snapshot"
-  const scheduleHint = form.scheduled && !cronProblem(form.schedule) ? `${describeCron(form.schedule)}, ${form.timezone}` : "minute hour day month weekday, or @daily"
+  const scheduleHint = form.scheduled && !cronProblem(form.schedule) ? `${describeCron(form.schedule)}, ${form.timezone}` : "Minute, hour, day, month, weekday. 0 3 * * * is every day at 03:00."
 
   return (
     <TaskDialog
@@ -354,7 +355,7 @@ export function ScheduleDialog({
       onOpenChange={(open) => (open ? undefined : onClose())}
       size="lg"
       title={policy ? `Edit ${policy.name}` : `New schedule for ${resource.name}`}
-      description={resource.kind === "database" ? "Logical dumps are consistent snapshots of the database." : "Volume archives are crash-consistent: the workload keeps running while it’s copied."}
+      description={resource.kind === "database" ? "The database keeps running while it’s exported." : "The app keeps running while its files are copied, so the copy is as it would be after a sudden restart."}
       submitLabel={policy ? "Save schedule" : "Create schedule"}
       onSubmit={async () => {
         setTouched(true)
@@ -365,12 +366,12 @@ export function ScheduleDialog({
           const body = requestFrom(form, resource)
           if (policy) await api.patch(`/backup-policies/${policy.id}`, body)
           else await api.post(`/resources/${resource.id}/backup-policies`, body)
-          notify.success(policy ? `Saved ${body.name}` : `Created ${body.name}`)
+          announce(policy ? `Saved ${body.name}` : `Created ${body.name}`)
           await invalidate(`/resources/${resource.id}/backup-policies`)
         } catch (caught) {
           const byPath = pathErrors(caught)
           setErrors(byPath)
-          if (Object.keys(byPath).length) return false
+          if (Object.keys(byPath).length) return { refused: caught }
           throw caught
         }
       }}
@@ -380,9 +381,9 @@ export function ScheduleDialog({
       </FormField>
 
       {resource.kind === "database" ? (
-        <FormField label="What" description={form.source === "database" ? "A logical dump (pg_dump, mysqldump, mongodump, Redis RDB)." : "A tar archive of the data volume."}>
+        <FormField label="What to back up" description={form.source === "database" ? "An export made with the database’s own tool." : "A compressed copy of the database’s data folder."}>
           <Segmented
-            aria-label="What"
+            aria-label="What to back up"
             value={form.source}
             disabled={Boolean(policy)}
             onValueChange={(value) => {
@@ -390,14 +391,14 @@ export function ScheduleDialog({
               if (value === "database") set("method", "archive")
             }}
             options={[
-              { value: "database", label: "Database dump" },
-              { value: "volume", label: "Data volume" },
+              { value: "database", label: "Database export" },
+              { value: "volume", label: "Copy of the files" },
             ]}
           />
         </FormField>
       ) : resource.kind !== "volume" ? (
-        <FormField label="Volume" error={error("volume")} description="One of this resource’s own volumes. Back up shared volumes from their volume resource.">
-          <SelectInput options={volumes.map((name) => ({ value: name, label: name }))} value={form.volume} onValueChange={(value) => set("volume", value)} placeholder="Choose a volume" disabled={Boolean(policy)} />
+        <FormField label="Storage volume" error={error("volume")} description="One of this app’s own storage volumes. Shared storage is backed up from its own page.">
+          <SelectInput options={volumes.map((name) => ({ value: name, label: name }))} value={form.volume} onValueChange={(value) => set("volume", value)} placeholder="Choose a storage volume" disabled={Boolean(policy)} />
         </FormField>
       ) : null}
 
@@ -408,14 +409,14 @@ export function ScheduleDialog({
             value={form.method}
             onValueChange={(value) => set("method", value as BackupMethod)}
             options={[
-              { value: "archive", label: "Archive" },
-              { value: "snapshot", label: "CSI snapshot" },
+              { value: "archive", label: "Copy of the files" },
+              { value: "snapshot", label: "Cluster snapshot" },
             ]}
           />
         </FormField>
       ) : null}
 
-      <SwitchField label="Run on a schedule" description={form.scheduled ? undefined : "Only when someone runs it."} checked={form.scheduled} onCheckedChange={(checked: boolean) => set("scheduled", checked)} />
+      <SwitchField label="Run on a schedule" description={form.scheduled ? undefined : "Runs only when someone starts it."} checked={form.scheduled} onCheckedChange={(checked: boolean) => set("scheduled", checked)} />
       {form.scheduled ? (
         <div className={styles.formRow}>
           <FormField label="Schedule" description={scheduleHint} error={error("schedule")}>
@@ -460,40 +461,42 @@ export function ScheduleDialog({
 
       <RetentionFields value={form.retention} onChange={(retention) => set("retention", retention)} errors={{ ...errors, ...live }} />
 
-      {snapshot ? null : (
-        <SwitchField
-          label="Test every backup"
-          description="Restores it into a throwaway container and checks that it opens. Adds load on the server."
-          checked={form.restoreTest}
-          onCheckedChange={(checked: boolean) => set("restoreTest", checked)}
-        />
-      )}
-      <div className={styles.formRow}>
-        <FormField label="Report missed after (minutes)" error={error("missed_after_seconds")} description="A slot that hasn’t started by then is recorded as missed.">
-          <NumberField value={form.missedMinutes} onValueChange={(value: number | null) => set("missedMinutes", value)} min={1} max={1440} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
+      <Disclosure title="More options" summary={form.restoreTest ? "Tests every backup" : undefined} defaultOpen={form.restoreTest} invalid={Boolean(error("missed_after_seconds"))}>
+        {snapshot ? null : (
+          <SwitchField
+            label="Test every backup"
+            description="Restores each backup into a temporary copy to check that it opens. Uses extra server resources."
+            checked={form.restoreTest}
+            onCheckedChange={(checked: boolean) => set("restoreTest", checked)}
+          />
+        )}
+        <FormField label="Report as missed after" error={error("missed_after_seconds")} description="If a backup hasn’t started by then, it’s recorded as missed.">
+          <NumberField unit="minutes" value={form.missedMinutes} onValueChange={(value: number | null) => set("missedMinutes", value)} min={1} max={1440} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
         </FormField>
-      </div>
+      </Disclosure>
     </TaskDialog>
   )
 }
 
 export function RetentionFields({ value, onChange, errors, minLast = 0 }: { value: Retention; onChange: (next: Retention) => void; errors: FieldErrors; minLast?: number }) {
   const field = (key: keyof Retention) => errors[`retention/${key}`] ?? errors[key]
-  const number = (key: keyof Retention, label: string) => (
+  // On a phone the cells are narrow and the labels already say what is counted.
+  const phone = useIsPhone()
+  const number = (key: keyof Retention, label: string, unit: string) => (
     <FormField label={label} error={field(key)}>
-      <NumberField value={value[key]} onValueChange={(next: number | null) => onChange({ ...value, [key]: next ?? 0 })} min={key === "keep_last" ? minLast : 0} max={1000} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
+      <NumberField unit={phone ? undefined : unit} value={value[key]} onValueChange={(next: number | null) => onChange({ ...value, [key]: next ?? 0 })} min={key === "keep_last" ? minLast : 0} max={1000} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
     </FormField>
   )
   return (
     <fieldset className={styles.fieldset}>
-      <legend className={styles.legend}>Retention</legend>
+      <legend className={styles.legend}>How many to keep</legend>
       <div className={styles.retention}>
-        {number("keep_last", "Keep last")}
-        {number("keep_daily", "Daily")}
-        {number("keep_weekly", "Weekly")}
-        {number("keep_monthly", "Monthly")}
+        {number("keep_last", "Most recent", "backups")}
+        {number("keep_daily", "Daily", "days")}
+        {number("keep_weekly", "Weekly", "weeks")}
+        {number("keep_monthly", "Monthly", "months")}
       </div>
-      <p className={styles.note}>{retentionWords(value)}. A backup is kept when any rule keeps it.</p>
+      <p className={styles.note}>Daily, weekly and monthly keep the newest backup of each day, week or month. A backup is kept while any one of these keeps it.</p>
     </fieldset>
   )
 }

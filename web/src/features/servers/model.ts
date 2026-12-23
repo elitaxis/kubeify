@@ -1,5 +1,5 @@
 import type { Tone } from "@/components/ui/status"
-import type { Server, ServerMetrics } from "@/lib/api/types"
+import type { CreatedJoinToken, Server, ServerMetrics } from "@/lib/api/types"
 
 export const POLL_MS = 10_000
 
@@ -53,7 +53,7 @@ export function warnings(server: Server, now = Date.now()): string[] {
   if (server.facts?.time_sync === "not_synchronized") out.push("clock not synchronized")
   if (server.cert_not_after) {
     const left = new Date(server.cert_not_after).getTime() - now
-    if (left < CERT_WARN_DAYS * 86_400_000) out.push(left <= 0 ? "certificate expired" : `certificate expires in ${duration(left)}`)
+    if (left < CERT_WARN_DAYS * 86_400_000) out.push(left <= 0 ? "connection certificate expired" : `connection certificate expires in ${duration(left)}`)
   }
   return out
 }
@@ -113,18 +113,18 @@ export function dockerVersion(server: Server): string | null {
 export type ServerPurpose = Server["purpose"]
 
 export const PURPOSE_OPTIONS: { value: ServerPurpose; label: string; description: string }[] = [
-  { value: "apps", label: "Runs apps", description: "Apps, databases and cron jobs run here. It builds its own apps while no build server is online." },
-  { value: "builds", label: "Dedicated build server", description: "Builds every server’s apps, first in line, and runs nothing else." },
+  { value: "apps", label: "Runs apps", description: "Runs apps, databases and scheduled jobs. Also builds them while no build server is online." },
+  { value: "builds", label: "Dedicated build server", description: "Builds apps for every server, first in line, and runs nothing else." },
 ]
 
 // Where this server's apps are built, in words: "On build-1 (build server)", "Here", or, for a build server, everyone's.
 export function buildsLine(server: Pick<Server, "id" | "purpose">, servers: readonly Pick<Server, "id" | "name" | "purpose" | "status" | "removed_at">[] | undefined): string {
-  if (server.purpose === "builds") return "Every server’s builds, first in line"
-  if (!servers) return "Its own apps, unless a build server is online"
+  if (server.purpose === "builds") return "Builds for every server, first in line"
+  if (!servers) return "Here, unless a build server is online"
   const online = servers.filter((other) => other.id !== server.id && other.purpose === "builds" && other.status === "online" && !other.removed_at)
   if (online.length === 1) return `On ${online[0]!.name} (build server)`
   if (online.length > 1) return `On a build server (${online.length} online)`
-  return "Its own apps, here"
+  return "Here, on this server"
 }
 
 export function isBuildServer(server: Pick<Server, "purpose">): boolean {
@@ -154,4 +154,22 @@ export function parseLabel(text: string): [string, string] | null {
 export function sameLabels(a: Labels, b: Labels): boolean {
   const ak = Object.keys(a)
   return ak.length === Object.keys(b).length && ak.every((key) => key in b && a[key] === b[key])
+}
+
+// Why this address, in plain words (the API's sentence names the setting and the proxy in its own terms).
+export function joinReason(token: Pick<CreatedJoinToken, "join_address_source" | "join_address_reason">): string {
+  switch (token.join_address_source) {
+    case "requested":
+      return "The address chosen when the command was made."
+    case "configured":
+      return "The join address set in Kubeify’s settings."
+    case "public_address":
+      return "The main Kubeify server’s public address, because your dashboard address goes through Cloudflare’s proxy and servers can’t join through it."
+    case "panel_domain":
+      return /Cloudflare/.test(token.join_address_reason)
+        ? "Your dashboard address, but it goes through Cloudflare’s proxy and servers can’t join through it. Set the main Kubeify server’s public address in its settings, or change --server in the command."
+        : "Your dashboard address."
+    default:
+      return token.join_address_reason
+  }
 }

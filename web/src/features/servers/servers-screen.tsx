@@ -1,6 +1,5 @@
 "use client"
 
-import { Plus } from "lucide-react"
 import type { Route } from "next"
 import { useRouter, useSearchParams } from "next/navigation"
 import { useCallback, useEffect, useMemo, useState } from "react"
@@ -101,7 +100,6 @@ export function ServersScreen() {
         />
       ) : null}
       <Button variant="primary" onClick={openAdd}>
-        <Plus aria-hidden="true" />
         Add server
       </Button>
     </>
@@ -117,7 +115,7 @@ export function ServersScreen() {
               <span>{plural(servers.length, "server")}</span>
               {needsLook > 0 ? (
                 <span>
-                  <Status tone="warning" label={`${needsLook} need${needsLook === 1 ? "s" : ""} a look`} />
+                  <Status tone="warning" label={`${needsLook} ${needsLook === 1 ? "needs" : "need"} attention`} />
                 </span>
               ) : null}
               <UpdatedAgo at={list.updatedAt} failed={Boolean(list.error)} />
@@ -127,8 +125,8 @@ export function ServersScreen() {
         actions={empty ? undefined : addServer}
       />
       {forbidden ? (
-        <Notice tone="idle" title="You can’t see the server pool">
-          Ask an org admin for a role with server access.
+        <Notice tone="idle" title="You can’t see the servers">
+          Ask a Kubeify admin for access to servers.
         </Notice>
       ) : list.error && !list.data ? (
         <LoadError error={list.error} onRetry={() => list.reload()} what="servers" />

@@ -1,6 +1,5 @@
 "use client"
 
-import { Plus } from "lucide-react"
 import Link from "next/link"
 import { useSearchParams } from "next/navigation"
 import { useMemo, useState } from "react"
@@ -9,12 +8,14 @@ import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm, DialogDone, TaskDialog } from "@/components/ui/dialog"
+import { Disclosure } from "@/components/ui/disclosure"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, NumberField, SelectInput, Segmented, SwitchField, TextInput } from "@/components/ui/forms"
+import { FormField, NumberField, SelectInput, Segmented, SwitchField, TextInput, CodeEditor } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -86,7 +87,6 @@ export function DestinationsSection({ scope, canManage, instanceAdmin, title = "
       actions={
         canManage && addingProp === undefined && (list.data?.items.length ?? 0) > 0 ? (
           <Button size="sm" onClick={() => setAdding(true)}>
-            <Plus aria-hidden="true" />
             Add destination
           </Button>
         ) : undefined
@@ -97,11 +97,11 @@ export function DestinationsSection({ scope, canManage, instanceAdmin, title = "
       ) : list.data && list.data.items.length === 0 ? (
         <EmptyState
           id={`${scope.kind}-destinations-empty`}
-          title="No destinations yet"
-          action={canManage ? { label: "Add destination", onAction: () => setAdding(true) } : { label: "Add destination", unavailableReason: "Ask someone who manages providers to add one." }}
+          label="No destinations yet"
+          action={canManage ? { label: "Add destination", onAction: () => setAdding(true), secondary: scope.kind === "instance" } : { label: "Add destination", unavailableReason: "Ask an organization admin to add one." }}
         >
           {scope.kind === "org"
-            ? "Backups are encrypted before they leave the server and written to S3-compatible storage, SFTP, a server’s disk or another server."
+            ? "Choose where encrypted backups are stored: S3-compatible storage, SFTP, a server’s disk or another server."
             : "Kubeify’s own backups need a destination that survives this machine: S3-compatible storage, SFTP or a disk you can move."}
         </EmptyState>
       ) : (
@@ -184,7 +184,7 @@ export function DestinationsTable({
           description="Kubeify forgets this destination. Here’s what happens:"
           onConfirm={async () => {
             await api.delete(`/backup-destinations/${deleting.id}`, undefined, { query: { confirm: deleting.name } })
-            notify.success(`Deleted ${deleting.name}`)
+            announce(`Deleted ${deleting.name}`)
             setDeleting(null)
             await invalidate(destinationsPath(scope), "/backups", "/resources")
           }}
@@ -297,7 +297,7 @@ function localProblems(state: FormState, editing: boolean, secrets: Record<strin
   if (!state.name.trim()) out.name = "Enter a name."
   switch (state.kind) {
     case "s3":
-      if (!/^https?:\/\/[^/\s]+\/?$/.test(state.endpoint.trim())) out.endpoint = "Scheme, host and port only, like https://s3.us-east-1.amazonaws.com."
+      if (!/^https?:\/\/[^/\s]+\/?$/.test(state.endpoint.trim())) out.endpoint = "Use the storage address only, like https://s3.us-east-1.amazonaws.com."
       if (!state.region.trim()) out.region = "Enter the signing region (auto for R2)."
       if (!/^[a-z0-9][a-z0-9.-]{2,62}$/.test(state.bucket.trim())) out.bucket = "3–63 lowercase letters, digits, dots and dashes."
       if (!state.accessKeyId.trim()) out.access_key_id = "Enter the access key ID."
@@ -391,17 +391,17 @@ export function DestinationDialog({
         } catch (caught) {
           const byPath = pathErrors(caught)
           setErrors(byPath)
-          if (Object.keys(byPath).length) return false
+          if (Object.keys(byPath).length) return { refused: caught }
           throw caught
         }
       }}
     >
-      <FormField label="Name" error={fieldError(errors, "name")} description="How schedules and backups refer to it.">
+      <FormField label="Name" error={fieldError(errors, "name")} description="The name you choose in schedules.">
         <TextInput value={state.name} onValueChange={(value: string) => set("name", value)} name="destination-name" placeholder="offsite-r2" autoFocus={!editing} />
       </FormField>
-      <FormField label="Kind" description={editing ? "A destination keeps its kind; add another to use a different one." : undefined}>
+      <FormField label="Type" description={editing ? "The type can’t change. Add another destination to use a different one." : undefined}>
         <Segmented
-          aria-label="Kind"
+          aria-label="Type"
           value={state.kind}
           disabled={editing}
           onValueChange={(value) => {
@@ -415,10 +415,10 @@ export function DestinationDialog({
       {state.kind === "s3" ? (
         <>
           <div className={styles.formRow}>
-            <FormField label="Endpoint" error={fieldError(errors, "endpoint")} description="AWS, R2, B2 or MinIO; scheme and host only.">
+            <FormField label="Endpoint" error={fieldError(errors, "endpoint")} description="The address your storage provider gives you, with no folder.">
               <TextInput mono value={state.endpoint} onValueChange={(value: string) => set("endpoint", value)} name="s3-endpoint" placeholder="https://s3.eu-central-1.amazonaws.com" spellCheck={false} />
             </FormField>
-            <FormField label="Region" error={fieldError(errors, "region")} description="R2 uses auto.">
+            <FormField label="Region" error={fieldError(errors, "region")} description="Cloudflare R2 uses auto.">
               <TextInput mono value={state.region} onValueChange={(value: string) => set("region", value)} name="s3-region" placeholder="eu-central-1" spellCheck={false} />
             </FormField>
           </div>
@@ -426,29 +426,34 @@ export function DestinationDialog({
             <FormField label="Bucket" error={fieldError(errors, "bucket")}>
               <TextInput mono value={state.bucket} onValueChange={(value: string) => set("bucket", value)} name="s3-bucket" placeholder="larchwood-backups" spellCheck={false} />
             </FormField>
+            <FormField label="Access key ID" error={fieldError(errors, "access_key_id")} description="Create an access key on your storage provider’s website.">
+              <TextInput mono value={state.accessKeyId} onValueChange={(value: string) => set("accessKeyId", value)} name="s3-access-key" spellCheck={false} />
+            </FormField>
+          </div>
+          <SecretField
+            label="Secret access key"
+            set={editing && secrets.secret_access_key_set}
+            replacing={replace.secret_access_key ?? false}
+            onReplace={() => setReplace((current) => ({ ...current, secret_access_key: true }))}
+            value={state.secretAccessKey}
+            onChange={(value) => set("secretAccessKey", value)}
+            error={fieldError(errors, "secret_access_key")}
+            name="s3-secret"
+          />
+          <Disclosure
+            title="More options"
+            summary="Folder, request style, certificate"
+            defaultOpen={Boolean(state.prefix || state.pathStyle || state.caPem)}
+            invalid={Boolean(fieldError(errors, "prefix") || fieldError(errors, "ca_pem"))}
+          >
             <FormField label="Prefix" error={fieldError(errors, "prefix")} description="Optional folder inside the bucket.">
               <TextInput mono value={state.prefix} onValueChange={(value: string) => set("prefix", value)} name="s3-prefix" placeholder="kubeify/" spellCheck={false} />
             </FormField>
-          </div>
-          <SwitchField label="Path-style requests" description="For MinIO and most self-hosted stores." checked={state.pathStyle} onCheckedChange={(checked: boolean) => set("pathStyle", checked)} />
-          <div className={styles.formRow}>
-            <FormField label="Access key ID" error={fieldError(errors, "access_key_id")}>
-              <TextInput mono value={state.accessKeyId} onValueChange={(value: string) => set("accessKeyId", value)} name="s3-access-key" spellCheck={false} />
+            <SwitchField label="Path-style requests" description="Turn on for MinIO and most self-hosted storage." checked={state.pathStyle} onCheckedChange={(checked: boolean) => set("pathStyle", checked)} />
+            <FormField label="Extra CA certificate" error={fieldError(errors, "ca_pem")} description="Only for storage with its own private certificate authority. Paste it in PEM format.">
+              <CodeEditor rows={3} value={state.caPem} onChange={(event) => set("caPem", event.target.value)} spellCheck={false} name="s3-ca" aria-label="Extra CA certificate" placeholder="-----BEGIN CERTIFICATE-----" />
             </FormField>
-            <SecretField
-              label="Secret access key"
-              set={editing && secrets.secret_access_key_set}
-              replacing={replace.secret_access_key ?? false}
-              onReplace={() => setReplace((current) => ({ ...current, secret_access_key: true }))}
-              value={state.secretAccessKey}
-              onChange={(value) => set("secretAccessKey", value)}
-              error={fieldError(errors, "secret_access_key")}
-              name="s3-secret"
-            />
-          </div>
-          <FormField label="Extra CA certificate" error={fieldError(errors, "ca_pem")} description="Only for a store with a private CA. PEM.">
-            <textarea className={styles.code} rows={3} value={state.caPem} onChange={(event) => set("caPem", event.target.value)} spellCheck={false} name="s3-ca" aria-label="Extra CA certificate" placeholder="-----BEGIN CERTIFICATE-----" />
-          </FormField>
+          </Disclosure>
         </>
       ) : null}
 
@@ -463,7 +468,7 @@ export function DestinationDialog({
             </FormField>
           </div>
           <div className={styles.formRow}>
-            <FormField label="User" error={fieldError(errors, "username")}>
+            <FormField label="Username" error={fieldError(errors, "username")}>
               <TextInput mono value={state.username} onValueChange={(value: string) => set("username", value)} name="sftp-user" spellCheck={false} />
             </FormField>
             <FormField label="Remote directory" error={fieldError(errors, "path")}>
@@ -495,11 +500,11 @@ export function DestinationDialog({
           ) : editing && secrets.private_key_set && !replace.private_key ? (
             <SecretField label="Private key" set replacing={false} onReplace={() => setReplace((current) => ({ ...current, private_key: true }))} value="" onChange={() => undefined} error={fieldError(errors, "private_key")} name="sftp-key" />
           ) : (
-            <FormField label="Private key" error={fieldError(errors, "private_key")} description="An unencrypted OpenSSH key. Write-only: it’s never shown again.">
-              <textarea className={styles.code} rows={4} value={state.privateKey} onChange={(event) => set("privateKey", event.target.value)} spellCheck={false} name="sftp-key" aria-label="Private key" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" autoComplete="off" />
+            <FormField label="Private key" error={fieldError(errors, "private_key")} description="An OpenSSH private key without a passphrase. It’s never shown again after you save.">
+              <CodeEditor rows={4} value={state.privateKey} onChange={(event) => set("privateKey", event.target.value)} spellCheck={false} name="sftp-key" aria-label="Private key" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" autoComplete="off" />
             </FormField>
           )}
-          <p className={styles.note}>{state.hostKey ? "Host key pinned. Kubeify refuses the server if its key changes." : "After saving, test the connection and pin the server’s host key. The destination can’t be used before."}</p>
+          <p className={styles.note}>{state.hostKey ? "Host key pinned. Kubeify refuses the server if its key changes." : "After saving, test the connection and pin the server’s host key: Kubeify then refuses to connect if another machine answers in its place. Until then it can’t be used."}</p>
         </>
       ) : null}
 
@@ -513,13 +518,13 @@ export function DestinationDialog({
               <TextInput mono value={state.localPath} onValueChange={(value: string) => set("localPath", value)} name="local-path" placeholder="/srv/kubeify-backups" spellCheck={false} />
             </FormField>
           </div>
-          <p className={styles.note}>Only resources on that server can back up here. Use another server for copies that survive losing it.</p>
+          <p className={styles.note}>Only apps on that server can back up here. Use another server to keep copies that survive losing it.</p>
         </>
       ) : null}
 
       {state.kind === "mesh" ? (
         <>
-          <FormField label="Server" error={fieldError(errors, "server_id")} disabled={editing} description="Its agent stores the backups and serves them only over the private network.">
+          <FormField label="Server" error={fieldError(errors, "server_id")} disabled={editing} description="This server keeps the backups and shares them only over the private network.">
             <SelectInput options={serverOptions} value={state.serverId} onValueChange={(value) => set("serverId", value)} placeholder="Choose a server" disabled={editing} />
           </FormField>
         </>
@@ -549,7 +554,7 @@ function SecretField({
 }) {
   if (set && !replacing) {
     return (
-      <FormField label={label} error={error} description="Write-only. Saved values are never shown.">
+      <FormField label={label} error={error} description="Saved. It’s never shown again.">
         <span className={styles.secret}>
           <Status tone="success" label="Set" />
           <Button size="sm" variant="ghost" onClick={onReplace} aria-label={`Replace ${label.toLowerCase()}`}>
@@ -560,7 +565,7 @@ function SecretField({
     )
   }
   return (
-    <FormField label={label} error={error} description={set ? "Leave empty to keep the saved value." : "Write-only: it’s never shown again."}>
+    <FormField label={label} error={error} description={set ? "Leave empty to keep the saved value." : "Kubeify keeps it but never shows it again."}>
       <TextInput type="password" mono value={value} onValueChange={(next: string) => onChange(next)} name={name} autoComplete="new-password" spellCheck={false} />
     </FormField>
   )
@@ -606,7 +611,7 @@ export function TestDialog({
         },
       })
       setPinned(true)
-      notify.success(`Pinned the host key of ${destination.name}`, { description: "Test again to check the connection with it." })
+      announce(`Pinned the host key of ${destination.name}`)
       setOutcome(null)
       await invalidate(destinationsPath(scope))
     } catch (caught) {
@@ -619,7 +624,7 @@ export function TestDialog({
       open
       onOpenChange={(open) => (open ? undefined : onClose())}
       title={title ?? `Test ${destination.name}`}
-      description={intro ?? `Writes, reads back and deletes a small file at ${kindLabel(destination.kind)} destination ${destination.name}.`}
+      description={intro ?? "Kubeify writes, reads back and deletes a small test file there."}
       submitLabel={outcome ? "Test again" : "Test connection"}
       onSubmit={run}
       footer={
@@ -639,21 +644,21 @@ export function TestDialog({
           <p className={styles.muted}>{outcome.message}</p>
           {privateRefused && instanceAdmin ? (
             <p className={styles.note}>
-              Private and loopback addresses are refused unless the instance allows them:{" "}
+              Private addresses are refused unless a Kubeify admin allows them:{" "}
               <Link className="link" href={backupRoutes.privateEndpoints} onClick={onClose}>
-                Private endpoints
+                Private addresses
               </Link>
               .
             </p>
           ) : privateRefused ? (
-            <p className={styles.note}>An instance admin can allow private addresses for backup storage.</p>
+            <p className={styles.note}>A Kubeify admin can allow private addresses for backup storage.</p>
           ) : null}
           {outcome.observed_host_key && needsPin ? (
             <div className={styles.hostKey}>
               <p>
-                Host key <span className={styles.mono}>{outcome.observed_host_key_fingerprint}</span>
+                Host key fingerprint <span className={styles.mono}>{outcome.observed_host_key_fingerprint}</span>
               </p>
-              <p className={styles.muted}>Compare it with the server’s fingerprint (ssh-keygen -lf on the server’s host key) before pinning it.</p>
+              <p className={styles.muted}>Compare it with the fingerprint on the server before you pin it. Run ssh-keygen -lf on the server’s host key file there.</p>
               <Copyable value={outcome.observed_host_key} label="host key" variant="block" />
             </div>
           ) : null}
@@ -671,10 +676,10 @@ export function PrivateEndpointsSection() {
   const [pending, setPending] = useState(false)
   if (settings.error) return <LoadError error={settings.error} onRetry={() => settings.reload()} what="backup settings" />
   return (
-    <Section id="private-endpoints" title="Private endpoints" description="Instance setting. Cloud metadata and link-local addresses are always refused." layout="aside">
+    <Section id="private-endpoints" title="Private addresses" description="Applies to all of Kubeify. Cloud metadata and link-local addresses are always refused." layout="aside">
       <SwitchField
         label="Allow private and loopback addresses"
-        description={settings.data ? `S3 endpoints and SFTP hosts may resolve to private networks. Mesh stores listen on port ${settings.data.mesh_store_port}.` : undefined}
+        description={settings.data ? `Lets S3 and SFTP destinations sit on your local network. Servers that keep backups for others listen on port ${settings.data.mesh_store_port}.` : undefined}
         checked={settings.data?.allow_private_endpoints ?? false}
         disabled={!settings.data || pending}
         onCheckedChange={async (checked: boolean) => {
@@ -682,7 +687,7 @@ export function PrivateEndpointsSection() {
           try {
             await api.put("/instance/backup-settings", { allow_private_endpoints: checked, mesh_store_port: settings.data?.mesh_store_port })
             await settings.reload()
-            notify.success(checked ? "Private addresses allowed for backup storage" : "Private addresses refused for backup storage")
+            announce(checked ? "Private addresses allowed for backup storage" : "Private addresses refused for backup storage")
           } catch (caught) {
             notify.error("Couldn’t change the setting", { description: errorMessage(caught) })
           } finally {
@@ -707,7 +712,7 @@ export function NoDestinationNotice({ canManage }: { canManage: boolean }) {
         ) : undefined
       }
     >
-      Archives need somewhere to go.
+      Backups of files need somewhere to be stored.
     </Notice>
   )
 }
@@ -717,13 +722,15 @@ export function DestinationsScreen() {
   const search = useSearchParams()
   const [adding, setAdding] = useState(search.get("new") === "1")
   const canManage = permissions.can("provider:manage")
+  const list = useDestinations(org ? { kind: "org", orgId: org.id } : null)
+  // With no destination yet the empty state holds the only "Add destination".
+  const hasAny = (list.data?.items.length ?? 0) > 0
   return (
     <BackupsFrame
       tab="destinations"
       actions={
-        canManage ? (
+        canManage && hasAny ? (
           <Button variant="primary" onClick={() => setAdding(true)}>
-            <Plus aria-hidden="true" />
             Add destination
           </Button>
         ) : undefined

@@ -764,7 +764,7 @@ async fn domains_route_through_the_edge() {
                 v["in_sync"] == false
                     && v["last_error"]
                         .as_str()
-                        .is_some_and(|e| e.contains("installer's Traefik was not found"))
+                        .is_some_and(|e| e.contains("main Kubeify web router is missing"))
             },
         )
         .await;
@@ -991,7 +991,7 @@ async fn domains_route_through_the_edge() {
         .await,
         412,
     );
-    assert!(r["detail"].as_str().unwrap().contains("not ready"), "{r}");
+    assert!(r["detail"].as_str().unwrap().contains("isn’t ready"), "{r}");
     expect(&vapi.get("/api/v1/instance/routing").await, 403);
 
     // Audit trail.

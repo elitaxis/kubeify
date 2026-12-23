@@ -15,6 +15,7 @@ import { buttonClass } from "@/components/ui/button-class"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Segmented } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
+import { PageHeader } from "@/components/ui/page-header"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { StatusDot } from "@/components/ui/status"
 import { Hint } from "@/components/ui/tooltip"
@@ -107,17 +108,12 @@ export function ProjectCanvasScreen({ projectId }: { projectId: string }) {
     const missing = detail.error instanceof ApiError && detail.error.status === 404
     return (
       <>
-        <TopbarPortal slot="start">
-          <span className={styles.crumbCurrent}>{missing ? "Project not found" : "Project"}</span>
-        </TopbarPortal>
-        <div className={styles.pageNotice}>
-          <h1 className="visually-hidden">{missing ? "Project not found" : "Project"}</h1>
-          {missing ? (
-            <Notice tone="idle" title="This project doesn’t exist, or you don’t have access to it." action={<Link href="/projects" className="link">Go to Projects</Link>} />
-          ) : (
-            <LoadError error={detail.error} onRetry={() => detail.reload()} what="this project" />
-          )}
-        </div>
+        <PageHeader title={missing ? "Project not found" : "Project"} trail={[{ label: "Projects", href: "/projects" as Route }]} />
+        {missing ? (
+          <Notice title="This project doesn’t exist, or you don’t have access to it." action={<Link href="/projects" className="link">Go to Projects</Link>} />
+        ) : (
+          <LoadError error={detail.error} onRetry={() => detail.reload()} what="this project" />
+        )}
       </>
     )
   }
@@ -139,7 +135,7 @@ export function ProjectCanvasScreen({ projectId }: { projectId: string }) {
         <div className={styles.pageNotice}>
           <h1 className="visually-hidden">{project.name}</h1>
           <EmptyState id="environments-empty" title="No environments yet" action={{ label: "Add an environment", onAction: () => router.push(`/projects/${project.id}/settings#environments` as Route) }}>
-            Resources live in an environment, like production or staging.
+            Apps and databases live in an environment, like production or staging.
           </EmptyState>
         </div>
       </>
@@ -262,7 +258,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
       name: env.name,
       protected: env.protected,
       tone: freeze ? "warning" : s.tone,
-      summary: freeze ? `Frozen until ${formatWhen(freeze.frozen_until)}` : s.status,
+      summary: freeze ? `Deploy freeze until ${formatWhen(freeze.frozen_until)}` : s.status,
       count: (env.id === selected.id ? list.data?.items : all[env.id])?.length,
     }
   })
@@ -368,9 +364,9 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
         deployment: outcome?.kind === "deployment" ? outcome.deployment.id : null,
       })
       const action = { label: `Open ${bound.name}`, href }
-      if (!outcome) notify.error(`${bound.name} was created, but a step failed`, { description: `${result && "error" in result ? result.error : ""} Open it to resume.`, action })
-      else if (outcome.kind === "deployment") notify.success(`${bound.name} created, deploy #${outcome.deployment.number} queued`, { description: `In ${env.name}.`, action })
-      else if (outcome.kind === "request") notify.success(`${bound.name} created, its deploy waits for approval`, { description: `${env.name} is protected.`, action })
+      if (!outcome) notify.error(`${bound.name} was created, but a step failed`, { description: `${result && "error" in result ? result.error : ""} Open it to continue.`, action })
+      else if (outcome.kind === "deployment") notify.success(`${bound.name} created, deploy #${outcome.deployment.number} waiting to start`, { description: `In ${env.name}.`, action })
+      else if (outcome.kind === "request") notify.success(`${bound.name} created, its deploy is waiting for approval`, { description: `${env.name} is protected.`, action })
       else if (outcome.kind === "refused") notify.warning(`${bound.name} created, not deployed`, { description: outcome.refusal.detail, action })
       else notify.success(`${bound.name} created`, { description: `In ${env.name}.`, action })
     },
@@ -388,7 +384,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
         tab: options.tab ?? (outcome.kind === "created" ? "overview" : "deployments"),
         deployment: outcome.kind === "deployment" ? outcome.deployment.id : null,
       })
-      if (outcome.kind === "request") notify.success(`Deploy of ${bound.name} requested`, { description: `${env.name} is protected: it starts once approved.` })
+      if (outcome.kind === "request") notify.success(`Deploy of ${bound.name} requested`, { description: `${env.name} is protected. It starts once approved.` })
       // An SSH repository lands on Settings with focus on Repository access (Generate deploy key), scrolled to it.
       pendingFocus.current =
         options.hash === "repository"
@@ -592,7 +588,6 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
       onClick={() => openAdd({ step: "list" })}
       data-new-resource=""
     >
-      <Plus aria-hidden="true" />
       <span>New resource</span>
       {keys ? (
         <kbd aria-hidden="true" data-shortcut-hint="">
@@ -642,9 +637,6 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                   <div className={styles.toolbar}>
                     <div className={styles.header}>
                       <span className={styles.headerFacts}>
-                        <span className={styles.headerEnv} translate="no">
-                          {selected.name}
-                        </span>
                         <span>{plural(0, "resource")}</span>
                       </span>
                     </div>
@@ -658,13 +650,13 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                     <EmptyState
                       id="resources-empty"
                       title="Add a server first"
-                      action={serverAccess.canManage ? { label: "Add server", href: addServerHref() } : { label: "Add server", unavailableReason: "Ask an instance admin to add one." }}
+                      action={serverAccess.canManage ? { label: "Add server", href: addServerHref() } : { label: "Add server", unavailableReason: "Ask a Kubeify admin to add one." }}
                     >
-                      Apps and databases run on your own servers. Join one, then deploy here.
+                      Apps and databases need a server to run on. Add one, then deploy here.
                     </EmptyState>
                   ) : (
                     <EmptyState id="resources-empty" title={`Nothing in ${selected.name} yet`} action={{ label: "New resource", onAction: () => openAdd({ step: "list" }) }}>
-                      {canCreate || perms.loading ? "Deploy a repository, start a database or run an image." : "Apps, databases, services and volumes live here. Your role can’t add them here; the panel says who can."}
+                      {canCreate || perms.loading ? "Deploy a repository, start a database or run a Docker image." : "Apps, databases, background services and storage will appear here. Your role can’t add them."}
                     </EmptyState>
                   )}
                 </div>
@@ -704,9 +696,6 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                       </kbd>
                     ) : null}
                     <span className={styles.headerFacts}>
-                      <span className={styles.headerEnv} translate="no">
-                        {selected.name}
-                      </span>
                       <span>{plural(resources.length, "resource")}</span>
                       <span className={styles.headerStatus}>
                         <StatusDot tone={summary.tone} />
@@ -796,11 +785,9 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
           <PanelShell ref={panelRef} kind="activity" labelledBy="activity-panel-title" modal={false} resize={resize}>
             <div className={styles.activityHead}>
               <h2 id="activity-panel-title" tabIndex={-1} className={styles.activityTitle} data-panel-heading="">
-                Activity
+                Approvals and activity
               </h2>
-              <span className={styles.quiet}>
-                <span translate="no">{project.name}</span> · all environments
-              </span>
+              <span className={styles.quiet}>All environments</span>
               <div className={styles.activityActions}>
                 <Hint
                   hint={resize.maximized ? "Restore panel size" : "Maximize panel"}
@@ -813,7 +800,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                 >
                   {resize.maximized ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
                 </Hint>
-                <Hint hint="Close (Esc)" side="bottom" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close activity" onClick={closePanel}>
+                <Hint hint="Close (Esc)" side="bottom" className={buttonClass({ variant: "ghost", iconOnly: true })} aria-label="Close approvals and activity" onClick={closePanel}>
                   <X aria-hidden="true" />
                 </Hint>
               </div>
@@ -894,7 +881,7 @@ function useCanvasCommands({
         add("new-image", "Run a Docker image", Box, { step: "image" }, ["image", "container", "registry", "new"]),
         add("new-compose", "Deploy Docker Compose", Layers, { step: "compose" }, ["compose", "stack", "yaml", "new"]),
         add("new-git", "Deploy from a Git URL", GitBranch, { step: "git" }, ["git", "gitlab", "ssh", "url", "new"]),
-        add("new-volume", "Add a volume", HardDrive, { step: "volume" }, ["volume", "storage", "disk", "new"]),
+        add("new-volume", "Add storage", HardDrive, { step: "volume" }, ["volume", "storage", "disk", "new"]),
       ],
     }
   }, [perms, selected.name, keys, catalogue.data, openAdd])
@@ -987,11 +974,11 @@ function useCanvasCommands({
           .filter((env) => env.id !== selected.id)
           .map((env) => ({ kind: "action" as const, id: `env:${env.id}`, label: `Switch to ${env.name}`, hint: "Environment", icon: ChevronRight, keywords: ["environment", env.slug], run: () => switchEnvironment(env.slug) })),
         ...tabs,
-        { kind: "link", id: "deploy-controls", label: `Deploy controls of ${selected.name}`, href: environmentSettingsHref(project.id, selected.id), icon: ShieldCheck, keywords: ["protection", "approvals", "freeze", "allowed sources", "quota"] },
-        { kind: "link", id: "previews", label: `Pull request previews of ${selected.name}`, href: environmentSettingsHref(project.id, selected.id, "previews"), keywords: ["github", "preview", "pull request"] },
-        { kind: "link", id: "project-activity", label: `Activity of ${project.name}`, href: activityHref(project.id), keywords: ["history", "events", "changes", "who"] },
-        { kind: "link", id: "project-policy", label: `Runtime policy and quota of ${project.name}`, href: projectPolicyHref(project.id), icon: ShieldCheck, keywords: ["policy", "quota", "limits"] },
-        { kind: "link", id: "project-settings", label: `Settings of ${project.name}`, href: `/projects/${project.id}/settings` as Route, icon: Settings2, keywords: ["environments", "members", "rename", "delete"] },
+        { kind: "link", id: "deploy-controls", label: `Deploy controls for ${selected.name}`, href: environmentSettingsHref(project.id, selected.id), icon: ShieldCheck, keywords: ["protection", "approvals", "freeze", "allowed sources", "limits", "quota"] },
+        { kind: "link", id: "previews", label: `Pull request previews for ${selected.name}`, href: environmentSettingsHref(project.id, selected.id, "previews"), keywords: ["github", "preview", "pull request"] },
+        { kind: "link", id: "project-activity", label: `Activity in ${project.name}`, href: activityHref(project.id), keywords: ["history", "events", "changes", "who"] },
+        { kind: "link", id: "project-policy", label: `Safety rules and limits for ${project.name}`, href: projectPolicyHref(project.id), icon: ShieldCheck, keywords: ["policy", "runtime policy", "quota", "limits", "rules"] },
+        { kind: "link", id: "project-settings", label: `Settings for ${project.name}`, href: `/projects/${project.id}/settings` as Route, icon: Settings2, keywords: ["environments", "members", "rename", "delete"] },
       ],
     }
   }, [resources, perms, project, environments, selected, view, phone, keys, openResource, switchEnvironment, setView, toggleActivity])

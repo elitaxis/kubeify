@@ -1,6 +1,5 @@
 "use client"
 
-import { RotateCcw } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useState } from "react"
@@ -9,18 +8,20 @@ import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm } from "@/components/ui/dialog"
+import { Disclosure } from "@/components/ui/disclosure"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
-import { formatDateTime, formatRelative, formatTimestamp } from "@/lib/format"
+import { formatDateTime, formatRelative, timeAttrs } from "@/lib/format"
 import { usePermissions } from "@/lib/workspace"
 import { resourceHref } from "@/features/resources/model"
 import {
@@ -43,6 +44,7 @@ import {
   relativeIn,
 } from "./model"
 import { RestoreDialog } from "./restore"
+import { SNAPSHOT_NOTE } from "./schedules"
 import styles from "./backups.module.css"
 
 const copyTones = { stored: "success", failed: "danger", pending: "progress", pruned: "idle" } as const
@@ -104,11 +106,12 @@ export function BackupDetailView({ backup, restores, restoresLoading = false, ca
   const snapshot = backup.method === "snapshot"
   const restorable = !backup.pruned_at && (backup.status === "succeeded" || backup.status === "partial")
   const test = restoreTestStatus(backup.restore_test_status)
+  const passed = backup.restore_test_status === "passed"
 
   const testRestore = async () => {
     try {
       await api.post(`/backups/${backup.id}/restore-test`)
-      notify.success("Testing the restore", { description: "It restores into a throwaway container and checks that it opens." })
+      announce("Testing the restore")
       await invalidate(`/backups/${backup.id}`)
     } catch (caught) {
       notify.error("Couldn’t start the restore test", { description: errorMessage(caught) })
@@ -132,20 +135,12 @@ export function BackupDetailView({ backup, restores, restoresLoading = false, ca
       ),
     },
     { term: "What", value: sourceWords(backup) },
-    { term: "Trigger", value: triggerWord(backup.trigger) },
-    { term: "Started", value: <time dateTime={backup.started_at ?? backup.created_at}>{formatTimestamp(backup.started_at ?? backup.created_at)}</time> },
+    { term: "Started by", value: triggerWord(backup.trigger) },
+    { term: "Started", value: <time {...timeAttrs(backup.started_at ?? backup.created_at)}>{formatDateTime(backup.started_at ?? backup.created_at)}</time> },
     { term: "Took", value: formatMs(backup.duration_ms) },
     { term: "Size", value: backup.plaintext_size ? `${formatSize(backup.stored_size)} stored · ${formatSize(backup.plaintext_size)} before compression` : formatSize(backup.stored_size) },
-    ...(snapshot ? [] : [{ term: "Encrypted for", value: keyHolders(backup.key_holders) }]),
-    ...(backup.kubernetes
-      ? [
-          { term: "Kubernetes", value: `Kubernetes · ${backup.kubernetes.namespace ?? "—"}` },
-          ...(backup.kubernetes.claim ? [{ term: "Claim", value: <span className={styles.mono}>{backup.kubernetes.claim}</span> }] : []),
-          ...(backup.kubernetes.snapshot ? [{ term: "Snapshot", value: <span className={styles.mono}>{`${backup.kubernetes.snapshot}${backup.kubernetes.snapshot_class ? ` (${backup.kubernetes.snapshot_class})` : ""}`}</span> }] : []),
-          ...(backup.kubernetes.restore_size ? [{ term: "Restore size", value: backup.kubernetes.restore_size }] : []),
-        ]
-      : []),
-    { term: "Backup ID", value: <Copyable value={backup.id} label="backup ID" display={backup.id.slice(0, 8)} /> },
+    ...(snapshot ? [] : [{ term: "Can be opened with", value: keyHolders(backup.key_holders) }]),
+    ...(backup.kubernetes?.restore_size ? [{ term: "Restore size", value: backup.kubernetes.restore_size }] : []),
   ]
 
   return (
@@ -171,7 +166,6 @@ export function BackupDetailView({ backup, restores, restoresLoading = false, ca
             {menu.length ? <ActionMenu label="More actions for this backup" items={menu} /> : null}
             {canRestore && restorable ? (
               <Button variant="primary" onClick={() => setRestoring(true)}>
-                <RotateCcw aria-hidden="true" />
                 Restore…
               </Button>
             ) : null}
@@ -189,7 +183,7 @@ export function BackupDetailView({ backup, restores, restoresLoading = false, ca
           <div className={styles.page}>
             {snapshot ? (
               <Section id="snapshot" title="Snapshot">
-                <p className={styles.muted}>Snapshots stay in the cluster, usually on the same storage. They are quick restore points, not off-site backups.</p>
+                <p className={styles.muted}>{SNAPSHOT_NOTE}</p>
               </Section>
             ) : (
               <>
@@ -199,7 +193,7 @@ export function BackupDetailView({ backup, restores, restoresLoading = false, ca
                     dense
                     rows={backup.copies}
                     rowKey={(row) => row.destination_id}
-                    empty="No destinations."
+                    empty="Not written anywhere yet."
                     columns={[
                       { key: "destination", header: "Destination", cell: (row) => <StackedCell primary={row.destination_name ?? "Deleted destination"} secondary={row.destination_kind ? kindLabel(row.destination_kind) : undefined} /> },
                       {
@@ -211,29 +205,14 @@ export function BackupDetailView({ backup, restores, restoresLoading = false, ca
                     ]}
                   />
                 </Section>
-                <Section id="artifacts" title="Checksums" description="SHA-256">
-                  <DataTable<BackupArtifact>
-                    label="Artifacts"
-                    dense
-                    rows={backup.artifacts}
-                    rowKey={(row) => row.name}
-                    empty="No artifacts yet."
-                    columns={[
-                      { key: "name", header: "Artifact", cell: (row) => <StackedCell primary={<span className="mono">{row.name}</span>} secondary={`${formatSize(row.plaintext_size)} · ${row.content_type}`} /> },
-                      { key: "stored", header: "Stored object", cell: (row) => <Copyable value={row.stored_sha256} label={`stored SHA-256 of ${row.name}`} display={`${row.stored_sha256.slice(0, 16)}…`} /> },
-                      { key: "plain", header: "Plaintext", cell: (row) => <Copyable value={row.plaintext_sha256} label={`plaintext SHA-256 of ${row.name}`} display={`${row.plaintext_sha256.slice(0, 16)}…`} />, hideOnNarrow: true },
-                    ]}
-                  />
-                  <p className={styles.note}>The stored checksum can be checked without keys; the plaintext one after decryption.</p>
-                </Section>
                 <Section id="restore-test" title="Restore test" description={backup.restore_test_at ? formatRelative(backup.restore_test_at, now) : undefined}>
                   {test ? (
                     <div className={styles.stack}>
-                      <Status tone={test.tone} label={test.label} detail={backup.restore_test_message ?? undefined} />
-                      {backup.restore_test_output ? <pre className={styles.output}>{backup.restore_test_output}</pre> : null}
+                      <Status tone={test.tone} label={test.label} detail={passed ? tablesChecked(backup.restore_test_message) : (backup.restore_test_message ?? undefined)} />
+                      {!passed && backup.restore_test_output ? <pre className={styles.output}>{backup.restore_test_output}</pre> : null}
                     </div>
                   ) : (
-                    <p className={styles.muted}>Not tested. Test restore restores it into a throwaway container and checks that it opens.</p>
+                    <p className={styles.muted}>Not tested yet. Choose “Test restore” to restore it into a temporary copy and check that it opens.</p>
                   )}
                 </Section>
               </>
@@ -246,6 +225,7 @@ export function BackupDetailView({ backup, restores, restoresLoading = false, ca
             <DetailList items={facts} termWidth="8.5rem" />
           </Section>
         </div>
+        <FileDetails backup={backup} snapshot={snapshot} />
       </div>
       {restoring ? <RestoreDialog backup={backup} kubernetes={Boolean(backup.kubernetes)} onClose={() => setRestoring(false)} /> : null}
       {deleting ? (
@@ -258,7 +238,7 @@ export function BackupDetailView({ backup, restores, restoresLoading = false, ca
           actionLabel="Delete backup of"
           consequences={
             snapshot
-              ? ["The VolumeSnapshot is deleted from the cluster.", "The history keeps a record that it existed."]
+              ? ["The snapshot is deleted from the cluster.", "The history keeps a record that it existed."]
               : [
                   `It’s removed from ${backup.copies.filter((copy) => copy.status === "stored").length === 1 ? "its destination" : `all ${backup.copies.filter((copy) => copy.status === "stored").length} destinations`}.`,
                   "It can’t be restored afterwards.",
@@ -277,9 +257,57 @@ export function BackupDetailView({ backup, restores, restoresLoading = false, ca
   )
 }
 
+// "SELECT 1 ok, 38 tables" → "38 tables checked"; the raw result is in File details.
+function tablesChecked(message: string | null | undefined): string | undefined {
+  const tables = /(\d+) tables?/.exec(message ?? "")
+  return tables ? `${tables[1]} ${tables[1] === "1" ? "table" : "tables"} checked` : undefined
+}
+
 function keyHolders(holders: readonly string[]): string {
-  const words = holders.map((holder) => (holder === "org" ? "Org key" : holder === "recovery" ? "recovery key" : holder))
+  const words = holders.map((holder) => (holder === "org" ? "Organization key" : holder === "recovery" ? "Recovery key" : holder))
   return words.length ? words.join(", ") : "—"
+}
+
+// The technical facts last: the stored files with their fingerprints, the backup’s ID and where it sits in Kubernetes.
+function FileDetails({ backup, snapshot }: { backup: Backup; snapshot: boolean }) {
+  const claim = backup.kubernetes?.claim
+  const snapshotName = backup.kubernetes?.snapshot
+  return (
+    <Disclosure title="File details">
+      <DetailList
+        termWidth="8.5rem"
+        items={[
+          { term: "Backup ID", value: <Copyable value={backup.id} label="backup ID" /> },
+          ...(claim ? [{ term: "Storage claim", value: <span className={styles.mono}>{claim}</span> }] : []),
+          ...(snapshotName ? [{ term: "Snapshot", value: <span className={styles.mono}>{`${snapshotName}${backup.kubernetes?.snapshot_class ? ` (${backup.kubernetes.snapshot_class})` : ""}`}</span> }] : []),
+        ]}
+      />
+      {snapshot ? null : (
+        <>
+          {backup.restore_test_status === "passed" && (backup.restore_test_message || backup.restore_test_output) ? (
+            <div className={styles.stack}>
+              <p className={styles.note}>Restore test result</p>
+              {backup.restore_test_message ? <pre className={styles.output}>{backup.restore_test_message}</pre> : null}
+              {backup.restore_test_output ? <pre className={styles.output}>{backup.restore_test_output}</pre> : null}
+            </div>
+          ) : null}
+          <DataTable<BackupArtifact>
+            label="Files"
+            dense
+            rows={backup.artifacts}
+            rowKey={(row) => row.name}
+            empty="No files yet."
+            columns={[
+              { key: "name", header: "File", cell: (row) => <StackedCell primary={<span className="mono">{row.name}</span>} secondary={`${formatSize(row.plaintext_size)} · ${row.content_type}`} /> },
+              { key: "stored", header: "Fingerprint (SHA-256) as stored", cell: (row) => <Copyable value={row.stored_sha256} label={`SHA-256 fingerprint of the stored ${row.name}`} display={`${row.stored_sha256.slice(0, 16)}…`} /> },
+              { key: "plain", header: "Fingerprint (SHA-256) once opened", cell: (row) => <Copyable value={row.plaintext_sha256} label={`SHA-256 fingerprint of ${row.name} once opened`} display={`${row.plaintext_sha256.slice(0, 16)}…`} />, hideOnNarrow: true },
+            ]}
+          />
+          <p className={styles.note}>The stored fingerprint can be checked without any key. The other one is checked after the file is opened.</p>
+        </>
+      )}
+    </Disclosure>
+  )
 }
 
 export function RestoresTable({ rows, loading = false, now, empty, showBackup = false }: { rows: readonly Restore[]; loading?: boolean; now?: number; empty: string; showBackup?: boolean }) {
@@ -313,7 +341,7 @@ export function RestoresTable({ rows, loading = false, now, empty, showBackup = 
             return <Status tone={row.recovery ? "warning" : status.tone} label={status.label} detail={detail} />
           },
         },
-        { key: "safety", header: "Safety backup", cell: (row) => (row.safety_backup_id ? <Link className="link" href={backupRoutes.backup(row.safety_backup_id)}>Kept</Link> : <span className={styles.faint}>—</span>), hideOnNarrow: true },
+        { key: "safety", header: "Safety backup", cell: (row) => (row.safety_backup_id ? <Link className="link" href={backupRoutes.backup(row.safety_backup_id)}>Open</Link> : <span className={styles.faint}>—</span>), hideOnNarrow: true },
       ]}
     />
   )

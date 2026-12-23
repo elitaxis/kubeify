@@ -206,7 +206,7 @@ fn node_status(n: &ClusterNode) -> NodeStatus {
             "installing" => "Installing",
             "failed" => "Install failed",
             "removing" => "Leaving the cluster",
-            _ => "Not reporting",
+            _ => "No recent reports",
         };
         return NodeStatus {
             health: core_cluster::status::Health::Failing,
@@ -577,7 +577,7 @@ fn check_name(fields: &mut Fields, name: &str) {
         fields.push(
             "name",
             "invalid_cluster_name",
-            "lowercase letters, digits and '-', at most 40 characters",
+            "Use up to 40 lowercase letters, numbers or hyphens.",
         );
     }
 }
@@ -589,7 +589,7 @@ fn check_storage_class(fields: &mut Fields, sc: Option<&str>) {
         fields.push(
             "default_storage_class",
             "invalid_name",
-            "not a valid StorageClass name",
+            "Enter a valid storage class name.",
         );
     }
 }
@@ -602,7 +602,7 @@ fn check_cidr(fields: &mut Fields, field: &str, v: Option<&str>) -> Option<ipnet
             fields.push(
                 field,
                 "invalid_cidr",
-                "a network in CIDR notation, /24 or larger",
+                "Enter a network range in CIDR format, /24 or larger.",
             );
             None
         }
@@ -614,7 +614,7 @@ fn check_metallb(fields: &mut Fields, addresses: &[String]) {
         fields.push(
             "metallb_addresses",
             "required",
-            "MetalLB needs at least one address range",
+            "Add at least one address range for MetalLB.",
         );
     }
     for a in addresses {
@@ -627,7 +627,7 @@ fn check_metallb(fields: &mut Fields, addresses: &[String]) {
             fields.push(
                 "metallb_addresses",
                 "invalid_address_range",
-                format!("'{a}' is not a CIDR or a range (a.b.c.d-a.b.c.e)"),
+                format!("Replace “{a}” with a network range in CIDR format or two addresses separated by a hyphen (a.b.c.d-a.b.c.e)."),
             );
         }
     }
@@ -639,7 +639,7 @@ fn check_mirrors(fields: &mut Fields, mirrors: &BTreeMap<String, Vec<String>>) {
             fields.push(
                 "registry_mirrors",
                 "invalid_mirror",
-                format!("'{host}' needs a host and endpoints"),
+                format!("Enter a server and connection addresses for “{host}”."),
             );
         }
         for e in endpoints {
@@ -647,7 +647,7 @@ fn check_mirrors(fields: &mut Fields, mirrors: &BTreeMap<String, Vec<String>>) {
                 fields.push(
                     "registry_mirrors",
                     "invalid_mirror",
-                    format!("'{e}' is not an https:// URL"),
+                    format!("Use an address starting with https:// instead of “{e}”."),
                 );
             }
         }
@@ -672,23 +672,19 @@ async fn plan_nodes(
         existing.iter().map(|n| n.name.clone()).collect();
     let mut out = Vec::new();
     if specs.is_empty() {
-        fields.push("nodes", "required", "add at least one server");
+        fields.push("nodes", "required", "Add at least one server.");
     }
     for (i, spec) in specs.iter().enumerate() {
         let field = format!("nodes[{i}]");
         if !seen.insert(spec.server_id) {
-            fields.push(
-                &field,
-                "duplicate_server",
-                "a server can be a node only once",
-            );
+            fields.push(&field, "duplicate_server", "Add each server only once.");
             continue;
         }
         let Some(server) = servers_db::get_server(&state.pool, ServerId::from_uuid(spec.server_id))
             .await?
             .filter(|s| s.removed_at.is_none())
         else {
-            fields.push(&field, "unknown_server", "no such server in the pool");
+            fields.push(&field, "unknown_server", "Choose an available server.");
             continue;
         };
         if let Some(n) = db::node_of_server(&state.pool, server.id).await? {
@@ -698,7 +694,7 @@ async fn plan_nodes(
             fields.push(
                 &field,
                 "server_in_cluster",
-                format!("{} is already a node of cluster {cluster}", server.name),
+                format!("{} already belongs to cluster {cluster}.", server.name),
             );
             continue;
         }
@@ -706,14 +702,14 @@ async fn plan_nodes(
             fields.push(
                 &field,
                 "server_offline",
-                format!("{} is not online", server.name),
+                format!("{} is offline. Reconnect it first.", server.name),
             );
         }
         if k3s::Arch::parse(&server.arch).is_none() {
             fields.push(
                 &field,
                 "unsupported_arch",
-                format!("k3s does not run on {}", server.arch),
+                format!("You can’t run k3s on {}.", server.arch),
             );
         }
         let ingress = spec.ingress.unwrap_or(!server.is_control_plane);
@@ -722,8 +718,7 @@ async fn plan_nodes(
                 &field,
                 "control_plane_host_ingress",
                 format!(
-                    "{} runs the control plane, whose Traefik owns port 443; it cannot answer for \
-                     the cluster's ingress",
+                    "{} runs the main Kubeify web router on port 443 and can’t handle the cluster’s web traffic.",
                     server.name
                 ),
             );
@@ -732,7 +727,7 @@ async fn plan_nodes(
             fields.push(
                 &field,
                 "invalid_node_name",
-                "the server name gives no valid node name",
+                "Choose a server name that can be used in a cluster.",
             );
             continue;
         };
@@ -770,7 +765,7 @@ async fn plan_nodes(
             fields.push(
                 &format!("{field}.labels"),
                 "reserved_label",
-                "this label is set by Kubeify or Kubernetes",
+                "Kubeify or Kubernetes manages this label. Choose another one.",
             );
         }
         out.push(PlannedNode {
@@ -810,7 +805,7 @@ async fn node_dedication(
                 return Err(ApiError::invalid_field(
                     "nodes",
                     "servers_dedicated_to_different_orgs",
-                    "the servers are dedicated to different orgs; a cluster's nodes share one dedication",
+                    "Choose servers reserved for the same organization. All servers in a cluster must share this setting.",
                 ));
             }
             orgs.into_iter().next()
@@ -825,8 +820,7 @@ async fn node_dedication(
                 &format!("nodes[{i}]"),
                 "server_builds_only",
                 format!(
-                    "{} is a dedicated build server and runs builds only; change its purpose in \
-                     Servers before adding it to a cluster",
+                    "Server {} only runs builds. Change its purpose in Servers before adding it to a cluster.",
                     s.name
                 ),
             );
@@ -869,7 +863,7 @@ async fn insert_nodes(
             Ok(_) => {}
             Err(e) if e.unique_violation().is_some() => {
                 return Err(CoreError::Conflict(format!(
-                    "server {} joined another cluster meanwhile",
+                    "Server {} just joined another cluster. Choose another server.",
                     p.spec.server_id
                 ))
                 .into());
@@ -900,7 +894,7 @@ pub async fn provision_cluster(
     caller.authorize_instance(InstancePermission::Servers)?;
     if state.agents.is_none() {
         return Err(CoreError::Unavailable(
-            "agent endpoints are disabled on this control plane".into(),
+            "Server connections are turned off. Ask a Kubeify admin to enable them.".into(),
         )
         .into());
     }
@@ -915,7 +909,7 @@ pub async fn provision_cluster(
         fields.push(
             "version",
             "unknown_k3s_version",
-            "not a version in the pinned catalogue",
+            "Choose a version from the available list.",
         );
     }
     let lb = req.load_balancer.unwrap_or(LoadBalancer::Servicelb);
@@ -923,7 +917,7 @@ pub async fn provision_cluster(
         LoadBalancer::External => fields.push(
             "load_balancer",
             "invalid_load_balancer",
-            "provisioned clusters use servicelb or metallb",
+            "For clusters set up by Kubeify, choose ServiceLB or MetalLB.",
         ),
         LoadBalancer::Metallb => check_metallb(&mut fields, &req.metallb_addresses),
         LoadBalancer::Servicelb => {}
@@ -937,7 +931,7 @@ pub async fn provision_cluster(
         fields.push(
             "service_cidr",
             "overlapping_networks",
-            "the pod and service networks overlap",
+            "Choose separate address ranges for app copies and services.",
         );
     }
     if let Some(mesh) = kubeify_db::mesh::settings(&state.pool)
@@ -950,7 +944,7 @@ pub async fn provision_cluster(
                 fields.push(
                     f,
                     "overlapping_networks",
-                    format!("overlaps the mesh ({mesh})"),
+                    format!("Choose a range outside the private network ({mesh})."),
                 );
             }
         }
@@ -1049,7 +1043,7 @@ pub async fn provision_cluster(
         id,
         None,
         "info",
-        &format!("Provisioning k3s {version} on {} node(s)", planned.len()),
+        &format!("Setting up k3s {version}. Servers: {}.", planned.len()),
     )
     .await?;
     m.commit(
@@ -1230,15 +1224,19 @@ async fn own_ingress_problem(
                     .any(|v| v.name == "v1alpha1" && v.served) => {}
             Ok(Some(_)) => {
                 return Some(format!(
-                    "the cluster's {name} CRD does not serve traefik.io/v1alpha1, which Kubeify's routes use"
+                    "The cluster’s web router needs to support traefik.io/v1alpha1 for {name}"
                 ));
             }
             Ok(None) => {
                 return Some(format!(
-                    "the cluster has no {name} CRD: Kubeify's routes need Traefik's Kubernetes CRD provider (traefik.io/v1alpha1)"
+                    "The cluster’s web router needs {name} from Traefik’s Kubernetes provider (traefik.io/v1alpha1)"
                 ));
             }
-            Err(e) => return Some(format!("cannot read the cluster's CRDs: {e}")),
+            Err(e) => {
+                return Some(format!(
+                    "Kubeify couldn’t check the cluster’s web traffic support. Details: {e}"
+                ));
+            }
         }
     }
     let pods: kube::Api<k8s_openapi::api::core::v1::Pod> =
@@ -1260,10 +1258,10 @@ async fn own_ingress_problem(
             })
         }),
         Ok(_) => Some(format!(
-            "no Traefik pod (app.kubernetes.io/name=traefik) runs in namespace {namespace}"
+            "The cluster’s web router isn’t running in {namespace} with the label app.kubernetes.io/name=traefik"
         )),
         Err(e) => Some(format!(
-            "cannot list the pods of namespace {namespace}: {e}"
+            "Kubeify couldn’t list running copies in {namespace}. Details: {e}"
         )),
     }
 }
@@ -1305,10 +1303,10 @@ async fn probe_import(
         .map_err(|e| ApiError::from(CoreError::from(e)))?;
     let version = tokio::time::timeout(Duration::from_secs(15), client.apiserver_version())
         .await
-        .map_err(|_| unreachable_field("the API server did not answer within 15 s".into()))?
+        .map_err(|_| unreachable_field("The cluster didn’t respond within 15 seconds. Check the connection.".into()))?
         .map_err(|e| {
             unreachable_field(format!(
-                "the API server refused the connection or the credentials: {e}"
+                "The cluster refused the connection. Check the address and sign-in details. Details: {e}"
             ))
         })?;
     let caps = crate::clusters::health::capabilities(&client).await;
@@ -1316,8 +1314,7 @@ async fn probe_import(
         return Err(ApiError::invalid_field(
             "kubeconfig",
             "insufficient_permissions",
-            "these credentials cannot list nodes; Kubeify needs at least that (cluster-admin is \
-             recommended to deploy workloads)",
+            "These sign-in details don’t let Kubeify list servers. Grant at least that permission. To deploy apps, cluster-admin is recommended.",
         ));
     }
     if let Some((ns, class)) = own_ingress
@@ -1327,7 +1324,7 @@ async fn probe_import(
             "install_ingress",
             "ingress_not_compatible",
             format!(
-                "Kubeify cannot route through the cluster's own ingress controller: {why}; install Kubeify's Traefik instead (install_ingress: true)"
+                "Kubeify can’t use the cluster’s web router. Install Kubeify’s web router instead (install_ingress: true). Details: {why}"
             ),
         ));
     }
@@ -1378,14 +1375,14 @@ pub async fn import_cluster(
             fields.push(
                 "ingress_namespace",
                 "required",
-                "the namespace of the cluster's own Traefik is required without Kubeify's ingress",
+                "Enter the namespace for the cluster’s existing web router (Traefik).",
             );
         }
         if !valid_class(class) {
             fields.push(
                 "ingress_class",
                 "required",
-                "the ingress class of the cluster's own Traefik is required without Kubeify's ingress",
+                "Enter the ingress class for the cluster’s existing web router (Traefik).",
             );
         }
         Some((ns.to_owned(), class.to_owned()))
@@ -1472,9 +1469,7 @@ pub async fn import_cluster(
             &mut *m.conn(),
             id,
             "pending",
-            &format!(
-                "Kubeify's ingress controller is not installed: routes use the cluster's own Traefik (namespace {ns}, class {class})"
-            ),
+            &format!("This cluster uses its own web router (Traefik in {ns}, class {class})."),
         )
         .await?;
     } else {
@@ -1540,7 +1535,7 @@ pub async fn replace_kubeconfig(
     let c = load(&state, cluster_id).await?;
     if c.kind != "imported" {
         return Err(CoreError::Conflict(
-            "Kubeify manages the credentials of clusters it provisioned".into(),
+            "Kubeify manages sign-in details for clusters it sets up.".into(),
         )
         .into());
     }
@@ -1628,7 +1623,7 @@ pub async fn update_cluster(
             fields.push(
                 "longhorn",
                 "not_supported",
-                "install Longhorn on imported clusters yourself; Kubeify uses its StorageClass",
+                "Install Longhorn yourself on imported clusters. Kubeify uses its storage class.",
             );
             c.longhorn.clone()
         }
@@ -1637,7 +1632,7 @@ pub async fn update_cluster(
             fields.push(
                 "longhorn",
                 "not_supported",
-                "removing Longhorn deletes its volumes; uninstall it by hand",
+                "Removing Longhorn deletes its storage volumes. You must uninstall it manually.",
             );
             c.longhorn.clone()
         }
@@ -1652,7 +1647,7 @@ pub async fn update_cluster(
             fields.push(
                 "metallb_addresses",
                 "not_supported",
-                "this cluster does not use MetalLB",
+                "This cluster doesn’t use MetalLB.",
             );
             c.metallb_addresses.clone()
         }
@@ -1756,8 +1751,7 @@ pub async fn delete_cluster(
         return Err(reason(
             kubeify_core::ErrorCode::Conflict,
             format!(
-                "{} environment(s) deploy to this cluster; move them back to Docker mode (or to \
-                 another cluster) first",
+                "Move all environments using this cluster ({}) to Docker mode or another cluster first.",
                 envs.len()
             ),
             "cluster_in_use",
@@ -1767,9 +1761,11 @@ pub async fn delete_cluster(
     db::lock_cluster(m.conn(), c.id).await?;
     if c.kind == "imported" {
         if let Some(op) = db::active_operation(&mut *m.conn(), c.id).await? {
-            return Err(
-                CoreError::Conflict(format!("a {} operation is in progress", op.kind)).into(),
-            );
+            return Err(CoreError::Conflict(format!(
+                "Wait for the current cluster operation ({}) to finish.",
+                op.kind
+            ))
+            .into());
         }
         db::remove_all_nodes(&mut *m.conn(), c.id).await?;
         db::mark_deleted(&mut *m.conn(), c.id).await?;
@@ -1799,8 +1795,7 @@ fn require_k3s(c: &Cluster) -> Result<(), ApiError> {
     } else {
         Err(reason(
             kubeify_core::ErrorCode::Conflict,
-            "the nodes of an imported cluster are read-only in Kubeify; manage them where the \
-             cluster is run",
+            "Manage the servers of an imported cluster where it runs. Kubeify can only view them.",
             "imported_cluster",
         ))
     }
@@ -1836,7 +1831,7 @@ pub async fn add_nodes(
     let c = load(&state, cluster_id).await?;
     require_k3s(&c)?;
     if !c.has_credentials {
-        return Err(CoreError::Conflict("the cluster is not provisioned yet".into()).into());
+        return Err(CoreError::Conflict("Wait for cluster setup to finish.".into()).into());
     }
     let existing = db::list_nodes(&state.pool, c.id).await?;
     let mut fields = Fields::default();
@@ -2152,7 +2147,10 @@ pub async fn update_node(
     let c = load(&state, cluster_id).await?;
     require_k3s(&c)?;
     if c.load_balancer != "servicelb" {
-        return Err(CoreError::Conflict("ingress nodes apply to ServiceLB clusters".into()).into());
+        return Err(CoreError::Conflict(
+            "Only ServiceLB clusters let you choose servers for web traffic.".into(),
+        )
+        .into());
     }
     let node = load_node(&state, &c, &name).await?;
     if req.ingress
@@ -2164,7 +2162,7 @@ pub async fn update_node(
         return Err(ApiError::invalid_field(
             "ingress",
             "control_plane_host_ingress",
-            "this server runs the control plane, whose Traefik owns port 443",
+            "The main Kubeify web router already uses port 443 on this server.",
         ));
     }
     let client = kube_access::client(&state, c.id).await?;
@@ -2304,14 +2302,14 @@ pub async fn cancel_operation(
             })
         })?;
     if !matches!(o.state.as_str(), "queued" | "running") {
-        return Err(CoreError::Conflict("the operation already finished".into()).into());
+        return Err(CoreError::Conflict("This operation has already finished.".into()).into());
     }
     if let Some(job) = o.job_id {
         state
             .queue
             .cancel(
                 kubeify_core::JobId::from_uuid(job),
-                Some("cancelled by an administrator"),
+                Some("An administrator cancelled this operation."),
             )
             .await?;
     }
@@ -2320,7 +2318,7 @@ pub async fn cancel_operation(
             &state.pool,
             o.id,
             "cancelled",
-            Some("cancelled before it started"),
+            Some("Cancelled before starting."),
         )
         .await?;
     }
@@ -2458,8 +2456,7 @@ pub async fn set_environment_runtime(
         return Err(reason(
             kubeify_core::ErrorCode::Conflict,
             format!(
-                "the environment has {count} resource(s); its runtime can change only while it is \
-                 empty (create a new environment on the other target and move the resources)"
+                "Only empty environments can change where apps run. Create an environment on the new target and move the resources there ({count} in total)."
             ),
             "environment_has_resources",
         ));
@@ -2472,9 +2469,7 @@ pub async fn set_environment_runtime(
         return Err(reason(
             kubeify_core::ErrorCode::Conflict,
             format!(
-                "the environment has {deleted} deleted resource(s) that can still be restored; \
-                 its runtime can change once they are purged (purge them, or wait until their \
-                 recovery window ends)"
+                "This environment still has {deleted} recoverable resources. Wait for the recovery period to end or permanently delete them before changing where apps run."
             ),
             "environment_has_deleted_resources",
         ));
@@ -2489,7 +2484,7 @@ pub async fn set_environment_runtime(
             if !kube_access::runs_workloads(&c) {
                 return Err(reason(
                     kubeify_core::ErrorCode::Conflict,
-                    format!("cluster {} cannot run workloads yet ({})", c.name, c.status),
+                    format!("Cluster {} can’t run apps yet ({}).", c.name, c.status),
                     "cluster_not_ready",
                 ));
             }
@@ -2498,7 +2493,7 @@ pub async fn set_environment_runtime(
             if c.dedicated_org_id.is_some_and(|o| o != env.org_id) {
                 return Err(reason(
                     kubeify_core::ErrorCode::Conflict,
-                    format!("cluster {} is dedicated to another org", c.name),
+                    format!("Cluster {} is reserved for another organization.", c.name),
                     "cluster_dedicated",
                 ));
             }
@@ -2521,7 +2516,7 @@ pub async fn set_environment_runtime(
             let ns = chosen.ok_or_else(|| {
                 reason(
                     kubeify_core::ErrorCode::Conflict,
-                    "every namespace name for this environment is taken on the cluster".to_owned(),
+                    "The cluster has no available names for this environment.".to_owned(),
                     "namespace_taken",
                 )
             })?;

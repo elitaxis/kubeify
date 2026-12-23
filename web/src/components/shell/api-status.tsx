@@ -9,9 +9,9 @@ type Health = "checking" | "ok" | "unreachable"
 const POLL_MS = 30_000
 
 const view: Record<Health, { tone: StatusTone; label: string }> = {
-  checking: { tone: "idle", label: "Checking API…" },
-  ok: { tone: "success", label: "API connected" },
-  unreachable: { tone: "danger", label: "API unreachable" },
+  checking: { tone: "idle", label: "Checking the connection…" },
+  ok: { tone: "success", label: "Connected to Kubeify" },
+  unreachable: { tone: "danger", label: "Can’t reach Kubeify" },
 }
 
 async function probe(signal: AbortSignal): Promise<Health> {
@@ -29,7 +29,7 @@ async function probe(signal: AbortSignal): Promise<Health> {
   }
 }
 
-// `quiet` (the sidebar): says nothing while the API answers, and "API unreachable" when it stops (the dot alone on
+// `quiet` (the sidebar): says nothing while Kubeify answers, and "Can’t reach Kubeify" when it stops (the dot alone on
 // the rail, the words kept for screen readers in `textClassName`). The live region is always there, so the change
 // is announced.
 export function ApiStatus({ className, quiet = false, textClassName }: { className?: string; quiet?: boolean; textClassName?: string }) {

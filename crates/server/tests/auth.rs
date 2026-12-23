@@ -1266,7 +1266,7 @@ async fn api_tokens_are_scoped_hashed_and_revocable() {
     assert!(
         mails
             .iter()
-            .any(|m| m.data.contains("A new API token was created"))
+            .any(|m| m.data.contains("New API token for your Kubeify account"))
     );
 
     // Garbage, revoked and expired tokens are 401 invalid_token.
@@ -2042,9 +2042,9 @@ async fn adding_a_sign_in_factor_needs_reauthentication() {
         .expect(200);
     let mails = smtp.wait_for(1).await;
     assert!(
-        mails
-            .iter()
-            .any(|m| m.data.contains("A new sign-in method was added")),
+        mails.iter().any(|m| m
+            .data
+            .contains("Your Kubeify account has a new way to sign in")),
         "no notice: {mails:?}"
     );
 
@@ -2070,9 +2070,9 @@ async fn adding_a_sign_in_factor_needs_reauthentication() {
         .expect(201);
     let mails = smtp.wait_for(before + 1).await;
     assert!(
-        mails[before..]
-            .iter()
-            .any(|m| m.data.contains("A new sign-in method was added")),
+        mails[before..].iter().any(|m| m
+            .data
+            .contains("Your Kubeify account has a new way to sign in")),
         "no notice: {mails:?}"
     );
     env.server.shutdown().await;

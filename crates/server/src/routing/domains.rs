@@ -248,7 +248,7 @@ pub async fn prepare(
         errors.push(field(
             "upstream_insecure_skip_verify",
             "unsupported_in_kubernetes",
-            "Kubernetes environments verify HTTPS backends' certificates; give the backend a certificate its cluster trusts",
+            "Kubernetes checks HTTPS certificates. Use a certificate the cluster trusts for the app.",
         ));
     }
     if r.kind == "volume" {
@@ -278,7 +278,7 @@ pub async fn prepare(
             errors.push(field(
                 &format!("basic_auth/{i}/username"),
                 "username_invalid",
-                "letters, digits and . _ @ - only, at most 64",
+                "Use up to 64 letters, numbers or these characters: . _ @ -",
             ));
             continue;
         }
@@ -286,7 +286,7 @@ pub async fn prepare(
             errors.push(field(
                 &format!("basic_auth/{i}/username"),
                 "duplicate",
-                "listed twice",
+                "Remove the duplicate entry.",
             ));
             continue;
         }
@@ -316,7 +316,7 @@ pub async fn prepare(
                     errors.push(field(
                         &format!("basic_auth/{i}/password"),
                         "required",
-                        "a new user needs a password",
+                        "Enter a password for the new user.",
                     ));
                     continue;
                 }
@@ -384,12 +384,16 @@ pub async fn hash_users(
             errors.push(field(
                 &at("username"),
                 "username_invalid",
-                "letters, digits and . _ @ - only, at most 64",
+                "Use up to 64 letters, numbers or these characters: . _ @ -",
             ));
             continue;
         }
         if names.contains(&u.username) {
-            errors.push(field(&at("username"), "duplicate", "listed twice"));
+            errors.push(field(
+                &at("username"),
+                "duplicate",
+                "Remove the duplicate entry.",
+            ));
             continue;
         }
         let line = match u.password.as_deref() {
@@ -418,7 +422,7 @@ pub async fn hash_users(
                     errors.push(field(
                         &at("password"),
                         "required",
-                        "a new user needs a password",
+                        "Enter a password for the new user.",
                     ));
                     continue;
                 }
@@ -514,14 +518,14 @@ pub async fn check_middleware_list(
         errors.push(field(
             "middlewares",
             "database_domain",
-            "a database's domain only names its public port: no HTTP middlewares",
+            "Database domains only point to a public port. You can’t add web access rules.",
         ));
     }
     if list.len() > MAX_PER_DOMAIN {
         errors.push(field(
             "middlewares",
             "too_many",
-            format!("at most {MAX_PER_DOMAIN} middlewares per domain"),
+            format!("Use up to {MAX_PER_DOMAIN} access rules per domain."),
         ));
     }
     for (i, id) in list.iter().enumerate() {
@@ -529,7 +533,7 @@ pub async fn check_middleware_list(
             errors.push(field(
                 &format!("middlewares/{i}"),
                 "duplicate",
-                "listed twice",
+                "Remove the duplicate entry.",
             ));
             continue;
         }
@@ -538,7 +542,7 @@ pub async fn check_middleware_list(
             _ => errors.push(field(
                 &format!("middlewares/{i}"),
                 "not_found",
-                "no such middleware in this organization",
+                "Choose an access rule from this organization.",
             )),
         }
     }
@@ -585,7 +589,7 @@ async fn database_domain_target(
     {
         return Err(conflict(
             "database_domain_unsupported",
-            "databases in Kubernetes environments cannot have a domain yet".to_owned(),
+            "Databases in Kubernetes environments don’t support domains yet.".to_owned(),
         ));
     }
     Ok(engine.public_port())
@@ -608,7 +612,7 @@ async fn database_domain_rules(
     {
         return Err(conflict(
             "database_private",
-            "a database gets a domain only while it is public: turn public access on first (its domain names the public port)",
+            "A database domain points to its public port. Turn on public access first.",
         ));
     }
     if db::list_for_resource(&mut *conn, r.id)
@@ -618,7 +622,7 @@ async fn database_domain_rules(
     {
         return Err(conflict(
             "database_domain_exists",
-            "a database has at most one domain: change or remove the one it has",
+            "A database can have one domain. Change or remove the current one first.",
         ));
     }
     Ok(())
@@ -661,14 +665,14 @@ pub fn database_domain_errors(req: &DomainRequest) -> Vec<FieldError> {
         field(
             f,
             "database_domain",
-            "a database's domain only names its public port: no HTTP routing options",
+            "Database domains only point to a public port. You can’t set web traffic options.",
         )
     };
     if c.hostname.starts_with("*.") {
         errors.push(field(
             "hostname",
             "database_domain",
-            "a database's domain is one name, not a wildcard",
+            "Enter one database domain without a wildcard.",
         ));
     }
     if c.path_prefix != "/" {
@@ -710,7 +714,7 @@ pub fn database_domain_errors(req: &DomainRequest) -> Vec<FieldError> {
 }
 
 fn taken(what: &str) -> CoreError {
-    CoreError::Conflict(format!("{what} is already in use"))
+    CoreError::Conflict(format!("{what} is already in use. Choose another address."))
 }
 
 /// The wildcard that would cover `name` (`a.b.c` → `*.b.c`), if any.
@@ -813,24 +817,26 @@ async fn ownership(
         for p in &reserved {
             if wildcard_covers(name, p) && !may_cover_instance {
                 return conflict(format!(
-                    "'{name}' would cover '{p}', a name of this Kubeify instance (panel domain or public address)"
+                    "“{name}” would include “{p}”, which this Kubeify uses for its dashboard or public address."
                 ));
             }
         }
         if instance_base == Some(base) {
             return conflict(format!(
-                "'{name}' is where this Kubeify instance generates names for every organization"
+                "This Kubeify uses “{name}” for generated addresses. Choose another domain."
             ));
         }
         if db::other_org_with_base(&mut *conn, base, org)
             .await?
             .is_some()
         {
-            return conflict(format!("'{name}' is another organization's wildcard base"));
+            return conflict(format!(
+                "Another organization uses “{name}” for generated addresses."
+            ));
         }
         if let Some(other) = db::other_org_name_under(&mut *conn, base, org).await? {
             return conflict(format!(
-                "'{name}' would cover '{other}', which another organization uses"
+                "“{name}” would include another organization’s domain, “{other}”."
             ));
         }
         // A customer domain (n79) is routed by exact name, which outranks
@@ -840,26 +846,28 @@ async fn ownership(
             kubeify_db::custom_hostnames::other_org_under(&mut *conn, base, org).await?
         {
             return conflict(format!(
-                "'{name}' would cover '{other}', a customer domain of another organization's app"
+                "“{name}” would include another organization’s customer domain, “{other}”."
             ));
         }
         return Ok(());
     }
     if reserved.contains(&name) {
         return conflict(format!(
-            "'{name}' is a name of this Kubeify instance (panel domain or public address)"
+            "This Kubeify already uses “{name}” for its dashboard or public address."
         ));
     }
     if instance_base == Some(name) {
         return conflict(format!(
-            "'{name}' is this Kubeify instance's wildcard base for generated names"
+            "This Kubeify uses “{name}” for generated addresses. Choose another domain."
         ));
     }
     if db::other_org_with_base(&mut *conn, name, org)
         .await?
         .is_some()
     {
-        return conflict(format!("'{name}' is another organization's wildcard base"));
+        return conflict(format!(
+            "Another organization uses “{name}” for generated addresses."
+        ));
     }
     let Some(wildcard) = covering_wildcard(name) else {
         return Ok(());
@@ -870,13 +878,13 @@ async fn ownership(
         .any(|d| d.org_id != org)
     {
         return conflict(format!(
-            "'{name}' is covered by another organization's wildcard domain"
+            "Another organization’s wildcard domain includes “{name}”."
         ));
     }
     let parent = &wildcard[2..];
     if instance_base == Some(parent) && !routed_here {
         return conflict(format!(
-            "'{name}' is under '{parent}', where this Kubeify instance generates names; pick a name outside it"
+            "Choose a domain outside “{parent}”. This Kubeify generates addresses there, including “{name}”."
         ));
     }
     if db::other_org_with_base(&mut *conn, parent, org)
@@ -884,7 +892,7 @@ async fn ownership(
         .is_some()
     {
         return conflict(format!(
-            "'{name}' is under another organization's wildcard base"
+            "Another organization generates addresses under a domain that includes “{name}”."
         ));
     }
     Ok(())
@@ -928,17 +936,16 @@ pub async fn check_certificate_names(
         let aliased = db::alias_owners(&mut *conn, name).await?;
         if routed.iter().chain(aliased.iter()).any(|d| d.org_id != org) {
             return Err(CoreError::Conflict(format!(
-                "'{name}' is routed by another organization; only it can order a certificate for \
-                 that name"
+                "Only the organization handling traffic for “{name}” can request its certificate."
             )));
         }
         let routed_here = !routed.is_empty() || !aliased.is_empty();
         ownership(conn, org, name, &settings, public_host, routed_here, false)
             .await
             .map_err(|e| match e {
-                CoreError::Conflict(m) => {
-                    CoreError::Conflict(format!("no certificate for '{name}': {m}"))
-                }
+                CoreError::Conflict(m) => CoreError::Conflict(format!(
+                    "Kubeify couldn’t get a certificate for “{name}”. Details: {m}"
+                )),
                 other => other,
             })?;
     }
@@ -963,7 +970,7 @@ pub async fn check_instance_name(conn: &mut PgConnection, name: &str) -> Result<
         || !db::alias_owners(&mut *conn, name).await?.is_empty()
     {
         return conflict(format!(
-            "'{name}' is already routed to an app; remove that domain first"
+            "An app uses “{name}”. Remove the domain from that app first."
         ));
     }
     // A customer domain (n79) of an org's app has that exact name (Sol
@@ -973,13 +980,13 @@ pub async fn check_instance_name(conn: &mut PgConnection, name: &str) -> Result<
         .is_some()
     {
         return conflict(format!(
-            "'{name}' is a customer domain of an organization's app; remove it there first"
+            "An app uses “{name}” as a customer domain. Remove it there first."
         ));
     }
     if let Some(w) = &wildcard {
         if !db::by_hostname(&mut *conn, w).await?.is_empty() {
             return conflict(format!(
-                "'{name}' is covered by an organization's wildcard domain '{w}'; it would be served by that organization"
+                "“{name}” falls under another organization’s wildcard domain “{w}”. That organization would receive the traffic."
             ));
         }
         // One label under an org's base: fine on a single-org instance
@@ -988,13 +995,15 @@ pub async fn check_instance_name(conn: &mut PgConnection, name: &str) -> Result<
             && kubeify_db::tenancy::count_orgs(&mut *conn).await? > 1
         {
             return conflict(format!(
-                "'{name}' is under an organization's wildcard base '{}'",
+                "An organization generates addresses under “{}”, including “{name}”.",
                 &w[2..]
             ));
         }
     }
     if db::any_org_with_base(&mut *conn, name).await? {
-        return conflict(format!("'{name}' is an organization's wildcard base"));
+        return conflict(format!(
+            "An organization uses “{name}” for generated addresses."
+        ));
     }
     Ok(())
 }
@@ -1021,23 +1030,25 @@ pub async fn check_instance_base(
         || !db::alias_owners(&mut *conn, base).await?.is_empty()
     {
         return conflict(format!(
-            "'{base}' is an organization's domain; pick a base no organization uses"
+            "An organization uses “{base}”. Choose an unused domain."
         ));
     }
     if !db::by_hostname(&mut *conn, &wildcard).await?.is_empty() {
         return conflict(format!(
-            "an organization has the wildcard domain '{wildcard}': it would serve the generated names"
+            "An organization’s wildcard domain “{wildcard}” would receive traffic for the generated addresses."
         ));
     }
     if db::any_org_with_base(&mut *conn, base).await? {
-        return conflict(format!("'{base}' is an organization's wildcard base"));
+        return conflict(format!(
+            "An organization uses “{base}” for generated addresses."
+        ));
     }
     if kubeify_db::custom_hostnames::by_hostname(&mut *conn, base)
         .await?
         .is_some()
     {
         return conflict(format!(
-            "'{base}' is a customer domain of an organization's app; pick a base no organization uses"
+            "An app uses “{base}” as a customer domain. Choose an unused domain."
         ));
     }
     let mut taken = db::names_under(&mut *conn, base, 21).await?;
@@ -1052,7 +1063,7 @@ pub async fn check_instance_base(
     let more = if taken.len() > 20 { ", …" } else { "" };
     let shown: Vec<&str> = taken.iter().take(20).map(String::as_str).collect();
     Ok(vec![format!(
-        "Organizations already use names under {base}: {}{more}. They keep working (exact names come first); generated names avoid them.",
+        "Organizations already use addresses under {base}: {}{more}. These keep working and take priority over generated addresses.",
         shown.join(", ")
     )])
 }
@@ -1071,7 +1082,7 @@ pub async fn check_origin_kept(
     }
     if kubeify_db::custom_hostnames::origin_users(&mut *conn, d.resource_id, &d.hostname).await? {
         return Err(CoreError::Conflict(format!(
-            "'{}' is the origin of this resource's customer domains; switch customer domains off or move them to another domain first",
+            "Customer domains point to “{}”. Turn them off or move them to another address first.",
             d.hostname
         )));
     }
@@ -1090,7 +1101,7 @@ pub async fn check_origin_proxy(
             .await?
     {
         return Err(CoreError::Conflict(format!(
-            "'{}' is the origin of this resource's customer domains, and Cloudflare only sends them to a proxied origin; switch customer domains off or move them to another domain before turning its proxy off",
+            "Customer domains point to “{}” through Cloudflare. Turn them off or move them to another address before switching to direct traffic.",
             d.hostname
         )));
     }
@@ -1148,7 +1159,7 @@ pub async fn check_conflicts(
             .is_some()
         {
             return Err(CoreError::Conflict(format!(
-                "'{n}' is a customer domain of an app (Cloudflare for SaaS); a name is either a domain or a customer domain"
+                "An app already uses “{n}” as a customer domain through Cloudflare for SaaS. It can’t also be a regular domain."
             )));
         }
     }
@@ -1157,7 +1168,7 @@ pub async fn check_conflicts(
             || settings.panel_domain_pending.as_deref() == Some(*n)
     }) {
         return Err(CoreError::Conflict(
-            "this name is the panel domain of this Kubeify instance".into(),
+            "This Kubeify uses that address for the dashboard.".into(),
         ));
     }
     for d in db::by_hostname(&mut *conn, &w.hostname).await? {

@@ -91,7 +91,9 @@ pub async fn start_resources(
                     }
                 }
             }
-            Err(e) => log(format!("cannot list the replicas of {r}: {e}")),
+            Err(e) => log(format!(
+                "Kubeify couldn’t list the copies of {r}. Details: {e}"
+            )),
         }
         out.extend(wait_healthy(docker, std::slice::from_ref(r), wait).await);
     }
@@ -138,7 +140,7 @@ async fn workload_states(docker: &Docker, resources: &[String]) -> Vec<pb::Workl
                 resource_id: r.clone(),
                 container: String::new(),
                 state: "missing".into(),
-                detail: "no replica on this server".into(),
+                detail: "No copies on this server".into(),
             });
         }
         for c in list {

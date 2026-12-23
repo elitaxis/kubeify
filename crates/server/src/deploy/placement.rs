@@ -28,10 +28,7 @@ pub fn builds_only(name: &str) -> ApiError {
     ApiError::invalid_field(
         "placement/server_id",
         "server_builds_only",
-        format!(
-            "{name} is a dedicated build server and runs builds only; choose another server, or \
-             change its purpose in Servers"
-        ),
+        format!("{name} only runs builds. Choose another server or change its purpose in Servers."),
     )
 }
 
@@ -55,7 +52,7 @@ pub async fn pick(
                 Err(ApiError::invalid_field(
                     "placement/server_id",
                     "server_dedicated",
-                    "this server is dedicated to another org",
+                    "This server is reserved for another organization.",
                 ))
             }
             Some(s) if s.removed_at.is_none() && s.purpose == ServerPurpose::Builds => {
@@ -65,7 +62,7 @@ pub async fn pick(
             _ => Err(ApiError::invalid_field(
                 "placement/server_id",
                 "server_unknown",
-                "no such server",
+                "Choose an existing server.",
             )),
         };
     }
@@ -82,9 +79,7 @@ pub async fn pick(
             Ok(s.id)
         }
         _ => Err(conflict(
-            "cannot place the resource: the server picked for it changed while it was being \
-             created (it became a build server, was dedicated to another org or was removed); \
-             try again",
+            "The chosen server was removed, reserved for builds or assigned to another organization. Try again.",
         )),
     }
 }
@@ -137,12 +132,10 @@ async fn pick_automatic(
         });
         if matches!(e, placement::PlacementError::NoServers) && only_builders {
             conflict(
-                "cannot place the resource: every online server is a dedicated build server, \
-                 which runs builds only; add a server that runs apps, or change a server's \
-                 purpose in Servers",
+                "All connected servers only run builds. Add a server that runs apps or change a server’s purpose in Servers.",
             )
         } else {
-            conflict(format!("cannot place the resource: {e}"))
+            conflict(format!("Kubeify couldn’t choose a server. Details: {e}"))
         }
     })
 }
@@ -485,7 +478,7 @@ pub async fn sync_ports(
         }
         let port = port.map_err(|e| match e {
             PortAllocError::Taken(p) => conflict(format!(
-                "host port {p}/{proto} is already in use on this server"
+                "Port {p}/{proto} is already in use on this server. Choose another port."
             )),
             other => conflict(other.to_string()),
         })?;
@@ -501,7 +494,7 @@ pub async fn sync_ports(
         .map_err(|e| {
             if e.unique_violation().is_some() {
                 conflict(format!(
-                    "host port {port}/{proto} is already in use on this server"
+                    "Port {port}/{proto} is already in use on this server. Choose another port."
                 ))
             } else {
                 e.into()

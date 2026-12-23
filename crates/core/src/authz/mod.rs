@@ -606,7 +606,7 @@ pub enum DenyReason {
 
 /// A failed authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("permission denied: requires '{permission}'")]
+#[error("You need the “{permission}” permission.")]
 pub struct Denied {
     /// The permission that was required (`org:delete`, `instance:mail`).
     pub permission: &'static str,
@@ -733,10 +733,10 @@ pub enum RoleChangeError {
     #[error(transparent)]
     Denied(#[from] Denied),
     /// The role grants permissions the actor doesn't hold at that scope.
-    #[error("you cannot grant permissions you do not hold yourself: {}", .0.join(", "))]
+    #[error("You can only grant permissions you have. You’re missing {}.", .0.join(", "))]
     Escalation(Vec<String>),
     /// The change would leave the org without an owner.
-    #[error("an organization must always keep at least one owner")]
+    #[error("Keep at least one owner in the organization.")]
     LastOwner,
 }
 

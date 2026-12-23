@@ -47712,7 +47712,6 @@
         "description": "Registration mode.",
         "enum": [
           "disabled",
-          "invite_only",
           "email_domain",
           "open"
         ]

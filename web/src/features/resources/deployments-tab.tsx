@@ -1,6 +1,5 @@
 "use client"
 
-import { X } from "lucide-react"
 import Link from "next/link"
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
@@ -19,6 +18,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { RollbackDialog } from "@/features/deploy-controls/trigger"
@@ -47,7 +47,7 @@ import {
   resourceHref,
   shortCommit,
   shortDigest,
-  deployBuildLabel,
+  failureSentence,
 } from "./model"
 import { useActorName } from "./actor"
 import { useResourceLinks } from "./links"
@@ -68,10 +68,10 @@ export function DeploymentsTab() {
     return [...deployments, ...older.filter((item) => !seen.has(item.id))]
   }, [deployments, older])
 
-  if (resource.kind === "volume") return <p className={styles.later}>Volumes aren’t deployed; apps that mount them are.</p>
+  if (resource.kind === "volume") return <p className={styles.later}>Storage isn’t deployed. The apps that use it are.</p>
 
   return (
-    <>
+    <div className={styles.stack32}>
       <ResourceRequests orgId={resource.org_id} resourceId={resource.id} />
       <DeploymentTable
         rows={rows}
@@ -94,14 +94,14 @@ export function DeploymentsTab() {
                 }
               }}
             >
-              Load older
+              Load older deployments
             </Button>
           ) : rows.length > 0 ? (
             <span>{rows.length === 1 ? "1 deployment" : `${rows.length} deployments`}</span>
           ) : undefined
         }
       />
-    </>
+    </div>
   )
 }
 
@@ -164,24 +164,28 @@ export function DeploymentTable({
           primary={
             <span className={styles.inline}>
               {deployLabel(row)}
-              {row.source_deployment_id && row.trigger === "rollback" ? <span className={styles.muted}>uses an earlier image</span> : null}
+              {row.source_deployment_id && row.trigger === "rollback" ? <span className={styles.muted}>reuses an earlier version’s image</span> : null}
             </span>
           }
           secondary={
             row.origin
               ? row.origin.kind === "image_update"
                 ? originShort(row.origin)
-                : `${originShort(row.origin)} · ${row.origin.commit.slice(0, 7)}`
+                : `${originShort(row.origin)}, commit ${row.origin.commit.slice(0, 7)}`
               : shortCommit(row.commit)
-                ? `${shortCommit(row.commit)} · ${deployBuildLabel(row)}`
-                : (shortDigest(row.image_digest) ?? row.image ?? undefined)
+                ? `Commit ${shortCommit(row.commit)}${row.builder ? `, built with ${row.builder === "railpack" ? "Automatic (Railpack)" : "Dockerfile"}` : ""}`
+                : row.image
+                  ? `Image ${row.image}`
+                  : row.image_digest
+                    ? `Exact version ${shortDigest(row.image_digest)}`
+                    : undefined
           }
           mono
           hideSecondaryOnNarrow
         />
       ),
     },
-    { key: "by", header: "By", cell: (row) => actor(row), muted: true, hideOnNarrow: true, sortValue: (row) => row.requested_label },
+    { key: "by", header: "Started by", cell: (row) => actor(row), muted: true, hideOnNarrow: true, sortValue: (row) => row.requested_label },
     { key: "when", header: "When", cell: (row) => formatRelative(row.created_at, now || undefined), muted: true, sortValue: (row) => row.created_at, hideOnNarrow: true },
     { key: "took", header: "Took", cell: (row) => <span className={styles.nowrap}>{formatDuration(deploymentDuration(row, now))}</span>, align: "end", muted: true, width: "6rem" },
     ...(canRollback
@@ -215,7 +219,7 @@ export function DeploymentTable({
         selectedKey={onSelect ? (selectedId ?? null) : undefined}
         dense={compact}
         loading={loading}
-        empty="No deployments yet. Deploy from the top of the page."
+        empty="No deployments yet. Use Deploy at the top of the page."
         footer={footer}
       />
       {rollback ? (
@@ -404,7 +408,7 @@ function DeployNotFound({ name }: { name: string }) {
 export function PanelDeploymentsTab({ selectedId, onSelect }: { selectedId?: string | null; onSelect: (id: string) => void }) {
   const { resource, deployments } = useResource()
   const links = useResourceLinks()
-  if (resource.kind === "volume") return <p className={styles.later}>Volumes aren’t deployed; apps that mount them are.</p>
+  if (resource.kind === "volume") return <p className={styles.later}>Storage isn’t deployed. The apps that use it are.</p>
   // A deploy named in the URL is shown by its ID even when it's older than the list (or not this resource's,
   // which says so); without one, the deploy in flight, else the current release.
   const pickedId = selectedId ?? (deployments.find((item) => inFlight(item.state)) ?? deployments.find((item) => item.current) ?? deployments[0])?.id ?? null
@@ -539,7 +543,6 @@ export function DeploymentView({
   const actions =
     live && perms.can("deploy:cancel") ? (
       <Button onClick={() => setDialog("cancel")} size={variant === "panel" ? "sm" : undefined}>
-        <X aria-hidden="true" />
         Cancel deploy
       </Button>
     ) : canRollBackTo(deployment) && perms.can("deploy:rollback") ? (
@@ -608,17 +611,19 @@ export function DeploymentView({
           ) : null}
         </div>
         {deployment.state === "failed" ? (
-          <Notice tone="danger" title={deployment.error_message || "The deploy failed."} action={isBuildPlacementFailure(deployment.error_code) ? <BuildServerFix code={deployment.error_code} resource={resource} /> : undefined}>
-            {[deployment.error_code ? `Code ${deployment.error_code}.` : null, deployment.kept_previous ? "The previous release kept serving." : null].filter(Boolean).join(" ")}
+          <Notice tone="danger" title={failureSentence(deployment.error_code) ?? (deployment.error_message || "The deploy failed.")} action={isBuildPlacementFailure(deployment.error_code) ? <BuildServerFix code={deployment.error_code} resource={resource} /> : undefined}>
+            {failureSentence(deployment.error_code) && deployment.error_message ? <>{deployment.error_message} </> : null}
+            {deployment.kept_previous ? "The previous version kept serving. " : null}
+            {deployment.error_code && !failureSentence(deployment.error_code) ? <span className="mono">Error code: {deployment.error_code}</span> : null}
           </Notice>
         ) : null}
         {origin && origin.kind !== "image_update" ? <CommitStatusNote deploymentId={deployment.id} commit={origin.commit} skip={Boolean(sampleDiff)} /> : null}
         {deployment.trigger === "rollback" && deployment.source_deployment_id ? (
-          <p className={styles.muted}>A rollback: it reuses an earlier release’s image, so nothing was built.</p>
+          <p className={styles.muted}>A rollback: it reuses an earlier version’s image, so nothing was built.</p>
         ) : null}
-        <Section id="deploy-log" title="Log">
+        <Section id="deploy-log" title="Deploy log">
           {!logsAllowed ? (
-            <p className={styles.muted}>You don’t have access to this resource’s logs.</p>
+            <p className={styles.muted}>You don’t have permission to read this resource’s logs.</p>
           ) : logError ? (
             <Notice tone="danger" title="Couldn’t load the log">{errorMessage(logError)}</Notice>
           ) : (
@@ -627,20 +632,20 @@ export function DeploymentView({
               lines={lines}
               height={variant === "panel" ? "26rem" : "36rem"}
               live={streaming}
-              status={streaming ? "Streaming live · times in UTC" : live ? "Connecting… · times in UTC" : "Times in UTC"}
+              status={streaming ? "Streaming live. Times are in UTC." : live ? "Connecting… Times are in UTC." : "Times are in UTC."}
               fileName={`${resource.slug}-deploy-${deployment.number}`}
             />
           )}
         </Section>
         {deployment.build_server_id && !sampleDiff ? <BuildInsightsSection deploymentId={deployment.id} live={live} /> : null}
-        <Section id="deploy-diff" title="Configuration changes" description={diff.data?.from ? "against the release before it" : undefined}>
+        <Section id="deploy-diff" title="Configuration changes" description={diff.data?.from ? "Compared with the deploy before it" : undefined}>
           {diff.error ? (
             <LoadError error={diff.error} onRetry={() => diff.reload()} what="the changes" />
           ) : diff.data ? (
             diff.data.from ? (
               <ConfigDiff diff={diff.data.diff} label={`Changes in #${deployment.number}`} />
             ) : (
-              <p className={styles.muted}>The first release: nothing to compare against.</p>
+              <p className={styles.muted}>This was the first deploy, so there is nothing to compare with.</p>
             )
           ) : (
             <SkeletonLines lines={3} label="Loading changes…" />
@@ -651,12 +656,12 @@ export function DeploymentView({
         open={dialog === "cancel"}
         onOpenChange={(open) => setDialog(open ? "cancel" : null)}
         title={`Cancel deploy #${deployment.number}?`}
-        description="It stops at the next safe point. The current release keeps serving."
+        description="It stops at the next safe point. The running version keeps serving."
         confirmLabel="Cancel deploy"
         tone="danger"
         onConfirm={async () => {
           await api.post(`/deployments/${deployment.id}/cancel`)
-          notify.success(`Cancelling deploy #${deployment.number}`)
+          announce(`Cancelling deploy #${deployment.number}`)
           await invalidate(`/deployments/${deployment.id}`, `/resources/${resource.id}`)
         }}
       />
@@ -693,7 +698,7 @@ function CommitStatusNote({ deploymentId, commit, skip }: { deploymentId: string
       ) : (
         <span className="mono">{first.sha.slice(0, 7)}</span>
       )}
-      : {first.state} — {reported}.
+      : {first.state}. {reported.charAt(0).toUpperCase()}{reported.slice(1)}.
     </p>
   )
 }

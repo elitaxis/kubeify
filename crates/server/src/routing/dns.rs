@@ -47,7 +47,7 @@ pub fn classify(cf: &Ranges, hostname: &str, resolved: &[IpAddr], expected: &[Ip
         (
             "unresolved",
             format!(
-                "{hostname} does not resolve yet. Create an A/AAAA record{}.",
+                "Kubeify can’t find {hostname}. Add an A or AAAA record{} at your domain provider.",
                 expected
                     .first()
                     .map(|ip| format!(" pointing at {ip}"))
@@ -57,7 +57,8 @@ pub fn classify(cf: &Ranges, hostname: &str, resolved: &[IpAddr], expected: &[Ip
     } else if expected.is_empty() {
         (
             "unknown",
-            "The server's public address is not known; set it on the server's routing settings to check DNS.".to_owned(),
+            "Set the server’s public address in its traffic settings so Kubeify can check DNS."
+                .to_owned(),
         )
     } else if resolved.iter().any(|ip| expected.contains(ip)) {
         ("ok", format!("{hostname} points at this server."))
@@ -65,7 +66,7 @@ pub fn classify(cf: &Ranges, hostname: &str, resolved: &[IpAddr], expected: &[Ip
         (
             "proxied",
             format!(
-                "{hostname} is proxied by Cloudflare ({}), so DNS does not show where it points. Make sure the proxied record targets this server ({}).",
+                "{hostname} goes through Cloudflare ({}), which hides the destination. Check that the record at Cloudflare points to this server ({}).",
                 join(resolved),
                 join(expected)
             ),
@@ -74,7 +75,7 @@ pub fn classify(cf: &Ranges, hostname: &str, resolved: &[IpAddr], expected: &[Ip
         (
             "mismatch",
             format!(
-                "{hostname} resolves to {}, not to this server ({}). Fine behind a proxy or load balancer; otherwise update the record.",
+                "{hostname} points to {} instead of this server ({}). Unless you use a proxy or load balancer, update the record at your domain provider.",
                 join(resolved),
                 join(expected)
             ),
@@ -108,9 +109,9 @@ pub fn managed(n: &kubeify_db::cloudflare_dns::DnsName) -> Option<DnsCheck> {
         })
         .unwrap_or_default();
     let how = if n.proxied_live {
-        "proxied by Cloudflare"
+        "through Cloudflare"
     } else {
-        "DNS only"
+        "direct (DNS only)"
     };
     Some(DnsCheck {
         hostname: n.hostname.clone(),
@@ -118,7 +119,7 @@ pub fn managed(n: &kubeify_db::cloudflare_dns::DnsName) -> Option<DnsCheck> {
         expected: targets.clone(),
         status: if n.proxied_live { "proxied" } else { "ok" }.to_owned(),
         message: format!(
-            "Kubeify manages this record in the Cloudflare zone {} ({how}, pointing at {}).",
+            "Kubeify manages this record at Cloudflare for {} ({how}, pointing to {}).",
             n.zone_name,
             targets.join(", ")
         ),
@@ -132,7 +133,7 @@ pub fn confirm_proxied(check: &mut DnsCheck) {
     if matches!(check.status.as_str(), "mismatch" | "proxied") {
         check.status = "proxied".to_owned();
         check.message = format!(
-            "{} resolves to a proxy ({}) that reaches this installation over HTTPS.",
+            "{} points to a proxy ({}) that reaches this Kubeify over HTTPS.",
             check.hostname,
             check.resolved.join(", ")
         );
@@ -236,8 +237,8 @@ pub fn classify_any(
     ingress_resolved: &[IpAddr],
 ) -> DnsCheck {
     let target = ingress.map_or_else(
-        || "any Kubeify server's public address".to_owned(),
-        |i| format!("the ingress host name {i} (CNAME)"),
+        || "any Kubeify server’s public address".to_owned(),
+        |i| format!("the shared address {i} using a CNAME record"),
     );
     let mut expected: Vec<IpAddr> = any.to_vec();
     expected.extend(own.iter().copied());
@@ -253,7 +254,9 @@ pub fn classify_any(
     if resolved.is_empty() {
         return done(
             "unresolved",
-            format!("{hostname} does not resolve yet. Point it at {target}."),
+            format!(
+                "Kubeify can’t find {hostname}. At your domain provider, point it to {target}."
+            ),
         );
     }
     let via_ingress =
@@ -262,7 +265,7 @@ pub fn classify_any(
         return done(
             "proxied",
             format!(
-                "{hostname} is proxied by Cloudflare ({}), so DNS does not show where it points. Make sure the proxied record targets {target}.",
+                "{hostname} goes through Cloudflare ({}), which hides the destination. At your domain provider, check that the record points to {target}.",
                 join(resolved)
             ),
         );
@@ -271,7 +274,7 @@ pub fn classify_any(
         return done(
             "ok",
             format!(
-                "{hostname} points at the ingress host name {}; every Kubeify server routes it.",
+                "{hostname} points to the shared address {}. Every Kubeify server can handle its traffic.",
                 ingress.unwrap_or_default()
             ),
         );
@@ -279,19 +282,22 @@ pub fn classify_any(
     if resolved.iter().any(|ip| expected.contains(ip)) {
         return done(
             "ok",
-            format!("{hostname} points at a Kubeify server; every server routes it to the app."),
+            format!(
+                "{hostname} points to a Kubeify server. Every server can forward its traffic to the app."
+            ),
         );
     }
     if expected.is_empty() {
         return done(
             "unknown",
-            "No Kubeify server's public address is known; set it on the servers' routing settings to check DNS.".to_owned(),
+            "Set a public address in a server’s traffic settings so Kubeify can check DNS."
+                .to_owned(),
         );
     }
     done(
         "mismatch",
         format!(
-            "{hostname} resolves to {}, which is not a Kubeify server ({}). Fine behind a proxy or load balancer; otherwise point it at {target}.",
+            "{hostname} points to {} instead of a Kubeify server ({}). Unless you use a proxy or load balancer, update the record at your domain provider to point to {target}.",
             join(resolved),
             join(&expected)
         ),

@@ -197,7 +197,7 @@ pub fn slug_problem(slug: &str) -> Option<String> {
         .find(|s| slug.ends_with(*s))
         .map(|s| {
             format!(
-                "in a Kubernetes environment a slug cannot end in {s}: Kubeify names the objects of other resources that way"
+                "Choose a short name that doesn’t end in {s}. Kubeify reserves that ending for other resources in Kubernetes."
             )
         })
 }

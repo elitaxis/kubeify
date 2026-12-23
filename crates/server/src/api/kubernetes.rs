@@ -43,7 +43,7 @@ async fn cluster_of(
 ) -> Result<(EnvironmentTarget, kube::Client), ApiError> {
     let t = deploy::target(state, r.environment_id).await?.ok_or_else(|| {
         ApiError::from(CoreError::Conflict(
-            "the resource's environment runs in Docker mode (not bound to a Kubernetes cluster)".into(),
+            "This environment runs in Docker mode. Choose one connected to a Kubernetes cluster.".into(),
         ))
         .with_extension("reason", json!("docker_mode"))
     })?;
@@ -267,7 +267,7 @@ pub async fn get_manifests(
         .await?
         .ok_or_else(|| {
             ApiError::from(CoreError::Conflict(
-                "the environment runs in Docker mode".into(),
+                "This environment runs in Docker mode. Choose one connected to a Kubernetes cluster.".into(),
             ))
         })?;
     let (_, env, objs) = deploy::current_objects(&state, &r, t.clone(), None).await?;

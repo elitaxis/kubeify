@@ -445,7 +445,7 @@ async fn install_all(run: &Run, cluster: &db::Cluster) -> Result<(), OpError> {
     let client = kube_access::client(&run.state, run.cluster).await?;
     let nodes = db::list_nodes(&run.state.pool, run.cluster).await?;
     let replicas = if nodes.len() >= 2 { 2 } else { 1 };
-    run.step(None, None, "Installing Traefik (ingress controller)")
+    run.step(None, None, "Installing Kubeify’s web router")
         .await;
     install_traefik(&client, &run.state.config.clusters.traefik_image, replicas).await?;
     let kind = ClusterKind::parse(&cluster.kind).unwrap_or(ClusterKind::Imported);

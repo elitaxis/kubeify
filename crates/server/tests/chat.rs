@@ -764,7 +764,7 @@ async fn chat_tools_scopes_thinking_and_limits() {
         looping["messages"][1]["content"]
             .as_str()
             .unwrap()
-            .contains("tool limit")
+            .contains("couldn’t finish this search in one reply")
     );
     assert_eq!(tools_of(&looping).len(), 7);
     {

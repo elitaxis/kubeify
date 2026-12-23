@@ -1,13 +1,15 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
+import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import { useState } from "react"
-import { Button } from "@/components/ui/button"
+import { Disclosure } from "@/components/ui/disclosure"
 import { FormField, NumberField, SwitchField } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { notify } from "@/components/ui/toast"
+import { startSave } from "@/components/ui/save-result"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -21,14 +23,14 @@ const trail = [{ label: "Settings", href: "/settings" as Route }]
 const HOST_POLICY = "/host-maintenance/policy"
 const SCAN_POLICY = "/vulnerability-scanning/policy"
 
-// Security updates for the whole instance (decisions n70–n72): host packages patched automatically in maintenance
+// Security updates for all of Kubeify (decisions n70–n72): server packages patched automatically in maintenance
 // windows, and vulnerability scans of deployed images. Servers can override the first on their Updates tab.
 export function SecurityUpdatesScreen() {
   return (
     <>
-      <PageHeader title="Security updates" trail={trail} />
+      <PageHeader title="Updates" trail={trail} />
       <SettingsBody>
-        <RequireInstancePermission permission="instance:servers" title="You can’t change these settings." reason="Instance admins who manage servers change them.">
+        <RequireInstancePermission permission="instance:servers" title="You can’t change these settings." reason="Kubeify admins who manage servers change them.">
           <HostPolicy />
           <ScanPolicy />
         </RequireInstancePermission>
@@ -39,9 +41,9 @@ export function SecurityUpdatesScreen() {
 
 function HostPolicy() {
   const policy = useApi<HostMaintenancePolicy>(HOST_POLICY)
-  if (policy.error && !policy.data) return <LoadError error={policy.error} onRetry={() => policy.reload()} what="the maintenance policy" />
-  if (!policy.data) return <SkeletonLines lines={4} label="Loading the maintenance policy…" />
-  return <HostPolicyForm key={JSON.stringify(policy.data)} data={policy.data} />
+  if (policy.error && !policy.data) return <LoadError error={policy.error} onRetry={() => policy.reload()} what="the server update settings" />
+  if (!policy.data) return <SkeletonLines lines={4} label="Loading the server update settings…" />
+  return <KeepDraft version={JSON.stringify(policy.data)}><HostPolicyForm data={policy.data} /></KeepDraft>
 }
 
 function HostPolicyForm({ data }: { data: HostMaintenancePolicy }) {
@@ -53,14 +55,15 @@ function HostPolicyForm({ data }: { data: HostMaintenancePolicy }) {
     <form
       onSubmit={async (event) => {
         event.preventDefault()
+        const attempt = startSave(event)
         setSaving(true)
         try {
           const body: HostMaintenancePolicyUpdate = { auto_security_updates: auto, auto_security_include_docker: docker }
           await api.put(HOST_POLICY, body)
-          notify.success("Saved")
+          attempt.saved()
           await invalidate(HOST_POLICY)
         } catch (caught) {
-          notify.error("Couldn’t save", { description: errorMessage(caught) })
+          attempt.failed(errorMessage(caught))
         } finally {
           setSaving(false)
         }
@@ -69,28 +72,24 @@ function HostPolicyForm({ data }: { data: HostMaintenancePolicy }) {
       <Section
         id="host-packages"
         title="Server packages"
-        description="Installs security updates of each server’s packages inside its maintenance window, verified and rolled back like any update. Nothing reboots on its own: a new kernel waits for a reboot you confirm. Servers without a maintenance window are left alone, and each server can choose for itself."
+        description="Installs security updates inside each server’s maintenance window. Servers without one are left alone, and each server can choose for itself."
         layout="aside"
       >
-        <div className={styles.panel}>
+        <div className={styles.form}>
           <SwitchField
             label="Install security updates automatically"
-            description="OS, kernel, WireGuard and Tailscale packages marked as security updates."
+            description="Operating system, kernel, WireGuard and Tailscale packages. A new kernel waits for a reboot you confirm."
             checked={auto}
             onCheckedChange={(checked: boolean) => setAuto(checked)}
           />
           <SwitchField
             label="Include Docker and containerd"
-            description="Updating them stops the server’s workloads and starts them again, databases first."
+            description="Updating them stops the server’s apps and starts them again, databases first."
             checked={docker}
             disabled={!auto}
             onCheckedChange={(checked: boolean) => setDocker(checked)}
           />
-          <div>
-            <Button type="submit" variant="primary" disabled={!dirty || saving}>
-              Save
-            </Button>
-          </div>
+          <SaveBar dirty={dirty} pending={saving} primary />
         </div>
       </Section>
     </form>
@@ -99,9 +98,9 @@ function HostPolicyForm({ data }: { data: HostMaintenancePolicy }) {
 
 function ScanPolicy() {
   const policy = useApi<VulnerabilityScanPolicy>(SCAN_POLICY)
-  if (policy.error && !policy.data) return <LoadError error={policy.error} onRetry={() => policy.reload()} what="the scanning policy" />
-  if (!policy.data) return <SkeletonLines lines={4} label="Loading the scanning policy…" />
-  return <ScanPolicyForm key={JSON.stringify(policy.data)} data={policy.data} />
+  if (policy.error && !policy.data) return <LoadError error={policy.error} onRetry={() => policy.reload()} what="the image scanning settings" />
+  if (!policy.data) return <SkeletonLines lines={4} label="Loading the image scanning settings…" />
+  return <KeepDraft version={JSON.stringify(policy.data)}><ScanPolicyForm data={policy.data} /></KeepDraft>
 }
 
 function ScanPolicyForm({ data }: { data: VulnerabilityScanPolicy }) {
@@ -113,13 +112,14 @@ function ScanPolicyForm({ data }: { data: VulnerabilityScanPolicy }) {
     <form
       onSubmit={async (event) => {
         event.preventDefault()
+        const attempt = startSave(event)
         setSaving(true)
         try {
           await api.put(SCAN_POLICY, form)
-          notify.success("Saved")
+          attempt.saved()
           await invalidate(SCAN_POLICY)
         } catch (caught) {
-          notify.error("Couldn’t save", { description: errorMessage(caught) })
+          attempt.failed(errorMessage(caught))
         } finally {
           setSaving(false)
         }
@@ -128,19 +128,20 @@ function ScanPolicyForm({ data }: { data: VulnerabilityScanPolicy }) {
       <Section
         id="image-scanning"
         title="Image scanning"
-        description="Checks the images resources run for known vulnerabilities in OS packages and language dependencies, after each deploy and again on a schedule. Scans run on the resource’s server at low priority, one at a time. Each server keeps a vulnerability database of about 2 GB; servers that can’t download it show scans as unavailable."
+        description="Checks the images your apps run for known vulnerabilities, after each deploy and again on a schedule."
         layout="aside"
       >
-        <div className={styles.panel}>
+        <div className={styles.form}>
           <SwitchField label="Scan deployed images" checked={form.enabled} onCheckedChange={(checked: boolean) => setForm((f) => ({ ...f, enabled: checked }))} />
-          <FormField label="Scan again every (hours)" description="New vulnerabilities are published against images that didn’t change." error={invalid ? "6 to 720 hours." : undefined}>
-            <NumberField value={form.interval_hours} onValueChange={(value: number | null) => setForm((f) => ({ ...f, interval_hours: value ?? 24 }))} min={6} max={720} disabled={!form.enabled} />
+          <FormField label="Scan again every" description="New vulnerabilities are found in images that haven’t changed." error={invalid ? "Enter 6 to 720 hours." : undefined}>
+            <NumberField value={form.interval_hours} onValueChange={(value: number | null) => setForm((f) => ({ ...f, interval_hours: value ?? 24 }))} min={6} max={720} unit="hours" disabled={!form.enabled} />
           </FormField>
-          <div>
-            <Button type="submit" variant="primary" disabled={!dirty || invalid || saving}>
-              Save
-            </Button>
-          </div>
+          <Disclosure title="How scanning works">
+            <p className={styles.muted}>
+              Scans look at operating system packages and language dependencies. They run on the app’s server at low priority, one at a time. Each server keeps a vulnerability database of about 2 GB; servers that can’t download it show scans as unavailable.
+            </p>
+          </Disclosure>
+          <SaveBar dirty={dirty} pending={saving} saveDisabled={invalid} primary />
         </div>
       </Section>
     </form>

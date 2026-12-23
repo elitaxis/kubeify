@@ -85,7 +85,7 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
                       id: "server:add",
                       label: "Add server",
                       icon: Plus,
-                      keywords: ["join", "enroll", "connect"],
+                      keywords: ["join", "connect", "new server"],
                       run: ({ navigate }: { navigate: (href: Route) => void }) => {
                         requestAddServer()
                         navigate("/servers" as Route)
@@ -123,10 +123,10 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
   const deployGroup = useMemo<PaletteGroup>(
     () => ({
       id: "deploy-controls",
-      label: "Deploy controls",
+      label: "Deploys",
       order: 12,
       commands: [
-        { kind: "link" as const, id: "approvals", label: "Approvals inbox", href: approvalsHref, icon: ShieldCheck, keywords: ["approve", "reject", "deployment requests", "protected", "waiting"] },
+        { kind: "link" as const, id: "approvals", label: "Approvals", href: approvalsHref, icon: ShieldCheck, keywords: ["approve", "reject", "inbox", "deploy requests", "protected", "waiting"] },
         ...(permissions.can("provider:manage")
           ? [{ kind: "link" as const, id: "github:connect", label: "Connect GitHub", href: "/settings/integrations/github" as Route, icon: GitBranch, keywords: ["github app", "integration", "push to deploy"] }]
           : []),
@@ -136,10 +136,11 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
   )
 
   // Every settings page the person can open, tabs included ("Audit log" opens Security's tab); instance pages
-  // read "Instance: …".
+  // read "Kubeify: …".
   const settingsGroup = useMemo<PaletteGroup>(() => {
     const org = visibleItems(orgSettings.items, permissions.can).flatMap((item) => item.tabs ?? [item])
-    const instance = instanceAdmin ? instanceSettings.items : []
+    // A page's first tab is the page itself; its other tabs are commands of their own.
+    const instance = instanceAdmin ? instanceSettings.items.flatMap((item) => [item, ...(item.tabs ?? []).filter((tab) => tab.href !== item.href)]) : []
     const command = (href: Route, label: string, keywords?: string[]) => ({ kind: "link" as const, id: `settings:${href}`, label, href, icon: Settings2, keywords })
     return {
       id: "settings",
@@ -147,8 +148,8 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
       order: 20,
       commands: [
         ...org.map((item) => command(item.href, item.href === "/settings" ? "Settings overview" : item.label, item.keywords)),
-        command("/settings/org" as Route, "Organization", ["rename", "delete organization", "general", "name", "slug"]),
-        ...instance.map((item) => command(item.href, item.label === "Overview" ? "Instance" : `Instance: ${item.label}`, item.keywords)),
+        command("/settings/org" as Route, "Organization", ["rename", "delete organization", "general", "name", "short name"]),
+        ...instance.map((item) => command(item.href, item.label === "Overview" ? "Kubeify" : `Kubeify: ${item.label}`, item.keywords)),
       ],
     }
   }, [instanceAdmin, permissions])

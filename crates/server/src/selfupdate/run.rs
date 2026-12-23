@@ -90,7 +90,7 @@ fn steps_for(kind: &str, hosts: &[(Uuid, String)]) -> Vec<(String, String)> {
             for (id, name) in hosts {
                 out.push((
                     format!("control_plane:{id}"),
-                    format!("Control plane: {name}"),
+                    format!("Update the main Kubeify server {name}"),
                 ));
             }
             out.push((
@@ -128,8 +128,7 @@ async fn enqueue(
         db::lock_replacement(&mut tx).await?;
         if let Some(l) = db::replacement_lease(&mut *tx).await? {
             return Err(Error::Conflict(format!(
-                "`kubeify update` on {} is replacing its host (until {}); start the update \
-                 after it finished",
+                "Wait for `kubeify update` on {} to finish replacing the server (reserved until {}).",
                 l.holder, l.expires_at
             )));
         }
@@ -137,7 +136,7 @@ async fn enqueue(
     if !db::insert_run(&mut tx, run).await? {
         let active = db::active_run(&mut *tx).await?;
         return Err(Error::Conflict(format!(
-            "another update run is in progress{}",
+            "Wait for the current update to finish{}.",
             active
                 .map(|r| format!(" ({} → {}, {})", r.from_version, r.to_version, r.state))
                 .unwrap_or_default()
@@ -184,8 +183,7 @@ pub async fn start_update(state: &AppState, req: StartRequest) -> Result<Uuid, E
             .filter(|r| !r.is_empty());
         if reason.is_none() {
             return Err(Error::PreconditionFailed(format!(
-                "no successful Kubeify self-backup in the last {} h (required before updates); \
-                 take one first, or start anyway with a reason",
+                "Kubeify hasn’t completed a backup in the last {} hours. Take one first or give a reason to update without it.",
                 p.backup.max_age_hours
             )));
         }
@@ -219,27 +217,24 @@ pub async fn start_update(state: &AppState, req: StartRequest) -> Result<Uuid, E
 /// source), and why it is not possible if it is not.
 pub async fn rollback_target(state: &AppState) -> Result<Result<String, String>, Error> {
     let Some(last) = db::last_succeeded_update(&state.pool).await? else {
-        return Ok(Err(
-            "no update has completed on this installation yet".into()
-        ));
+        return Ok(Err("This Kubeify hasn’t completed an update yet.".into()));
     };
     if last.kind != "update" {
         return Ok(Err(format!(
-            "the last completed run already returned to {}",
+            "The last rollback already restored version {}.",
             last.to_version
         )));
     }
     if last.to_version != current_version().to_string() {
         return Ok(Err(format!(
-            "this instance runs {}, not {} (the last update's release)",
+            "This Kubeify runs version {}. To roll back, it must still be running the last update ({}).",
             current_version(),
             last.to_version
         )));
     }
     if let Some(at) = last.contract_applied_at {
         return Ok(Err(format!(
-            "the contract migrations of {} ran at {at}: the database no longer supports {}. \
-             Restore a Kubeify self-backup instead",
+            "Version {} changed the database at {at}. It no longer supports version {}, so you can’t roll back. Restore a backup of Kubeify instead.",
             last.to_version, last.from_version
         )));
     }
@@ -258,7 +253,7 @@ pub async fn start_rollback(state: &AppState, by: Option<Uuid>) -> Result<Uuid, 
         .collect();
     if hosts.is_empty() {
         return Err(Error::PreconditionFailed(
-            "no control-plane host is enrolled; run `kubeify rollback` on the host".into(),
+            "No main Kubeify server is connected. Run `kubeify rollback` on the main Kubeify server.".into(),
         ));
     }
     let id = Uuid::now_v7();
@@ -318,12 +313,14 @@ pub async fn cancel(state: &AppState, id: Uuid) -> Result<(), Error> {
             id: id.to_string(),
         })?;
     if !matches!(run.state.as_str(), "queued" | "running") {
-        return Err(Error::Conflict(format!("the run is already {}", run.state)));
+        return Err(Error::Conflict(format!(
+            "This update is already {}.",
+            run.state
+        )));
     }
     if !db::request_cancel(&state.pool, id).await? {
         return Err(Error::Conflict(
-            "the control plane is already being replaced (point of no return); wait for the \
-             run to finish, then roll back if needed"
+            "Kubeify has started replacing the main server. You can’t cancel now. Wait for the update to finish, then roll back if needed."
                 .into(),
         ));
     }
@@ -365,7 +362,7 @@ pub async fn drive(state: &AppState, run_id: Uuid, ctx: &JobContext) -> Result<(
                 state,
                 &run,
                 "cancelled",
-                "cancelled before the point of no return",
+                "Cancelled before Kubeify started replacing servers.",
             )
             .await?;
             return Ok(());
@@ -481,18 +478,18 @@ async fn preflight(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<
         |at: Option<OffsetDateTime>| at.is_some_and(|t| OffsetDateTime::now_utc() - t <= max_age);
     let last = kubeify_db::self_backup::last_outcome(&state.pool).await?;
     let mut notes = vec![format!(
-        "signature and compatibility OK ({} → {})",
+        "Kubeify verified the signature and checked that you can update from {} to {}.",
         run.from_version, run.to_version
     )];
     if settings.require_backup && !fresh(last.last_success_at) {
         if run.backup_override_reason.is_some() {
-            notes.push("self-backup too old: started anyway (override recorded)".into());
+            notes.push("Started without a recent backup. Kubeify recorded the exception.".into());
         } else if run.trigger == "manual" {
             return Ok(Outcome::End(
                 "failed",
                 "failed",
                 format!(
-                    "no successful self-backup in the last {} h",
+                    "Kubeify hasn’t completed a backup in the last {} hours.",
                     settings.backup_max_age_hours
                 ),
             ));
@@ -505,7 +502,7 @@ async fn preflight(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<
                     "failed",
                     "failed",
                     format!(
-                        "cannot take the required self-backup: {}",
+                        "Kubeify couldn’t start the required backup. Details: {}",
                         e.public_message()
                     ),
                 ));
@@ -515,7 +512,7 @@ async fn preflight(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<
                 nap(ctx, Duration::from_secs(10)).await?;
                 let l = kubeify_db::self_backup::last_outcome(&state.pool).await?;
                 if fresh(l.last_success_at) {
-                    notes.push("took a fresh self-backup".into());
+                    notes.push("Kubeify made a new backup.".into());
                     break;
                 }
                 if kubeify_db::self_backup::active(&state.pool)
@@ -526,24 +523,28 @@ async fn preflight(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<
                     return Ok(Outcome::End(
                         "failed",
                         "failed",
-                        "the self-backup required before the update did not succeed".into(),
+                        "The required backup didn’t finish. Check the backup before updating."
+                            .into(),
                     ));
                 }
             }
         }
     } else if fresh(last.last_success_at) {
-        notes.push("recent self-backup found".into());
+        notes.push("Kubeify found a recent backup.".into());
     }
     for h in super::control_plane_hosts(state).await.map_err(retry)? {
         if h.status != ServerStatus::Online {
             return Ok(Outcome::End(
                 "failed",
                 "failed",
-                format!("the agent of control-plane host {} is offline", h.name),
+                format!(
+                    "The main Kubeify server {} isn’t connected. Check its Kubeify agent.",
+                    h.name
+                ),
             ));
         }
     }
-    Ok(Outcome::Done("succeeded", notes.join("; ")))
+    Ok(Outcome::Done("succeeded", notes.join(" ")))
 }
 
 // ------------------------------------------------------- control plane
@@ -568,9 +569,12 @@ async fn host_command(
     .await?;
     match out.output {
         Some(CommandOutput::SelfUpdateHost(r)) => Ok(*r),
-        _ => Err(out
-            .error_message
-            .unwrap_or_else(|| format!("the agent command ended {}", out.state))),
+        _ => Err(out.error_message.unwrap_or_else(|| {
+            format!(
+                "The server finished the command with this result: {}",
+                out.state
+            )
+        })),
     }
 }
 
@@ -650,17 +654,19 @@ async fn control_plane(
                 run.id,
                 &step.key,
                 "pending",
-                "waiting for another healthy control-plane instance",
+                "Waiting for another main Kubeify server to pass its health checks",
             )
             .await?;
             nap(ctx, POLL).await?;
-            return Err(retry("waiting for another healthy control-plane instance"));
+            return Err(retry(
+                "Waiting for another main Kubeify server to pass its health checks.",
+            ));
         }
         if !db::pass_point_of_no_return(&state.pool, run.id).await? {
             return Ok(Outcome::End(
                 "cancelled",
                 "cancelled",
-                "cancelled before the point of no return".into(),
+                "Cancelled before Kubeify started replacing servers.".into(),
             ));
         }
     }
@@ -696,7 +702,7 @@ async fn control_plane(
             return Ok(Outcome::End(
                 "failed",
                 "failed",
-                format!("could not start the update on the host: {e}"),
+                format!("Kubeify couldn’t start the update on the server. Details: {e}"),
             ));
         }
         Err(e) => {
@@ -704,7 +710,7 @@ async fn control_plane(
                 &state.pool,
                 run.id,
                 &step.key,
-                &format!("\n(agent unreachable: {e})"),
+                &format!("\nThe server isn’t responding. Details: {e}"),
             )
             .await?;
         }
@@ -735,7 +741,7 @@ async fn control_plane(
                 server,
                 &done_before,
                 true,
-                "the host's update did not finish in time".into(),
+                "The server didn’t finish updating in time.".into(),
                 ctx,
             )
             .await;
@@ -752,7 +758,7 @@ async fn control_plane(
             HealthVerdict::Healthy => {
                 return Ok(Outcome::Done(
                     "succeeded",
-                    format!("Kubeify {to} is live on this host; its agent reconnected"),
+                    format!("This server is running Kubeify {to} and has reconnected."),
                 ));
             }
             HealthVerdict::Waiting(_) => {}
@@ -765,7 +771,7 @@ async fn control_plane(
                 let why = if detail.is_empty() {
                     why
                 } else {
-                    format!("{why}: {detail}")
+                    format!("{why} Details: {}", detail.trim_end())
                 };
                 // The host restored the previous release itself (or never
                 // swapped); otherwise roll it back now.
@@ -803,7 +809,7 @@ impl Outcome {
 
 fn host_detail(r: &pb::SelfUpdateHostReport) -> String {
     match (r.stage.is_empty(), r.detail.is_empty()) {
-        (_, false) => r.detail.clone(),
+        (_, false) => r.detail.trim_end().trim_end_matches('.').to_owned(),
         (false, true) => format!("{} ({})", r.state, r.stage),
         _ => r.state.clone(),
     }
@@ -832,7 +838,7 @@ async fn abort_hosts(
             &state.pool,
             run.id,
             key,
-            &format!("\n==> rolling back host {}", host.as_uuid()),
+            &format!("\nRolling back the server (ID {}).", host.as_uuid()),
         )
         .await?;
         let rb_id = format!("{}-rb{i}", run.id);
@@ -840,10 +846,14 @@ async fn abort_hosts(
             failures.push(e);
         }
     }
+    let why = why.trim_end().trim_end_matches('.');
     let msg = if failures.is_empty() {
-        format!("{why}; rolled back to {}", run.from_version)
+        format!("{why}. Rolled back to {}.", run.from_version)
     } else {
-        format!("{why}; the rollback failed: {}", failures.join("; "))
+        format!(
+            "{why}. The rollback failed. Details: {}",
+            failures.join("; ")
+        )
     };
     let run_state = if failures.is_empty() {
         "rolled_back"
@@ -885,7 +895,7 @@ async fn rollback_one(
             }
         }
     }
-    Ok(Err("the rollback did not finish in time".into()))
+    Ok(Err("The rollback didn’t finish in time.".into()))
 }
 
 async fn rollback_host(
@@ -902,7 +912,7 @@ async fn rollback_host(
                 if live_on(state, &run.to_version).await? > 0 {
                     return Ok(Outcome::Done(
                         "succeeded",
-                        format!("Kubeify {} runs on this host again", run.to_version),
+                        format!("This server is running Kubeify {} again.", run.to_version),
                     ));
                 }
                 nap(ctx, POLL).await?;
@@ -911,7 +921,7 @@ async fn rollback_host(
                 "failed",
                 "failed",
                 format!(
-                    "the host rolled back but no instance on {} came up",
+                    "The server rolled back, but Kubeify {} didn’t start.",
                     run.to_version
                 ),
             ))
@@ -921,7 +931,7 @@ async fn rollback_host(
             Ok(Outcome::End(
                 "failed",
                 "failed",
-                format!("the rollback failed: {e}"),
+                format!("The rollback failed. Details: {e}"),
             ))
         }
     }
@@ -985,7 +995,7 @@ pub fn contract_blockers(
     let mut out: Vec<String> = instances
         .iter()
         .filter(|i| i.version != to)
-        .map(|i| format!("instance {} runs {}", i.hostname, i.version))
+        .map(|i| format!("Kubeify on {} runs version {}", i.hostname, i.version))
         .collect();
     out.extend(
         servers
@@ -994,11 +1004,11 @@ pub fn contract_blockers(
             .filter(|s| s.agent_version != to && !ignored.contains(&s.id.as_uuid()))
             .map(|s| {
                 format!(
-                    "control-plane host {} ({}) runs {}{}",
+                    "Main Kubeify server {} (ID {}) runs {}{}",
                     s.name,
                     s.id.as_uuid(),
                     if s.agent_version.is_empty() {
-                        "an unknown release"
+                        "an unknown version"
                     } else {
                         s.agent_version.as_str()
                     },
@@ -1021,7 +1031,7 @@ async fn contract(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<O
     if current_version().to_string() != run.to_version {
         nap(ctx, POLL).await?;
         return Err(retry(format!(
-            "waiting for an instance on {} to run the contract migrations",
+            "Waiting for Kubeify {} to finish the database changes.",
             run.to_version
         )));
     }
@@ -1041,14 +1051,12 @@ async fn contract(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<O
         if blockers.is_empty() {
             break;
         }
-        let why = blockers.join("; ");
+        let why = blockers.join(". ");
         if Instant::now() >= deadline {
             return Ok(Outcome::Done(
                 "skipped",
                 format!(
-                    "contract migrations not run: {why}. They run with the next update once \
-                     every control-plane host runs it (remove a host that is gone for good, or \
-                     declare it gone on the run); a rollback to {} stays possible",
+                    "Kubeify postponed the final database changes. {why}. You can still roll back to {}. The changes will run with the next update once all main Kubeify servers have updated. Remove any permanently retired server or mark it as gone in this update.",
                     run.from_version
                 ),
             ));
@@ -1059,7 +1067,7 @@ async fn contract(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<O
             Step::Contract.key(),
             "running",
             &format!(
-                "waiting for every control-plane host to run {}: {why}",
+                "Waiting for all main Kubeify servers to run version {}. {why}",
                 run.to_version
             ),
         )
@@ -1076,7 +1084,7 @@ async fn contract(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<O
     if report.applied.is_empty() {
         return Ok(Outcome::Done(
             "succeeded",
-            "no contract migrations to run".into(),
+            "No final database changes needed.".into(),
         ));
     }
     db::mark_contract_applied(&state.pool, run.id).await?;
@@ -1100,10 +1108,9 @@ async fn contract(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<O
         )
         .await;
         let line = match r {
-            Ok(_) => format!("{}: recorded the contract migrations\n", s.name),
+            Ok(_) => format!("{}: Recorded the final database changes.\n", s.name),
             Err(e) => format!(
-                "{}: could not record the contract migrations on the host ({e}); `kubeify \
-                 rollback` there still asks the control plane\n",
+                "{}: Kubeify couldn’t record the database changes on this server. The `kubeify rollback` command still checks with the main Kubeify server. Details: {e}\n",
                 s.name
             ),
         };
@@ -1112,7 +1119,7 @@ async fn contract(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<O
     Ok(Outcome::Done(
         "succeeded",
         format!(
-            "applied {} (rollback to {} is no longer possible)",
+            "Applied {}. You can no longer roll back to {}.",
             report
                 .applied
                 .iter()
@@ -1141,7 +1148,7 @@ pub async fn ignore_contract_host(
         return Err(Error::InvalidInput(vec![kubeify_core::FieldError {
             field: "reason".into(),
             code: "required".into(),
-            message: "why the host is gone for good (1–500 characters)".into(),
+            message: "Explain why this server won’t return in 1 to 500 characters.".into(),
         }]));
     }
     let s = servers_db::get_server(&state.pool, server)
@@ -1152,12 +1159,12 @@ pub async fn ignore_contract_host(
         })?;
     if !s.is_control_plane {
         return Err(Error::PreconditionFailed(
-            "only control-plane hosts hold up the contract migrations".into(),
+            "Only main Kubeify servers can delay the final database changes.".into(),
         ));
     }
     if s.status == ServerStatus::Online {
         return Err(Error::PreconditionFailed(format!(
-            "{} is online: let it update instead of declaring it gone",
+            "{} is online. Let it update instead of marking it as gone.",
             s.name
         )));
     }
@@ -1170,7 +1177,7 @@ pub async fn ignore_contract_host(
     .map_err(Error::internal)?;
     if !db::ignore_contract_host(&mut *conn, run_id, &entry).await? {
         return Err(Error::Conflict(
-            "the run is not an active update waiting for its contract migrations".into(),
+            "This update isn’t waiting for final database changes.".into(),
         ));
     }
     Ok(serde_json::json!({
@@ -1192,7 +1199,7 @@ async fn agents(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<Out
             return Ok(Outcome::End(
                 "failed",
                 "failed",
-                "invalid target version".into(),
+                "Choose a valid version.".into(),
             ));
         }
     };
@@ -1229,7 +1236,11 @@ async fn agents(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<Out
             run.id,
             Step::Agents.key(),
             "running",
-            &format!("batch {} of {total} ({} agents)", i + 1, batch.len()),
+            &format!(
+                "Group {} of {total}, servers in this group: {}",
+                i + 1,
+                batch.len()
+            ),
         )
         .await?;
         let mut tasks = Vec::new();
@@ -1272,10 +1283,9 @@ async fn agents(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<Out
                 "failed",
                 "failed",
                 format!(
-                    "agent rollout stopped after batch {} of {total}{}: {failed} agent(s) failed \
-                     (they keep their previous binary); the control plane runs {to}",
+                    "Agent updates stopped after group {} of {total}{}. Failed updates: {failed}. Those servers keep their previous agent. The main Kubeify server runs {to}.",
                     i + 1,
-                    if i == 0 { " (the canary)" } else { "" }
+                    if i == 0 { " (the trial group)" } else { "" }
                 ),
             ));
         }
@@ -1314,7 +1324,7 @@ pub async fn update_agent(
     let s = servers_db::get_server(&state.pool, server)
         .await
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "server not found".to_owned())?;
+        .ok_or_else(|| "Kubeify couldn’t find this server.".to_owned())?;
     let claimed = db::start_agent_update(
         &state.pool,
         server.as_uuid(),
@@ -1327,7 +1337,7 @@ pub async fn update_agent(
     .map_err(|e| e.to_string())?;
     if !claimed {
         return Err(format!(
-            "another update of the agent on {} is running; it was not updated twice",
+            "The Kubeify agent on {} is already updating. Kubeify skipped the duplicate update.",
             s.name
         ));
     }
@@ -1404,19 +1414,22 @@ async fn update_agent_inner(
             if r.version == release.version {
                 return Ok(());
             }
-            return Err("the agent cannot restart itself (no systemd)".into());
+            return Err("The Kubeify agent needs systemd to restart itself.".into());
         }
         Some(CommandOutput::SelfUpdateAgent(_)) => {}
         _ if out.error_code.as_deref() == Some("unsupported_command") => {
             return Err(
-                "this agent is too old to update itself; re-run the join command on the server"
+                "This Kubeify agent is too old to update itself. Run the join command again on the server."
                     .into(),
             );
         }
         _ => {
-            return Err(out
-                .error_message
-                .unwrap_or_else(|| format!("the agent command ended {}", out.state)));
+            return Err(out.error_message.unwrap_or_else(|| {
+                format!(
+                    "The server finished the command with this result: {}",
+                    out.state
+                )
+            }));
         }
     }
     let deadline = Instant::now() + state.config.updates.agent_timeout;
@@ -1432,7 +1445,7 @@ async fn update_agent_inner(
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
     Err(format!(
-        "the agent did not reconnect on {} within {} s (it restores its previous binary)",
+        "The Kubeify agent on {} didn’t reconnect within {} seconds. It restores the previous version.",
         release.version,
         state.config.updates.agent_timeout.as_secs()
     ))

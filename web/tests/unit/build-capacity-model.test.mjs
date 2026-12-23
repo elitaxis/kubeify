@@ -45,17 +45,17 @@ test("capacity and platforms read as sentences", () => {
 const group = (over) => ({ platforms: ["linux/arm64"], native: true, server_id: "s1", server_name: "build-arm", busy: false, error_code: null, message: null, ...over })
 
 test("build plan groups say where they build, and warn when slow or blocked", () => {
-  assert.deepEqual(groupLine(group({})), { platforms: "linux/arm64", where: "natively on build-arm", tone: "neutral" })
+  assert.deepEqual(groupLine(group({})), { platforms: "linux/arm64", where: "on build-arm", tone: "neutral" })
   assert.equal(groupLine(group({ busy: true })).tone, "warning")
   assert.match(groupLine(group({ busy: true })).where, /would wait/)
-  assert.deepEqual(groupLine(group({ native: false, platforms: ["linux/s390x"] })), { platforms: "linux/s390x", where: "by emulation on build-arm (slower)", tone: "warning" })
+  assert.deepEqual(groupLine(group({ native: false, platforms: ["linux/s390x"] })), { platforms: "linux/s390x", where: "on build-arm by emulation (slower)", tone: "warning" })
   const blocked = groupLine(group({ server_id: null, server_name: null, error_code: "no_builder_for_platform", message: "no build server can build linux/s390x" }))
   assert.deepEqual(blocked, { platforms: "linux/arm64", where: "no build server can build linux/s390x", tone: "danger" })
   assert.equal(groupLine(group({ platforms: [] })).platforms, "Its own platform")
 })
 
 test("the plan says where its platforms come from", () => {
-  assert.equal(sourceLine({ platforms: ["linux/amd64", "linux/arm64"], source: "build_platforms" }), "Builds linux/amd64, linux/arm64, as set below.")
+  assert.equal(sourceLine({ platforms: ["linux/amd64", "linux/arm64"], source: "build_platforms" }), "Builds linux/amd64, linux/arm64, as set above.")
   assert.equal(sourceLine({ platforms: ["linux/arm64"], source: "deploy_servers" }), "Builds linux/arm64: the platform of the servers it runs on.")
   assert.match(sourceLine({ platforms: [], source: "build_server" }), /build server’s own platform/)
 })

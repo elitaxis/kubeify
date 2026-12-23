@@ -142,17 +142,20 @@ pub async fn unwrap_cek(
         KeyWrap::INSTANCE
     };
     let w = wraps.iter().find(|w| w.kind == kind).ok_or_else(|| {
-        CoreError::Conflict("the backup has no key wrapped for this control plane".into())
+        CoreError::Conflict("This backup has no key that the main Kubeify server can use.".into())
     })?;
     let ct = base64::engine::general_purpose::STANDARD
         .decode(&w.wrapped)
-        .map_err(|_| CoreError::Conflict("the backup's wrapped key is malformed".into()))?;
+        .map_err(|_| {
+            CoreError::Conflict("Kubeify can’t read this backup’s encryption key.".into())
+        })?;
     let raw = state
         .keyring
         .decrypt(&cek_context(org, backup_id), &ct)
         .await?;
-    Cek::from_slice(raw.expose())
-        .ok_or_else(|| CoreError::Conflict("the backup's wrapped key is malformed".into()))
+    Cek::from_slice(raw.expose()).ok_or_else(|| {
+        CoreError::Conflict("Kubeify can’t read this backup’s encryption key.".into())
+    })
 }
 
 // ------------------------------------------------------------- the agent
@@ -239,7 +242,7 @@ pub async fn dispatch_backup(
             refused.push(DestOutcome {
                 id: *id,
                 ok: false,
-                error: "the destination was deleted".into(),
+                error: "The destination was deleted.".into(),
                 stored_bytes: 0,
             });
             continue;
@@ -257,7 +260,7 @@ pub async fn dispatch_backup(
     }
     if specs.is_empty() {
         return Err(CoreError::Conflict(format!(
-            "no usable destination: {}",
+            "No backup destination is available. Details: {}",
             refused
                 .iter()
                 .map(|r| r.error.as_str())
@@ -308,8 +311,9 @@ pub fn backup_outcome(
 ) -> Result<AgentBackupOutcome, String> {
     match (&o.state, &o.output) {
         (CommandState::Succeeded, Some(CommandOutput::BackupRun(r))) => {
-            let manifest: Manifest = serde_json::from_str(&r.manifest_json)
-                .map_err(|e| format!("the agent returned a malformed manifest: {e}"))?;
+            let manifest: Manifest = serde_json::from_str(&r.manifest_json).map_err(|e| {
+                format!("The server returned an unreadable backup file list. Details: {e}")
+            })?;
             let mut destinations: Vec<DestOutcome> = r
                 .destinations
                 .iter()
@@ -331,11 +335,13 @@ pub fn backup_outcome(
             })
         }
         (CommandState::Cancelled, _) => Err("cancelled".into()),
-        (CommandState::TimedOut, _) => Err("the backup did not finish in time".into()),
-        _ => Err(o
-            .error_message
-            .clone()
-            .unwrap_or_else(|| format!("the agent command ended {}", o.state.as_str()))),
+        (CommandState::TimedOut, _) => Err("The backup didn’t finish in time.".into()),
+        _ => Err(o.error_message.clone().unwrap_or_else(|| {
+            format!(
+                "The server finished the command with this result: {}",
+                o.state.as_str()
+            )
+        })),
     }
 }
 
@@ -379,7 +385,12 @@ pub async fn prune_on_agent_spec(
     match o.output {
         Some(CommandOutput::BackupPrune(r)) => Ok(*r),
         _ => Err(CoreError::Unavailable(o.error_message.unwrap_or_else(
-            || format!("the agent command ended {}", o.state.as_str()),
+            || {
+                format!(
+                    "The server finished the command with this result: {}",
+                    o.state.as_str()
+                )
+            },
         ))),
     }
 }
@@ -572,9 +583,10 @@ pub async fn source(
         "database" => {
             let settings = kubeify_db::ops::get_database(&state.pool, r.id.as_uuid())
                 .await?
-                .ok_or_else(|| CoreError::Conflict("the resource is not a database".into()))?;
-            let engine = Engine::parse(&settings.engine)
-                .ok_or_else(|| CoreError::Conflict("unknown database engine".into()))?;
+                .ok_or_else(|| CoreError::Conflict("Choose a database to export.".into()))?;
+            let engine = Engine::parse(&settings.engine).ok_or_else(|| {
+                CoreError::Conflict("Kubeify doesn’t recognize this database type.".into())
+            })?;
             labels.insert("engine".into(), engine.as_str().into());
             labels.insert("version".into(), settings.version.clone());
             labels.insert("database".into(), database_name(state, r).await?);
@@ -612,7 +624,7 @@ pub async fn source(
             ))
         }
         other => Err(CoreError::Conflict(format!(
-            "unknown backup source {other}"
+            "Kubeify doesn’t recognize this backup source ({other})."
         ))),
     }
 }
@@ -631,13 +643,13 @@ pub async fn perform(
     let outcome = async {
         let resource_id = b
             .resource_id
-            .ok_or_else(|| "the resource no longer exists".to_owned())?;
+            .ok_or_else(|| "This resource no longer exists.".to_owned())?;
         let r = ddb::get_resource(&state.pool, ResourceId::from_uuid(resource_id))
             .await
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "the resource no longer exists".to_owned())?;
+            .ok_or_else(|| "This resource no longer exists.".to_owned())?;
         if r.deleted_at.is_some() {
-            return Err("the resource was deleted".to_owned());
+            return Err("This resource was deleted.".to_owned());
         }
         // Kubernetes mode: the cluster's side, then the same pipeline.
         if let Some(site) = super::kube::site(state, r.environment_id).await? {
@@ -645,7 +657,7 @@ pub async fn perform(
         }
         let server = r
             .server_id
-            .ok_or_else(|| "the resource is not placed on a server".to_owned())?;
+            .ok_or_else(|| "Choose a server for this resource first.".to_owned())?;
         let (src, labels) = source(state, &r, &b.source_kind, b.volume.as_deref())
             .await
             .map_err(|e| e.to_string())?;
@@ -722,7 +734,7 @@ pub async fn await_command(
         Some(c) => tokio::select! {
             o = wait => o,
             () = c.cancelled() => {
-                let _ = hub.cancel(command, "the backup was cancelled").await;
+                let _ = hub.cancel(command, "Cancelled the backup.").await;
                 return Err("cancelled".into());
             }
         },

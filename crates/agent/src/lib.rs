@@ -72,7 +72,7 @@ pub enum AgentError {
     #[error("TLS: {0}")]
     Tls(String),
     /// Connecting to the control plane failed.
-    #[error("cannot reach the control plane at {endpoint}: {message}")]
+    #[error("Kubeify couldn’t reach the main Kubeify server at {endpoint}. Details: {message}")]
     Connect {
         /// Endpoint.
         endpoint: String,
@@ -80,7 +80,7 @@ pub enum AgentError {
         message: String,
     },
     /// The control plane refused the request.
-    #[error("the control plane refused: {0}")]
+    #[error("The main Kubeify server refused the request. Details: {0}")]
     Refused(String),
     /// This server was removed from Kubeify.
     #[error("this server was removed from Kubeify: {0}")]
@@ -89,7 +89,7 @@ pub enum AgentError {
     /// The control plane will never renew this certificate again (it was
     /// superseded, or replaced and its successors never confirmed): only
     /// joining again (or restoring the right identity) helps.
-    #[error("the control plane will not renew this certificate: {0}")]
+    #[error("The main Kubeify server won’t renew this certificate. Details: {0}")]
     RenewalRefused(String),
 }
 

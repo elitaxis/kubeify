@@ -1,16 +1,17 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
+import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import Link from "next/link"
 import { useState } from "react"
-import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { FormField, NumberField, SwitchField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
-import { notify } from "@/components/ui/toast"
+import { startSave } from "@/components/ui/save-result"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
@@ -38,7 +39,7 @@ export function PreviewSettingsSection({ environment, canEdit, canReadSecrets }:
         ) : !settings.data ? (
           <SkeletonLines lines={5} label="Loading preview settings…" />
         ) : (
-          <PreviewForm key={JSON.stringify(settings.data)} data={settings.data} path={path} canEdit={canEdit} canReadSecrets={canReadSecrets} />
+          <KeepDraft version={JSON.stringify(settings.data)}><PreviewForm data={settings.data} path={path} canEdit={canEdit} canReadSecrets={canReadSecrets} /></KeepDraft>
         )}
       </Section>
       <PreviewList environment={environment} />
@@ -68,28 +69,29 @@ function PreviewForm({ data, path, canEdit, canReadSecrets }: { data: PreviewSet
       onSubmit={async (event) => {
         event.preventDefault()
         setErrors({})
+        const attempt = startSave(event)
         setPending(true)
         try {
           await api.put(path, draft)
-          notify.success(draft.enabled ? "Pull request previews are on" : "Pull request previews are off")
+          attempt.saved()
           await invalidate(path)
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length === 0) notify.error("Couldn’t save preview settings", { description: caught instanceof ApiError && caught.status === 409 ? "Previews can’t have previews of their own." : errorMessage(caught) })
+          attempt.failed(caught instanceof ApiError && caught.status === 409 ? "Previews can’t have previews of their own." : errorMessage(caught), byField)
         } finally {
           setPending(false)
         }
       }}
     >
-      {!canEdit ? <p className={styles.note}>Ask an admin to change previews.</p> : null}
+      {!canEdit ? <p className={styles.note}>Ask an organization admin to change previews.</p> : null}
       <SwitchField label="Preview pull requests" checked={draft.enabled} onCheckedChange={(checked: boolean) => set({ enabled: checked })} disabled={!canEdit} />
       <div className={styles.pickerRow}>
-        <FormField label="Most previews at once" description="1–50." error={errors.max_previews} disabled={off}>
+        <FormField label="Most previews at once" description="Between 1 and 50." error={errors.max_previews} disabled={off}>
           <NumberField value={draft.max_previews} onValueChange={(value: number | null) => set({ max_previews: value ?? 1 })} min={1} max={50} disabled={off} />
         </FormField>
-        <FormField label="Remove after (hours)" description="Without new commits. 1–720." error={errors.ttl_hours} disabled={off}>
-          <NumberField value={draft.ttl_hours} onValueChange={(value: number | null) => set({ ttl_hours: value ?? 1 })} min={1} max={720} disabled={off} />
+        <FormField label="Remove after" description="If there are no new commits. Between 1 and 720 hours." error={errors.ttl_hours} disabled={off}>
+          <NumberField value={draft.ttl_hours} onValueChange={(value: number | null) => set({ ttl_hours: value ?? 1 })} min={1} max={720} unit="hours" disabled={off} />
         </FormField>
       </div>
       <SwitchField
@@ -112,13 +114,7 @@ function PreviewForm({ data, path, canEdit, canReadSecrets }: { data: PreviewSet
           {draft.enabled ? "Previews of pull requests from forks are removed with their environments." : "Every preview of this environment is removed with its environment."}
         </Notice>
       ) : null}
-      {canEdit ? (
-        <div className={styles.actions}>
-          <Button type="submit" variant="primary" disabled={!dirty || pending} aria-busy={pending || undefined}>
-            Save previews
-          </Button>
-        </div>
-      ) : null}
+      <SaveBar canEdit={canEdit} dirty={dirty} pending={pending} primary saveLabel="Save previews" />
     </form>
   )
 }
@@ -158,7 +154,7 @@ function PreviewList({ environment }: { environment: Environment }) {
             },
             {
               key: "state",
-              header: "State",
+              header: "Status",
               cell: (row) => <Status tone={previewTones[row.state] ?? "idle"} label={row.state.charAt(0).toUpperCase() + row.state.slice(1)} detail={row.note || undefined} />,
             },
             { key: "commit", header: "Commit", cell: (row) => row.head_sha.slice(0, 7), mono: true, muted: true, hideOnNarrow: true },

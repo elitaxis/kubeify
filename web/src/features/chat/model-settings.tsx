@@ -39,7 +39,7 @@ export function ModelSettings({ settings, close }: { settings: ChatSettings; clo
       open
       onOpenChange={(open) => { if (!open) close() }}
       title="Model settings"
-      description="These settings apply to your account. Your provider receives chat history and any resource or server details the assistant requests with your permissions."
+      description="Applies to your account. Your provider receives the chat and any app or server details the assistant looks up with your permissions."
       submitLabel="Save settings"
       submitDisabled={!model.trim() || (compatible && !baseUrl.trim()) || (required && !apiKey.trim())}
       onSubmit={async () => {
@@ -64,7 +64,7 @@ export function ModelSettings({ settings, close }: { settings: ChatSettings; clo
         }}
       />
       {compatible ? (
-        <FormField label="Base URL" description="Use a public HTTPS endpoint or an address trusted by your administrator. Kubeify appends /chat/completions.">
+        <FormField label="Service address (base URL)" description="A public HTTPS address, or one your Kubeify admin trusts. Kubeify adds /chat/completions to it.">
           <TextInput
             mono required type="url" placeholder="https://api.example.com/v1" maxLength={2048} value={baseUrl}
             onValueChange={(value: string) => {
@@ -74,10 +74,10 @@ export function ModelSettings({ settings, close }: { settings: ChatSettings; clo
           />
         </FormField>
       ) : null}
-      <FormField label="Model ID" description="Enter the exact model ID from your provider.">
+      <FormField label="Model ID" description="Copy the exact ID from your provider’s model list.">
         <TextInput mono required maxLength={200} value={model} onValueChange={setModel} spellCheck={false} placeholder={compatible ? "model-id" : "provider/model-id"} />
       </FormField>
-      <FormField label="Thinking" description="How long the model reasons before answering. Higher levels are slower and cost more; models that don’t support it answer without. You can also change it next to Send.">
+      <FormField label="Thinking" description="How long the model reasons before answering. More is slower and costs more; models that can’t reason ignore it.">
         <Segmented
           aria-label="Thinking"
           value={thinking}
@@ -93,7 +93,7 @@ export function ModelSettings({ settings, close }: { settings: ChatSettings; clo
         <p>Saving removes the stored API key.{compatible ? "" : " You’ll need a new key to use OpenRouter."}</p>
       ) : (
         <WriteOnly label="API key" isSet={stored} editing={keyAction === "replace"} onEdit={() => setKeyAction("replace")} onRemove={() => setKeyAction("remove")}>
-          <FormField label="API key" description={keyAction === "replace" ? "Enter the replacement key." : compatible ? "Leave blank if the endpoint doesn’t require a key." : "Required for OpenRouter."}>
+          <FormField label="API key" description={keyAction === "replace" ? "Enter the replacement key." : compatible ? "Leave empty if the service doesn’t need a key." : "Required for OpenRouter."}>
             <TextInput type="password" autoComplete="new-password" maxLength={4096} required={required} value={apiKey} onValueChange={setApiKey} />
           </FormField>
         </WriteOnly>

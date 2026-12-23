@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation"
 import { useState, type FormEvent } from "react"
 import { Button, buttonClass } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
-import { FormField, TextInput } from "@/components/ui/forms"
+import { FormField, TextInput, FieldGroup } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
@@ -32,7 +32,7 @@ export function SetupScreen() {
     return status.error ? (
       <div className={styles.form}>
         <AuthHeading title="Set up Kubeify" />
-        <Notice tone="danger" title="Couldn’t reach the Kubeify API" action={<Button size="sm" onClick={() => status.reload()}>Try again</Button>} />
+        <Notice tone="danger" title="Couldn’t reach Kubeify" action={<Button size="sm" onClick={() => status.reload()}>Try again</Button>} />
       </div>
     ) : (
       <SkeletonLines lines={4} label="Loading…" />
@@ -41,7 +41,7 @@ export function SetupScreen() {
   if (completedElsewhere || status.data.status === "completed") {
     return (
       <div className={styles.form}>
-        <AuthHeading title="Setup is already done" lead="This instance has an owner. Sign in to continue." />
+        <AuthHeading title="Setup is already done" lead="This Kubeify already has an owner. Sign in to continue." />
         <Link href="/login" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
           Sign in
           <BarTrail />
@@ -52,7 +52,7 @@ export function SetupScreen() {
   if (status.data.status === "no_token") {
     return (
       <div className={`${styles.form} ${styles.wide}`}>
-        <AuthHeading title="The setup token is missing" lead="Setup needs the one-time token the installer prints. Issue a new one on the server:" />
+        <AuthHeading title="The setup token is missing" lead="Setup needs the one-time token the installer printed. To get a new one, run this on the server:" />
         <Copyable variant="block" label="command" value="kubeify install --new-setup-token" />
         <p className={`${styles.message} ${styles.submit}`}>Then reload this page.</p>
       </div>
@@ -101,8 +101,8 @@ function OwnerForm({ onDone, onCompleted }: { onDone: () => void; onCompleted: (
   return (
     <form className={styles.form} onSubmit={submit}>
       <AuthHeading step="Step 1 of 2" title="Create the owner account" lead="The owner can change every setting." />
-      <div className={styles.fields}>
-        <FormField label="Setup token" description="Printed once by the installer." error={errors.token}>
+      <FieldGroup>
+        <FormField label="Setup token" description="Printed by the installer. Lost it? Run kubeify install --new-setup-token on the server." error={errors.token}>
           <TextInput name="setup-token" mono inputSize="lg" spellCheck={false} autoCapitalize="off" autoComplete="off" required value={values.token} onValueChange={set("token")} />
         </FormField>
         <FormField label="Organization name" error={errors.org_name}>
@@ -117,8 +117,8 @@ function OwnerForm({ onDone, onCompleted }: { onDone: () => void; onCompleted: (
         <FormField label="Password" description="At least 12 characters." error={errors.password}>
           <PasswordInput name="new-password" autoComplete="new-password" required minLength={12} value={values.password} onValueChange={set("password")} />
         </FormField>
-      </div>
-      <Button variant="primary" type="submit" size="lg" block className={styles.submit} disabled={pending} aria-busy={pending || undefined}>
+      </FieldGroup>
+      <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={pending}>
         Create owner account
         <BarTrail enter />
       </Button>
@@ -167,7 +167,7 @@ function SecondFactorStep({ step, setStep }: { step: Step; setStep: (step: Step)
     <div className={`${styles.form} ${styles.wide}`}>
       <AuthHeading
         step="Step 2 of 2"
-        title="Add a second factor"
+        title="Add a second sign-in step"
         lead="Recommended. The owner account controls everything here, so protect it with more than a password."
       />
       <div>
@@ -175,7 +175,7 @@ function SecondFactorStep({ step, setStep }: { step: Step; setStep: (step: Step)
           <div className={accountStyles.factorRow}>
             <span className={accountStyles.factorName}>
               <span className={accountStyles.factorLabel}>Passkey</span>
-              <span className={accountStyles.faint}>Face ID, Touch ID, Windows Hello or a security key.</span>
+              <span className={accountStyles.faint}>Use your device or a security key.</span>
             </span>
             <Button
               variant="primary"

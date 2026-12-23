@@ -370,7 +370,7 @@ pub async fn log_plan(state: &AppState, d: &Deployment, plan: &BuildPlan) {
             d.id,
             "system",
             &format!(
-                "warning: the servers it deploys to also run {}, which no server that may build it can build; building without {} — servers of that platform cannot run this image: add a build server for it, install emulation (QEMU) on one, or set the resource's build platforms",
+                "Warning: Some servers use {}, which no available build server supports. This image won’t run on {}. Add a matching build server, install QEMU on one or choose the build platforms in the resource settings.",
                 plan.dropped.join(", "),
                 if plan.dropped.len() == 1 { "it" } else { "them" },
             ),
@@ -401,7 +401,7 @@ pub async fn log_plan(state: &AppState, d: &Deployment, plan: &BuildPlan) {
         d.id,
         "system",
         &format!(
-            "building for {} ({why}): {}",
+            "Building for {} ({why}). Details: {}",
             plan.platforms.join(", "),
             groups.join("; ")
         ),
@@ -660,7 +660,7 @@ async fn outdated(
     Ok((
         "agent_outdated".to_owned(),
         format!(
-            "the agent on build server {}{version} is too old for builds that target several platforms (one image index over per-platform builds); update that agent (Servers, {}, Update agent), or list platforms one server builds",
+            "The Kubeify agent on {}{version} can’t combine builds for several platforms. Go to Servers → {} → Update agent, or choose platforms one server can build.",
             row.name, row.name
         ),
     ))
@@ -697,9 +697,12 @@ fn failure_of(o: &CommandOutcome) -> Failure {
         o.error_code
             .clone()
             .unwrap_or_else(|| o.state.as_str().to_owned()),
-        o.error_message
-            .clone()
-            .unwrap_or_else(|| format!("the agent command ended {}", o.state.as_str())),
+        o.error_message.clone().unwrap_or_else(|| {
+            format!(
+                "The server finished the command with this result: {}",
+                o.state.as_str()
+            )
+        }),
     )
 }
 
@@ -713,19 +716,19 @@ fn stage_text(plan: &BuildPlan, runs: &[GroupRun], names: &BTreeMap<ServerId, St
         .filter_map(|(g, r)| {
             let what = match r {
                 GroupRun::Waiting { ahead } => {
-                    format!("waiting for a build server ({ahead} ahead)")
+                    format!("Waiting for a build server ({ahead} ahead)")
                 }
                 GroupRun::Running { server, detail, .. } => {
                     let name = names.get(server).cloned().unwrap_or_default();
                     if detail.is_empty() {
-                        format!("building on {name}")
+                        format!("Building on {name}")
                     } else if single {
-                        detail.clone()
+                        detail.trim_end().trim_end_matches('.').to_owned()
                     } else {
-                        format!("{detail} on {name}")
+                        format!("{} on {name}", detail.trim_end().trim_end_matches('.'))
                     }
                 }
-                GroupRun::Done { .. } => "built".to_owned(),
+                GroupRun::Done { .. } => "Built".to_owned(),
                 GroupRun::Failed | GroupRun::Stopped => return None,
             };
             Some(if single || g.platforms.is_empty() {
@@ -974,7 +977,7 @@ pub async fn build(
                     Some(row) => outdated(state, spec, plan, &row).await?,
                     None => (
                         "build_server_unavailable".to_owned(),
-                        "the build server is gone".to_owned(),
+                        "The build server is no longer available.".to_owned(),
                     ),
                 };
                 cap::release_slot(&state.pool, d.id, &g.key).await?;
@@ -987,14 +990,14 @@ pub async fn build(
             let said = !fans_out && !emulated && server == plan.primary;
             if !said {
                 let what = if g.platforms.is_empty() {
-                    format!("building on server {name}")
+                    format!("Building on {name}")
                 } else if emulated {
                     format!(
-                        "building {} on server {name} by emulation (QEMU): no server that may build it runs it natively; expect it to be much slower",
+                        "Building {} on {name} with QEMU. No matching server is available, so this build may be much slower.",
                         g.label()
                     )
                 } else {
-                    format!("building {} on server {name}", g.label())
+                    format!("Building {} on {name}", g.label())
                 };
                 log(state, d.id, "system", &what).await;
             }
@@ -1081,7 +1084,7 @@ pub async fn build(
                             let f = (
                                 "build_queue_timeout".to_owned(),
                                 format!(
-                                    "every build server that may build {} was busy for {} minutes ({ahead} other builds waiting ahead); try again later, raise the servers' build concurrency (Servers, the server, Settings, Builds), or add a build server",
+                                    "All servers that can build {} have been busy for {} minutes ({ahead} builds ahead). Try again later, allow more simultaneous builds in Servers → Settings → Builds or add a build server.",
                                     plan.groups[i].label(),
                                     waited.whole_minutes()
                                 ),
@@ -1096,7 +1099,7 @@ pub async fn build(
                                     d.id,
                                     "system",
                                     &format!(
-                                        "{}waiting for a build server ({ahead} ahead): every server that may build it runs as many builds as it may",
+                                        "{}Waiting for a build server ({ahead} ahead). All suitable servers are at their build limit.",
                                         prefix(i)
                                     ),
                                 )
@@ -1180,9 +1183,9 @@ pub async fn build(
                             .cancel(
                                 *cmd,
                                 if cancelled {
-                                    "deployment cancelled"
+                                    "Deploy cancelled."
                                 } else {
-                                    "another platform's build failed"
+                                    "The build for another platform failed."
                                 },
                             )
                             .await;
@@ -1221,7 +1224,7 @@ pub async fn build(
                 match ctx.cancel_reason() {
                     Some(CancelReason::Requested) => {
                         cancelled = true;
-                        log(state, d.id, "system", "cancellation requested").await;
+                        log(state, d.id, "system", "Cancellation requested.").await;
                     }
                     // Shutdown or lost lease: the job resumes elsewhere and
                     // re-attaches to the same commands and slots.
@@ -1241,7 +1244,7 @@ pub async fn build(
             || {
                 (
                     "cancelled".to_owned(),
-                    "cancelled while waiting for a build server".to_owned(),
+                    "Cancelled while waiting for a build server.".to_owned(),
                 )
             },
             |(_, f)| f,
@@ -1297,7 +1300,7 @@ pub async fn build(
     if results.iter().any(|r| r.commit != commit) {
         return Ok(Err(End::failed(
             "build_failed",
-            "the per-platform builds checked out different commits",
+            "The builds for different platforms used different commits.",
             true,
         )));
     }
@@ -1306,7 +1309,7 @@ pub async fn build(
         stages,
         Stage::Push,
         StageState::Running,
-        Some("pushing the image index"),
+        Some("Uploading the list of image versions for each platform"),
     );
     db::set_deployment_state(&state.pool, d.id, DeploymentState::Pushing, stages).await?;
     // The index: per component, every group's image.
@@ -1325,7 +1328,7 @@ pub async fn build(
             return Ok(Err(End::failed(
                 "build_failed",
                 format!(
-                    "a per-platform build pushed no image{}",
+                    "A build didn’t upload an image{}.",
                     if img.component.is_empty() {
                         String::new()
                     } else {
@@ -1369,7 +1372,7 @@ pub async fn build(
             let (c, m) = failure_of(&out);
             return Ok(Err(End::failed(
                 &c,
-                format!("pushing the image index: {m}"),
+                format!("Kubeify couldn’t upload the list of image versions. Details: {m}"),
                 true,
             )));
         }

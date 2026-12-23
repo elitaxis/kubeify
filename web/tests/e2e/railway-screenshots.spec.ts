@@ -47,7 +47,7 @@ for (const theme of ["dark", "light"] as const) {
       await shot(page, `table-${theme}`)
 
       await page.goto(canvas("&resource=api"))
-      await expect(page.locator("[data-canvas-panel]").getByRole("region", { name: "Current release" })).toBeVisible()
+      await expect(page.locator("[data-canvas-panel]").getByRole("region", { name: "Running version" })).toBeVisible()
       await ready(page)
       await shot(page, `panel-overview-${theme}`)
 

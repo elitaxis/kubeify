@@ -208,7 +208,9 @@ async fn recorded_cleanup(state: &AppState, id: Uuid) -> super::kube_run::Settle
             tracing::warn!(restore = %id, error = %e, "cannot read the restore's cleanup state");
             return super::kube_run::Settled {
                 restored: false,
-                pending: Some(format!("cannot read the restore's recorded plan: {e}")),
+                pending: Some(format!(
+                    "Kubeify couldn’t read the saved restore plan. Details: {e}"
+                )),
             };
         }
     };
@@ -217,9 +219,9 @@ async fn recorded_cleanup(state: &AppState, id: Uuid) -> super::kube_run::Settle
             Some(c) => c.run().await,
             None => super::kube_run::Settled {
                 restored: false,
-                pending: k
-                    .claim_started()
-                    .then(|| "cannot reach the cluster to finish the restore".to_owned()),
+                pending: k.claim_started().then(|| {
+                    "Kubeify can’t reach the cluster to finish restoring the backup.".to_owned()
+                }),
             },
         },
         None => super::kube_run::Settled::default(),
@@ -343,11 +345,11 @@ pub async fn queue_restore(
 }
 
 fn manifest_of(b: &Backup) -> Result<Manifest, String> {
-    let m = b
-        .manifest
-        .clone()
-        .ok_or_else(|| "the backup has no manifest (it did not succeed)".to_owned())?;
-    serde_json::from_value(m).map_err(|e| format!("the recorded manifest is unreadable: {e}"))
+    let m = b.manifest.clone().ok_or_else(|| {
+        "This backup didn’t finish and has no file list. Choose another backup.".to_owned()
+    })?;
+    serde_json::from_value(m)
+        .map_err(|e| format!("Kubeify couldn’t read the backup file list. Details: {e}"))
 }
 
 /// The stored copy to read from: `prefer` when given, else the first one
@@ -383,9 +385,9 @@ pub async fn pick_copy(
     candidates.sort_by_key(rank);
     candidates.into_iter().next().ok_or_else(|| {
         if prefer.is_some() {
-            "the chosen destination has no stored copy of this backup that the target's server can read".to_owned()
+            "The server can’t read this backup at the chosen destination. Choose another destination.".to_owned()
         } else {
-            "no stored copy of this backup can be read from the target's server".to_owned()
+            "The server can’t read any saved copies of this backup.".to_owned()
         }
     })
 }
@@ -405,14 +407,14 @@ async fn target_for(
                 .engine
                 .as_deref()
                 .and_then(Engine::parse)
-                .ok_or_else(|| "the backup has no engine".to_owned())?;
+                .ok_or_else(|| "The backup doesn’t list a database type.".to_owned())?;
             let t = kubeify_db::ops::get_database(&state.pool, target.id.as_uuid())
                 .await
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "the target is not a database".to_owned())?;
+                .ok_or_else(|| "Choose a database to restore into.".to_owned())?;
             if Engine::parse(&t.engine) != Some(engine) {
                 return Err(format!(
-                    "the backup is a {} dump; the target runs {}",
+                    "This backup contains a {} database export. The selected database runs {}. Choose a matching database.",
                     engine.label(),
                     t.engine
                 ));
@@ -467,7 +469,9 @@ async fn target_for(
                 },
             )),
         }),
-        other => Err(format!("unknown backup source {other}")),
+        other => Err(format!(
+            "Kubeify doesn’t recognize this backup source ({other})."
+        )),
     }
 }
 
@@ -482,13 +486,13 @@ async fn wait_ready(
         let r = ddb::get_resource(&state.pool, id)
             .await
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "the target resource no longer exists".to_owned())?;
+            .ok_or_else(|| "The resource you chose to restore into no longer exists.".to_owned())?;
         // Docker mode places it at creation; Kubernetes mode has no server.
         if r.current_deployment_id.is_some() {
             return Ok(r);
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err("the new resource did not finish its first deployment in time".into());
+            return Err("The new resource didn’t finish its first deploy in time.".into());
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
@@ -511,8 +515,7 @@ async fn dispatch_restore(
         .clone()
         .filter(|m| !m.is_empty())
         .ok_or_else(|| {
-            "the backup has no recorded manifest MAC, so its copy cannot be checked; it cannot \
-             be restored"
+            "Kubeify can’t verify the backup’s file list, so it can’t safely restore this copy. Choose another backup."
                 .to_owned()
         })?;
     let cek = run::unwrap_cek(state, Some(b.org_id), b.id, &manifest.key_wraps)
@@ -580,7 +583,7 @@ async fn await_restore(
             // The agent stops only before it writes to the target (then
             // the command ends cancelled); a write that started finishes.
             // Wait for what really happened.
-            let _ = hub.cancel(command, "the restore was cancelled").await;
+            let _ = hub.cancel(command, "Cancelled the restore.").await;
             wait.await
         }
     };
@@ -592,9 +595,12 @@ fn restore_result(o: CommandOutcome) -> Result<pb::BackupRestoreResult, String> 
     match (o.state, o.output) {
         (CommandState::Succeeded, Some(CommandOutput::BackupRestore(r))) => Ok(*r),
         (CommandState::Cancelled, _) => Err("cancelled".into()),
-        (st, _) => Err(o
-            .error_message
-            .unwrap_or_else(|| format!("the agent command ended {}", st.as_str()))),
+        (st, _) => Err(o.error_message.unwrap_or_else(|| {
+            format!(
+                "The server finished the command with this result: {}",
+                st.as_str()
+            )
+        })),
     }
 }
 
@@ -720,9 +726,9 @@ pub async fn finish_stuck(state: &AppState, id: Uuid) -> Result<(), kubeify_db::
             }
             Some(rec) => restore_result(CommandOutcome::from_record(&rec)),
             // Pruned long ago.
-            None => Err("the restore was interrupted".to_owned()),
+            None => Err("The restore was interrupted.".to_owned()),
         },
-        None => Err("the restore was interrupted".to_owned()),
+        None => Err("The restore was interrupted.".to_owned()),
     };
     let settled = recorded_cleanup(state, id).await;
     // A CSI snapshot restore past the deletion of its original claim that
@@ -744,7 +750,7 @@ pub async fn finish_stuck(state: &AppState, id: Uuid) -> Result<(), kubeify_db::
             &state.pool,
             id,
             "failed",
-            Some("the backup no longer exists"),
+            Some("This backup no longer exists."),
         )
         .await
         .map(|_| ()),
@@ -782,7 +788,7 @@ pub async fn cancel_orphaned(state: &AppState, r: &Restore) -> Result<bool, kube
         Some(rec) if !rec.state.is_terminal() => {
             match super::hub(state) {
                 Ok(hub) => {
-                    let _ = hub.cancel(c, "cancelled via API").await;
+                    let _ = hub.cancel(c, "Cancelled through the API.").await;
                 }
                 Err(e) => {
                     tracing::warn!(restore = %r.id, error = %e,
@@ -814,7 +820,7 @@ impl JobHandler for RestoreHandler {
                 &state.pool,
                 r.id,
                 "failed",
-                Some("the backup no longer exists"),
+                Some("This backup no longer exists."),
             )
             .await?;
             return Ok(());
@@ -870,9 +876,9 @@ impl JobHandler for RestoreHandler {
         let mut interrupted = false;
         let mut pending: Option<(String, Option<String>)> = None;
         let outcome: Result<pb::BackupRestoreResult, String> = async {
-            let target_id = r
-                .target_resource_id
-                .ok_or_else(|| "the target resource no longer exists".to_owned())?;
+            let target_id = r.target_resource_id.ok_or_else(|| {
+                "The resource you chose to restore into no longer exists.".to_owned()
+            })?;
             // A new volume resource has no deployment to wait for.
             let target = if r.mode == "new" && b.source_kind == "database" {
                 wait_ready(
@@ -885,10 +891,12 @@ impl JobHandler for RestoreHandler {
                 ddb::get_resource(&state.pool, ResourceId::from_uuid(target_id))
                     .await
                     .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "the target resource no longer exists".to_owned())?
+                    .ok_or_else(|| {
+                        "The resource you chose to restore into no longer exists.".to_owned()
+                    })?
             };
             if target.deleted_at.is_some() {
-                return Err("the target resource was deleted".into());
+                return Err("The resource you chose to restore into was deleted.".into());
             }
             if r.mode != "new" {
                 check_target_claim(state, &b, &target, &volume).await?;
@@ -916,9 +924,9 @@ impl JobHandler for RestoreHandler {
                 Some(s) => {
                     super::kube::runner(state, s.cluster(), target.org_id, Some(&target)).await?
                 }
-                None => target
-                    .server_id
-                    .ok_or_else(|| "the target is not placed on a server".to_owned())?,
+                None => target.server_id.ok_or_else(|| {
+                    "Choose a server for the resource you’re restoring into.".to_owned()
+                })?,
             };
             let source = pick_copy(state, &b, r.destination_id, server).await?;
             // Safety backup of the data about to be replaced (while the
@@ -1031,8 +1039,7 @@ pub async fn abandon_recovery(
         return Ok(None);
     };
     let msg = format!(
-        "the recovery was abandoned before the restored claim was complete ({}); the snapshot \
-         still holds the data",
+        "Recovery stopped before Kubeify finished restoring storage ({}). The snapshot still holds the data.",
         p.reason
     );
     match db::get_backup(&state.pool, r.backup_id).await? {
@@ -1084,7 +1091,7 @@ async fn safety_backup(
         .map_err(|e| e.to_string())?;
     if done.status != "succeeded" {
         return Err(format!(
-            "the safety backup of the target failed, nothing was restored: {}",
+            "Kubeify couldn’t back up the current data, so nothing was restored. Details: {}",
             done.error.unwrap_or_default()
         ));
     }
@@ -1120,7 +1127,9 @@ impl JobHandler for RestoreTestHandler {
         let mut interrupted = false;
         let outcome: Result<pb::BackupRestoreResult, String> = async {
             if b.method == "snapshot" {
-                return Err("snapshots stay in the cluster and are not restore-tested".into());
+                return Err(
+                    "Snapshots stay in the cluster and don’t support restore tests.".into(),
+                );
             }
             // Kubernetes mode: a throwaway namespace in the backup's cluster.
             let site = super::kube::site(
@@ -1174,7 +1183,7 @@ impl JobHandler for RestoreTestHandler {
                 None => b
                     .server_id
                     .map(ServerId::from_uuid)
-                    .ok_or_else(|| "the backup has no server".to_owned())?,
+                    .ok_or_else(|| "No server is assigned to this backup.".to_owned())?,
             };
             let source = pick_copy(state, &b, None, server).await?;
             let name = format!("kubeify-restoretest-{}", &b.id.simple().to_string()[..12]);
@@ -1191,11 +1200,13 @@ impl JobHandler for RestoreTestHandler {
                 "database" => {
                     let resource = b
                         .resource_id
-                        .ok_or_else(|| "the resource was deleted".to_owned())?;
+                        .ok_or_else(|| "This resource was deleted.".to_owned())?;
                     let (engine, image) = run::database_image(state, resource)
                         .await
                         .map_err(|e| e.to_string())?
-                        .ok_or_else(|| "the database's engine image is unknown".to_owned())?;
+                        .ok_or_else(|| {
+                            "Kubeify couldn’t identify the database image.".to_owned()
+                        })?;
                     let manifest = manifest_of(&b)?;
                     let source_db = manifest
                         .meta
@@ -1272,10 +1283,10 @@ fn test_verdict(
             let output = a.verify_output.trim().to_owned();
             let msg = if passed {
                 format!(
-                    "restored {} bytes into a throwaway {} and verified it",
+                    "Restored {} bytes to a temporary {} and checked the data.",
                     a.bytes,
                     if b.kubernetes.is_some() {
-                        "pod (own namespace)"
+                        "copy in an isolated part of the cluster"
                     } else {
                         "container"
                     }
@@ -1319,7 +1330,7 @@ pub async fn finish_stuck_test(state: &AppState, backup: Uuid) -> Result<(), kub
     let outcome = match sdb::last_command_by_key(&state.pool, &key).await? {
         Some(rec) if !rec.state.is_terminal() => return Ok(()),
         Some(rec) => restore_result(CommandOutcome::from_record(&rec)),
-        None => Err("the restore test was interrupted".to_owned()),
+        None => Err("The restore test was interrupted.".to_owned()),
     };
     match super::kube::site(
         state,

@@ -224,3 +224,57 @@
   min-width: 0;
   max-width: 24rem;
 }
+
+/* State matrices: every control in every state, forced with data attributes on this page only. */
+/* Positioned, so the visually hidden inputs of switches and checkboxes inside it scroll with it. */
+.matrixScroll {
+  position: relative;
+  overflow-x: auto;
+}
+
+.matrixScroll:focus-visible {
+  outline-offset: 2px;
+}
+
+.matrix {
+  display: grid;
+  grid-template-columns: 6.5rem repeat(var(--cols), minmax(8.25rem, 1fr));
+  gap: var(--space-3) var(--space-4);
+  min-width: max-content;
+  align-items: start;
+}
+
+.matrixRow {
+  display: contents;
+}
+
+.matrixHead {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}
+
+.matrixName {
+  padding-top: var(--space-3);
+  color: var(--color-text-2);
+  font-weight: var(--weight-medium);
+}
+
+.matrixCell,
+.matrixField {
+  min-width: 0;
+}
+
+.matrixCell {
+  display: flex;
+  align-items: flex-start;
+}
+
+.matrixField {
+  width: 100%;
+}
+
+.matrixNone {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+}

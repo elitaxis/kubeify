@@ -111,7 +111,7 @@ export const Tile = forwardRef<HTMLButtonElement, TileProps>(function Tile({ nod
       </span>
       {node.services ? (
         <span className={styles.ghostServices}>
-          <span className="visually-hidden">Services:</span>
+          <span className="visually-hidden">Services in this stack:</span>
           {node.services.map((service) => (
             <span key={service}>{service}</span>
           ))}

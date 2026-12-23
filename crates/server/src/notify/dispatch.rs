@@ -150,9 +150,8 @@ async fn recipient_revoked(
         user.instance_admin,
         grants,
     );
-    Ok((!may_receive(&actor, ev)).then_some(
-        "the recipient may no longer see this event (access revoked after it was planned)",
-    ))
+    Ok((!may_receive(&actor, ev))
+        .then_some("The recipient’s access to this event was revoked before delivery."))
 }
 
 /// Why a planned channel delivery may no longer be sent: a user's own
@@ -166,10 +165,11 @@ async fn channel_revoked(
     let (None, Some(subject)) = (ev.org_id, ev.subject_user_id) else {
         return Ok(None);
     };
-    Ok((!subject_orgs(conn, subject).await?.contains(&channel_org)).then_some(
-        "the account's owner no longer administers this organization (eligibility revoked after \
-         the event was planned)",
-    ))
+    Ok(
+        (!subject_orgs(conn, subject).await?.contains(&channel_org)).then_some(
+            "This person’s administrator access to the organization was revoked before delivery.",
+        ),
+    )
 }
 
 /// Plans and queues the deliveries of one event (no-op when it was already
@@ -196,7 +196,7 @@ pub async fn dispatch(state: &AppState, id: Uuid) -> Result<usize, DbError> {
                         "suppressed",
                         0,
                         Some(
-                            "held back: the same alert was sent to this target recently".to_owned(),
+                            "Kubeify held back this alert because it recently sent the same one here.".to_owned(),
                         ),
                     )
                 } else {
@@ -390,7 +390,7 @@ impl JobHandler for DeliverHandler {
                     &state.pool,
                     d.id,
                     "skipped",
-                    Some("the channel is turned off"),
+                    Some("This channel is off."),
                     false,
                 )
                 .await?;
@@ -420,7 +420,7 @@ impl JobHandler for DeliverHandler {
             .await?
             {
                 return Err(JobError::retry_after(
-                    "the channel's rate limit is reached; waiting",
+                    "This channel reached its message limit. Kubeify will try again.",
                     Duration::from_secs(20),
                 ));
             }
@@ -428,7 +428,7 @@ impl JobHandler for DeliverHandler {
             let r = match channels::open(state, &ch).await {
                 Ok(creds) => channels::send(state, &ch, &creds, &ev, &msg).await,
                 Err(e) => Err(SendError::permanent(format!(
-                    "cannot decrypt the channel's credentials: {e}"
+                    "Kubeify couldn’t decrypt this channel’s credentials. Details: {e}"
                 ))),
             };
             channel = Some(ch);
@@ -460,7 +460,7 @@ impl JobHandler for DeliverHandler {
                         // when it never frees up.
                         db::EmailSlot::GlobalLimited if !ctx.is_final_attempt() => {
                             return Err(JobError::retry_after(
-                                "the instance's email rate limit is reached; waiting",
+                                "Waiting because this Kubeify reached its email limit.",
                                 Duration::from_secs(20),
                             ));
                         }
@@ -481,7 +481,7 @@ impl JobHandler for DeliverHandler {
                         &state.pool,
                         d.id,
                         "skipped",
-                        Some("the account is gone or disabled"),
+                        Some("This account was removed or disabled."),
                         false,
                     )
                     .await?;
@@ -555,7 +555,7 @@ async fn failed(
             )
             .org(ch.org_id)
             .detail(format!(
-                "{DISABLE_AFTER} deliveries in a row failed. Last error: {message}. Fix the channel, then turn it back on."
+                "{DISABLE_AFTER} deliveries in a row failed. Fix the channel, then turn it back on. Last error: {message}"
             ))
             .link("/settings/notifications")
             .meta(json!({"channel_id": ch.id, "channel_name": ch.name, "channel_kind": ch.kind})),

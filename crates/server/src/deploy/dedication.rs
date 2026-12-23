@@ -169,9 +169,7 @@ pub async fn check_change(
         if !relaxed.is_empty() {
             return Err(refusal(
                 format!(
-                    "workloads of the dedicated org that use host-level access (privileged, host \
-                     network, host paths or runtime sockets) run on {}: {relaxed}; stop or move \
-                     them first",
+                    "These apps on {} can control the server, use its network directly, access its folders or control Docker: {relaxed}. Stop or move them first.",
                     target.name()
                 ),
                 "relaxed_workloads_present",
@@ -183,9 +181,7 @@ pub async fn check_change(
                 .contains(&org)
             {
                 return Err(refusal(
-                    format!(
-                        "builds of the dedicated org run on {name}; wait for them to finish first"
-                    ),
+                    format!("Wait for the organization’s builds on {name} to finish."),
                     "builds_running",
                 ));
             }
@@ -209,9 +205,7 @@ pub async fn check_change(
                         .unwrap_or_default();
                 return Err(refusal(
                     format!(
-                        "the dedicated org's workloads could use host-level access on {} (since \
-                         {date}): they may have changed the host itself. Reprovision the host \
-                         before sharing it, then confirm with acknowledge_host_access",
+                        "Apps on {} have had direct access to the server since {date} and may have changed it. Set up the server from scratch before sharing it, then confirm with acknowledge_host_access.",
                         target.name()
                     ),
                     "host_access_acknowledgement_required",
@@ -232,9 +226,7 @@ pub async fn check_change(
                 && Some(*d) != current
             {
                 return Err(refusal(
-                    format!(
-                        "{name} is dedicated to another org; return it to the shared pool first"
-                    ),
+                    format!("{name} is reserved for another organization. Make it shared first."),
                     "server_dedicated_elsewhere",
                 ));
             }
@@ -245,9 +237,7 @@ pub async fn check_change(
         if !others.is_empty() {
             return Err(refusal(
                 format!(
-                    "resources or builds of {} other org(s) are on {} or its servers (deleted \
-                     resources count until they are purged: a restore would bring them back \
-                     there); move them, or wait for the purge, first",
+                    "Resources or builds from {} other organizations still use {} or its servers. Move them first. Deleted resources still count until permanently removed because restoring them would bring them back here.",
                     others.len(),
                     target.name()
                 ),
@@ -272,14 +262,12 @@ pub async fn check_join(
     match (server_org, cluster_org) {
         (Some(s), Some(c)) if s != c => Ok(Some((
             "server_dedicated_elsewhere",
-            format!("{server_name} is dedicated to another org than the cluster"),
+            format!("{server_name} and the cluster are reserved for different organizations."),
         ))),
         (Some(_), None) => Ok(Some((
             "server_dedicated",
             format!(
-                "{server_name} is dedicated to an org but the cluster is shared: its pods would \
-                 run next to that org's workloads; dedicate the cluster, or return the server to \
-                 the shared pool first"
+                "{server_name} is reserved for one organization. Apps from the shared cluster would run alongside that organization’s apps. Reserve the cluster for that organization or share the server first."
             ),
         ))),
         (None, Some(c)) => {
@@ -294,9 +282,7 @@ pub async fn check_join(
                 (
                     "other_orgs_present",
                     format!(
-                        "{server_name} holds resources or builds of {} other org(s) (deleted \
-                         resources count until they are purged); the cluster is dedicated, so \
-                         move them first",
+                        "{server_name} still has resources or builds from {} other organizations. Move them before joining this reserved cluster. Deleted resources count until permanently removed.",
                         others.len()
                     ),
                 )
@@ -324,9 +310,7 @@ pub async fn foreign_dedication(
         };
         return Ok(c.dedicated_org_id.filter(|o| *o != org).map(|_| {
             format!(
-                "the environment's cluster {} is dedicated to another org: its workloads no \
-                longer run there; bind the environment to another cluster (or ask an instance \
-                admin to change the dedication)",
+                "Cluster {} is reserved for another organization. Choose another cluster for this environment or ask a Kubeify admin to change the reservation.",
                 c.name
             )
         }));
@@ -339,8 +323,7 @@ pub async fn foreign_dedication(
     };
     Ok(s.dedicated_org_id.filter(|o| *o != org).map(|_| {
         format!(
-            "server {} is dedicated to another org: this resource no longer runs there; move it \
-                to another server (change its placement) and deploy it again",
+            "Server {} is reserved for another organization. Choose another server for this resource and deploy again.",
             s.name
         )
     }))
@@ -362,8 +345,7 @@ pub async fn anchor_dedicated_elsewhere(
     };
     Ok(s.dedicated_org_id.filter(|o| *o != org).map(|_| {
         format!(
-            "server {}, which was to resolve this release's image for the cluster, is now \
-             dedicated to another org; deploy again to use another server",
+            "Server {} is now reserved for another organization. Deploy again to use another server to find the image for this cluster.",
             s.name
         )
     }))
@@ -391,9 +373,7 @@ pub async fn admit(
     {
         return Err(refusal(
             format!(
-                "server {} is a dedicated build server and runs builds only: move this resource \
-                 to another server (its Settings, Server) and deploy it again, or change the \
-                 server's purpose in Servers",
+                "Server {} only runs builds. Choose another server in the resource’s settings and deploy again, or change the server’s purpose in Servers.",
                 s.name
             ),
             "server_builds_only",

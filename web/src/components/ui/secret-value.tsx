@@ -66,14 +66,15 @@ export function SecretValue({ label, onReveal, canReveal = true, deniedReason, h
         <Button
           variant="ghost"
           size="sm"
-          disabled={!canReveal || pending}
+          disabled={!canReveal}
+          pending={pending}
           focusableWhenDisabled
           aria-describedby={!canReveal && deniedReason ? reasonId : undefined}
           aria-label={`Reveal ${label}`}
           onClick={reveal}
         >
           <Eye aria-hidden="true" />
-          {pending ? "Revealing…" : "Reveal"}
+          Reveal
         </Button>
       )}
       {!canReveal && deniedReason ? (

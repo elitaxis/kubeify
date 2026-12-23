@@ -75,24 +75,29 @@ impl Settings {
             })
             .ok_or((
                 "config",
-                "server must be an IP address with an optional port".to_owned(),
+                "Enter the DNS server’s IP address, optionally followed by a port.".to_owned(),
             ))?;
         let key_name = str_field(&spec.config, "tsig_key_name")
-            .ok_or(("config", "tsig_key_name is required".to_owned()))?;
+            .ok_or(("config", "Enter the TSIG key name.".to_owned()))?;
         if Name::from_ascii(key_name).is_err() {
-            return Err(("config", "tsig_key_name is not a valid DNS name".into()));
+            return Err(("config", "Use a valid DNS name for the TSIG key.".into()));
         }
         let algorithm =
             algorithm(str_field(&spec.config, "tsig_algorithm").unwrap_or("")).ok_or((
                 "config",
-                "tsig_algorithm must be hmac-sha256, hmac-sha384 or hmac-sha512".to_owned(),
+                "Choose hmac-sha256, hmac-sha384 or hmac-sha512.".to_owned(),
             ))?;
         let secret = str_field(&spec.credentials, "tsig_secret").unwrap_or_default();
         let secret = base64::engine::general_purpose::STANDARD
             .decode(secret)
-            .map_err(|_| ("credentials", "tsig_secret must be base64".to_owned()))?;
+            .map_err(|_| {
+                (
+                    "credentials",
+                    "Use a TSIG secret encoded in base64.".to_owned(),
+                )
+            })?;
         if secret.is_empty() {
-            return Err(("credentials", "tsig_secret is empty".into()));
+            return Err(("credentials", "Enter the TSIG secret.".into()));
         }
         Ok(Self {
             server,
@@ -104,7 +109,7 @@ impl Settings {
 
     fn signer(&self) -> Result<TSigner, DnsError> {
         let name = Name::from_ascii(&self.key_name)
-            .map_err(|_| DnsError::Config("invalid TSIG key name".into()))?;
+            .map_err(|_| DnsError::Config("Check the TSIG key name.".into()))?;
         TSigner::new(self.secret.to_vec(), self.algorithm.clone(), name, FUDGE)
             .map_err(|e| DnsError::Config(format!("TSIG: {e}")))
     }
@@ -112,12 +117,13 @@ impl Settings {
 
 fn fqdn_name(s: &str) -> Result<Name, DnsError> {
     Name::from_ascii(format!("{}.", s.trim_end_matches('.')))
-        .map_err(|_| DnsError::Config(format!("invalid DNS name {s}")))
+        .map_err(|_| DnsError::Config(format!("Check the DNS name {s}.")))
 }
 
 fn rrset(fqdn: &Name, value: &str) -> Result<RecordSet, DnsError> {
-    let txt = TXT::try_from(value.to_owned())
-        .map_err(|_| DnsError::Config("invalid TXT value".into()))?;
+    let txt = TXT::try_from(value.to_owned()).map_err(|_| {
+        DnsError::Config("Check the TXT record value at your domain provider.".into())
+    })?;
     let record = Record::from_rdata(fqdn.clone(), 60, RData::TXT(txt));
     let mut set = RecordSet::new(fqdn.clone(), RecordType::TXT, 0);
     set.insert(record, 0);
@@ -137,7 +143,7 @@ pub fn update_message(
     let name = fqdn_name(fqdn)?;
     if !zone_name.zone_of(&name) {
         return Err(DnsError::Config(format!(
-            "{fqdn} is not inside the zone {zone}"
+            "The name {fqdn} is outside the DNS zone {zone}."
         )));
     }
     let set = rrset(&name, value)?;
@@ -148,8 +154,11 @@ pub fn update_message(
     };
     let signer = settings.signer()?;
     let inception = u64::try_from(now.unix_timestamp()).unwrap_or(0);
-    msg.finalize(&signer, inception)
-        .map_err(|e| DnsError::Config(format!("TSIG signing: {e}")))?;
+    msg.finalize(&signer, inception).map_err(|e| {
+        DnsError::Config(format!(
+            "Kubeify couldn’t sign the DNS update with TSIG. Details: {e}"
+        ))
+    })?;
     Ok(msg)
 }
 
@@ -195,10 +204,12 @@ impl Rfc2136 {
         match resp.metadata.response_code {
             ResponseCode::NoError => Ok(()),
             ResponseCode::NotAuth | ResponseCode::Refused => Err(DnsError::Auth(format!(
-                "the server refused the update ({})",
+                "The DNS server rejected the update. Details: {}",
                 resp.metadata.response_code
             ))),
-            other => Err(DnsError::Provider(format!("update failed: {other}"))),
+            other => Err(DnsError::Provider(format!(
+                "The DNS update failed. Details: {other}"
+            ))),
         }
     }
 }
@@ -235,7 +246,7 @@ impl DnsProvider for Rfc2136 {
             Some(z) => z.trim_end_matches('.').to_owned(),
             None => {
                 return Err(DnsError::Config(
-                    "add the zone this server is primary for to test the key".into(),
+                    "To test the key, add the DNS zone this server manages.".into(),
                 ));
             }
         };
@@ -243,7 +254,7 @@ impl DnsProvider for Rfc2136 {
         let value = format!("kubeify-{}", OffsetDateTime::now_utc().unix_timestamp());
         let rec = self.present(&fqdn, &value).await?;
         self.cleanup(&rec).await?;
-        Ok(format!("update accepted for {zone}"))
+        Ok(format!("The DNS server accepted the update for {zone}."))
     }
 }
 

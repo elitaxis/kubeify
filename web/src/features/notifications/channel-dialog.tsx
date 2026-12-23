@@ -8,7 +8,7 @@ import { WriteOnly } from "@/features/instance/write-only"
 import { api, ApiError } from "@/lib/api"
 import { fieldErrors } from "@/lib/api/messages"
 import type { ChannelKind, ChannelSaved, ChannelView, NotificationChannelSettings } from "@/lib/api/types"
-import { kindLabels, kindOptions } from "./model"
+import { kindOptions } from "./model"
 import styles from "./notifications.module.css"
 
 type Mode = { kind: "create"; orgId: string } | { kind: "edit"; channel: ChannelView }
@@ -56,12 +56,12 @@ export function ChannelDialog({ mode, open, onOpenChange, onSaved }: { mode: Mod
   const credentialLabel = kind === "telegram" ? "Bot token" : kind === "webhook" ? "URL" : "Webhook URL"
   const credentialHint =
     kind === "slack"
-      ? "An incoming webhook URL, https://hooks.slack.com/services/…"
+      ? "Create an incoming webhook in Slack and paste its address: https://hooks.slack.com/services/…"
       : kind === "discord"
-        ? "Server settings → Integrations → Webhooks: https://discord.com/api/webhooks/…"
+        ? "In Discord, open Server settings, Integrations, Webhooks and paste the address: https://discord.com/api/webhooks/…"
         : kind === "telegram"
-          ? "From @BotFather. Add the bot to the chat first."
-          : "Where Kubeify POSTs signed JSON. Internal and cloud metadata addresses are refused."
+          ? "Get it from @BotFather in Telegram, and add the bot to the chat first."
+          : "The address that receives each message as signed JSON. Internal and cloud metadata addresses are refused."
 
   return (
     <TaskDialog
@@ -71,7 +71,7 @@ export function ChannelDialog({ mode, open, onOpenChange, onSaved }: { mode: Mod
         onOpenChange(next)
       }}
       title={editing ? `Edit ${editing.name}` : "Add channel"}
-      description={editing ? `${kindLabels[editing.kind]} channel.` : "Where Kubeify sends notifications. Choose which events go here under What goes where."}
+      description={editing ? undefined : "Choose which events it receives once it’s added."}
       submitLabel={editing ? "Save" : "Add channel"}
       footer={shownSecret ? <DialogDone /> : undefined}
       onSubmit={async () => {
@@ -93,7 +93,7 @@ export function ChannelDialog({ mode, open, onOpenChange, onSaved }: { mode: Mod
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length > 0 && caught instanceof ApiError) {
             setErrors(byField)
-            return false
+            return { refused: caught }
           }
           throw caught
         }
@@ -101,7 +101,7 @@ export function ChannelDialog({ mode, open, onOpenChange, onSaved }: { mode: Mod
     >
       {shownSecret ? (
         <div className={styles.secret}>
-          <p>Store this signing secret now; it isn’t shown again. Receivers check the X-Kubeify-Signature header with it.</p>
+          <p>Copy this signing secret now. It isn’t shown again. The receiver checks the X-Kubeify-Signature header with it.</p>
           <Copyable value={shownSecret} label="signing secret" variant="block" />
         </div>
       ) : (
@@ -124,7 +124,7 @@ export function ChannelDialog({ mode, open, onOpenChange, onSaved }: { mode: Mod
             <TextInput name="channel-name" required autoComplete="off" placeholder={kind === "email" ? "Ops list" : "Deploys"} value={name} onValueChange={(value: string) => setName(value)} />
           </FormField>
           {kind === "email" ? (
-            <FormField label="Address" description="One address; use a list address for a team." error={err("address")}>
+            <FormField label="Address" description="One address. Use a mailing list address to reach a team." error={err("address")}>
               <TextInput type="email" name="channel-address" required spellCheck={false} autoCapitalize="off" value={address} onValueChange={(value: string) => setAddress(value)} />
             </FormField>
           ) : (

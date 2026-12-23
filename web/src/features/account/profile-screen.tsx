@@ -1,5 +1,7 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
+import { SaveBar } from "@/components/ui/save-bar"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { FormField, TextInput } from "@/components/ui/forms"
@@ -7,6 +9,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { AccountBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
@@ -23,12 +26,12 @@ export function ProfileScreen() {
   const account = useApi<AccountView>("/me")
   return (
     <>
-      <PageHeader title="Account" />
+      <PageHeader title="Account" meta={account.data ? <span>Member since {formatDate(account.data.created_at)}</span> : undefined} />
       <AccountBody>
         {account.error ? (
           <LoadError error={account.error} onRetry={() => account.reload()} what="your account" />
         ) : account.data ? (
-          <Profile key={account.data.user.display_name} account={account.data} />
+          <KeepDraft version={account.data.user.display_name}><Profile account={account.data} /></KeepDraft>
         ) : (
           <SkeletonLines lines={4} label="Loading your account…" />
         )}
@@ -42,6 +45,7 @@ function Profile({ account }: { account: AccountView }) {
   const [name, setName] = useState(account.user.display_name)
   const [error, setError] = useState<string | undefined>()
   const [sent, setSent] = useState(false)
+  const [saving, setSaving] = useState(false)
 
   return (
     <div>
@@ -52,23 +56,25 @@ function Profile({ account }: { account: AccountView }) {
           onSubmit={async (event) => {
             event.preventDefault()
             setError(undefined)
+            const attempt = startSave(event)
+            setSaving(true)
             try {
               setCached("/me", await api.patch<AccountView>("/me", { display_name: name.trim() }))
               await refresh()
-              notify.success("Profile saved")
+              attempt.saved()
             } catch (caught) {
-              setError(fieldErrors(caught).display_name ?? errorMessage(caught))
+              const shown = fieldErrors(caught).display_name
+              setError(shown)
+              attempt.failed(errorMessage(caught), shown)
+            } finally {
+              setSaving(false)
             }
           }}
         >
           <FormField label="Name" error={error}>
             <TextInput name="name" autoComplete="name" required value={name} onValueChange={(value: string) => setName(value)} />
           </FormField>
-          <div className={styles.formActions}>
-            <Button type="submit" variant="primary" disabled={name.trim() === account.user.display_name}>
-              Save
-            </Button>
-          </div>
+          <SaveBar dirty={name.trim() !== account.user.display_name} pending={saving} primary onDiscard={() => setName(account.user.display_name)} />
         </form>
       </Section>
       <Section id="email" title="Email" description="For sign-in, password resets and alerts." layout="aside">
@@ -103,9 +109,6 @@ function Profile({ account }: { account: AccountView }) {
             )}
           </div>
         </div>
-      </Section>
-      <Section id="member-since" title="Member since" layout="aside">
-        <p>{formatDate(account.created_at)}</p>
       </Section>
     </div>
   )

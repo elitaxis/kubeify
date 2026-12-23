@@ -5,6 +5,7 @@ import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DetailList } from "@/components/ui/detail-list"
+import { Disclosure } from "@/components/ui/disclosure"
 import { ConfirmDialog, DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { CheckboxField, FormField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
 import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
@@ -13,6 +14,7 @@ import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, StatusDot } from "@/components/ui/status"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { agentConnected, formatBytes } from "@/features/resources/model"
 import { LoadError } from "@/features/shared/load-error"
@@ -35,7 +37,7 @@ import type {
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { formatDateTime, formatRelative, plural } from "@/lib/format"
 import { MANAGE_REASON } from "./access"
-import { minutes, runActive, runStatus, runSummary, stepTone, updatable, volumePhrase, weekdayOptions, windowLabel } from "./updates-model"
+import { inSentence, kindLabel, minutes, planNote, runActive, runStatus, runSummary, stepLabel, stepTone, updatable, volumePhrase, weekdayOptions, windowLabel } from "./updates-model"
 import styles from "./updates.module.css"
 
 export function UpdatesTab({ server, canManage }: { server: Server; canManage: boolean }) {
@@ -66,7 +68,7 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
     try {
       await api.post(`${key}/detect`)
       await invalidate(key)
-      notify.success("Checked for updates")
+      announce("Checked for updates")
     } catch (caught) {
       notify.error("Couldn’t check for updates", { description: errorMessage(caught) })
     } finally {
@@ -75,11 +77,11 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
   }
 
   const columns: Column<UpdateItem>[] = [
-    { key: "item", header: "Item", cell: (row) => <StackedCell primary={row.label} secondary={row.note ?? undefined} hideSecondaryOnNarrow /> },
-    { key: "current", header: "Installed", cell: (row) => <span className={`mono ${styles.version}`}>{row.current ?? "—"}</span>, hideOnNarrow: true },
+    { key: "item", header: "Software", cell: (row) => <StackedCell primary={row.label} secondary={row.note ?? undefined} hideSecondaryOnNarrow /> },
+    { key: "current", header: "Installed version", cell: (row) => <span className={`mono ${styles.version}`}>{row.current ?? "—"}</span>, hideOnNarrow: true },
     {
       key: "latest",
-      header: "Available",
+      header: "Newer version",
       cell: (row) =>
         row.update_available ? (
           <span className={styles.available}>
@@ -96,8 +98,8 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
       hideOnNarrow: true,
       cell: (row) =>
         row.changelog_url ? (
-          <a className="link muted" href={row.changelog_url} target="_blank" rel="noreferrer noopener">
-            Release notes<span className="visually-hidden"> for {row.label} (opens in a new tab)</span>
+          <a className={`link muted ${styles.nowrap}`} href={row.changelog_url} target="_blank" rel="noreferrer noopener">
+            What’s new<span className="visually-hidden"> in {row.label} (opens in a new tab)</span>
           </a>
         ) : null,
     },
@@ -109,11 +111,11 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
         row.action === "update" && row.update_available ? (
           canManage ? (
             <Button size="sm" variant="secondary" disabled={busy} onClick={() => setDialogItems([row.component])}>
-              Update…<span className="visually-hidden"> {row.label}</span>
+              Update…<span className="visually-hidden"> {inSentence(row.label)}</span>
             </Button>
           ) : null
         ) : row.action === "self_update" ? (
-          <span className={styles.muted}>With Kubeify</span>
+          <span className={styles.muted}>Updated with Kubeify</span>
         ) : null,
     },
   ]
@@ -127,8 +129,8 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
         actions={
           canManage ? (
             <span className={styles.actions}>
-              <Button size="sm" variant="secondary" onClick={() => void check()} disabled={checking || !connected} aria-busy={checking || undefined}>
-                {checking ? "Checking…" : "Check now"}
+              <Button size="sm" variant="secondary" onClick={() => void check()} disabledReason={connected ? null : "The server isn’t connected."} pending={checking}>
+                Check now
               </Button>
               {pending.length > 0 ? (
                 <Button size="sm" variant="primary" disabled={busy} onClick={() => setDialogItems(["all"])}>
@@ -145,52 +147,22 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
           <SkeletonLines lines={5} label="Loading updates…" />
         ) : (
           <div className={styles.content}>
-            {!connected ? (
-              <Notice tone="warning" title="The agent isn’t connected">
-                Updates are checked and applied by the server’s agent. They run once it reconnects.
-              </Notice>
-            ) : null}
+            <UpdatesSummary updates={data} connected={connected} canManage={canManage} busy={busy} onOpenRun={setOpenRun} onRestart={() => setRebooting(true)} />
             {active ? <ActiveRun run={active} canManage={canManage} onOpen={() => setOpenRun(active.id)} onCancel={() => setCancelling(active)} /> : null}
-            <SecurityNotice updates={data} onOpenRun={setOpenRun} />
-            {data.scan_error ? (
-              <Notice tone="warning" title="The last check failed">
-                {data.scan_error}
-              </Notice>
-            ) : null}
-            {data.warnings.length > 0 ? (
-              <Notice tone="warning" title="Update check warnings">
-                {data.warnings.join(" ")}
-              </Notice>
-            ) : null}
-            {data.reboot_required ? (
-              <Notice
-                tone="warning"
-                title="A reboot is pending"
-                action={
-                  canManage ? (
-                    <Button size="sm" variant="secondary" disabled={busy} onClick={() => setRebooting(true)}>
-                      Reboot…
-                    </Button>
-                  ) : null
-                }
-              >
-                {sentence(data.reboot_reasons.join("; ")) || "Updated packages take effect after a reboot."} Kubeify never reboots on its own.
-              </Notice>
-            ) : null}
             <DataTable
               label={`Updates for ${server.name}`}
               columns={columns}
               rows={items}
               rowKey={(row) => row.component}
-              empty={data.scanned_at ? "Nothing detected." : "Not checked yet. Check now to see what can be updated."}
+              empty={data.scanned_at ? "No updates found." : "Not checked yet. Use Check now to see what can be updated."}
             />
             {!canManage ? <p className={styles.hint}>{MANAGE_REASON}</p> : null}
             {!data.reboot_required && canManage ? (
-              <p className={styles.hint}>
-                <button type="button" className={`link muted ${styles.textButton}`} disabled={busy} onClick={() => setRebooting(true)}>
-                  Reboot this server…
-                </button>
-              </p>
+              <div>
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => setRebooting(true)}>
+                  Restart this server…
+                </Button>
+              </div>
             ) : null}
           </div>
         )}
@@ -219,7 +191,7 @@ export function UpdatesTab({ server, canManage }: { server: Server; canManage: b
           confirmLabel="Cancel run"
           onConfirm={async () => {
             await api.post(`${base}/updates/runs/${cancelling.id}/cancel`)
-            notify.success("Cancelling")
+            announce("Cancelling")
             await invalidate(key, runsKey)
             setCancelling(null)
           }}
@@ -278,17 +250,17 @@ function HistorySection({ runs, onOpen }: { runs: ReturnType<typeof useApi<HostU
     },
   ]
   return (
-    <Section id="update-history" title="History" description={runs.data ? `${runs.data.length}` : undefined}>
+    <Section id="update-history" title="History">
       {runs.error && !runs.data ? (
         <LoadError error={runs.error} onRetry={() => runs.reload()} what="the update history" />
       ) : (
         <DataTable
-          label="Update and reboot history"
+          label="Update and restart history"
           columns={columns}
           rows={runs.data ?? []}
           rowKey={(row) => row.id}
           loading={runs.loading && !runs.data}
-          empty="No updates or reboots yet."
+          empty="No updates or restarts yet."
           onRowSelect={(row) => onOpen(row.id)}
         />
       )}
@@ -336,7 +308,7 @@ function RunPanel({ server, runId, onClose }: { server: Server; runId: string | 
               <li key={s.key}>
                 <StatusDot tone={stepTone(s.state)} />
                 <span className={styles.stepTitle}>{s.title}</span>
-                <span className={styles.stepState}>{s.state.replace("_", " ")}</span>
+                <span className={styles.stepState}>{stepLabel(s.state)}</span>
                 {s.detail ? <span className={styles.stepDetail}>{s.detail}</span> : null}
               </li>
             ))}
@@ -354,7 +326,7 @@ function RunPanel({ server, runId, onClose }: { server: Server; runId: string | 
           ) : null}
           {r.plan.stop_order.length > 0 ? (
             <p className={styles.hint}>
-              Stopped and restarted: {r.plan.stop_order.map((x) => x.slug).join(", ")}
+              Stopped, then started again: {r.plan.stop_order.map((x) => x.slug).join(", ")}
             </p>
           ) : null}
           <RunLog text={r.log ?? ""} label="Run log" height="22rem" status={runActive(r) ? "Live" : formatDateTime(r.finished_at ?? r.created_at)} live={runActive(r)} fileName={`update-${r.id}`} />
@@ -407,7 +379,7 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
   const problem = body.items.length === 0 ? "Choose at least one package." : (submitProblem ?? current?.problem ?? null)
 
   const confirmOk = !plan?.plan.confirm_required || typed.trim() === server.name
-  const title = items.includes("all") ? "Update all" : `Update ${updates.items.find((i) => i.component === items[0])?.label ?? items[0]}`
+  const title = items.includes("all") ? "Update all" : `Update ${inSentence(updates.items.find((i) => i.component === items[0])?.label ?? items[0] ?? "")}`
   return (
     <TaskDialog
       open
@@ -416,14 +388,14 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
       }}
       size="lg"
       title={title}
-      description={`${server.name}. One server at a time per cluster or pool; each item is verified before the next.`}
+      description={`On ${server.name}. Each item is checked before the next one starts, and servers in a cluster or pool update one at a time.`}
       submitLabel={when === "window" ? "Schedule" : "Update now"}
       submitDisabled={!plan || !confirmOk}
       onSubmit={async () => {
         setErrors({})
         try {
           await api.post<HostUpdateRun>(`${base}/updates/runs`, { ...body, when, confirm: plan?.plan.confirm_required ? typed.trim() : undefined })
-          notify.success(when === "window" ? "Scheduled for the maintenance window" : "Update started")
+          announce(when === "window" ? "Scheduled for the maintenance window" : "Update started")
           await invalidate(`${base}/updates`, (k) => k.startsWith(`${base}/updates/runs`))
           return true
         } catch (caught) {
@@ -436,7 +408,7 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
     >
       {showPackages && os ? (
         <fieldset className={styles.packages}>
-          <legend className={styles.legend}>OS packages{updates.package_manager ? ` (${updates.package_manager})` : ""}</legend>
+          <legend className={styles.legend}>Operating system packages{updates.package_manager ? ` (${updates.package_manager})` : ""}</legend>
           <div className={styles.actions}>
             <CheckboxField
               label="All packages"
@@ -455,7 +427,7 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
                 key={p.name}
                 mono
                 label={p.name}
-                description={`${p.current} → ${p.latest}${p.security ? " · security" : ""}`}
+                description={`${p.current} → ${p.latest}${p.security ? " · security fix" : ""}`}
                 checked={packages.includes(p.name)}
                 onCheckedChange={(checked) => setPackages((cur) => (checked ? [...cur, p.name] : cur.filter((n) => n !== p.name)))}
               />
@@ -486,8 +458,8 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
           </ol>
           {plan.plan.stop_order.length > 0 ? (
             <div>
-              <p className={styles.legend}>Stops in this order, starts in reverse (databases first)</p>
-              <ol className={styles.planList} aria-label="Affected workloads">
+              <p className={styles.legend}>These stop in this order, then start again afterwards, databases first. There is no other server to move them to.</p>
+              <ol className={styles.planList} aria-label="Apps and databases that stop">
                 {plan.plan.stop_order.map((r) => (
                   <li key={r.id}>
                     <span className={styles.stepTitle}>{r.slug}</span> <span className={styles.hint}>{r.kind} · {r.location}</span>
@@ -496,12 +468,12 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
               </ol>
             </div>
           ) : null}
-          {plan.plan.notes.map((n) => (
+          {plan.plan.notes.flatMap((n) => planNote(n) ?? []).map((n) => (
             <p key={n} className={styles.note}>
               {n}
             </p>
           ))}
-          <FormField label="When" description={hasWindow ? undefined : "Add a maintenance window below to schedule updates."}>
+          <FormField label="When" description={hasWindow ? undefined : "To schedule updates, add a maintenance window on the Updates tab."}>
             <Segmented
               aria-label="When"
               value={when}
@@ -531,10 +503,10 @@ function RebootDialog({ server, hasWindow, onClose }: { server: Server; hasWindo
   const consequences = plan.data
     ? [
         ...(plan.data.plan.stop_order.length > 0
-          ? [`Stops ${plan.data.plan.stop_order.map((r) => r.slug).join(", ")} first (apps, then databases) and starts them again afterwards (databases first).`]
-          : ["No Kubeify workloads run here."]),
-        ...plan.data.plan.notes.filter((n) => !n.startsWith("Planned outage")),
-        "Waits for the server to come back with a new boot, then checks Docker, the edge router and every workload.",
+          ? [`Stops ${plan.data.plan.stop_order.map((r) => r.slug).join(", ")} first (apps, then databases) and starts them again afterwards, databases first.`]
+          : ["No Kubeify apps run on this server."]),
+        ...plan.data.plan.notes.flatMap((n) => planNote(n) ?? []),
+        "Waits for the server to come back, then checks Docker, Kubeify’s web router and every app.",
       ]
     : ["Loading what happens…"]
   return (
@@ -546,12 +518,16 @@ function RebootDialog({ server, hasWindow, onClose }: { server: Server; hasWindo
       }}
       resourceName={server.name}
       resourceKind="server"
-      actionLabel="Reboot now"
-      description={hasWindow ? "It reboots right away (schedule it for the window from the API instead). Here’s what happens:" : "Here’s what happens:"}
+      actionLabel="Restart now"
+      description={
+        hasWindow
+          ? "The whole server restarts right away, not in the maintenance window, so apps on it are unavailable until it’s back. To restart inside the window, use the API."
+          : "The whole server restarts, so apps on it are unavailable until it’s back."
+      }
       consequences={consequences}
       onConfirm={async () => {
         await api.post(`${base}/reboot`, { confirm: server.name })
-        notify.success(`Rebooting ${server.name}`)
+        notify.success(`Restarting ${server.name}`)
         await invalidate(`${base}/updates`, (k) => k.startsWith(`${base}/updates/runs`))
         onClose()
       }}
@@ -559,45 +535,87 @@ function RebootDialog({ server, hasWindow, onClose }: { server: Server; hasWindo
   )
 }
 
-// Pending security updates up front, with what will happen to them (n70): the policy installs them in the next
-// window, or they wait for someone. A failed automatic run is never retried for the same packages, so it's named.
-function SecurityNotice({ updates, onOpenRun }: { updates: ServerUpdates; onOpenRun: (id: string) => void }) {
+// One summary above the table instead of a notice per fact (n70): what is waiting and what to do about it, in one
+// or two sentences. The package names behind a restart, a failed automatic run, the last check's problems and the
+// package manager's warnings sit behind "Details" under it. A failed automatic run is never retried for the same
+// packages, so the details name it.
+function UpdatesSummary({ updates, connected, canManage, busy, onOpenRun, onRestart }: { updates: ServerUpdates; connected: boolean; canManage: boolean; busy: boolean; onOpenRun: (id: string) => void; onRestart: () => void }) {
   const auto = updates.automatic
   const failed = auto.last_run_id && (auto.last_run_state === "failed" || auto.last_run_state === "rolled_back")
   const n = updates.security_updates
   // An agent older than guarded updates never updates automatically (it would drop the safeguards).
   const outdated = auto.enabled && !auto.agent_supported
   const nextWindow = updates.windows.map((w) => w.next_start).filter((t): t is string => Boolean(t)).sort()[0]
+  const lines: string[] = []
+  if (!connected) {
+    lines.push("Updates are checked and applied once it reconnects.")
+    if (n > 0) lines.push(`At the last check, ${plural(n, "security update")} ${n === 1 ? "was" : "were"} waiting.`)
+  } else if (n > 0) {
+    lines.push(
+      outdated
+        ? "They wait for you. Update the Kubeify agent on this server to turn on automatic updates, or update now."
+        : auto.enabled
+          ? auto.has_window
+            ? `They install automatically in the next maintenance window${nextWindow ? `, ${formatDateTime(nextWindow)}` : ""}.`
+            : "Automatic updates are on, but this server has no maintenance window, so they wait for you. Add one below or update now."
+          : "Update now, or turn on automatic security updates below.",
+    )
+  } else if (outdated) {
+    lines.push("Update the Kubeify agent on this server to turn them back on.")
+  } else if (failed) {
+    lines.push("Update the packages by hand once the cause is fixed.")
+  }
+  if (updates.reboot_required) lines.push("Kubeify never restarts a server by itself.")
+
+  const details: string[] = []
+  if (failed) {
+    details.push(`The last automatic security update ${auto.last_run_state === "rolled_back" ? "was rolled back" : "failed"}. The same packages aren’t tried again automatically.`)
+  }
+  if (updates.reboot_required) details.push(sentence(updates.reboot_reasons.join("; ")) || "Updated packages take effect after a restart.")
+  if (updates.scan_error) details.push(`The last check failed: ${updates.scan_error}`)
+  if (updates.warnings.length > 0) details.push(updates.warnings.join(" "))
+  if (lines.length === 0 && details.length === 0) return null
+
+  const title = !connected
+    ? "The server isn’t connected"
+    : n > 0
+      ? `${plural(n, "security update")} waiting${updates.reboot_required ? ". A restart is needed to finish." : ""}`
+      : updates.reboot_required
+        ? "A restart is needed to finish updating"
+        : failed
+          ? "The last automatic security update didn’t go through"
+          : outdated
+            ? "Automatic security updates are paused"
+            : updates.scan_error
+              ? "The last check failed"
+              : "Update check warnings"
+  const actions = [
+    failed ? (
+      <Button key="run" size="sm" variant="secondary" onClick={() => onOpenRun(auto.last_run_id!)}>
+        View run
+      </Button>
+    ) : null,
+    updates.reboot_required && canManage ? (
+      <Button key="restart" size="sm" variant="secondary" disabled={busy} onClick={onRestart}>
+        Restart…
+      </Button>
+    ) : null,
+  ].filter(Boolean)
   return (
     <>
-      {failed ? (
-        <Notice
-          tone="warning"
-          title="The automatic security update didn’t go through"
-          action={
-            <Button size="sm" variant="secondary" onClick={() => onOpenRun(auto.last_run_id!)}>
-              View run
-            </Button>
-          }
-        >
-          {auto.last_run_state === "rolled_back" ? "It was rolled back." : "It failed."} The same packages aren’t tried again automatically; update them by hand once the cause is fixed.
-        </Notice>
-      ) : null}
-      {outdated && n === 0 ? (
-        <Notice title="Automatic security updates are paused">
-          This server’s agent is older than the control plane. Update the agent to enable automatic security updates.
-        </Notice>
-      ) : null}
-      {n > 0 ? (
-        <Notice tone="warning" title={`${plural(n, "security update", "security updates")} pending`}>
-          {outdated
-            ? "They wait for you: this server’s agent is older than the control plane. Update the agent to enable automatic security updates, or update now."
-            : auto.enabled
-              ? auto.has_window
-                ? `They install automatically in the next maintenance window${nextWindow ? `, ${formatDateTime(nextWindow)}` : ""}. Nothing reboots on its own.`
-                : "Automatic security updates are on, but this server has no maintenance window, so they wait for you. Add a window below or update now."
-              : "Update now, or turn on automatic security updates below to install them in the maintenance window."}
-        </Notice>
+      <Notice tone="warning" title={title} action={actions.length > 0 ? <span className={styles.actions}>{actions}</span> : undefined}>
+        {lines.join(" ") || undefined}
+      </Notice>
+      {details.length > 0 ? (
+        <Disclosure title="Details">
+          <div className={styles.details}>
+            {details.map((line) => (
+              <p key={line} className={styles.note}>
+                {line}
+              </p>
+            ))}
+          </div>
+        </Disclosure>
       ) : null}
     </>
   )
@@ -606,7 +624,7 @@ function SecurityNotice({ updates, onOpenRun }: { updates: ServerUpdates; onOpen
 type Choice = "inherit" | "on" | "off"
 const toChoice = (v: boolean | null | undefined): Choice => (v === true ? "on" : v === false ? "off" : "inherit")
 const fromChoice = (c: Choice): boolean | null => (c === "on" ? true : c === "off" ? false : null)
-const SOURCE: Record<string, string> = { instance: "instance default", cluster: "cluster setting", server: "this server" }
+const SOURCE: Record<string, string> = { instance: "default for all servers", cluster: "set by its cluster", server: "set for this server" }
 
 // This server's own choice over the instance (and cluster) setting: each field can follow the default.
 function AutomaticSection({ server, canManage }: { server: Server; canManage: boolean }) {
@@ -624,7 +642,7 @@ function AutomaticSection({ server, canManage }: { server: Server; canManage: bo
         ...patch,
       }
       await api.put(key, body)
-      notify.success("Saved")
+      announce("Saved")
       await invalidate(key, `/servers/${server.id}/updates`)
     } catch (caught) {
       notify.error("Couldn’t save", { description: errorMessage(caught) })
@@ -640,7 +658,7 @@ function AutomaticSection({ server, canManage }: { server: Server; canManage: bo
       title="Automatic security updates"
       description={
         effective
-          ? `${effective.enabled ? "On" : "Off"} (${SOURCE[effective.source] ?? effective.source}). Security packages install in the maintenance window; nothing reboots on its own.`
+          ? `${effective.enabled ? "On" : "Off"} (${SOURCE[effective.source] ?? effective.source}). Installs in the maintenance window; nothing restarts on its own.`
           : undefined
       }
     >
@@ -663,7 +681,7 @@ function AutomaticSection({ server, canManage }: { server: Server; canManage: bo
               ]}
             />
           </FormField>
-          <FormField label="Docker and containerd" description="Updating them stops this server’s workloads and starts them again.">
+          <FormField label="Docker and containerd" description="Updating them stops this server’s apps and starts them again.">
             <Segmented
               aria-label="Include Docker and containerd"
               value={toChoice(data.auto_security_include_docker)}
@@ -690,7 +708,7 @@ function WindowsSection({ server, updates, canManage }: { server: Server; update
   const inherited = updates?.window_source === "cluster" ? updates.windows : []
   const columns: Column<MaintenanceWindow>[] = [
     { key: "when", header: "Window", cell: (row) => windowLabel(row) },
-    { key: "next", header: "Next", cell: (row) => (row.next_start ? formatDateTime(row.next_start) : "—"), muted: true, hideOnNarrow: true },
+    { key: "next", header: "Next start", cell: (row) => (row.next_start ? formatDateTime(row.next_start) : "—"), muted: true, hideOnNarrow: true },
     {
       key: "actions",
       header: "",
@@ -720,7 +738,7 @@ function WindowsSection({ server, updates, canManage }: { server: Server; update
         rows={rows}
         rowKey={(row) => row.id}
         loading={own.loading && !own.data}
-        empty="No window. Updates run only when started by hand."
+        empty="No maintenance window. Updates run only when you start them."
         dense
       />
       {adding ? <WindowDialog serverId={server.id} onClose={() => setAdding(false)} /> : null}
@@ -736,7 +754,7 @@ function WindowsSection({ server, updates, canManage }: { server: Server; update
           tone="danger"
           onConfirm={async () => {
             await api.delete(`/maintenance-windows/${removing.id}`)
-            notify.success("Window removed")
+            announce("Window removed")
             await invalidate(key, `/servers/${server.id}/updates`)
             setRemoving(null)
           }}
@@ -768,7 +786,7 @@ function WindowDialog({ serverId, onClose }: { serverId: string; onClose: () => 
         setErrors({})
         try {
           await api.post(`/servers/${serverId}/maintenance-windows`, { weekdays: days, start_time: start, duration_minutes: Number(duration), timezone: tz.trim() })
-          notify.success("Window added")
+          announce("Window added")
           await invalidate(`/servers/${serverId}/maintenance-windows`, `/servers/${serverId}/updates`)
           return true
         } catch (caught) {
@@ -787,14 +805,14 @@ function WindowDialog({ serverId, onClose }: { serverId: string; onClose: () => 
       </fieldset>
       {errors.weekdays ? <p className={styles.error}>{errors.weekdays}</p> : null}
       <div className={styles.row}>
-        <FormField label="Starts at" description="Local time, HH:MM" error={errors.start_time} name="start_time">
+        <FormField label="Starts at" description="24-hour time in the time zone below, like 02:00" error={errors.start_time} name="start_time">
           <TextInput mono value={start} onValueChange={(v: string) => setStart(v)} inputMode="numeric" autoComplete="off" />
         </FormField>
         <FormField label="Length" error={errors.duration_minutes} name="duration">
           <SelectInput value={duration} onValueChange={(v: string | null) => setDuration(v ?? "120")} options={DURATIONS} />
         </FormField>
       </div>
-      <FormField label="Time zone" description="IANA name, like Europe/Berlin" error={errors.timezone} name="timezone">
+      <FormField label="Time zone" description="Like Europe/Berlin" error={errors.timezone} name="timezone">
         <TextInput mono value={tz} onValueChange={(v: string) => setTz(v)} autoComplete="off" spellCheck={false} autoCapitalize="off" />
       </FormField>
     </TaskDialog>
@@ -810,43 +828,42 @@ function DiskSection({ server, canManage, connected }: { server: Server; canMana
     <Section
       id="docker-disk"
       title="Disk"
-      description={d?.low ? "Low on space" : undefined}
       actions={
         canManage && connected ? (
           <Button size="sm" variant="secondary" onClick={() => setPruning(true)}>
-            Review prune…
+            Free up disk space…
           </Button>
         ) : null
       }
     >
       {!canManage ? (
-        <p className={styles.muted}>The Overview shows disk usage. Measuring Docker’s data and pruning are for instance admins.</p>
+        <p className={styles.muted}>The Overview shows disk usage. Docker’s disk use and freeing up space are for Kubeify admins.</p>
       ) : !connected ? (
-        <p className={styles.muted}>Disk usage is measured by the agent once it reconnects.</p>
+        <p className={styles.muted}>Disk use is measured once the server reconnects.</p>
       ) : disk.error && !d ? (
         <LoadError error={disk.error} onRetry={() => disk.reload()} what="disk usage" />
       ) : !d ? (
         <SkeletonLines lines={4} label="Measuring…" />
       ) : (
-        <>
+        <div className={styles.content}>
           {d.low ? (
             <Notice tone="warning" title="Low on disk space">
-              Less than {d.disk_low_percent}% of the root filesystem is free.
+              Less than {d.disk_low_percent}% of the main disk is free.
             </Notice>
           ) : null}
           <DetailList
             label="Disk usage"
             columns={2}
             items={[
-              { term: "Root filesystem", value: `${formatBytes(d.disk_total_bytes - d.disk_available_bytes)} of ${formatBytes(d.disk_total_bytes)} used` },
+              { term: "Main disk", value: `${formatBytes(d.disk_total_bytes - d.disk_available_bytes)} of ${formatBytes(d.disk_total_bytes)} used` },
               { term: "Images", value: d.docker ? formatBytes(d.docker.images_bytes) : "—" },
               { term: "Containers", value: d.docker ? formatBytes(d.docker.containers_bytes) : "—" },
-              { term: "Volumes", value: d.docker ? formatBytes(d.docker.volumes_bytes) : "—" },
+              { term: "Storage volumes", value: d.docker ? formatBytes(d.docker.volumes_bytes) : "—" },
               { term: "Build cache", value: d.docker ? formatBytes(d.docker.build_cache_bytes) : "—" },
-              { term: "Unused (Engine’s estimate)", value: d.docker ? formatBytes(d.docker.reclaimable_bytes) : "—" },
+              { term: "Unused (Docker’s estimate)", value: d.docker ? formatBytes(d.docker.reclaimable_bytes) : "—" },
             ]}
           />
-        </>
+        </div>
       )}
       {pruning ? (
         <PruneDialog
@@ -911,7 +928,7 @@ function PruneDialog({ server, onClose, onDone }: { server: Server; onClose: () 
                 key={`${c.kind}-${c.id}`}
                 mono={c.kind !== "build_cache"}
                 label={c.name}
-                description={`${c.kind.replace("_", " ")} · ${formatBytes(c.size)} · ${c.reason}`}
+                description={`${kindLabel(c.kind)} · ${formatBytes(c.size)} · ${c.reason}`}
                 checked={on}
                 onCheckedChange={(checked) => set((cur) => (checked ? [...cur, c.id] : cur.filter((x) => x !== c.id)))}
               />
@@ -928,9 +945,9 @@ function PruneDialog({ server, onClose, onDone }: { server: Server; onClose: () 
         if (!open) onClose()
       }}
       size="lg"
-      title="Prune Docker"
-      description="Exactly what is listed and checked is removed. Images of releases kept for rollback, Kubeify’s own images and data of existing resources are never listed."
-      submitLabel={count > 0 ? `Remove ${plural(count, "object")} (${formatBytes(bytes)})` : "Remove"}
+      title="Free up disk space"
+      description="Only what is checked below is deleted. Images kept for rollback, Kubeify’s own images and the data of existing apps are never listed."
+      submitLabel={count > 0 ? `Delete ${plural(count, "item")} (${formatBytes(bytes)})` : "Delete"}
       submitDisabled={!plan || !armed}
       onSubmit={async () => {
         if (!plan) return false
@@ -942,8 +959,8 @@ function PruneDialog({ server, onClose, onDone }: { server: Server; onClose: () 
             confirm: typed.trim(),
             confirm_volumes: volumes.length > 0 ? typedVolumes.trim() : undefined,
           })
-          notify.success(`Removed ${plural(r.removed.length, "object")}, freed ${formatBytes(r.reclaimed_bytes)}`, {
-            description: r.skipped.length > 0 ? `${plural(r.skipped.length, "object")} skipped: ${r.skipped.map((s) => s.reason).join("; ")}` : undefined,
+          notify.success(`Deleted ${plural(r.removed.length, "item")} and freed ${formatBytes(r.reclaimed_bytes)}`, {
+            description: r.skipped.length > 0 ? `${plural(r.skipped.length, "item")} skipped: ${r.skipped.map((s) => s.reason).join("; ")}` : undefined,
           })
           onDone()
           return true
@@ -954,31 +971,30 @@ function PruneDialog({ server, onClose, onDone }: { server: Server; onClose: () 
       }}
     >
       {problem ? (
-        <Notice tone="warning" title="Couldn’t prune">
+        <Notice tone="warning" title="Couldn’t free up space">
           {problem}
         </Notice>
       ) : null}
-      {!plan && !problem ? <SkeletonLines lines={4} label="Listing Docker objects…" /> : null}
+      {!plan && !problem ? <SkeletonLines lines={4} label="Looking for unused Docker data…" /> : null}
       {plan ? (
         candidates.length === 0 ? (
-          <p className={styles.muted}>Nothing to remove.</p>
+          <p className={styles.muted}>Nothing to delete.</p>
         ) : (
           <>
-            {group("Kubeify leftovers", ours, false)}
+            {group("Left over from Kubeify", ours, false)}
             {group("Build cache", cache, false)}
-            {group("Not created by Kubeify (only if you check them)", theirs, false)}
-            {group("Unused volumes (their data is deleted)", vols, true)}
+            {group("Not created by Kubeify (deleted only if you check them)", theirs, false)}
+            {group("Unused storage volumes (their data is deleted)", vols, true)}
             {plan.protected.length > 0 ? (
-              <details className={styles.kept}>
-                <summary>Kept ({plan.protected.length})</summary>
-                <ul>
+              <Disclosure title={`Kept on purpose (${plan.protected.length})`}>
+                <ul className={styles.kept}>
                   {plan.protected.map((p) => (
                     <li key={`${p.kind}-${p.id}`}>
                       <span className="mono">{p.name}</span> <span className={styles.hint}>{p.reason}</span>
                     </li>
                   ))}
                 </ul>
-              </details>
+              </Disclosure>
             ) : null}
             {volumes.length > 0 ? (
               <FormField label={`Type ${volumePhrase(volumes.length)} to delete the volumes`} name="confirm_volumes">

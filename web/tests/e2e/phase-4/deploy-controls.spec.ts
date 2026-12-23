@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "@playwright/test"
 import { Api, defaultOrg, inviteMember, ownerStatePath, roleId, sql, unique } from "../support/backend"
 import { phaseFourShots, review, settledPage } from "../support/ui"
 
@@ -70,14 +70,14 @@ test("GitHub settings: the app, its installation, repositories and deliveries", 
   await open(page, "/settings/integrations/github")
   const apps = page.getByRole("table", { name: "GitHub apps" })
   await expect(apps.getByRole("row", { name: /Kubeify \(larchwood\)/ })).toContainText("Connected")
-  await expect(page.getByText("public URL and a TLS certificate GitHub trusts")).toBeVisible()
+  await expect(page.getByText("public web address with an HTTPS certificate GitHub trusts")).toBeVisible()
   await review(page, "github-apps", phaseFourShots)
 
   await apps.getByRole("link", { name: /Kubeify \(larchwood\)/ }).click()
   await expect(page.getByRole("heading", { level: 1, name: "Kubeify (larchwood)" })).toBeVisible()
   await settledPage(page)
   const installations = page.getByRole("table", { name: "Installations" })
-  await expect(installations.getByRole("row", { name: /acme/ })).toContainText("Selected · 2")
+  await expect(installations.getByRole("row", { name: /acme/ })).toContainText("2 chosen repositories")
   await expect(page.getByRole("button", { name: /Copy Webhook URL/i }).or(page.getByText(`/api/v1/github/webhooks/${appRef}`)).first()).toBeVisible()
   const deliveries = page.getByRole("table", { name: "Recent deliveries" })
   await expect(deliveries.getByRole("row")).toHaveCount(4)
@@ -90,9 +90,9 @@ test("GitHub settings: the app, its installation, repositories and deliveries", 
   await page.keyboard.press("Escape")
   await expect(repos).toBeHidden()
 
-  await deliveries.getByRole("button", { name: /^ping/ }).click()
-  const delivery = page.getByRole("dialog", { name: "ping" })
-  await expect(delivery.getByLabel("Payload")).toContainText("Keep it logically awesome.")
+  await deliveries.getByRole("button", { name: /^Connection test/ }).click()
+  const delivery = page.getByRole("dialog", { name: "Connection test" })
+  await expect(delivery.getByLabel("Contents")).toContainText("Keep it logically awesome.")
   await review(page, "github-delivery", phaseFourShots)
   await delivery.getByRole("button", { name: "Process again" }).click()
   await expect(page.getByText("Processing it again")).toBeVisible()
@@ -153,7 +153,7 @@ test("Connect GitHub posts the manifest to GitHub; a stale callback link says to
   expect(decodeURIComponent(posted.replace(/\+/g, " "))).toContain('"hook_attributes"')
 
   await open(page, "/settings/integrations/github/callback?code=stale&state=not-a-real-state")
-  await expect(page.getByText("This link expired; start again.")).toBeVisible()
+  await expect(page.getByText("This link has expired. Start again.")).toBeVisible()
   await review(page, "github-callback-expired", phaseFourShots)
 
   // The pending app from the started flow is listed honestly.
@@ -185,7 +185,7 @@ test("a new resource can build from a GitHub repository", async ({ page }) => {
   await expect(page.locator("main")).toContainText("github.com/acme/api#main")
 })
 
-test("deploy controls: protection, freeze windows, allowed sources and quota, with validation", async ({ page }) => {
+test("deploy controls: protection, deploy freezes, allowed sources and limits, with validation", async ({ page }) => {
   await open(page, `/projects/${projectId}/environments/${production}`)
   await expect(page.getByRole("heading", { level: 1, name: "production settings" })).toBeVisible()
 
@@ -194,47 +194,108 @@ test("deploy controls: protection, freeze windows, allowed sources and quota, wi
   await protection.getByRole("combobox", { name: "Who can approve" }).click()
   await page.getByRole("option", { name: "Maintainer or above" }).click()
   await protection.getByRole("button", { name: "Save protection" }).click()
-  await expect(page.getByText("production needs approval to deploy")).toBeVisible()
+  await expect(protection.getByText("Saved", { exact: true })).toBeVisible()
 
   // A one-off window that ends before it starts is refused with the reason next to the field.
-  await page.getByRole("button", { name: "Add freeze window" }).click()
-  let dialog = page.getByRole("dialog", { name: "Add freeze window" })
+  await page.getByRole("button", { name: "Add deploy freeze" }).click()
+  let dialog = page.getByRole("dialog", { name: "Add deploy freeze" })
   await dialog.getByLabel("Name").fill("Bad window")
   await dialog.getByRole("radio", { name: "One-off" }).click()
   await dialog.getByLabel("Starts").fill("2031-05-02T10:00")
   await dialog.getByLabel("Ends").fill("2031-05-01T10:00")
-  await dialog.getByRole("button", { name: "Add freeze window" }).click()
+  await dialog.getByRole("button", { name: "Add deploy freeze" }).click()
   await expect(dialog.getByText(/end|after/i).first()).toBeVisible()
   await expect(dialog).toBeVisible()
   await dialog.getByRole("button", { name: "Cancel" }).click()
 
-  await page.getByRole("button", { name: "Add freeze window" }).click()
-  dialog = page.getByRole("dialog", { name: "Add freeze window" })
+  await page.getByRole("button", { name: "Add deploy freeze" }).click()
+  dialog = page.getByRole("dialog", { name: "Add deploy freeze" })
   await dialog.getByLabel("Name").fill("Weekend freeze")
   await dialog.getByLabel("Reason").fill("Nobody is on call")
   await dialog.getByRole("button", { name: "Saturday" }).click()
   await review(page, "freeze-window-editor", phaseFourShots)
-  await dialog.getByRole("button", { name: "Add freeze window" }).click()
+  await dialog.getByRole("button", { name: "Add deploy freeze" }).click()
   await expect(dialog).toBeHidden()
-  const windows = page.getByRole("table", { name: "Freeze windows" })
+  const windows = page.getByRole("table", { name: "Deploy freezes" })
   await expect(windows.getByRole("row", { name: /Weekend freeze/ })).toContainText(/Fri, Sat at 18:00/)
 
   const sources = page.getByRole("form", { name: "Allowed sources" })
   await sources.getByRole("switch", { name: "Only listed images" }).click()
   await sources.locator('[contenteditable="true"]').last().fill("mirror.gcr.io/library/* ")
   await sources.getByRole("button", { name: "Save allowed sources" }).click()
-  await expect(page.getByText("Allowed sources saved")).toBeVisible()
+  await expect(sources.getByText("Saved", { exact: true })).toBeVisible()
 
-  const quota = page.getByRole("form", { name: "Quota of this environment" })
-  await quota.getByLabel("Resources limit").fill("5")
-  await quota.getByRole("button", { name: "Save quota" }).click()
-  await expect(page.getByText("Quota saved")).toBeVisible()
-  await expect(quota.getByRole("meter", { name: "Resources used" })).toBeVisible()
+  const quota = page.getByRole("form", { name: "Limits of this environment" })
+  await quota.getByLabel("Resources", { exact: true }).fill("5")
+  // Limits are typed in cores and MB: nothing is snapped to a step when the field is left.
+  const cpu = quota.getByLabel("CPU", { exact: true })
+  await cpu.fill("0.25")
+  await cpu.blur()
+  await expect(cpu).toHaveValue("0.25")
+  await cpu.focus()
+  await cpu.blur()
+  await expect(cpu).toHaveValue("0.25")
+  const memory = quota.getByLabel("Memory", { exact: true })
+  await memory.fill("1100")
+  await memory.blur()
+  await expect(memory).toHaveValue("1100")
+  // The buttons move by half a core and 256 MB from the current value, and stop at the minimum.
+  const up = (field: Locator) => field.locator("xpath=../button[@aria-label='Increase']")
+  const down = (field: Locator) => field.locator("xpath=../button[@aria-label='Decrease']")
+  await up(cpu).click()
+  await expect(cpu).toHaveValue("0.75")
+  await down(cpu).click()
+  await down(cpu).click()
+  await expect(cpu).toHaveValue("0")
+  await expect(down(cpu)).toBeDisabled()
+  await up(cpu).click()
+  await expect(cpu).toHaveValue("0.5")
+  await cpu.fill("0.25")
+  await cpu.blur()
+  await up(memory).click()
+  await expect(memory).toHaveValue("1356")
+  await memory.press("ArrowDown")
+  await expect(memory).toHaveValue("1100")
+  await quota.getByRole("button", { name: "Save limits" }).click()
+  await expect(quota.getByText("Saved", { exact: true })).toBeVisible()
+  await expect(quota.getByRole("meter", { name: "Resources in use" })).toBeVisible()
   await review(page, "deploy-controls", phaseFourShots)
 
   // Saved state survives a reload.
   await page.reload()
   await settledPage(page)
+  await expect(page.getByRole("form", { name: "Limits of this environment" }).getByLabel("CPU", { exact: true })).toHaveValue("0.25")
+  await expect(page.getByRole("form", { name: "Limits of this environment" }).getByLabel("Memory", { exact: true })).toHaveValue("1100")
+  await expect(page.getByRole("form", { name: "Limits of this environment" })).toContainText("0 of 0.25 cores")
+  await expect(page.getByRole("form", { name: "Limits of this environment" })).toContainText("0 of 1100 MB")
+  // Leave no CPU or memory limit behind: later deploys in this environment would be refused by it.
+  const limits = page.getByRole("form", { name: "Limits of this environment" })
+  await limits.getByLabel("CPU", { exact: true }).fill("")
+  await limits.getByLabel("Memory", { exact: true }).fill("")
+  await limits.getByRole("button", { name: "Save limits" }).click()
+  await expect(limits.getByText("Saved", { exact: true })).toBeVisible()
+  await expect(limits.getByLabel("CPU", { exact: true })).toHaveValue("")
+  // One refused field has a place in the form and the other doesn't: both are said.
+  await page.route("**/quota", async (route) => {
+    if (route.request().method() !== "PUT") return route.continue()
+    await route.fulfill({
+      status: 422,
+      contentType: "application/problem+json",
+      json: {
+        type: "about:blank", title: "Invalid input", status: 422, code: "invalid_input", detail: "invalid input",
+        errors: [{ field: "/max_resources", message: "use at most 8" }, { field: "/something_else", message: "set a plan first" }],
+      },
+    })
+  })
+  await limits.getByLabel("Resources", { exact: true }).fill("9")
+  await limits.getByRole("button", { name: "Save limits" }).click()
+  await expect(limits.getByText("Use at most 8.")).toBeVisible()
+  await expect(limits.getByText("Couldn’t save. Set a plan first.")).toBeVisible()
+  await page.unroute("**/quota")
+  // Removing every limit also gives up an unsaved edit: nothing is left in the fields to save again.
+  await limits.getByRole("button", { name: "Remove all limits" }).click()
+  await expect(limits.getByLabel("Resources", { exact: true })).toHaveValue("")
+  await expect(limits.getByRole("button", { name: "Save limits" })).toHaveCount(0)
   await expect(page.getByRole("form", { name: "Protection" }).getByRole("switch", { name: "Require approval to deploy" })).toBeChecked()
   await expect(page.getByRole("form", { name: "Allowed sources" })).toContainText("mirror.gcr.io/library/*")
 
@@ -243,35 +304,36 @@ test("deploy controls: protection, freeze windows, allowed sources and quota, wi
   await expect(windows.getByRole("row", { name: /Weekend freeze/ })).toContainText("Off")
   await windows.getByRole("button", { name: "Actions for Weekend freeze" }).click()
   await page.getByRole("menuitem", { name: "Delete…" }).click()
-  await page.getByRole("alertdialog").getByRole("button", { name: "Delete freeze window" }).click()
+  await page.getByRole("alertdialog").getByRole("button", { name: "Delete deploy freeze" }).click()
   await expect(windows.getByRole("row", { name: /Weekend freeze/ })).toHaveCount(0)
 
   await page.getByRole("tab", { name: "Previews" }).click()
   await expect(page.getByRole("switch", { name: "Preview pull requests", exact: true })).toBeVisible()
   await page.getByRole("switch", { name: "Preview pull requests", exact: true }).click()
   await page.getByRole("button", { name: "Save previews" }).click()
-  await expect(page.getByText("Pull request previews are on")).toBeVisible()
+  await expect(page.locator("[data-save-bar]").getByText("Saved", { exact: true })).toBeVisible()
+  await expect(page.getByRole("switch", { name: "Preview pull requests", exact: true })).toBeChecked()
   await review(page, "environment-previews", phaseFourShots)
 })
 
 test("runtime policy: the project is stricter than the org, and a deploy that breaks it names the rule", async ({ page }) => {
   await open(page, "/settings/runtime-policy")
-  await expect(page.getByRole("switch", { name: "Block privileged containers" })).toBeVisible()
+  await expect(page.getByRole("switch", { name: "Block full control of the server (privileged)" })).toBeVisible()
   await review(page, "org-runtime-policy", phaseFourShots)
 
   await open(page, `/projects/${projectId}/policy`)
-  const policy = page.getByRole("form", { name: "Project runtime policy" })
-  await policy.getByRole("switch", { name: "Require pinned image digests" }).click()
-  await expect(policy).toContainText("Stricter here")
-  await policy.getByRole("button", { name: "Save runtime policy" }).click()
-  await expect(page.getByText("Runtime policy saved")).toBeVisible()
+  const policy = page.getByRole("form", { name: "Project safety rules" })
+  await policy.getByRole("switch", { name: "Require exact image versions (digest)" }).click()
+  await expect(policy).toContainText("Stricter here than in the organization")
+  await policy.getByRole("button", { name: "Save safety rules" }).click()
+  await expect(policy.getByText("Saved. They apply from the next deploy.")).toBeVisible()
   await review(page, "project-policy", phaseFourShots)
 
   await open(page, `/resources/${workerId}`)
   await page.getByRole("button", { name: "Deploy", exact: true }).click()
   const dialog = page.getByRole("dialog", { name: "Deploy worker" })
   await dialog.getByRole("button", { name: "Deploy" }).click()
-  await expect(dialog.getByText("Blocked by the runtime policy: Require pinned image digests")).toBeVisible()
+  await expect(dialog.getByText("Blocked by a safety rule: Require exact image versions (digest)")).toBeVisible()
   await review(page, "deploy-policy-violation", phaseFourShots)
   await dialog.getByRole("button", { name: "Cancel" }).click()
 
@@ -291,7 +353,7 @@ test("a freeze refuses the deploy, says until when, and offers the override to t
   try {
     await open(page, `/projects/${projectId}?environment=staging`)
     await page.getByRole("button", { name: /^Environment: staging/ }).click()
-    await expect(page.getByRole("menuitemradio", { name: /staging/ })).toContainText("Frozen until")
+    await expect(page.getByRole("menuitemradio", { name: /staging/ })).toContainText("Deploy freeze until")
     await page.keyboard.press("Escape")
 
     await open(page, `/resources/${workerId}`)
@@ -356,12 +418,12 @@ test("a deploy into a protected environment waits for a second person, who appro
     await approver.setViewportSize({ width: 1280, height: 800 })
 
     await approve.click()
-    await expect(approver.getByText(/Approved — /)).toBeVisible()
+    await expect(approver.getByText(/Approved\. /)).toBeVisible()
     await open(approver, requestUrl.replace(baseURL, ""))
-    await expect(approver.locator("main")).toContainText(/Approved and started|Approved, waiting to start|Approved — waiting/)
+    await expect(approver.locator("main")).toContainText(/Approved and started|Approved, waiting/)
     await approver.getByRole("link", { name: "Open the deploy" }).click()
     await expect(approver).toHaveURL(/\/deployments\/[0-9a-f-]+$/)
-    await expect(approver.locator("main")).toContainText(/Queued|Rolling out|Failed/)
+    await expect(approver.locator("main")).toContainText(/Waiting|Starting|Failed/)
   } finally {
     await context.close()
   }

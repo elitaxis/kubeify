@@ -31,13 +31,13 @@ export function checkDraft(draft: BuildDraft): Record<string, string> {
   const errors: Record<string, string> = {}
   const { concurrency, cpus, memoryMb } = draft
   if (concurrency !== null && (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > MAX_CONCURRENCY)) {
-    errors["build/concurrency"] = `A whole number from 1 to ${MAX_CONCURRENCY}, or empty for automatic.`
+    errors["build/concurrency"] = `Enter a whole number from 1 to ${MAX_CONCURRENCY}, or leave it empty for automatic.`
   }
   if (cpus !== null && (!Number.isFinite(cpus) || cpus < MIN_CPUS || cpus > MAX_CPUS)) {
-    errors["build/cpus"] = `From ${MIN_CPUS} to ${MAX_CPUS} CPUs, or empty for no limit.`
+    errors["build/cpus"] = `Enter from ${MIN_CPUS} to ${MAX_CPUS} cores, or leave it empty for no limit.`
   }
   if (memoryMb !== null && (!Number.isInteger(memoryMb) || memoryMb < MIN_MEMORY_MB || memoryMb > MAX_MEMORY_MB)) {
-    errors["build/memory_mb"] = `From ${MIN_MEMORY_MB} MB, or empty for no limit.`
+    errors["build/memory_mb"] = `Enter at least ${MIN_MEMORY_MB} MB, or leave it empty for no limit.`
   }
   return errors
 }

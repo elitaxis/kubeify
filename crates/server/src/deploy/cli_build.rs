@@ -69,7 +69,7 @@ pub async fn check_control_planes(state: &AppState) -> Result<(), ApiError> {
     let list: Vec<String> = old.iter().map(|(h, v)| format!("{h} ({v})")).collect();
     Err(crate::auth::with_reason(
         CoreError::Conflict(format!(
-            "control-plane instances of an earlier release are running ({}); `kubeify build` works once every instance runs this release (finish the upgrade)",
+            "Some main Kubeify servers still run an older version ({}). Finish updating them before using `kubeify build`.",
             list.join(", ")
         )),
         "upload_needs_upgrade",
@@ -326,7 +326,7 @@ pub fn check_runtime_secrets(bundle: &SecretBundle) -> Result<(), ApiError> {
     Err(ApiError::new(
         ErrorCode::PermissionDenied,
         format!(
-            "deploying an uploaded build context runs your code with the resource's secrets ({}); that needs env:read_secret on the resource. Build without --deploy, deploy from the repository, or use a token that may read secrets",
+            "Deploying uploaded files would run your code with this resource’s secrets ({}). This requires env:read_secret. Build without --deploy, deploy from the repository or use a token allowed to read secrets.",
             names.join(", ")
         ),
     )
@@ -353,7 +353,7 @@ fn withhold_secrets(bundle: &mut SecretBundle, cli: &CliBuild) -> Vec<String> {
 pub fn withheld_line(upload: &UploadSpec) -> Option<String> {
     (!upload.withheld_secrets.is_empty()).then(|| {
         format!(
-            "warning: the resource's secret build variables {} are not passed to this build: you may not read secrets (env:read_secret), and the uploaded Dockerfile could print them; pass what it needs with `kubeify build --secret`",
+            "Warning: This build won’t receive the secret variables {}. Your account lacks env:read_secret and the uploaded Dockerfile could print the values. Pass any required secrets with `kubeify build --secret`.",
             upload.withheld_secrets.join(", ")
         )
     })
@@ -383,7 +383,7 @@ pub fn strip_secrets(bundle: &mut SecretBundle, upload: &UploadSpec) {
 #[must_use]
 pub fn origin_line(upload: &UploadSpec) -> String {
     format!(
-        "build context uploaded with `kubeify build` by {}: {} entries, {} bytes (sha256 {})",
+        "{} uploaded build files with `kubeify build`. Entries: {}. Bytes: {}. Fingerprint (SHA-256): {}.",
         upload.uploaded_by,
         upload.files,
         upload.size_bytes,

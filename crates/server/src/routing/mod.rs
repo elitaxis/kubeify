@@ -379,7 +379,7 @@ pub async fn http01_blocked(
     }
     let name = srv.map_or_else(|| server.to_string(), |s| s.name);
     Ok(Some(format!(
-        "no HTTP-01 challenge path from server {name}: no control-plane host has a working mesh address yet, so the CA's validation requests cannot reach Kubeify (fix the mesh, or use DNS-01)"
+        "The certificate provider can’t reach Kubeify through {name}. Restore the private network on a main Kubeify server or verify by DNS record at your domain provider."
     )))
 }
 
@@ -855,7 +855,7 @@ async fn push(
     let Some(hub) = state.agents.as_ref() else {
         if force {
             return Err(CoreError::Unavailable(
-                "agents are disabled on this control plane".into(),
+                "Server connections are turned off. Ask a Kubeify admin to enable them.".into(),
             ));
         }
         return Ok(());
@@ -896,9 +896,12 @@ async fn push(
             Ok(())
         }
         Ok(o) => {
-            let msg = o
-                .error_message
-                .unwrap_or_else(|| format!("the agent command ended {}", o.state.as_str()));
+            let msg = o.error_message.unwrap_or_else(|| {
+                format!(
+                    "The server finished the command with this result: {}",
+                    o.state.as_str()
+                )
+            });
             db::record_error(&state.pool, server, &msg).await?;
             if force {
                 return Err(CoreError::Unavailable(msg));

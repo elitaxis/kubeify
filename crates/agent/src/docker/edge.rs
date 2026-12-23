@@ -657,7 +657,7 @@ async fn prune_files(docker: &Docker, files: &[(String, Vec<u8>)]) -> Result<(),
     if out.truncated {
         return Err(RuntimeError::new(
             "edge_failed",
-            "the edge router's dynamic directory lists too many files",
+            "The web router’s settings folder contains too many files.",
         ));
     }
     let stray = stray_files(&out.output, files);
@@ -877,7 +877,7 @@ where
         if tokio::time::Instant::now() >= deadline {
             return Err(RuntimeError::new(
                 "edge_failed",
-                "the edge router did not apply the new routes in time",
+                "The web router didn’t apply the new traffic settings in time.",
             ));
         }
         // A file read mid-write is re-read on the next change: re-upload
@@ -915,7 +915,7 @@ async fn wait_ready(docker: &Docker) -> Result<(), RuntimeError> {
     }
     Err(RuntimeError::new(
         "edge_failed",
-        "the edge router did not become ready",
+        "The web router didn’t start in time.",
     ))
 }
 
@@ -1125,14 +1125,14 @@ fn apply_control_plane(
             RuntimeError::new(
                 "control_plane_routing_failed",
                 format!(
-                    "the edge applied the routing, but the control-plane Traefik's routing file could not be updated: {}",
+                    "The web router applied the new settings, but Kubeify couldn’t update the main server’s web router settings. Details: {}",
                     e.message
                 ),
             )
         }),
         (None, Some(_)) => Err(RuntimeError::new(
             "control_plane_routing_failed",
-            "this server has a control-plane routing section (panel domain) but the installer's Traefik was not found; run `kubeify repair` on this host",
+            "This server has dashboard traffic settings but its main Kubeify web router is missing. Run `kubeify repair` on this server.",
         )),
         (None, None) => Ok(()),
     }
@@ -1195,7 +1195,7 @@ impl Desired {
         {
             tracing::warn!("the mesh address is not on this host: serving local routes only");
             mesh_warning = Some(format!(
-                "the mesh address {} is not on this server, so it neither forwards other servers' domains nor receives them; it serves its own domains only until the mesh is back",
+                "This server is missing its private address {}. Until the private network reconnects, it can only serve its own domains and can’t exchange web traffic with other servers.",
                 m.address
             ));
             routing.mesh = None;
@@ -1463,7 +1463,7 @@ fn mesh_ports_busy_warning(address: std::net::IpAddr, holders: &[(u16, Option<St
         })
         .collect();
     format!(
-        "the mesh port {} on {address} is in use, so this server neither forwards other servers' domains nor receives them; it serves its own domains only until the port is free (move that workload to another port)",
+        "Port {} on {address} is busy. Move the app using it to another port. Until then, this server can only serve its own domains and can’t exchange web traffic with other servers.",
         list.join(", ")
     )
 }
@@ -1505,7 +1505,7 @@ async fn remove_leftover(docker: &Docker, next: &str) -> Result<bool, RuntimeErr
         Err(e) => {
             return Err(RuntimeError::docker(
                 "edge_failed",
-                "inspecting the edge router",
+                "Checking the web router",
                 &e,
             ));
         }
@@ -1516,7 +1516,7 @@ async fn remove_leftover(docker: &Docker, next: &str) -> Result<bool, RuntimeErr
         return Err(RuntimeError::new(
             "edge_failed",
             format!(
-                "a container named {next} that Kubeify did not create blocks the edge router: rename or remove it"
+                "A Docker container named {next} blocks the web router. Kubeify didn’t create it. Rename or remove it."
             ),
         ));
     }
@@ -1553,7 +1553,7 @@ async fn recreate(
     report.log(
         pb::log_chunk::Stream::System,
         &format!(
-            "[edge] (re)starting the edge router for ports {}",
+            "[edge] Starting the web router on ports {}.",
             ports_label(&ports)
         ),
     );
@@ -1630,7 +1630,7 @@ async fn recreate(
             },
         )
         .await
-        .map_err(|e| RuntimeError::docker("edge_failed", "creating the edge router", &e))?;
+        .map_err(|e| RuntimeError::docker("edge_failed", "Creating the web router", &e))?;
     // Everything lands in the new container's own filesystem before it
     // starts (no host bind mount: works with every Docker setup).
     let prepared = async {
@@ -1671,7 +1671,7 @@ async fn recreate(
         let _ = super::stop_and_remove(docker, NEXT_CONTAINER, 0).await;
         return Err(RuntimeError::docker(
             "edge_failed",
-            "starting the edge router (is a published port already in use on the host?)",
+            "Starting the web router. Check whether another app is using one of the ports",
             &e,
         ));
     }
@@ -1683,7 +1683,7 @@ async fn recreate(
             },
         )
         .await
-        .map_err(|e| RuntimeError::docker("edge_failed", "renaming the edge router", &e))?;
+        .map_err(|e| RuntimeError::docker("edge_failed", "Renaming the web router", &e))?;
     // A new network namespace: the "no site here" responder binds there.
     crate::not_found::kick();
     wait_ready(docker).await?;
@@ -1959,7 +1959,7 @@ async fn restore_edge(
 ) {
     report.log(
         pb::log_chunk::Stream::System,
-        "[edge] the change did not apply; restoring the previous edge router",
+        "[edge] The change failed. Restoring the previous web router.",
     );
     if let Err(e) = converge(docker, edge_dir, settings, &Change::Routing, report).await {
         tracing::error!(error = %e.message, "cannot restore the edge router");
@@ -3288,7 +3288,7 @@ mod tests {
                 );
             } else {
                 let err = res.unwrap_err();
-                assert!(err.message.contains("did not create"), "{err:?}");
+                assert!(err.message.contains("didn’t create it"), "{err:?}");
                 assert!(changes.is_empty(), "{changes:?}");
             }
         }
@@ -3491,7 +3491,7 @@ mod tests {
         let e = apply_control_plane(None, &routing, false).unwrap_err();
         assert_eq!(e.code, "control_plane_routing_failed");
         assert!(
-            e.message.contains("installer's Traefik was not found"),
+            e.message.contains("main Kubeify web router is missing"),
             "{}",
             e.message
         );

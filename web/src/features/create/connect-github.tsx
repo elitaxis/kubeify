@@ -1,6 +1,6 @@
 "use client"
 
-import { Box, Check, Database, ExternalLink, GitBranch, Layers, LoaderCircle, RefreshCw } from "lucide-react"
+import { Check, ExternalLink, LoaderCircle } from "lucide-react"
 import { useEffect, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { buttonClass } from "@/components/ui/button-class"
@@ -99,11 +99,10 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
     <div className={styles.connect}>
       <h3 className={styles.connectTitle}>Connect GitHub first</h3>
       <p className={styles.connectLead}>
-        Kubeify uses its own GitHub App for <strong>{ctx.project.name}</strong>’s organization. You create it and choose its repositories on GitHub, in a new tab; this panel stays open and moves on once
-        GitHub reports them.
+        Kubeify needs its own GitHub App to read your repositories. You create it and choose its repositories on GitHub, in a new tab. This panel stays open and moves on when GitHub is ready.
       </p>
       {!ctx.can.providerManage ? (
-        <Notice title="Owners and admins connect GitHub">Ask an owner or admin of the organization to connect it.</Notice>
+        <Notice title="Only organization owners and admins can connect GitHub">Ask one of them to connect it.</Notice>
       ) : null}
       <ol className={styles.connectSteps}>
         <li data-state={step1Done ? "done" : "current"}>
@@ -122,11 +121,11 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
               <>
                 <p className={styles.quiet}>Opens github.com in a new tab. The app’s keys are stored encrypted.</p>
                 <div className={styles.narrow}>
-                  <FormField label="Create it under" description="A GitHub organization, or empty for your own account.">
+                  <FormField label="Create it under" description="A GitHub organization. Leave empty for your own account.">
                     <TextInput mono value={organization} onValueChange={(value: string) => setOrganization(value)} placeholder="acme" spellCheck={false} autoCapitalize="off" name="github-organization" />
                   </FormField>
                 </div>
-                <Button variant="primary" onClick={createApp} disabled={starting} aria-busy={starting || undefined}>
+                <Button variant="primary" onClick={createApp} pending={starting}>
                   Create GitHub App
                   <ExternalLink aria-hidden="true" />
                   <span className="visually-hidden">(opens in a new tab)</span>
@@ -141,7 +140,7 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
           </span>
           <div>
             <p className={styles.connectStep}>Install it on repositories</p>
-            <p className={styles.quiet}>All of them or a few. Pushes then deploy on their own.</p>
+            <p className={styles.quiet}>All of them or just a few. Pushes to them can then deploy automatically.</p>
             {step1Done && !installed && app?.install_url && ctx.can.providerManage ? (
               <a href={app.install_url} target="_blank" rel="noreferrer" className={buttonClass({ variant: "primary" })} onClick={() => setWaiting(true)}>
                 Install on GitHub
@@ -151,11 +150,10 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
             ) : null}
             {installed && github.repos.length === 0 ? (
               <div className={styles.connectWait}>
-                <p className={styles.quiet}>Installed. Listing its repositories…</p>
+                <p className={styles.quiet}>Installed. Loading its repositories…</p>
                 {ctx.can.providerManage ? (
                   <Button
-                    disabled={syncing}
-                    aria-busy={syncing || undefined}
+                    pending={syncing}
                     onClick={async () => {
                       setSyncing(true)
                       setWaiting(true)
@@ -169,7 +167,6 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
                       }
                     }}
                   >
-                    <RefreshCw aria-hidden="true" />
                     Ask GitHub again
                   </Button>
                 ) : null}
@@ -181,7 +178,7 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
       {waiting && !ready ? (
         <p className={styles.waiting} role="status">
           <LoaderCircle aria-hidden="true" className={styles.spin} />
-          Waiting for GitHub. This moves on once {step1Done ? "the app is installed and its repositories are listed" : "the app exists"}.
+          Waiting for GitHub. This moves on once {step1Done ? "the app is installed and its repositories are loaded" : "the app is created"}.
         </p>
       ) : null}
       {error ? (
@@ -193,19 +190,15 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
         <h3 className={styles.blockTitle}>Or deploy without GitHub</h3>
         <div className={styles.withoutRow}>
           <Button onClick={() => ctx.goto("git")}>
-            <GitBranch aria-hidden="true" />
             Git URL
           </Button>
           <Button onClick={() => ctx.goto("image")}>
-            <Box aria-hidden="true" />
             Docker image
           </Button>
           <Button onClick={() => ctx.goto("compose")}>
-            <Layers aria-hidden="true" />
             Docker Compose
           </Button>
           <Button onClick={() => ctx.goto("database")}>
-            <Database aria-hidden="true" />
             Database
           </Button>
         </div>

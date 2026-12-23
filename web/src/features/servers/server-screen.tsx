@@ -1,9 +1,10 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
+import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import { useRouter } from "next/navigation"
 import { useState, type ReactNode } from "react"
-import { Button } from "@/components/ui/button"
 import { DestructiveConfirm } from "@/components/ui/dialog"
 import { Tag } from "@/components/ui/tag"
 import { FormField, LabelsInput, RadioField, TextInput } from "@/components/ui/forms"
@@ -12,6 +13,7 @@ import { ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-ta
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
+import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { isNotFound, LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
@@ -60,7 +62,7 @@ export function ServerHeader({
           {version ? <span className="hide-narrow">Docker {version}</span> : null}
           {server.is_control_plane ? (
             <span>
-              <Tag>Control plane</Tag>
+              <Tag>Main Kubeify server</Tag>
             </span>
           ) : null}
           {isBuildServer(server) ? (
@@ -91,7 +93,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
       <Section
         id="server-details"
         title="Name and labels"
-        description={removed ? "This server was removed." : canManage ? "Placement can ask for labels, like zone=ams." : MANAGE_REASON}
+        description={removed ? "This server was removed." : canManage ? "Apps can ask to run on servers with a label, like zone=ams." : MANAGE_REASON}
         layout="aside"
       >
         <form
@@ -104,17 +106,18 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
               setErrors({ labels: parsed.error })
               return
             }
+            const attempt = startSave(event)
             setSaving(true)
             try {
               const next = await api.patch<Server>(`/servers/${server.id}`, { name: name.trim(), labels: parsed.labels })
               setCached(`/servers/${server.id}`, next)
-              notify.success(`Saved ${next.name}`)
+              attempt.saved()
               await invalidate("/servers")
             } catch (caught) {
               const byField = fieldErrors(caught)
               if (caught instanceof ApiError && caught.status === 409) byField.name ??= "Another server already has this name."
               setErrors(byField)
-              if (Object.keys(byField).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
+              attempt.failed(errorMessage(caught), byField)
             } finally {
               setSaving(false)
             }
@@ -123,54 +126,48 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
           <FormField label="Name" error={errors.name} disabled={!editable}>
             <TextInput name="server-name" mono spellCheck={false} autoCapitalize="off" required value={name} onValueChange={(value: string) => setName(value)} disabled={!editable} />
           </FormField>
-          <FormField label="Labels" description={editable ? "key=value. Space or Enter adds one; Backspace removes the last." : undefined} error={errors.labels} disabled={!editable}>
+          <FormField label="Labels" description={editable ? "Type key=value, then press Space or Enter." : undefined} error={errors.labels} disabled={!editable}>
             <LabelsInput defaultValue={labelList(server.labels)} onValueChange={setLabels} placeholder="zone=ams" disabled={!editable} />
           </FormField>
-          {editable ? (
-            <div className={shared.formActions}>
-              <Button type="submit" variant="primary" disabled={!dirty || saving} aria-busy={saving || undefined}>
-                Save
-              </Button>
-            </div>
-          ) : null}
+          <SaveBar canEdit={editable} dirty={dirty} pending={saving} primary />
         </form>
       </Section>
-      {removed ? null : <PurposeSection key={server.purpose} server={server} canManage={editable} />}
-      {removed ? null : <BuildCapacitySection key={`builds-${JSON.stringify(server.build)}`} server={server} canManage={editable} />}
+      {removed ? null : <KeepDraft version={server.purpose}><PurposeSection server={server} canManage={editable} /></KeepDraft>}
+      {removed ? null : <KeepDraft version={`builds-${JSON.stringify(server.build)}`}><BuildCapacitySection server={server} canManage={editable} /></KeepDraft>}
       {removed ? null : (
-        <DedicationSection
-          key={server.dedicated_org_id ?? "shared"}
-          kind="server"
-          name={server.name}
-          path={`/servers/${server.id}`}
-          orgId={server.dedicated_org_id}
-          canManage={editable}
-          controlPlane={server.is_control_plane}
-          cluster={server.cluster}
-          onSaved={() => invalidate(`/servers/${server.id}`, "/servers")}
-        />
+        <KeepDraft version={server.dedicated_org_id ?? "shared"}>
+          <DedicationSection
+            kind="server"
+            path={`/servers/${server.id}`}
+            orgId={server.dedicated_org_id}
+            canManage={editable}
+            controlPlane={server.is_control_plane}
+            cluster={server.cluster}
+            onSaved={() => invalidate(`/servers/${server.id}`, "/servers")}
+          />
+        </KeepDraft>
       )}
       {editable ? <GithubRunnersSection server={server} /> : null}
       <ServerRoutingSection server={server} canManage={editable} />
       {editable && server.is_control_plane ? (
-        <Section id="remove-server" title="Remove server" description="Not possible for the control-plane server." layout="aside">
+        <Section id="remove-server" title="Remove server" description="Not possible for the main Kubeify server." layout="aside">
           <p className={shared.muted}>
-            Kubeify itself runs here, and every agent reaches the control plane through it. Removing it would revoke its own agent and cut the other servers off. To retire this machine, move the control plane first, or run kubeify uninstall on it.
+            Kubeify itself runs here and every other server connects through it, so removing it would cut them all off. To retire this machine, move Kubeify to another server first, or run <span className="mono">kubeify uninstall</span> on it.
           </p>
         </Section>
       ) : editable ? (
-        <Section id="remove-server" title="Remove server" description="Takes it out of the pool. Its apps stay where they are." layout="aside">
+        <Section id="remove-server" title="Remove server" description="Takes it out of the server list. Its apps stay where they are." layout="aside">
           <div>
             <DestructiveConfirm
               resourceName={server.name}
               resourceKind="server"
               actionLabel="Remove server"
-              description="To bring the machine back later, run kubeify uninstall on it, then join it again with a new command from Add server. Here’s what happens:"
+              description="To use this machine again later, run kubeify uninstall on it, then join it with a new command from Add server."
               consequences={[
-                "Its certificate is revoked right away, so it can no longer reach the control plane.",
-                "The agent decommissions itself and stops; containers and data on the machine are not touched.",
-                "It leaves the private network and stops reporting health.",
-                "To remove the agent’s files, run kubeify uninstall on the server.",
+                "The server can no longer connect to Kubeify, right away.",
+                "Kubeify’s agent on the server stops. Apps, containers and data on the machine are not touched.",
+                "It leaves the private network and stops reporting its health.",
+                "To remove Kubeify’s files from the machine, run kubeify uninstall on it.",
               ]}
               onConfirm={async () => {
                 await api.delete(`/servers/${server.id}`, { confirm: server.name })
@@ -191,7 +188,6 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
 // which; that message shows under the choice.
 function PurposeSection({ server, canManage }: { server: Server; canManage: boolean }) {
   const [purpose, setPurpose] = useState<ServerPurpose>(server.purpose)
-  const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const inCluster = Boolean(server.cluster)
   const options = PURPOSE_OPTIONS.map((option) =>
@@ -200,39 +196,28 @@ function PurposeSection({ server, canManage }: { server: Server; canManage: bool
       : option,
   )
   return (
-    <Section id="server-purpose" title="Purpose" description={canManage ? "Builds run on a dedicated build server first, else on the app’s own server." : MANAGE_REASON} layout="aside">
+    <Section id="server-purpose" title="Purpose" description={canManage ? "Builds run on a dedicated build server when there is one, otherwise on the app’s own server." : MANAGE_REASON} layout="aside">
       <form
         className={shared.form}
         onSubmit={async (event) => {
           event.preventDefault()
           if (!canManage) return
-          setError(null)
+          const attempt = startSave(event)
           setSaving(true)
           try {
             const next = await api.patch<Server>(`/servers/${server.id}`, { purpose })
             setCached(`/servers/${server.id}`, next)
-            notify.success(purpose === "builds" ? `${next.name} is now a dedicated build server` : `${next.name} now runs apps`)
+            attempt.saved()
             await invalidate("/servers")
           } catch (caught) {
-            setError(errorMessage(caught))
+            attempt.failed(errorMessage(caught))
           } finally {
             setSaving(false)
           }
         }}
       >
-        <RadioField label="Use it for" name="server-purpose" options={options} value={purpose} onValueChange={(value) => setPurpose(value as ServerPurpose)} disabled={!canManage} />
-        {error ? (
-          <p className={shared.error} role="alert">
-            {error}
-          </p>
-        ) : null}
-        {canManage ? (
-          <div className={shared.formActions}>
-            <Button type="submit" variant="primary" disabled={purpose === server.purpose || saving} aria-busy={saving || undefined}>
-              Save
-            </Button>
-          </div>
-        ) : null}
+        <RadioField label="Use this server for" name="server-purpose" options={options} value={purpose} onValueChange={(value) => setPurpose(value as ServerPurpose)} disabled={!canManage} />
+        <SaveBar canEdit={canManage} dirty={purpose !== server.purpose} pending={saving} primary onDiscard={() => setPurpose(server.purpose)} />
       </form>
     </Section>
   )
@@ -309,7 +294,7 @@ export function ServerScreen({ serverId, tab }: { serverId: string; tab: ServerT
           value !== tab ? null : value === "overview" ? (
             <OverviewTab server={server} canManage={canManage} now={now} />
           ) : value === "settings" ? (
-            <ServerSettings key={`${server.name}-${labelList(server.labels).join(",")}`} server={server} canManage={canManage} />
+            <KeepDraft version={`${server.name}-${labelList(server.labels).join(",")}`}><ServerSettings server={server} canManage={canManage} /></KeepDraft>
           ) : value === "workloads" ? (
             <WorkloadsTab server={server} />
           ) : value === "terminal" ? (

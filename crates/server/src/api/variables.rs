@@ -279,17 +279,17 @@ fn short_secret_warning(name: &str, secret: bool, value: &str) -> Option<String>
     use kubeify_core::deploy::build::MIN_SCRUB_LEN;
     (secret && !value.is_empty() && value.len() < MIN_SCRUB_LEN).then(|| {
         format!(
-            "{name}: secret values shorter than {MIN_SCRUB_LEN} bytes are too short to be masked in logs"
+            "Kubeify can’t hide {name} in logs. Use a secret with at least {MIN_SCRUB_LEN} bytes."
         )
     })
 }
 
 fn check_value(fields: &mut Fields, field: &str, value: &str) {
     if value.len() > MAX_VALUE_BYTES {
-        fields.push(field, "value_too_long", "at most 64 KiB");
+        fields.push(field, "value_too_long", "Use up to 64 KiB.");
     }
     if value.contains('\0') {
-        fields.push(field, "value_nul", "must not contain NUL bytes");
+        fields.push(field, "value_nul", "Remove null characters from the value.");
     }
     if let Err(e) = vars::parse_template(value) {
         fields.push(
@@ -355,7 +355,7 @@ async fn check_group_references(
                 .is_err()
         });
         let message = if forbidden {
-            Some(format!("you cannot read the shared group '{slug}'"))
+            Some(format!("You can’t view the shared group “{slug}”."))
         } else {
             let mut secret_forbidden = false;
             for g in &candidates {
@@ -377,9 +377,8 @@ async fn check_group_references(
                     break;
                 }
             }
-            secret_forbidden.then(|| {
-                format!("you cannot read the secrets of the shared group '{slug}' ({name})")
-            })
+            secret_forbidden
+                .then(|| format!("You can’t view secrets in shared group “{slug}” ({name})."))
         };
         if let Some(message) = message
             && reported.insert((field.to_owned(), slug.clone()))
@@ -408,7 +407,7 @@ async fn attached_secret_warning(
     let n = db::group_resources(&state.pool, g).await?.len();
     Ok((n > 0).then(|| {
         format!(
-            "{} is attached to {n} resource{}: whoever controls {} can read this secret",
+            "{} is shared with {n} resource{}. Anyone who controls {} can read this secret.",
             o.label,
             if n == 1 { "" } else { "s" },
             if n == 1 { "it" } else { "them" },
@@ -489,7 +488,7 @@ async fn check_resource_references(
                 fields.push(
                     field,
                     "reference_resource_forbidden",
-                    format!("{label}: you cannot read the {what} of resource '{slug}'"),
+                    format!("{label}: You can’t view the {what} of “{slug}”."),
                 );
             }
         }
@@ -624,7 +623,7 @@ async fn create_impl(
     };
     if db::list_variables(&state.pool, o.owner).await?.len() >= MAX_VARIABLES {
         return Err(CoreError::Conflict(format!(
-            "at most {MAX_VARIABLES} variables per {}",
+            "Add up to {MAX_VARIABLES} variables per {}.",
             o.label
         ))
         .into());
@@ -767,7 +766,7 @@ async fn import_impl(
     let existing = db::list_variables(&state.pool, o.owner).await?;
     if existing.len() + pairs.len() > MAX_VARIABLES + existing.len().min(pairs.len()) {
         return Err(CoreError::Conflict(format!(
-            "at most {MAX_VARIABLES} variables per {}",
+            "Add up to {MAX_VARIABLES} variables per {}.",
             o.label
         ))
         .into());
@@ -1285,7 +1284,7 @@ pub async fn update_variable(
         fields.push(
             "value",
             "required",
-            "give the value when making a secret non-secret",
+            "Enter the value again to stop treating it as secret.",
         );
     }
     if let Some(val) = &req.value {
@@ -1914,17 +1913,21 @@ pub async fn set_attached_groups(
     for (i, id) in req.group_ids.iter().enumerate() {
         let field = format!("group_ids/{i}");
         let Some(g) = all.iter().find(|g| g.id.as_uuid() == *id) else {
-            fields.push(&field, "group_unknown", "no such group in this org");
+            fields.push(
+                &field,
+                "group_unknown",
+                "Choose a group in this organization.",
+            );
             continue;
         };
         if !seen.insert(g.id) {
-            fields.push(&field, "duplicate", "listed twice");
+            fields.push(&field, "duplicate", "Remove the duplicate entry.");
         }
         if g.project_id.is_some_and(|p| p != r.project_id) {
             fields.push(
                 &field,
                 "group_other_project",
-                "the group belongs to another project",
+                "Choose a group in this project.",
             );
         }
         if g.project_id.is_none()
@@ -1936,7 +1939,7 @@ pub async fn set_attached_groups(
                 &field,
                 "group_shadowed",
                 format!(
-                    "a project group with the slug '{}' shadows this org group",
+                    "A project group already uses the short name “{}” and takes priority over this organization group.",
                     g.slug
                 ),
             );
@@ -1944,7 +1947,7 @@ pub async fn set_attached_groups(
         if kubeify_core::authz::authorize(&caller.actor, Permission::EnvRead, &group_target(g))
             .is_err()
         {
-            fields.push(&field, "group_forbidden", "you cannot read this group");
+            fields.push(&field, "group_forbidden", "You can’t view this group.");
         } else if !attached.contains(&g.id)
             && kubeify_core::authz::authorize(
                 &caller.actor,
@@ -1963,13 +1966,13 @@ pub async fn set_attached_groups(
             fields.push(
                 &field,
                 "group_forbidden",
-                "the group holds secrets you cannot read",
+                "This group contains secrets you can’t view.",
             );
         }
         chosen.push(g.clone());
     }
     if req.group_ids.len() > 32 {
-        fields.push("group_ids", "too_many", "at most 32 groups");
+        fields.push("group_ids", "too_many", "Choose up to 32 groups.");
     }
     fields.finish()?;
     // Cycle check with the new attachments.

@@ -18,7 +18,7 @@ import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import type { BuildAnalytics, BuildHistory, BuildHistoryItem, BuildStats } from "@/lib/api/types"
 import { apiKey, useApi, usePolling } from "@/lib/data"
-import { formatDateTime, formatRelative, plural } from "@/lib/format"
+import { formatDateTime, formatRelative } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
 import { addPage, backendLabel, branchName, buildState, formatMs, formatRate, type MorePages, pagesFor } from "./model"
 import styles from "./builds.module.css"
@@ -49,7 +49,6 @@ export function BuildsScreen() {
     <>
       <PageHeader
         title="Builds"
-        description="Every build of this organization’s resources: how long they take, how often the cache hits, and the time it saved."
         actions={
           canView ? (
             <Segmented
@@ -73,12 +72,13 @@ export function BuildsScreen() {
           <SkeletonLines lines={5} label="Loading builds…" />
         ) : !analytics.data.summary.total ? (
           <EmptyState id="no-builds" title={`No builds in the last ${analytics.data.days} days`}>
-            Deploying a resource that builds from a repository records its build here.
+            Deploy an app that builds from a repository and its build appears here.
           </EmptyState>
         ) : (
           <Activity data={analytics.data} />
         )}
-        {canView && org ? <History orgId={org.id} days={Number(days)} /> : null}
+        {/* No builds in the range: the empty state says so, and a history with filters would have nothing to filter. */}
+        {canView && org && !(analytics.data && !analytics.data.summary.total) ? <History orgId={org.id} days={Number(days)} /> : null}
       </div>
     </>
   )
@@ -86,7 +86,7 @@ export function BuildsScreen() {
 
 function Metrics({ stats }: { stats: BuildStats }) {
   return (
-    <dl className={styles.metrics}>
+    <dl className={`${styles.metrics} ${styles.five}`}>
       <div>
         <dt>Builds</dt>
         <dd>{stats.total.toLocaleString()}</dd>
@@ -96,13 +96,15 @@ function Metrics({ stats }: { stats: BuildStats }) {
         <dd>{formatRate(stats.success_rate)}</dd>
       </div>
       <div>
-        <dt>Duration p50 / p95</dt>
-        <dd>
-          {seconds(stats.p50_seconds)} / {seconds(stats.p95_seconds)}
-        </dd>
+        <dt>Typical build time</dt>
+        <dd>{seconds(stats.p50_seconds)}</dd>
       </div>
       <div>
-        <dt>Cache hit rate</dt>
+        <dt>Slowest 5% of builds</dt>
+        <dd>{seconds(stats.p95_seconds)}</dd>
+      </div>
+      <div>
+        <dt>Reused from earlier builds</dt>
         <dd>{formatRate(stats.cache_hit_rate)}</dd>
       </div>
     </dl>
@@ -123,8 +125,8 @@ function Activity({ data }: { data: BuildAnalytics }) {
         <Status tone="idle" label={`${summary.cancelled} cancelled`} />
         <Status tone={summary.running ? "progress" : "idle"} label={`${summary.running} building`} />
         <span className={styles.time}>
-          {summary.time_saved_seconds > 0 ? `${seconds(summary.time_saved_seconds)} saved by the cache` : "No time saved by the cache yet"}
-          {summary.total_steps ? ` · ${plural(summary.cached_steps, "step")} of ${summary.total_steps} cached` : ""}
+          {summary.time_saved_seconds > 0 ? `${seconds(summary.time_saved_seconds)} saved by reusing earlier builds` : "No time saved by reusing earlier builds yet"}
+          {summary.total_steps ? ` · ${summary.cached_steps} of ${summary.total_steps} steps reused` : ""}
         </span>
       </div>
       <div className={styles.charts}>
@@ -210,8 +212,8 @@ function History({ orgId, days }: { orgId: string; days: number }) {
             }}
           />
           <SelectInput
-            aria-label="Resource"
-            options={[{ value: "", label: "Any resource" }, ...resources.map(([id, name]) => ({ value: id, label: name }))]}
+            aria-label="App"
+            options={[{ value: "", label: "Any app" }, ...resources.map(([id, name]) => ({ value: id, label: name }))]}
             value={resourceId}
             onValueChange={(value) => {
               setResourceId(value ?? "")
@@ -220,7 +222,7 @@ function History({ orgId, days }: { orgId: string; days: number }) {
           />
           <SearchInput
             aria-label="Branch"
-            placeholder="Branch (exact)"
+            placeholder="Exact branch name"
             value={branch}
             onValueChange={(value: string) => {
               setBranch(value)
@@ -261,22 +263,22 @@ function History({ orgId, days }: { orgId: string; days: number }) {
                 header: "Outcome",
                 cell: (row) => {
                   const s = buildState(row.state)
-                  return <Status tone={s.tone} label={s.label} detail={row.error_code ?? undefined} />
+                  return <Status tone={s.tone} label={s.label} detail={row.error_code ? row.error_code.replaceAll("_", " ") : undefined} />
                 },
               },
               { key: "commit", header: "Commit", hideOnNarrow: true, cell: (row) => (row.commit ? <Ref>{shortCommit(row.commit) ?? row.commit}</Ref> : "—") },
               { key: "duration", header: "Duration", align: "end", cell: (row) => formatMs(row.duration_ms), sortValue: (row) => row.duration_ms ?? -1 },
               {
                 key: "cache",
-                header: "Cached",
+                header: "Steps reused",
                 align: "end",
                 hideOnNarrow: true,
-                cell: (row) => (row.total_steps ? `${row.cached_steps}/${row.total_steps}` : "—"),
+                cell: (row) => (row.total_steps ? `${row.cached_steps} of ${row.total_steps}` : "—"),
                 sortValue: (row) => row.cache_hit_rate ?? -1,
               },
               {
                 key: "saved",
-                header: "Saved",
+                header: "Time saved",
                 align: "end",
                 hideOnNarrow: true,
                 cell: (row) => (row.time_saved_ms > 0 ? formatMs(row.time_saved_ms) : "—"),
@@ -284,7 +286,7 @@ function History({ orgId, days }: { orgId: string; days: number }) {
               },
               {
                 key: "backend",
-                header: "Cache",
+                header: "Cache location",
                 hideOnNarrow: true,
                 muted: true,
                 cell: (row) => backendLabel(row.cache_backend),
@@ -304,7 +306,7 @@ function History({ orgId, days }: { orgId: string; days: number }) {
             ]}
           />
           {next ? (
-            <Button variant="ghost" className={styles.more} disabled={loadingMore} aria-busy={loadingMore || undefined} onClick={() => void loadMore(next)}>
+            <Button variant="ghost" className={styles.more} pending={loadingMore} onClick={() => void loadMore(next)}>
               Load older builds
             </Button>
           ) : null}

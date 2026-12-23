@@ -159,8 +159,7 @@ impl TailscaleDriver {
         if self.cli.ip4().await?.is_none() {
             let Some(key) = auth_key else {
                 return Err(MeshError(
-                    "this server is not on the tailnet and no auth key was provided; set one in \
-                     the mesh settings"
+                    "This server needs a Tailscale key to join the private network. Add one in the private network settings."
                         .into(),
                 ));
             };

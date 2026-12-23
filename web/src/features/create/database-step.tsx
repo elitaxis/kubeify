@@ -1,11 +1,11 @@
 "use client"
 
 import { Radio, RadioGroup } from "@ui-sdk/react/radio"
-import { Database } from "lucide-react"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { DetailList } from "@/components/ui/detail-list"
 import { Segmented } from "@/components/ui/forms"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { errorAt } from "@/features/resources/spec-fields"
 import { LoadError } from "@/features/shared/load-error"
@@ -49,10 +49,10 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
   const blocked = !ctx.can.create ? `You can’t add resources to ${environment.name}.` : !engine ? "Loading the engines…" : !currentName.trim() ? "Give it a name." : null
   const label = `Create ${currentName.trim() || "database"}`
   const summary = !ctx.can.deploy
-    ? `Creates it in ${environment.name}. Your role can’t deploy here, so someone who can starts it.`
+    ? `Creates it in ${environment.name}. Someone who can deploy starts it.`
     : environment.protected
-      ? `Creates it in ${environment.name}; its first deploy waits for approval.`
-      : "Starts right away. Nothing to build: it pulls a pinned image."
+      ? `Creates it in ${environment.name}. Its first deploy waits for approval.`
+      : `Creates it in ${environment.name} and starts it right away.`
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
@@ -79,7 +79,7 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
     })
     if (!done) return
     if (refused) notify.warning(`Created ${finalName}, not deployed`, { description: refused })
-    else if (ctx.can.deploy && environment.protected) notify.success(`Created ${finalName}`, { description: "Its first deploy waits for approval." })
+    else if (ctx.can.deploy && environment.protected) announce(`Created ${finalName}`)
     ctx.finish(done.bound, done.outcome, { tab: "overview" })
   }
 
@@ -90,18 +90,11 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
         <fieldset className={styles.formBody} disabled={created}>
         <legend className="visually-hidden">New database</legend>
         <StepHead
-          icon={Database}
           name={currentName}
           onName={(value) => setName({ engine: engine?.engine ?? null, value, touched: true })}
           nameError={errorAt(flow.state.fieldErrors, "name") ?? errorAt(flow.state.fieldErrors, "slug")}
           placeholder="postgres"
         >
-          {engine ? (
-            <span className={styles.source}>
-              <Database aria-hidden="true" />
-              {engine.label} {chosenVersion}
-            </span>
-          ) : null}
           <EnvironmentSelect environments={ctx.environments} current={environment} onSelect={ctx.switchEnvironment} />
         </StepHead>
         {catalogue.error ? (
@@ -113,7 +106,7 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
             {!picking && engine ? (
               <div className={styles.block}>
                 <h3 className={styles.blockTitle} id="engine-label">
-                  Engine <span className={styles.quiet}>Images pinned by digest</span>
+                  Database type
                 </h3>
                 <div className={styles.engineLine}>
                   <span className={styles.engineChosen}>{engine.label}</span>
@@ -136,7 +129,7 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
             {picking ? (
             <div className={styles.block}>
               <h3 className={styles.blockTitle} id="engine-label">
-                Engine <span className={styles.quiet}>Images pinned by digest</span>
+                Database type
               </h3>
               <RadioGroup<string>
                 aria-labelledby="engine-label"
@@ -148,9 +141,6 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
                   <Radio key={item.engine} value={item.engine} className={styles.engine}>
                     <span className={styles.engineName}>{item.label}</span>
                     <span className={`${styles.engineVersion} mono`}>{item.versions.find((entry) => entry.default)?.version ?? item.versions[0]?.version}</span>
-                    <span className={styles.engineMeta}>
-                      Port {item.port} · {item.backup_method}
-                    </span>
                   </Radio>
                 ))}
               </RadioGroup>
@@ -165,7 +155,7 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
                   aria-labelledby="version-label"
                   value={chosenVersion}
                   onValueChange={(next: string | null) => next && setVersion({ engine: engine.engine, value: next })}
-                  options={engine.versions.map((item) => ({ value: item.version, label: item.default ? `${item.version} default` : item.version }))}
+                  options={engine.versions.map((item) => ({ value: item.version, label: item.default ? `${item.version} (default)` : item.version }))}
                 />
               </div>
             ) : null}
@@ -175,11 +165,11 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
                 <DetailList
                   label="What you get"
                   items={[
-                    { term: "Host", value: <span className="mono">{`${slug}:${engine.port}`}</span> },
-                    { term: "Connect", value: "A reference to paste into other resources’ variables, shown once it exists" },
-                    { term: "Data", value: "A private volume" },
-                    { term: "Backups", value: <><span className="mono">{engine.backup_method}</span> on the environment’s backup schedule</> },
-                    { term: "Public", value: "Off. Expose it later from its Settings." },
+                    { term: "Address", value: <span className="mono">{`${slug}:${engine.port}`}</span> },
+                    { term: "Connection", value: "Ready to paste into other apps’ variables, once it exists" },
+                    { term: "Storage", value: "A private storage volume" },
+                    { term: "Backups", value: `Database export (${engine.backup_method}) on the environment’s backup schedule` },
+                    { term: "Public access", value: "Off. You can turn it on later in its settings." },
                   ]}
                 />
               </div>
@@ -188,7 +178,7 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
         )}
       </fieldset>
       </div>
-      <FlowFooter flow={flow.state} action={{ label, icon: "create", blocked, summary }} more={ctx.more({ kind: "database", name: currentName.trim(), engine: engine?.engine, version: chosenVersion })} environment={environment.name} />
+      <FlowFooter flow={flow.state} action={{ label, blocked, summary }} more={ctx.more({ kind: "database", name: currentName.trim(), engine: engine?.engine, version: chosenVersion })} environment={environment.name} />
     </form>
   )
 }

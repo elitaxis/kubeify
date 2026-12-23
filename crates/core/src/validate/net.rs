@@ -137,9 +137,10 @@ pub fn in_cidr(ip: IpAddr, cidr: &str) -> bool {
 #[must_use]
 pub fn refused_reason(ip: IpAddr, internal: &[String]) -> Option<&'static str> {
     fixed_reason(ip).or_else(|| {
-        internal.iter().any(|c| in_cidr(ip, c)).then_some(
-            "Kubeify's private network (the mesh or the control plane's internal network)",
-        )
+        internal
+            .iter()
+            .any(|c| in_cidr(ip, c))
+            .then_some("a private address used by Kubeify")
     })
 }
 

@@ -1,6 +1,5 @@
 "use client"
 
-import { Plus } from "lucide-react"
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
@@ -46,7 +45,6 @@ export function ProjectsMock() {
         }
         actions={
           <Button variant="primary">
-            <Plus aria-hidden="true" />
             New project
           </Button>
         }

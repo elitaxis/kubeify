@@ -583,7 +583,7 @@ pub fn resolve_target(
     if !is_digest(&m.id) {
         return Err((
             "failed",
-            "the Engine reported no platform manifest digest".to_owned(),
+            "Docker didn’t report the exact image version for this platform.".to_owned(),
         ));
     }
     let export = serde_json::to_string(&d.platform)
@@ -609,7 +609,7 @@ fn local_mismatch(image: &str, inspect: &bollard::models::ImageInspect) -> Optio
             .any(|x| x.ends_with(&format!("@{d}")))
     {
         return Some(format!(
-            "the image on this server is not {d} (its repository digests differ)"
+            "The image on this server doesn’t match the exact version {d}."
         ));
     }
     None
@@ -636,7 +636,7 @@ pub async fn scan(
     if !kubeify_core::validate::ImageRef::parse(&cmd.scanner_image).is_ok_and(|r| r.is_pinned()) {
         return Err(RuntimeError::new(
             "invalid_command",
-            "the scanner image is not pinned by digest",
+            "Choose an exact version of the scanner image.",
         ));
     }
     let docker = rt.client()?;
@@ -674,7 +674,7 @@ pub async fn scan(
         progress,
         5,
         "database",
-        "checking the vulnerability database",
+        "Checking the vulnerability database",
     );
     // The image store decides how an image's platform image is found.
     let (store, root) = match store(rt.socket(), cancel).await {
@@ -699,7 +699,7 @@ pub async fn scan(
                 progress,
                 10,
                 "database",
-                "downloading the vulnerability database",
+                "Downloading the vulnerability database",
             );
             if let Err(e) = download(&docker, scanner, false, limits, cancel).await {
                 out.db_error = format!("cannot download the vulnerability database: {e}");
@@ -730,7 +730,7 @@ pub async fn scan(
             return Err(RuntimeError::new("cancelled", "cancelled"));
         }
         let pct = 20 + u32::try_from(i).unwrap_or(0) * 75 / n;
-        super::stage(progress, pct, "scan", &format!("scanning {image}"));
+        super::stage(progress, pct, "scan", &format!("Scanning {image}"));
         let r = scan_one(
             rt.socket(),
             &docker,
