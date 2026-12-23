@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import { useState } from "react"
@@ -42,7 +43,7 @@ function HostPolicy() {
   const policy = useApi<HostMaintenancePolicy>(HOST_POLICY)
   if (policy.error && !policy.data) return <LoadError error={policy.error} onRetry={() => policy.reload()} what="the server update settings" />
   if (!policy.data) return <SkeletonLines lines={4} label="Loading the server update settings…" />
-  return <HostPolicyForm key={JSON.stringify(policy.data)} data={policy.data} />
+  return <KeepDraft version={JSON.stringify(policy.data)}><HostPolicyForm data={policy.data} /></KeepDraft>
 }
 
 function HostPolicyForm({ data }: { data: HostMaintenancePolicy }) {
@@ -99,7 +100,7 @@ function ScanPolicy() {
   const policy = useApi<VulnerabilityScanPolicy>(SCAN_POLICY)
   if (policy.error && !policy.data) return <LoadError error={policy.error} onRetry={() => policy.reload()} what="the image scanning settings" />
   if (!policy.data) return <SkeletonLines lines={4} label="Loading the image scanning settings…" />
-  return <ScanPolicyForm key={JSON.stringify(policy.data)} data={policy.data} />
+  return <KeepDraft version={JSON.stringify(policy.data)}><ScanPolicyForm data={policy.data} /></KeepDraft>
 }
 
 function ScanPolicyForm({ data }: { data: VulnerabilityScanPolicy }) {

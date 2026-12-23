@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import { useState, type ReactNode } from "react"
@@ -59,7 +60,7 @@ function OrgRegistrySettings() {
   const registry = useApi<OrgRegistry>(org ? key : null)
   if (registry.error && !registry.data) return <LoadError error={registry.error} onRetry={() => registry.reload()} what="the registry settings" />
   if (!registry.data) return <SkeletonLines lines={4} label="Loading registry settings…" />
-  return <OrgRegistryForm key={JSON.stringify(registry.data)} data={registry.data} path={key} />
+  return <KeepDraft version={JSON.stringify(registry.data)}><OrgRegistryForm data={registry.data} path={key} /></KeepDraft>
 }
 
 function OrgRegistryForm({ data, path }: { data: OrgRegistry; path: string }) {
@@ -247,7 +248,7 @@ function ManagedRegistrySettings() {
           </div>
         </div>
       </Section>
-      <ManagedRegistryForm key={`${data.enabled}-${data.server_id}-${data.port}`} data={data} servers={servers.data ?? []} />
+      <KeepDraft version={`${data.enabled}-${data.server_id}-${data.port}`}><ManagedRegistryForm data={data} servers={servers.data ?? []} /></KeepDraft>
       <TaskDialog
         open={gc !== null}
         onOpenChange={(open) => (open ? undefined : setGc(null))}
@@ -335,7 +336,7 @@ function OperationsSettingsForm() {
   const settings = useApi<OperationsSettings>("/instance/operations")
   if (settings.error && !settings.data) return <LoadError error={settings.error} onRetry={() => settings.reload()} what="the settings" />
   if (!settings.data) return <SkeletonLines lines={5} label="Loading settings…" />
-  return <OperationsForm key={JSON.stringify(settings.data)} data={settings.data} />
+  return <KeepDraft version={JSON.stringify(settings.data)}><OperationsForm data={settings.data} /></KeepDraft>
 }
 
 function OperationsForm({ data }: { data: OperationsSettings }) {

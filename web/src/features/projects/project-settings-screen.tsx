@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import Link from "next/link"
@@ -226,7 +227,7 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
       <DeletedResources project={project} environments={environments} />
       <ProjectMembers project={project} />
       <div>
-        <ProjectDetails key={project.updated_at} project={project} canUpdate={perms.can("project:update")} />
+        <KeepDraft version={project.updated_at}><ProjectDetails project={project} canUpdate={perms.can("project:update")} /></KeepDraft>
         {perms.can("project:delete") ? <DeleteProject project={project} environmentCount={environments.length} onDeleted={() => router.push("/projects" as Route)} /> : null}
       </div>
       <EnvironmentDialogs
@@ -349,7 +350,7 @@ function DeleteProject({ project, environmentCount, onDeleted }: { project: Proj
           resourceName={project.slug}
           resourceKind="project"
           actionLabel="Delete project"
-          description="You can restore it during the recovery period (7 days by default). After that it’s removed for good."
+          description="You can restore it during the recovery period. After that it’s removed for good."
           consequences={[
             `The project and its ${plural(environmentCount, "environment")} disappear from Projects right away.`,
             "Members with access only to this project lose it.",
@@ -405,7 +406,7 @@ function EnvironmentDialogs({
       const byField = fieldErrors(caught)
       if (caught instanceof ApiError && caught.code === "already_exists") byField.slug ??= "An environment with this short name already exists in this project."
       setErrors(byField)
-      if (Object.keys(byField).length > 0) return false
+      if (Object.keys(byField).length > 0) return { refused: caught }
       throw caught
     }
   }
@@ -437,7 +438,7 @@ function EnvironmentDialogs({
           resourceName={action.env.slug}
           resourceKind="environment"
           actionLabel="Delete environment"
-          description="You can restore it during the recovery period (7 days by default). After that it’s removed for good."
+          description="You can restore it during the recovery period. After that it’s removed for good."
           consequences={["The environment disappears from this project right away.", "Members with access only to this environment lose it."]}
           onConfirm={async () => {
             await api.delete(`/environments/${action.env.id}`, { confirm: action.env.slug })

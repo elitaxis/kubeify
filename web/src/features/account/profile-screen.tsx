@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
@@ -30,7 +31,7 @@ export function ProfileScreen() {
         {account.error ? (
           <LoadError error={account.error} onRetry={() => account.reload()} what="your account" />
         ) : account.data ? (
-          <Profile key={account.data.user.display_name} account={account.data} />
+          <KeepDraft version={account.data.user.display_name}><Profile account={account.data} /></KeepDraft>
         ) : (
           <SkeletonLines lines={4} label="Loading your account…" />
         )}

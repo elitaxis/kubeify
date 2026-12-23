@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import { useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
@@ -139,7 +140,7 @@ export function SelfBackupView({ settings, runs, runsLoading = false, runsError,
       {job ? <JobProgress id={job} /> : null}
       <div className={styles.split}>
         <div className={styles.page}>
-          <ScheduleSection key={settings.updated_at} settings={settings} destinations={destinations} />
+          <KeepDraft version={settings.updated_at}><ScheduleSection settings={settings} destinations={destinations} /></KeepDraft>
           <Section id="self-history" title="History" description={runs.length ? String(runs.length) : undefined}>
             {runsError ? <LoadError error={runsError} onRetry={() => onRetryRuns?.()} what="backups" /> : <SelfRunsTable runs={runs} loading={runsLoading} destinations={destinations} now={now} />}
           </Section>

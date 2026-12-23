@@ -638,7 +638,7 @@ function DomainDialog({
           const byField = domainErrors(caught)
           if (caught instanceof ApiError && caught.status === 409) byField.hostname ??= errorMessage(caught)
           setErrors(byField)
-          if (Object.keys(byField).length > 0) return false
+          if (Object.keys(byField).length > 0) return { refused: caught }
           throw caught
         }
       }}

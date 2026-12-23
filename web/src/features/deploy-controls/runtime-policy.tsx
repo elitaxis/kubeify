@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import Link from "next/link"
@@ -42,7 +43,7 @@ export function OrgRuntimePolicyScreen() {
           ) : !policy.data || perms.loading ? (
             <SkeletonLines lines={6} label="Loading the safety rules…" />
           ) : (
-            <OrgPolicyForm key={JSON.stringify(policy.data)} data={policy.data} path={path} canEdit={perms.can("settings:manage")} />
+            <KeepDraft version={JSON.stringify(policy.data)}><OrgPolicyForm data={policy.data} path={path} canEdit={perms.can("settings:manage")} /></KeepDraft>
           )}
         </Section>
       </SettingsBody>
@@ -142,7 +143,7 @@ function ProjectPolicySection({ projectId, canEdit, canLoosen }: { projectId: st
       ) : !policy.data ? (
         <SkeletonLines lines={6} label="Loading the safety rules…" />
       ) : (
-        <ProjectPolicyForm key={JSON.stringify(policy.data.overrides)} data={policy.data} path={path} canEdit={canEdit} canLoosen={canLoosen} />
+        <KeepDraft version={JSON.stringify(policy.data.overrides)}><ProjectPolicyForm data={policy.data} path={path} canEdit={canEdit} canLoosen={canLoosen} /></KeepDraft>
       )}
     </Section>
   )

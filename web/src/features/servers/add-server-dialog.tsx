@@ -197,7 +197,7 @@ export function AddServerDialog({ open, onOpenChange, defaultPurpose = "apps" }:
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors({ name: byField.server_name ?? byField.name ?? "", labels: byField.labels ?? "", purpose: byField.purpose ?? "", ttl: byField.ttl_seconds ?? "" })
-          return false
+          return { refused: caught }
         }
       }}
     >

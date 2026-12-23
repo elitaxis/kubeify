@@ -12,10 +12,11 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { useResource } from "@/features/resources/resource-screen"
+import { updateResource } from "@/features/resources/update-resource"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { BuildCacheCleared, BuildCacheList, BuildSettings, Resource } from "@/lib/api/types"
+import type { BuildCacheCleared, BuildCacheList, BuildSettings } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { formatDateTime, formatRelative, plural } from "@/lib/format"
 import { branches, formatBytes, formatRate } from "./model"
@@ -54,9 +55,11 @@ export function BuildCacheSection({ canEdit }: { canEdit: boolean }) {
     const attempt = startSave(form)
     setPending(true)
     try {
-      const next: BuildSettings = { ...build, cache_mb: size ?? 0, cache_backend: setting as BuildSettings["cache_backend"] }
-      if (setting === "auto") delete next.cache_backend
-      await api.patch<Resource>(`/resources/${resource.id}`, { spec: { ...resource.spec, build: next } })
+      await updateResource(resource.id, ({ spec }) => {
+        const next: BuildSettings = { ...spec.build, cache_mb: size ?? 0, cache_backend: setting as BuildSettings["cache_backend"] }
+        if (setting === "auto") delete next.cache_backend
+        return { spec: { ...spec, build: next } }
+      })
       attempt.saved("The next build uses it.")
       await Promise.all([reload(), invalidate(key)])
     } catch (caught) {

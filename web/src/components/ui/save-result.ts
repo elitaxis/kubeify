@@ -37,6 +37,16 @@ export function registerSaveRow(place: string) {
   }
 }
 
+// Sent to the form when its save went through and nobody has touched it since: the draft is what was stored, even where
+// the server tidied it (a trailing space, a default filled in).
+export const DRAFT_SAVED = "kubeify:draft-saved"
+
+// What a person does to a form: anything that may change it.
+export const EDIT_EVENTS = ["input", "change", "keydown", "pointerdown", "paste", "drop"] as const
+export const isEdit = (event: Event) =>
+  !(event instanceof KeyboardEvent && ["Tab", "Shift", "Control", "Alt", "Meta", "Escape"].includes(event.key)) &&
+  !(event.target instanceof Element && event.target.closest("[data-save-bar]"))
+
 export interface Save {
   // It was saved. `note` is what the page can't show: when it takes effect.
   saved(note?: string): void
@@ -67,6 +77,15 @@ export function startSave(source: FormEvent<HTMLFormElement> | HTMLFormElement |
     newest.set(place, token)
     clearSaveResult(place)
   }
+  // Edits made while the save runs aren't part of it.
+  let edited = false
+  const onEdit = (event: Event) => {
+    if (isEdit(event)) edited = true
+  }
+  for (const type of EDIT_EVENTS) form?.addEventListener(type, onEdit, true)
+  const done = () => {
+    for (const type of EDIT_EVENTS) form?.removeEventListener(type, onEdit, true)
+  }
   const about = (rest: string) => [page, rest].filter(Boolean).join(": ") || undefined
   const settle = (result: SaveResult): boolean => {
     if (!place || newest.get(place) !== token || !rows.has(place)) return false
@@ -76,10 +95,13 @@ export function startSave(source: FormEvent<HTMLFormElement> | HTMLFormElement |
   }
   return {
     saved(note) {
+      done()
+      if (!edited) form?.dispatchEvent(new Event(DRAFT_SAVED))
       if (settle({ kind: "saved", note })) announce(note ? `Saved. ${note}` : "Saved")
       else notify.success(`Saved “${what}”`, { description: about(note ?? "") })
     },
     failed(message, shown = {}) {
+      done()
       const own = typeof shown === "string" ? [shown] : Object.values(shown)
       const say = () => {
         if (form?.isConnected && own.some((words) => form.textContent.includes(words))) return

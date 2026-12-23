@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import { useState } from "react"
@@ -55,7 +56,7 @@ function NetworkSettings() {
   const mesh = useApi<MeshSettings>("/mesh")
   if (mesh.error && !mesh.data) return <LoadError error={mesh.error} onRetry={() => mesh.reload()} what="the private network settings" />
   if (!mesh.data) return <SkeletonLines lines={6} label="Loading private network settings…" />
-  return <NetworkForm key={mesh.data.updated_at + mesh.data.revision} data={mesh.data} />
+  return <KeepDraft version={mesh.data.updated_at + mesh.data.revision}><NetworkForm data={mesh.data} /></KeepDraft>
 }
 
 function splitInterval(secs: number): { amount: number; unit: Unit } {

@@ -173,7 +173,7 @@ function MiddlewareDialog({ orgId, middleware, onClose }: { orgId: string; middl
           const plain = fieldErrors(caught)
           for (const [k, v] of Object.entries(plain)) byField[k] ??= v
           setErrors(byField)
-          if (Object.keys(byField).length > 0) return false
+          if (Object.keys(byField).length > 0) return { refused: caught }
           throw caught
         }
       }}

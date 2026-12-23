@@ -16,7 +16,7 @@ import { Status } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { SettingsBody } from "@/features/settings/settings-body"
-import { LoadError } from "@/features/shared/load-error"
+import { isNotFound, LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import { invalidate, useApi, usePolling } from "@/lib/data"
@@ -53,7 +53,7 @@ export function CertificateScreen({ id }: { id: string }) {
   return (
     <>
       <PageHeader
-        title={c?.name ?? "Certificate"}
+        title={c?.name ?? (isNotFound(cert.error) ? "Certificate not found" : "Certificate")}
         trail={[
           { label: "Settings", href: "/settings" as Route },
           { label: "Certificates", href: settingsHref },
@@ -77,7 +77,7 @@ export function CertificateScreen({ id }: { id: string }) {
       />
       <SettingsBody>
         {cert.error && !c ? (
-          <LoadError error={cert.error} onRetry={() => cert.reload()} what="the certificate" />
+          <LoadError error={cert.error} onRetry={() => cert.reload()} what="the certificate" notFound={{ what: "Certificate", href: settingsHref, label: "Go to Certificates" }} />
         ) : !c ? (
           <SkeletonLines lines={6} label="Loading the certificate…" />
         ) : (

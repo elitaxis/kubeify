@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import { useState } from "react"
@@ -36,7 +37,7 @@ export function PersonalNotificationsScreen() {
           <SkeletonLines lines={8} label="Loading your notification settings…" />
         ) : (
           <>
-            <PersonalForm key={JSON.stringify(settings.data)} data={settings.data} catalogue={catalogue.data} />
+            <KeepDraft version={JSON.stringify(settings.data)}><PersonalForm data={settings.data} catalogue={catalogue.data} /></KeepDraft>
             <Section id="security-alerts" title="Security alerts" layout="aside" description="About your own account.">
               <p className={styles.summary}>New sign-ins, two-factor changes, new API tokens and repeated failed sign-ins are always emailed to you.</p>
             </Section>

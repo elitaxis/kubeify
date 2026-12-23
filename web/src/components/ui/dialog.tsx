@@ -24,12 +24,29 @@ import { Button, buttonClass, type ButtonVariant } from "./button"
 import { FormField, TextInput } from "./forms"
 import styles from "./dialog.module.css"
 
+// What had focus when a dialog opened, for it to go back to. The first field of a dialog can take focus before ui-sdk
+// notes where it was, so it's read here, as `open` turns true. Something that's gone by then (a closed menu's item) is
+// left to ui-sdk, which knows where that came from.
+function useOpener(open: boolean): () => HTMLElement | undefined {
+  const [state, setState] = useState(() => ({ open, opener: open ? focused() : null }))
+  if (state.open !== open) setState({ open, opener: open ? focused() : state.opener })
+  const { opener } = state
+  return () => (opener?.isConnected ? opener : undefined)
+}
+
+function focused(): HTMLElement | null {
+  const element = typeof document === "undefined" ? null : document.activeElement
+  return element instanceof HTMLElement && element !== document.body ? element : null
+}
+
 export interface DialogTriggerSpec {
   label: ReactNode
   variant?: ButtonVariant
   size?: "sm" | "md"
   ariaLabel?: string
 }
+
+export type SubmitResult = void | boolean | { refused: unknown }
 
 export interface TaskDialogProps {
   // Leave out the trigger to open the dialog from elsewhere (a menu item) with `open`.
@@ -40,8 +57,9 @@ export interface TaskDialogProps {
   description?: ReactNode
   children: ReactNode
   submitLabel: string
-  // Return false (or throw) to keep the dialog open; a thrown error is shown above the buttons.
-  onSubmit?: () => void | boolean | Promise<void | boolean>
+  // Return false (or throw) to keep the dialog open; a thrown error is shown above the buttons. Return `{ refused }`
+  // with the error when the form shows it at its fields: what no field shows is then said above the buttons too.
+  onSubmit?: () => SubmitResult | Promise<SubmitResult>
   submitDisabled?: boolean
   // Replaces the Cancel/submit buttons, for a result step ("Done").
   footer?: ReactNode
@@ -66,6 +84,8 @@ export function TaskDialog({
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const open = openProp ?? ownOpen
+  const opener = useOpener(open)
+  const form = useRef<HTMLFormElement>(null)
   const setOpen = (next: boolean) => {
     if (!next && pending) return
     if (next) setError(null)
@@ -80,12 +100,13 @@ export function TaskDialog({
         </DialogTrigger>
       ) : null}
       <DialogBackdrop className={styles.backdrop} data-layer="" />
-      <DialogContent className={styles.content} data-layer="" data-size={size}>
+      <DialogContent className={styles.content} data-layer="" data-size={size} finalFocus={opener}>
         <div className={styles.header}>
           <DialogTitle className={styles.title}>{title}</DialogTitle>
           {description ? <DialogDescription className={styles.description}>{description}</DialogDescription> : null}
         </div>
         <form
+          ref={form}
           className={styles.body}
           noValidate={false}
           onSubmit={async (event) => {
@@ -96,9 +117,16 @@ export function TaskDialog({
             try {
               const result = await onSubmit?.()
               setPending(false)
-              if (result !== false) {
+              if (result !== false && typeof result !== "object") {
                 setOwnOpen(false)
                 onOpenChange?.(false)
+              } else if (typeof result === "object") {
+                // The form shows what was refused at its fields; what it has no field for is said above the buttons,
+                // or the button would look like it does nothing.
+                const { refused } = result
+                window.setTimeout(() => {
+                  if (form.current && !form.current.querySelector("[data-invalid], [aria-invalid='true'], [role='alert']")) setError(errorMessage(refused))
+                }, 50)
               }
             } catch (caught) {
               setPending(false)
@@ -186,6 +214,7 @@ export function DestructiveConfirm({
   const hintId = useId()
   const reasonId = useId()
   const controlled = open === undefined ? {} : { open }
+  const opener = useOpener(open ?? false)
   return (
     <AlertDialog
       {...controlled}
@@ -209,7 +238,7 @@ export function DestructiveConfirm({
         )
       ) : null}
       <AlertDialogBackdrop className={styles.backdrop} data-layer="" />
-      <AlertDialogContent className={styles.content} data-layer="">
+      <AlertDialogContent className={styles.content} data-layer="" finalFocus={open === undefined ? undefined : opener}>
         <div className={styles.header}>
           <AlertDialogTitle className={styles.title}>
             {title ?? (
@@ -296,10 +325,11 @@ export interface ConfirmDialogProps {
 
 // A yes/no question for actions that are easy to redo, like rotating keys or revoking an invite.
 export function ConfirmDialog({ title, description, confirmLabel, onConfirm, open, onOpenChange, tone = "default", children }: ConfirmDialogProps) {
+  const opener = useOpener(open)
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogBackdrop className={styles.backdrop} data-layer="" />
-      <AlertDialogContent className={styles.content} data-layer="">
+      <AlertDialogContent className={styles.content} data-layer="" finalFocus={opener}>
         <div className={styles.header}>
           <AlertDialogTitle className={styles.title}>{title}</AlertDialogTitle>
           <AlertDialogDescription className={styles.description}>{description}</AlertDialogDescription>

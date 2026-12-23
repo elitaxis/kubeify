@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import Link from "next/link"
@@ -58,14 +59,12 @@ function RoutingSettingsPanel() {
   if (!settings.data) return <SkeletonLines lines={8} label="Loading address settings…" />
   return (
     <div>
-      <PanelDomain
-        key={`panel-${settings.data.panel_domain ?? ""}-${settings.data.panel_domain_pending ?? ""}-${settings.data.bootstrap_disabled}`}
-        data={settings.data}
-        onPending={() => settings.reload()}
-      />
-      <Ingress key={`ingress-${settings.data.ingress_hostname ?? ""}-${settings.data.route_from_any_server}`} data={settings.data} />
-      <Cloudflare key={`cloudflare-${settings.data.behind_cloudflare}`} data={settings.data} />
-      <GeneratedNames key={`names-${settings.data.preview_base_domain ?? ""}-${settings.data.sslip_enabled}`} data={settings.data} />
+      <KeepDraft version={`panel-${settings.data.panel_domain ?? ""}-${settings.data.panel_domain_pending ?? ""}-${settings.data.bootstrap_disabled}`}>
+        <PanelDomain data={settings.data} onPending={() => settings.reload()} />
+      </KeepDraft>
+      <KeepDraft version={`ingress-${settings.data.ingress_hostname ?? ""}-${settings.data.route_from_any_server}`}><Ingress data={settings.data} /></KeepDraft>
+      <KeepDraft version={`cloudflare-${settings.data.behind_cloudflare}`}><Cloudflare data={settings.data} /></KeepDraft>
+      <KeepDraft version={`names-${settings.data.preview_base_domain ?? ""}-${settings.data.sslip_enabled}`}><GeneratedNames data={settings.data} /></KeepDraft>
     </div>
   )
 }

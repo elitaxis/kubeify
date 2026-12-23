@@ -298,7 +298,7 @@ function VariableDialog({
           const byField = fieldErrors(caught)
           if (caught instanceof ApiError && caught.status === 409) byField.name ??= "A variable with this name already exists here."
           setErrors(byField)
-          if (Object.keys(byField).length > 0) return false
+          if (Object.keys(byField).length > 0) return { refused: caught }
           throw caught
         }
       }}

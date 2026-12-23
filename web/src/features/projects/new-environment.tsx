@@ -53,7 +53,7 @@ export function NewEnvironmentDialog({
           const byField = fieldErrors(caught)
           if (caught instanceof ApiError && caught.code === "already_exists") byField.slug ??= "An environment with this short name already exists in this project."
           setErrors(byField)
-          if (Object.keys(byField).length > 0) return false
+          if (Object.keys(byField).length > 0) return { refused: caught }
           throw caught
         }
       }}

@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import { Toggle, ToggleGroup } from "@ui-sdk/react/toggle"
 import { X } from "lucide-react"
@@ -92,7 +93,7 @@ function ProtectionSection({ environment, canEdit }: { environment: Environment;
       ) : !protection.data ? (
         <SkeletonLines lines={5} label="Loading protection…" />
       ) : (
-        <ProtectionForm key={JSON.stringify(protection.data)} data={protection.data} roles={roles.data?.items ?? []} path={path} environment={environment} canEdit={canEdit} />
+        <KeepDraft version={JSON.stringify(protection.data)}><ProtectionForm data={protection.data} roles={roles.data?.items ?? []} path={path} environment={environment} canEdit={canEdit} /></KeepDraft>
       )}
     </Section>
   )
@@ -375,7 +376,7 @@ function FreezeWindowDialog({ environment, window, onClose, onSaved }: { environ
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
@@ -447,7 +448,7 @@ function AllowedSourcesSection({ environment, canEdit }: { environment: Environm
       ) : !sources.data ? (
         <SkeletonLines lines={4} label="Loading allowed sources…" />
       ) : (
-        <AllowedSourcesForm key={JSON.stringify(sources.data)} data={sources.data} path={path} canEdit={canEdit} />
+        <KeepDraft version={JSON.stringify(sources.data)}><AllowedSourcesForm data={sources.data} path={path} canEdit={canEdit} /></KeepDraft>
       )}
     </Section>
   )

@@ -5,6 +5,7 @@ import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useState } from "react"
 import { certStateLabel, certStateTone } from "@/components/certs/cert-status"
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
@@ -140,7 +141,7 @@ function OrderDialog({ scope, open, onOpenChange, providers }: { scope: CertScop
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
@@ -232,7 +233,7 @@ function UploadDialog({ scope, open, onOpenChange }: { scope: CertScope; open: b
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
@@ -376,7 +377,7 @@ function ProviderDialog({
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
@@ -744,7 +745,7 @@ export function InstanceCertificatesScreen() {
               {acme.error && !acme.data ? (
                 <LoadError error={acme.error} onRetry={() => acme.reload()} what="the certificate provider settings" />
               ) : acme.data ? (
-                <AcmeSettingsForm key={acme.data.directory_url + String(acme.data.saved)} settings={acme.data} />
+                <KeepDraft version={acme.data.directory_url + String(acme.data.saved)}><AcmeSettingsForm settings={acme.data} /></KeepDraft>
               ) : (
                 <SkeletonLines lines={4} label="Loading the certificate provider settings…" />
               )}

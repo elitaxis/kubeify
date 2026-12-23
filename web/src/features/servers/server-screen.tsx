@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import { useRouter } from "next/navigation"
@@ -131,19 +132,20 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
           <SaveBar canEdit={editable} dirty={dirty} pending={saving} primary />
         </form>
       </Section>
-      {removed ? null : <PurposeSection key={server.purpose} server={server} canManage={editable} />}
-      {removed ? null : <BuildCapacitySection key={`builds-${JSON.stringify(server.build)}`} server={server} canManage={editable} />}
+      {removed ? null : <KeepDraft version={server.purpose}><PurposeSection server={server} canManage={editable} /></KeepDraft>}
+      {removed ? null : <KeepDraft version={`builds-${JSON.stringify(server.build)}`}><BuildCapacitySection server={server} canManage={editable} /></KeepDraft>}
       {removed ? null : (
-        <DedicationSection
-          key={server.dedicated_org_id ?? "shared"}
-          kind="server"
-          path={`/servers/${server.id}`}
-          orgId={server.dedicated_org_id}
-          canManage={editable}
-          controlPlane={server.is_control_plane}
-          cluster={server.cluster}
-          onSaved={() => invalidate(`/servers/${server.id}`, "/servers")}
-        />
+        <KeepDraft version={server.dedicated_org_id ?? "shared"}>
+          <DedicationSection
+            kind="server"
+            path={`/servers/${server.id}`}
+            orgId={server.dedicated_org_id}
+            canManage={editable}
+            controlPlane={server.is_control_plane}
+            cluster={server.cluster}
+            onSaved={() => invalidate(`/servers/${server.id}`, "/servers")}
+          />
+        </KeepDraft>
       )}
       {editable ? <GithubRunnersSection server={server} /> : null}
       <ServerRoutingSection server={server} canManage={editable} />
@@ -292,7 +294,7 @@ export function ServerScreen({ serverId, tab }: { serverId: string; tab: ServerT
           value !== tab ? null : value === "overview" ? (
             <OverviewTab server={server} canManage={canManage} now={now} />
           ) : value === "settings" ? (
-            <ServerSettings key={`${server.name}-${labelList(server.labels).join(",")}`} server={server} canManage={canManage} />
+            <KeepDraft version={`${server.name}-${labelList(server.labels).join(",")}`}><ServerSettings server={server} canManage={canManage} /></KeepDraft>
           ) : value === "workloads" ? (
             <WorkloadsTab server={server} />
           ) : value === "terminal" ? (

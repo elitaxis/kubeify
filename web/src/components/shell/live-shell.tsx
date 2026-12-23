@@ -139,7 +139,8 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
   // read "Kubeify: …".
   const settingsGroup = useMemo<PaletteGroup>(() => {
     const org = visibleItems(orgSettings.items, permissions.can).flatMap((item) => item.tabs ?? [item])
-    const instance = instanceAdmin ? instanceSettings.items : []
+    // A page's first tab is the page itself; its other tabs are commands of their own.
+    const instance = instanceAdmin ? instanceSettings.items.flatMap((item) => [item, ...(item.tabs ?? []).filter((tab) => tab.href !== item.href)]) : []
     const command = (href: Route, label: string, keywords?: string[]) => ({ kind: "link" as const, id: `settings:${href}`, label, href, icon: Settings2, keywords })
     return {
       id: "settings",

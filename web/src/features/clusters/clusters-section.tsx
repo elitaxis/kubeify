@@ -134,7 +134,7 @@ function ImportClusterDialog({ open, onOpenChange }: { open: boolean; onOpenChan
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
@@ -255,7 +255,7 @@ export function CreateClusterDialog({
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >

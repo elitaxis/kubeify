@@ -148,7 +148,7 @@ function ConnectDialog({ scope, open, onOpenChange }: { scope: CloudflareScope; 
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
@@ -226,7 +226,7 @@ function ReplaceTokenDialog({ scope, connection, onOpenChange }: { scope: Cloudf
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
@@ -256,7 +256,7 @@ function RenameDialog({ scope, connection, onOpenChange }: { scope: CloudflareSc
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >

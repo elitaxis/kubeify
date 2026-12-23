@@ -983,8 +983,13 @@
   min-width: 0;
 }
 
+/* Under the page's top bar; the canvas panel scrolls by itself, below its own head. */
 .settingsNav {
   position: sticky;
+  top: calc(var(--topbar-height) + var(--space-4));
+}
+
+:global([data-canvas-panel]) .settingsNav {
   top: var(--space-4);
 }
 

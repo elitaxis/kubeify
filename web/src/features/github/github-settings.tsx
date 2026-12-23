@@ -218,7 +218,7 @@ function ConnectDialog({ orgId, open, onOpenChange }: { orgId: string; open: boo
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
@@ -306,7 +306,7 @@ function ImportDialog({ orgId, open, onOpenChange }: { orgId: string; open: bool
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >
@@ -813,7 +813,7 @@ function Credentials({ app }: { app: GithubApp }) {
       const byField = fieldErrors(caught)
       if (Object.keys(byField).length === 0) throw caught
       setErrors(byField)
-      return false
+      return { refused: caught }
     }
   }
   return (

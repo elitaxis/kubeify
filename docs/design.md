@@ -321,6 +321,9 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 
 - `notify` is typed by the app: repeats collapse, durations follow the type and the length. `data-toast-clear` marks a bar the toasts must not cover. `notify.promise`'s result may say it failed (`type: "error"`).
 - New `startSave` (`save-result.ts`), `announce` (`announce.ts`) and `Button`'s `disabledReason`.
+- Forms that start from stored values sit in `KeepDraft` (`keep-draft.tsx`) with what they start from as its `version`, not under a `key`: they are drawn again when that changes, but never over edits that aren't saved. Saving one section leaves the others' edits alone, and typing on during a save is kept.
+- `TaskDialog`’s `onSubmit` may return `{ refused: error }` when the form shows the error at its fields; whatever no field shows is said above the buttons. Closing a dialog gives the focus back to what opened it.
+- A resource is changed only through `updateResource` (`features/resources/update-resource.ts`): one change at a time, each made on what is stored at that moment.
 
 ## Words
 

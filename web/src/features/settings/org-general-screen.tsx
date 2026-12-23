@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import { useRouter } from "next/navigation"
 import { useState } from "react"
@@ -26,7 +27,7 @@ export function OrgGeneralScreen() {
   return (
     <>
       <PageHeader title="Organization" trail={[{ label: "Settings", href: "/settings" }]} />
-      <SettingsBody>{!org ? <SkeletonLines lines={4} label="Loading organization…" /> : <OrgSettings key={org.updated_at} org={org} />}</SettingsBody>
+      <SettingsBody>{!org ? <SkeletonLines lines={4} label="Loading organization…" /> : <KeepDraft version={org.updated_at}><OrgSettings org={org} /></KeepDraft>}</SettingsBody>
     </>
   )
 }

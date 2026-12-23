@@ -2,6 +2,7 @@
 
 import type { Route } from "next"
 import { useMemo, useState, type ComponentProps } from "react"
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
@@ -180,7 +181,7 @@ function Updates() {
     <>
       <CurrentRelease o={o} />
       {o.active_run ? <ActiveRun id={o.active_run.id} /> : <Available o={o} />}
-      <SettingsForm key={o.settings.updated_at} settings={o.settings} />
+      <KeepDraft version={o.settings.updated_at}><SettingsForm settings={o.settings} /></KeepDraft>
       <Agents />
       <History runs={o.history} />
       <Rollback o={o} />
@@ -228,7 +229,7 @@ function CurrentRelease({ o }: { o: UpdatesOverview }) {
             {o.last_check_error}
           </Notice>
         ) : null}
-        {o.discovery_enabled ? null : <p className={styles.muted}>Checking for new versions is turned off (<span className="mono">updates.enabled</span>). Upload a signed version below instead.</p>}
+        {o.discovery_enabled ? null : <p className={styles.muted}>Checking for new versions is turned off in Kubeify’s configuration. You can upload a version below instead.</p>}
         <div>
           <Button
             variant="secondary"
@@ -707,11 +708,11 @@ function Upload() {
     <Section id="upload" title="Offline updates" description="For Kubeify servers without internet access." layout="aside">
       <div className={u.stack}>
         <p className={styles.muted}>
-          Paste the two files of a release. Kubeify checks the signature, then gets the program and images from your own mirror and image registry.
+          Paste the two files of a version. Kubeify checks the signature, then gets the program and images from your own mirror and image registry.
         </p>
         <TaskDialog
-          trigger={{ label: "Upload a release", variant: "secondary" }}
-          title="Upload a release"
+          trigger={{ label: "Upload a version", variant: "secondary" }}
+          title="Upload a version"
           description="Both files exactly as published."
           submitLabel="Verify and add"
           submitDisabled={!manifest.trim() || !signature.trim()}

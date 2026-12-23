@@ -3,6 +3,7 @@
 import type { Route } from "next"
 import Link from "next/link"
 import { useState } from "react"
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { Button } from "@/components/ui/button"
 import { ComboInput } from "@/components/ui/combobox"
 import { ConfirmDialog } from "@/components/ui/dialog"
@@ -71,17 +72,16 @@ export function GithubRunnersSection({ server }: { server: Server }) {
     >
       {error ? <LoadError error={error} onRetry={reload} what="runner settings" /> : null}
       {data ? (
-        <RunnerForm
-          key={JSON.stringify([
+        <KeepDraft
+          version={JSON.stringify([
             server.id, data.enabled, data.slots, data.cache_enabled, data.shared_cache_enabled,
             data.docker_cache_enabled, data.services_enabled, data.allow_public,
             data.repositories.map((repo) => [repositoryKey(repo), repo.full_name, repo.private]),
             data.hidden_repositories, data.can_edit_repositories,
           ])}
-          server={server}
-          path={path}
-          settings={data}
-        />
+        >
+          <RunnerForm server={server} path={path} settings={data} />
+        </KeepDraft>
       ) : !error ? (
         <SkeletonLines lines={2} label="Loading runner settings…" />
       ) : null}

@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import { useRef, useState } from "react"
 import { FormField, TextInput } from "@/components/ui/forms"
@@ -31,7 +32,7 @@ export function OrgGeneratedBase({ orgId, canEdit }: { orgId: string; canEdit: b
       {routing.error ? (
         <LoadError error={routing.error} onRetry={() => routing.reload()} what="the generated address settings" />
       ) : routing.data ? (
-        <BaseForm key={routing.data.preview_base_domain ?? ""} path={key} current={routing.data.preview_base_domain ?? ""} waiting={routing.data.would_publish ?? undefined} canEdit={canEdit} />
+        <KeepDraft version={routing.data.preview_base_domain ?? ""}><BaseForm path={key} current={routing.data.preview_base_domain ?? ""} waiting={routing.data.would_publish ?? undefined} canEdit={canEdit} /></KeepDraft>
       ) : null}
     </Section>
   )

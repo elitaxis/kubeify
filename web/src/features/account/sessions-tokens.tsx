@@ -336,7 +336,7 @@ function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; o
               if (key.startsWith("permissions/")) byField.permissions ??= message
             }
             setErrors(byField)
-            if (Object.keys(byField).length > 0) return false
+            if (Object.keys(byField).length > 0) return { refused: caught }
             throw caught
           }
         }}

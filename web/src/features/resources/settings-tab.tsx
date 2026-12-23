@@ -3,6 +3,7 @@
 import type { Route } from "next"
 import { useRouter } from "next/navigation"
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { Button } from "@/components/ui/button"
 import { DestructiveConfirm } from "@/components/ui/dialog"
 import { FormField, NumberField, SelectInput, TextInput } from "@/components/ui/forms"
@@ -29,23 +30,24 @@ import { AdvancedSections, AutoscalingSection, ClaimFiles, ClusterPlacement, Rol
 import { repositoryOf, resourceHref } from "./model"
 import { RepositoryAccess } from "./repository-access"
 import { useResource } from "./resource-screen"
+import { updateResource, type ResourceChange } from "./update-resource"
 import { restoreResource } from "./restore"
 import { draftFromSource, SourceEditor, sourceFromDraft, type SourceDraft } from "./source-fields"
 import { errorAt, FilesEditor, HealthEditor, HookEditor, LimitsEditor, pathErrors, PortsEditor, unsealedWithoutContent, VolumesEditor, type FieldErrors, type FileDraft, type RuntimeLimits } from "./spec-fields"
 import styles from "./resources.module.css"
 
 
-// Saves one section of the spec: PATCH replaces the spec as a whole, so the rest is sent unchanged.
+// Saves one section of the spec; the rest stays as it is stored (updateResource).
 function useSpecSave() {
   const { resource, reload } = useResource()
   const [errors, setErrors] = useState<FieldErrors>({})
   const [pending, setPending] = useState(false)
-  const save = async (event: FormEvent<HTMLFormElement>, patch: Partial<ResourceSpec>, extra: { files?: { path: string; content: string }[]; placement?: Resource["placement"] } = {}) => {
+  const save = async (event: FormEvent<HTMLFormElement>, patch: (stored: ResourceSpec) => Partial<ResourceSpec>, extra: (stored: Resource) => Pick<ResourceChange, "files" | "placement"> = () => ({})) => {
     const attempt = startSave(event)
     setErrors({})
     setPending(true)
     try {
-      await api.patch<Resource>(`/resources/${resource.id}`, { spec: { ...resource.spec, ...patch }, ...extra })
+      await updateResource(resource.id, (stored) => ({ spec: { ...stored.spec, ...patch(stored.spec) }, ...extra(stored) }))
       attempt.saved(resource.current_deployment_id ? "It applies with the next deploy." : undefined)
       await Promise.all([reload(), invalidate(`/resources/${resource.id}/deploy/preview`)])
       return true
@@ -77,27 +79,26 @@ export function SettingsTab() {
   const builds = Boolean(resource.spec.source && resource.spec.source.type !== "image")
   const cluster = useKubernetes(resource.id)
   const k8s = cluster.kubernetes && cluster.status ? cluster.status : null
-  const k8sKey = `k8s-${resource.updated_at}`
   const volume = resource.kind === "volume"
   const showUpdates = !volume && (watchesImages(resource) || !k8s)
   const showBackups = perms.can("backup:read") && canBackUp(resource)
 
   const candidates: (GroupDef | null)[] = [
-    { id: "basics", label: "Basics", content: <GeneralSection canEdit={canEdit} /> },
+    { id: "basics", label: "Basics", content: <KeepDraft version={resource.updated_at}><GeneralSection canEdit={canEdit} /></KeepDraft> },
     app
       ? {
           id: "runs",
           label: "What it runs",
           content: (
             <>
-              <SourceSection key={`source-${resource.updated_at}`} canEdit={canEdit} />
+              <KeepDraft version={resource.updated_at}><SourceSection canEdit={canEdit} /></KeepDraft>
               {repositoryOf(resource.spec.source) ? (
                 <div id="repository">
                   <RepositoryAccess canEdit={canEdit} />
                 </div>
               ) : null}
-              {builds ? <BuildSection key={`build-${resource.updated_at}`} canEdit={canEdit} /> : null}
-              {builds ? <BuildCacheSection key={`build-cache-${resource.updated_at}`} canEdit={canEdit} /> : null}
+              {builds ? <KeepDraft version={resource.updated_at}><BuildSection canEdit={canEdit} /></KeepDraft> : null}
+              {builds ? <KeepDraft version={resource.updated_at}><BuildCacheSection canEdit={canEdit} /></KeepDraft> : null}
               {resource.spec.source?.type === "image" ? <RegistrySection canEdit={canEdit} /> : null}
             </>
           ),
@@ -109,9 +110,9 @@ export function SettingsTab() {
           label: "Where and how much",
           content: (
             <>
-              {k8s ? null : <PlacementSection key={`placement-${resource.updated_at}`} canEdit={canEdit} />}
-              {app && !compose ? <RuntimeLimits key={`limits-${resource.updated_at}`} canEdit={canEdit} /> : null}
-              {app && compose ? <LimitsOnly key={`limits-${resource.updated_at}`} canEdit={canEdit} /> : null}
+              {k8s ? null : <KeepDraft version={resource.updated_at}><PlacementSection canEdit={canEdit} /></KeepDraft>}
+              {app && !compose ? <KeepDraft version={resource.updated_at}><RuntimeLimits canEdit={canEdit} /></KeepDraft> : null}
+              {app && compose ? <KeepDraft version={resource.updated_at}><LimitsOnly canEdit={canEdit} /></KeepDraft> : null}
             </>
           ),
         }
@@ -120,7 +121,7 @@ export function SettingsTab() {
       ? {
           id: "traffic",
           label: "Traffic and health",
-          content: <RuntimeTraffic key={`traffic-${resource.updated_at}`} canEdit={canEdit} />,
+          content: <KeepDraft version={resource.updated_at}><RuntimeTraffic canEdit={canEdit} /></KeepDraft>,
         }
       : null,
     (app && !compose) || perms.can("volume:read")
@@ -129,14 +130,14 @@ export function SettingsTab() {
           label: "Storage and files",
           content: (
             <>
-              {app && !compose ? <RuntimeStorage key={`storage-${resource.updated_at}`} canEdit={canEdit} /> : null}
+              {app && !compose ? <KeepDraft version={resource.updated_at}><RuntimeStorage canEdit={canEdit} /></KeepDraft> : null}
               {perms.can("volume:read") ? k8s ? <ClaimFiles /> : <FileBrowser /> : null}
-              {app && !compose ? <FilesSection key={`files-${resource.updated_at}`} canEdit={canEdit} /> : null}
+              {app && !compose ? <KeepDraft version={resource.updated_at}><FilesSection canEdit={canEdit} /></KeepDraft> : null}
             </>
           ),
         }
       : null,
-    app && !compose ? { id: "hooks", label: "Before and after deploys", content: <HooksSection key={`hooks-${resource.updated_at}`} canEdit={canEdit} /> } : null,
+    app && !compose ? { id: "hooks", label: "Before and after deploys", content: <KeepDraft version={resource.updated_at}><HooksSection canEdit={canEdit} /></KeepDraft> } : null,
     app ? { id: "jobs", label: "Scheduled jobs", content: <CronJobs bare /> } : null,
     showUpdates ? { id: "updates", label: "Automatic updates", content: <UpdatesSection canEdit={canEdit} kubernetes={Boolean(k8s)} /> } : null,
     showBackups ? { id: "backups", label: "Backups", content: <ResourceBackupsSettings resource={resource} canRead level={3} /> } : null,
@@ -147,10 +148,10 @@ export function SettingsTab() {
           content: (
             <>
               <ClusterPlacement status={k8s} />
-              {app && !compose ? <RolloutSection key={`rollout-${k8sKey}`} canEdit={canEdit} /> : null}
-              {app && !compose ? <AutoscalingSection key={`autoscaling-${k8sKey}`} canEdit={canEdit} /> : null}
-              {!volume ? <SchedulingSection key={`scheduling-${k8sKey}`} canEdit={canEdit} /> : null}
-              <StorageSection key={`storage-${k8sKey}`} canEdit={canEdit} />
+              {app && !compose ? <KeepDraft version={resource.updated_at}><RolloutSection canEdit={canEdit} /></KeepDraft> : null}
+              {app && !compose ? <KeepDraft version={resource.updated_at}><AutoscalingSection canEdit={canEdit} /></KeepDraft> : null}
+              {!volume ? <KeepDraft version={resource.updated_at}><SchedulingSection canEdit={canEdit} /></KeepDraft> : null}
+              <KeepDraft version={resource.updated_at}><StorageSection canEdit={canEdit} /></KeepDraft>
               {!volume ? <AdvancedSections canEdit={canEdit} /> : null}
             </>
           ),
@@ -161,7 +162,7 @@ export function SettingsTab() {
   const groups = candidates.filter((group): group is GroupDef => group !== null)
 
   const ids = groups.map((group) => group.id)
-  const active = useActiveGroup(ids)
+  const [active, choose] = useActiveGroup(ids)
   useScrollToHash()
   // Where the list is one scrolling line (narrow screens, the panel), keep the current group in view.
   const strip = useRef<HTMLUListElement>(null)
@@ -178,7 +179,7 @@ export function SettingsTab() {
         <ul ref={strip}>
           {groups.map((group) => (
             <li key={group.id}>
-              <a href={`#settings-${group.id}`} aria-current={active === group.id ? "true" : undefined}>
+              <a href={`#settings-${group.id}`} onClick={() => choose(group.id)} aria-current={active === group.id ? "true" : undefined}>
                 {group.label}
               </a>
             </li>
@@ -209,32 +210,60 @@ export function SettingsTab() {
   )
 }
 
-// The group nearest the top of the screen, for the list of groups.
-function useActiveGroup(ids: readonly string[]): string | undefined {
+// The group being read, for the list of groups: the last one that has reached the top of what scrolls (the page under its
+// top bar, or the canvas panel). The end of the page can't bring its last groups up there, so there it is the one picked
+// from the list, until the person scrolls on, or else the last.
+function useActiveGroup(ids: readonly string[]): [string | undefined, (id: string) => void] {
   const [active, setActive] = useState<string | undefined>(ids[0])
+  const picked = useRef<string | null>(null)
   const key = ids.join("|")
   useEffect(() => {
-    const visible = new Set<string>()
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          const id = (entry.target as HTMLElement).dataset.settingsGroup
-          if (!id) continue
-          if (entry.isIntersecting) visible.add(id)
-          else visible.delete(id)
+    let frame = 0
+    const read = () => {
+      const groups = key.split("|").flatMap((id) => {
+        const element = document.getElementById(`settings-${id}`)
+        return element ? [{ id, top: element.getBoundingClientRect().top }] : []
+      })
+      const first = groups[0]
+      if (!first) return
+      const panel = document.getElementById(`settings-${first.id}`)?.closest<HTMLElement>("[data-canvas-panel]")
+      let scroller: HTMLElement = document.documentElement
+      for (let at = panel ? document.getElementById(`settings-${first.id}`)?.parentElement : null; at && panel?.contains(at); at = at.parentElement) {
+        if (at.scrollHeight > at.clientHeight && /auto|scroll/.test(getComputedStyle(at).overflowY)) {
+          scroller = at
+          break
         }
-        const first = key.split("|").find((id) => visible.has(id))
-        if (first) setActive(first)
-      },
-      { rootMargin: "0px 0px -60% 0px" },
-    )
-    for (const id of key.split("|")) {
-      const element = document.getElementById(`settings-${id}`)
-      if (element) observer.observe(element)
+      }
+      const page = scroller === document.documentElement
+      // The page’s scroll padding is the height of its top bar.
+      const top = page ? parseFloat(getComputedStyle(scroller).scrollPaddingTop) || 0 : scroller.getBoundingClientRect().top
+      const reached = groups.filter((group) => group.top <= top + 48).at(-1) ?? first
+      const atEnd = scroller.scrollHeight > scroller.clientHeight && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2
+      setActive(atEnd ? (picked.current ?? groups.at(-1)?.id) : reached.id)
     }
-    return () => observer.disconnect()
+    const onScroll = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(read)
+    }
+    const onOwnScroll = () => {
+      picked.current = null
+    }
+    onScroll()
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true })
+    window.addEventListener("resize", onScroll)
+    for (const type of ["wheel", "touchmove", "keydown"] as const) window.addEventListener(type, onOwnScroll, { passive: true })
+    return () => {
+      cancelAnimationFrame(frame)
+      window.removeEventListener("scroll", onScroll, { capture: true })
+      window.removeEventListener("resize", onScroll)
+      for (const type of ["wheel", "touchmove", "keydown"] as const) window.removeEventListener(type, onOwnScroll)
+    }
   }, [key])
-  return active
+  const choose = (id: string) => {
+    picked.current = id
+    setActive(id)
+  }
+  return [active, choose]
 }
 
 // A link to a part of this page (…/settings#repository) lands on it once the sections are there.
@@ -265,7 +294,7 @@ function GeneralSection({ canEdit }: { canEdit: boolean }) {
           setPending(true)
           setErrors({})
           try {
-            await api.patch(`/resources/${resource.id}`, { name: name.trim(), slug: slug.trim(), description: description.trim() })
+            await updateResource(resource.id, () => ({ name: name.trim(), slug: slug.trim(), description: description.trim() }))
             attempt.saved()
             await reload()
           } catch (caught) {
@@ -321,7 +350,7 @@ function SourceSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save(event, { source: sourceFromDraft(draft) })
+          void save(event, () => ({ source: sourceFromDraft(draft) }))
         }}
       >
         <fieldset className={`${styles.form} ${styles.bare}`} disabled={!canEdit}>
@@ -365,7 +394,7 @@ function BuildSection({ canEdit }: { canEdit: boolean }) {
           event.preventDefault()
           // allow_app_server no longer does anything; keep what's stored.
           // Fields this form doesn't edit (the cache size and location, n87) are kept.
-          void save(event, { build: { ...build, ...next, cache_mb: build.cache_mb ?? 4096, allow_app_server: build.allow_app_server ?? false } })
+          void save(event, ({ build: stored }) => ({ build: { ...stored, ...next, cache_mb: stored?.cache_mb ?? 4096, allow_app_server: stored?.allow_app_server ?? false } }))
         }}
       >
         <div className={styles.formPair}>
@@ -501,7 +530,7 @@ function PlacementSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save(event, {}, { placement: { ...resource.placement, server_id: serverId === "auto" ? null : serverId } })
+          void save(event, () => ({}), ({ placement }) => ({ placement: { ...placement, server_id: serverId === "auto" ? null : serverId } }))
         }}
       >
         <FormField
@@ -545,7 +574,7 @@ function RuntimeLimits({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void limitsSave.save(event, { replicas: limits.replicas, restart: limits.restart, limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb } })
+          void limitsSave.save(event, () => ({ replicas: limits.replicas, restart: limits.restart, limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb } }))
         }}
       >
         <fieldset disabled={!canEdit} className={styles.bare}>
@@ -572,7 +601,7 @@ function RuntimeTraffic({ canEdit }: { canEdit: boolean }) {
           className={styles.form}
           onSubmit={(event) => {
             event.preventDefault()
-            void portsSave.save(event, { ports })
+            void portsSave.save(event, () => ({ ports }))
           }}
         >
           <fieldset disabled={!canEdit} className={styles.bare}>
@@ -586,7 +615,7 @@ function RuntimeTraffic({ canEdit }: { canEdit: boolean }) {
           className={styles.form}
           onSubmit={(event) => {
             event.preventDefault()
-            void healthSave.save(event, { health_check: health })
+            void healthSave.save(event, () => ({ health_check: health }))
           }}
         >
           <fieldset disabled={!canEdit} className={styles.bare}>
@@ -610,7 +639,7 @@ function RuntimeStorage({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void volumesSave.save(event, { volumes })
+          void volumesSave.save(event, () => ({ volumes }))
         }}
       >
         <fieldset disabled={!canEdit} className={styles.bare}>
@@ -634,7 +663,7 @@ function HooksSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void hooksSave.save(event, { pre_deploy: pre, post_deploy: post })
+          void hooksSave.save(event, () => ({ pre_deploy: pre, post_deploy: post }))
         }}
       >
         <fieldset disabled={!canEdit} className={`${styles.form} ${styles.bare}`}>
@@ -665,7 +694,7 @@ function LimitsOnly({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save(event, { limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb } })
+          void save(event, () => ({ limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb } }))
         }}
       >
         <fieldset disabled={!canEdit} className={styles.bare}>
@@ -700,8 +729,8 @@ function FilesSection({ canEdit }: { canEdit: boolean }) {
           if (Object.keys(unsealed).length > 0) return
           void save(
             event,
-            { files: files.map(({ path, secret, mode, uid, gid }) => ({ path, secret, mode, uid, gid })) },
-            { files: files.filter((file) => file.path && !(file.secret && file.stored && file.content === "")).map((file) => ({ path: file.path, content: file.content })) },
+            () => ({ files: files.map(({ path, secret, mode, uid, gid }) => ({ path, secret, mode, uid, gid })) }),
+            () => ({ files: files.filter((file) => file.path && !(file.secret && file.stored && file.content === "")).map((file) => ({ path: file.path, content: file.content })) }),
           )
         }}
       >
@@ -736,13 +765,13 @@ function DangerZone() {
   const router = useRouter()
   const noun = kindNoun[resource.kind] ?? "resource"
   return (
-    <Section id="delete-resource" title={`Delete this ${noun}`} description="You can restore it from the project page for 7 days." layout="aside" level={3}>
+    <Section id="delete-resource" title={`Delete this ${noun}`} description="You can restore it from the project page until it’s removed for good." layout="aside" level={3}>
       <div>
         <DestructiveConfirm
           resourceName={resource.slug}
           resourceKind={noun}
           actionLabel={`Delete ${noun}`}
-          description="You can restore it from the project page during the recovery period (7 days by default). After that it is removed for good. What happens now:"
+          description="You can restore it from the project page during the recovery period. After that it is removed for good. What happens now:"
           consequences={[
             "It stops running and stops serving traffic right away.",
             "Ports it opened on the server stay reserved until it is removed for good.",

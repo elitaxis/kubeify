@@ -1,9 +1,10 @@
 "use client"
 
 import { Check } from "lucide-react"
-import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { useContext, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { Button } from "./button"
-import { clearSaveResult, registerSaveRow, saveResultOf, subscribeToSaves } from "./save-result"
+import { DraftContext } from "./keep-draft"
+import { clearSaveResult, DRAFT_SAVED, EDIT_EVENTS, isEdit, registerSaveRow, saveResultOf, subscribeToSaves } from "./save-result"
 import styles from "./save-bar.module.css"
 
 export interface SaveBarProps {
@@ -40,7 +41,13 @@ export function SaveBar({ dirty, pending = false, onDiscard, canEdit = true, sav
   const mark = useRef<HTMLSpanElement>(null)
   const [place, setPlace] = useState<string | null>(null)
   const result = useSyncExternalStore(subscribeToSaves, () => saveResultOf(place), () => null)
-  const wasDirty = useRef(dirty)
+  // Saved and untouched since: nothing is left to save, even where the draft and what the server stored are written
+  // differently (a trailing space).
+  const [settled, setSettled] = useState(false)
+  const unsaved = dirty && !settled
+  const wasUnsaved = useRef(unsaved)
+  const drafts = useContext(DraftContext)
+  const row = useId()
 
   useLayoutEffect(() => {
     if (!mark.current || !canEdit) return
@@ -48,14 +55,32 @@ export function SaveBar({ dirty, pending = false, onDiscard, canEdit = true, sav
     setPlace(next)
     return registerSaveRow(next)
   }, [canEdit])
+  useLayoutEffect(() => {
+    const form = mark.current?.closest("form")
+    if (!form) return
+    const onSaved = () => setSettled(true)
+    const onEdit = (event: Event) => {
+      if (isEdit(event)) setSettled(false)
+    }
+    form.addEventListener(DRAFT_SAVED, onSaved)
+    for (const type of EDIT_EVENTS) form.addEventListener(type, onEdit, true)
+    return () => {
+      form.removeEventListener(DRAFT_SAVED, onSaved)
+      for (const type of EDIT_EVENTS) form.removeEventListener(type, onEdit, true)
+    }
+  }, [canEdit])
+  useLayoutEffect(() => {
+    if (canEdit) drafts?.report(row, unsaved, settled)
+  }, [canEdit, drafts, row, settled, unsaved])
+  useLayoutEffect(() => () => drafts?.report(row, false), [drafts, row])
   // A new change, or giving one up, ends what was said about the last save.
   useLayoutEffect(() => {
-    if (place && dirty !== wasDirty.current && (dirty || saveResultOf(place)?.kind === "failed")) clearSaveResult(place)
-    wasDirty.current = dirty
-  }, [place, dirty])
+    if (place && unsaved !== wasUnsaved.current && (unsaved || saveResultOf(place)?.kind === "failed")) clearSaveResult(place)
+    wasUnsaved.current = unsaved
+  }, [place, unsaved])
 
   if (!canEdit) return null
-  const showing = dirty || pending
+  const showing = unsaved || pending
   const done = !showing && result?.kind === "saved" ? result : null
   const failed = !pending && result?.kind === "failed" ? result : null
   return (

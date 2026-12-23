@@ -2,6 +2,7 @@
 
 import type { Route } from "next"
 import { useState } from "react"
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { Button } from "@/components/ui/button"
 import { DestructiveConfirm } from "@/components/ui/dialog"
 import { FormField, NumberField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
@@ -43,7 +44,7 @@ function MailSettings() {
   const mail = useApi<MailSettingsView>("/instance/mail")
   if (mail.error) return <LoadError error={mail.error} onRetry={() => mail.reload()} what="email settings" />
   if (!mail.data) return <SkeletonLines lines={6} label="Loading email settings…" />
-  return <MailForm key={JSON.stringify(mail.data)} data={mail.data} reload={() => mail.reload()} />
+  return <KeepDraft version={JSON.stringify(mail.data)}><MailForm data={mail.data} reload={() => mail.reload()} /></KeepDraft>
 }
 
 function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Promise<void> }) {

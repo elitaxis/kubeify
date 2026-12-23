@@ -89,13 +89,17 @@ function sentence(text: string): string {
   return /[.!?]$/.test(capital) ? capital : `${capital}.`
 }
 
-// Field errors keyed by field name, with the first letter capitalized.
+// Field errors keyed by field name, with the first letter capitalized. An error of one item of a list
+// (`environments/1`) counts for the list's field too.
 export function fieldErrors(error: unknown): Record<string, string> {
   if (!(error instanceof ApiError)) return {}
   const result: Record<string, string> = {}
   for (const item of error.fieldErrors) {
-    const key = item.field.split("/").pop() ?? item.field
+    const path = item.field.split("/")
+    const key = path.pop() ?? item.field
     result[key] ??= sentence(item.message)
+    const list = path.at(-1)
+    if (/^\d+$/.test(key) && list) result[list] ??= sentence(item.message)
   }
   return result
 }

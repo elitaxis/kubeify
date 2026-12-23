@@ -442,7 +442,7 @@ function AddDialog({ resourceId, onClose, onAdded }: { resourceId: string; onClo
         } catch (caught) {
           const byField = fieldErrors(caught)
           setErrors(byField)
-          if (Object.keys(byField).length > 0) return false
+          if (Object.keys(byField).length > 0) return { refused: caught }
           throw caught
         }
       }}

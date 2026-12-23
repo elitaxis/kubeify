@@ -253,7 +253,7 @@ export function CronDialog({ job, onClose }: { job: CronJob | null; onClose: () 
         } catch (caught) {
           const byPath = pathErrors(caught)
           setErrors(byPath)
-          if (Object.keys(byPath).length) return false
+          if (Object.keys(byPath).length) return { refused: caught }
           throw caught
         }
       }}

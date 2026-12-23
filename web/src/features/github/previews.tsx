@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import Link from "next/link"
@@ -38,7 +39,7 @@ export function PreviewSettingsSection({ environment, canEdit, canReadSecrets }:
         ) : !settings.data ? (
           <SkeletonLines lines={5} label="Loading preview settings…" />
         ) : (
-          <PreviewForm key={JSON.stringify(settings.data)} data={settings.data} path={path} canEdit={canEdit} canReadSecrets={canReadSecrets} />
+          <KeepDraft version={JSON.stringify(settings.data)}><PreviewForm data={settings.data} path={path} canEdit={canEdit} canReadSecrets={canReadSecrets} /></KeepDraft>
         )}
       </Section>
       <PreviewList environment={environment} />

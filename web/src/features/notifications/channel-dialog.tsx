@@ -93,7 +93,7 @@ export function ChannelDialog({ mode, open, onOpenChange, onSaved }: { mode: Mod
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length > 0 && caught instanceof ApiError) {
             setErrors(byField)
-            return false
+            return { refused: caught }
           }
           throw caught
         }

@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
@@ -45,7 +46,7 @@ export function QuotaSection({ path, scopeLabel, canEdit, id = "quota" }: { path
       ) : !quota.data ? (
         <SkeletonLines lines={5} label="Loading the limits…" />
       ) : (
-        <QuotaForm key={JSON.stringify(quota.data.limits)} data={quota.data} path={path} canEdit={canEdit} scopeLabel={scopeLabel} />
+        <KeepDraft version={JSON.stringify(quota.data.limits)}><QuotaForm data={quota.data} path={path} canEdit={canEdit} scopeLabel={scopeLabel} /></KeepDraft>
       )}
     </Section>
   )

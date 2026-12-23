@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import { useState } from "react"
@@ -51,9 +52,9 @@ function AccessSettings() {
 
   return (
     <div>
-      <Registration key={settings.data.updated_at} settings={settings.data} />
+      <KeepDraft version={settings.data.updated_at}><Registration settings={settings.data} /></KeepDraft>
       <SignInMethods auth={auth.data} />
-      <Retention key={settings.data.updated_at} settings={settings.data} />
+      <KeepDraft version={settings.data.updated_at}><Retention settings={settings.data} /></KeepDraft>
     </div>
   )
 }

@@ -1,5 +1,6 @@
 "use client"
 
+import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
 import Link from "next/link"
@@ -30,7 +31,7 @@ export function ServerRoutingSection({ server, canManage }: { server: Server; ca
       {routing.error ? (
         <LoadError error={routing.error} onRetry={() => routing.reload()} what="routing" />
       ) : routing.data ? (
-        <RoutingForm key={routing.data.public_address_override ? (routing.data.public_address ?? "") : ""} serverId={server.id} data={routing.data} />
+        <KeepDraft version={routing.data.public_address_override ? (routing.data.public_address ?? "") : ""}><RoutingForm serverId={server.id} data={routing.data} /></KeepDraft>
       ) : null}
       <CloudflareOnlyBlock serverId={server.id} />
     </Section>

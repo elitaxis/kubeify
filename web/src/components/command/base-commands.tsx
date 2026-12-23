@@ -6,6 +6,7 @@ import { navItems } from "@/components/shell/nav-items"
 import { SIDEBAR_KEY, toggleSidebar, useSidebarCollapsed } from "@/components/shell/sidebar-state"
 import { colorScheme } from "@/components/theme/color-scheme"
 import { useSingleKeyShortcuts } from "@/components/theme/shortcut-keys-switch"
+import { useIsPhone } from "@/lib/media"
 import { useRegisterCommands, type PaletteGroup } from "./registry"
 
 const themeIcons = { light: Sun, dark: Moon, system: Monitor } as const
@@ -13,6 +14,7 @@ const themeIcons = { light: Sun, dark: Moon, system: Monitor } as const
 export function BaseCommands() {
   const keys = useSingleKeyShortcuts()
   const collapsed = useSidebarCollapsed()
+  const phone = useIsPhone()
   const navigation = useMemo<PaletteGroup>(
     () => ({
       id: "navigation",
@@ -38,15 +40,20 @@ export function BaseCommands() {
       order: 100,
       catalog: true,
       commands: [
-        {
-          kind: "action",
-          id: "sidebar:toggle",
-          label: collapsed ? "Expand sidebar" : "Collapse sidebar",
-          icon: collapsed ? PanelLeftOpen : PanelLeftClose,
-          keywords: ["sidebar", "rail", "collapse", "expand", "navigation", "labels"],
-          keys: keys ? [SIDEBAR_KEY] : undefined,
-          run: () => toggleSidebar(),
-        },
+        // Phones have no sidebar.
+        ...(phone
+          ? []
+          : [
+              {
+                kind: "action" as const,
+                id: "sidebar:toggle",
+                label: collapsed ? "Expand sidebar" : "Collapse sidebar",
+                icon: collapsed ? PanelLeftOpen : PanelLeftClose,
+                keywords: ["sidebar", "rail", "collapse", "expand", "navigation", "labels"],
+                keys: keys ? [SIDEBAR_KEY] : undefined,
+                run: () => toggleSidebar(),
+              },
+            ]),
         {
           kind: "page",
           id: "theme",
@@ -65,7 +72,7 @@ export function BaseCommands() {
         },
       ],
     }),
-    [collapsed, keys],
+    [collapsed, keys, phone],
   )
 
   useRegisterCommands(navigation)

@@ -549,7 +549,7 @@ function AddNodesDialog({ servers, actions, onClose }: { servers: readonly Serve
           const byField = fieldErrors(caught)
           if (Object.keys(byField).length === 0) throw caught
           setErrors(byField)
-          return false
+          return { refused: caught }
         }
       }}
     >

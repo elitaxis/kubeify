@@ -29,6 +29,7 @@ import { invalidate, useApi, usePolling } from "@/lib/data"
 import { formatRelative } from "@/lib/format"
 import { plainer } from "./compose-problems"
 import { useResource } from "./resource-screen"
+import { updateResource } from "./update-resource"
 import styles from "./resources.module.css"
 
 // ---- API shapes (GET /resources/{id}/kubernetes…; see docs/api.md, "Kubernetes resource screens").
@@ -363,13 +364,12 @@ function useKubernetesSave() {
   const { resource, reload } = useResource()
   const [pending, setPending] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
-  const save = async (event: FormEvent<HTMLFormElement>, patch: Partial<KubernetesSettings>) => {
+  const save = async (event: FormEvent<HTMLFormElement>, patch: (stored: KubernetesSettings) => Partial<KubernetesSettings>) => {
     const attempt = startSave(event)
     setPending(true)
     setErrors({})
     try {
-      const spec = { ...(resource.spec as SpecWithKubernetes), kubernetes: { ...kubernetesOf(resource), ...patch } }
-      await api.patch<Resource>(`/resources/${resource.id}`, { spec })
+      await updateResource(resource.id, (stored) => ({ spec: { ...stored.spec, kubernetes: { ...kubernetesOf(stored), ...patch(kubernetesOf(stored)) } } as SpecWithKubernetes }))
       attempt.saved(resource.current_deployment_id ? "It applies with the next deploy." : undefined)
       await reload()
       return true
@@ -405,7 +405,7 @@ export function RolloutSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save(event, { rollout: rollout.type === "canary" ? { ...rollout, steps } : rollout })
+          void save(event, () => ({ rollout: rollout.type === "canary" ? { ...rollout, steps } : rollout }))
         }}
       >
         <FormField label="Strategy" disabled={!canEdit || !app} error={firstError(errors, "rollout")}>
@@ -489,7 +489,7 @@ export function AutoscalingSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save(event, { autoscaling: next })
+          void save(event, () => ({ autoscaling: next }))
         }}
       >
         <SwitchField label="Add and remove copies with load" checked={enabled} onCheckedChange={setEnabled} disabled={!canEdit} description={enabled ? undefined : `Runs ${resource.spec.replicas ?? 1} ${(resource.spec.replicas ?? 1) === 1 ? "copy" : "copies"}.`} />
@@ -542,11 +542,11 @@ export function SchedulingSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save(event, {
-            scheduling: { ...k.scheduling, node_selector: value.node_selector, spread: value.spread, zone_spread: value.zone_spread },
+          void save(event, ({ scheduling }) => ({
+            scheduling: { ...scheduling, node_selector: value.node_selector, spread: value.spread, zone_spread: value.zone_spread },
             disruption_budget: value.disruption_budget,
             session_affinity: value.session_affinity,
-          })
+          }))
         }}
       >
         <FormField label="Server labels" description="Copies run only on servers that have every label (key=value)." error={firstError(errors, "scheduling/node_selector")} disabled={!canEdit}>
@@ -588,7 +588,7 @@ export function StorageSection({ canEdit }: { canEdit: boolean }) {
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save(event, { storage_class: value.storage_class || null, volume_access_mode: value.access, read_only_root_filesystem: value.read_only })
+          void save(event, () => ({ storage_class: value.storage_class || null, volume_access_mode: value.access, read_only_root_filesystem: value.read_only }))
         }}
       >
         <FormField label="Storage class" error={errors["storage_class"]} disabled={!canEdit || !hasVolumes} description={hasVolumes ? undefined : "No storage to place yet."}>

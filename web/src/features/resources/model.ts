@@ -296,16 +296,35 @@ export function canRollBackTo(deployment: Deployment): boolean {
   )
 }
 
+// A typed command as its words, like a shell reads it: quotes group ("a b", --name="a b") and a backslash keeps a quote,
+// a space or a backslash as it is. Any other backslash is only a character (\\d+). An open quote runs to the end.
 export function splitCommand(text: string): string[] {
   const out: string[] = []
-  const pattern = /"([^"]*)"|'([^']*)'|(\S+)/g
-  let match: RegExpExecArray | null
-  while ((match = pattern.exec(text)) !== null) out.push(match[1] ?? match[2] ?? match[3] ?? "")
+  let word: string | null = null
+  let quote: string | null = null
+  for (let at = 0; at < text.length; at += 1) {
+    const char = text[at]!
+    const next = text[at + 1]
+    if (char === "\\" && quote !== "'" && next !== undefined && (next === '"' || next === "\\" || (!quote && /[\s']/.test(next)))) {
+      word = (word ?? "") + next
+      at += 1
+    } else if (quote) {
+      if (char === quote) quote = null
+      else word += char
+    } else if (char === '"' || char === "'") {
+      quote = char
+      word ??= ""
+    } else if (/\s/.test(char)) {
+      if (word !== null) out.push(word)
+      word = null
+    } else word = (word ?? "") + char
+  }
+  if (word !== null) out.push(word)
   return out
 }
 
 export function joinCommand(parts: readonly string[] | null | undefined): string {
-  return (parts ?? []).map((part) => (/[\s"']/.test(part) || part === "" ? `"${part.replaceAll('"', '\\"')}"` : part)).join(" ")
+  return (parts ?? []).map((part) => (/[\s"'\\]/.test(part) || part === "" ? `"${part.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"` : part)).join(" ")
 }
 
 // Live container data is asked from the server's agent; without a connection the request only times out.

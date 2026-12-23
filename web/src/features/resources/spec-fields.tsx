@@ -1,7 +1,7 @@
 "use client"
 
 import { Plus, X } from "lucide-react"
-import type { CSSProperties } from "react"
+import { useState, type ComponentProps, type CSSProperties } from "react"
 import { Button } from "@/components/ui/button"
 import { ApiError } from "@/lib/api"
 import { CheckboxField, FormField, NumberField, Segmented, SelectInput, TextInput, CodeEditor } from "@/components/ui/forms"
@@ -134,7 +134,7 @@ export function HealthEditor({ value, onChange, errors = {}, defaultPort }: { va
       ) : null}
       {probe?.type === "command" ? (
         <FormField label="Command" description="Runs inside the app. It is healthy when the command finishes without an error." error={errorAt(errors, "health_check/probe/command")}>
-          <TextInput mono value={joinCommand(probe.command)} onValueChange={(next: string) => value && onChange({ ...value, probe: { type: "command", command: splitCommand(next) } })} placeholder="pg_isready -U app" spellCheck={false} />
+          <CommandInput command={probe.command} onCommand={(command) => value && onChange({ ...value, probe: { type: "command", command } })} placeholder="pg_isready -U app" />
         </FormField>
       ) : null}
       {value ? (
@@ -284,18 +284,33 @@ export function FilesEditor({ value, onChange, errors = {} }: { value: FileDraft
   )
 }
 
+const sameWords = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((word, at) => word === b[at])
+
+// A command as it is typed. What's stored is its words, so the text itself is kept here: written back from the words
+// after every key, a space at the end would vanish before the next word.
+function CommandInput({ command, onCommand, ...props }: { command: readonly string[] | null | undefined; onCommand: (command: string[]) => void } & Omit<ComponentProps<typeof TextInput>, "value" | "defaultValue" | "onValueChange" | "mono">) {
+  const [text, setText] = useState(() => joinCommand(command))
+  // Changed from outside (Discard).
+  if (!sameWords(splitCommand(text), command ?? [])) setText(joinCommand(command))
+  return (
+    <TextInput
+      mono
+      spellCheck={false}
+      value={text}
+      onValueChange={(next: string) => {
+        setText(next)
+        onCommand(splitCommand(next))
+      }}
+      {...props}
+    />
+  )
+}
+
 export function HookEditor({ label, description, placeholder = 'sh -c "./migrate up"', value, onChange, errors = {}, path }: { label: string; description: string; placeholder?: string; value: Hook | null; onChange: (next: Hook | null) => void; errors?: FieldErrors; path: string }) {
-  const text = joinCommand(value?.command)
   return (
     <div className={styles.hookRow}>
       <FormField label={label} description={description} error={errorAt(errors, `${path}/command`)}>
-        <TextInput
-          mono
-          value={text}
-          onValueChange={(next: string) => onChange(next.trim() ? { command: splitCommand(next), timeout_seconds: value?.timeout_seconds ?? 300 } : null)}
-          placeholder={placeholder}
-          spellCheck={false}
-        />
+        <CommandInput command={value?.command} onCommand={(command) => onChange(command.length ? { command, timeout_seconds: value?.timeout_seconds ?? 300 } : null)} placeholder={placeholder} />
       </FormField>
       {value ? (
         <FormField label="Time limit">

@@ -64,7 +64,7 @@ export function NewProjectDialog({
           const byField = fieldErrors(caught)
           if (caught instanceof ApiError && caught.code === "already_exists") byField.slug ??= "A project with this short name already exists."
           setErrors(byField)
-          if (Object.keys(byField).length > 0) return false
+          if (Object.keys(byField).length > 0) return { refused: caught }
           throw caught
         }
       }}
