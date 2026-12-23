@@ -71,7 +71,7 @@ test("setup: the owner account and the organization", async ({ page }) => {
   await page.getByLabel("Email").fill(owner.email)
   await page.getByLabel("Password").fill(owner.password)
   await page.getByRole("button", { name: "Create owner account" }).click()
-  await expect(page.getByRole("heading", { level: 1, name: "Add a second factor" })).toBeVisible()
+  await expect(page.getByRole("heading", { level: 1, name: "Add a second sign-in step" })).toBeVisible()
   await page.getByRole("button", { name: "Skip for now" }).click()
 
   await expect(page).toHaveURL(/\/overview$/)
@@ -183,7 +183,7 @@ test.describe("signed in", () => {
     await deployments.getByRole("link", { name: "#1" }).click()
     await expect(page.getByRole("heading", { level: 1, name: "Deploy #1" })).toBeVisible()
     await expect(page.locator("main")).toContainText("octocat")
-    await expect(page.locator("main")).toContainText(`building on server ${serverName}`, { timeout: 60_000 })
+    await expect(page.locator("main")).toContainText(`Building on ${serverName}`, { timeout: 60_000 })
     await expect(page.locator("main")).not.toContainText(/no build server|dedicated build server/)
     await settledPage(page)
     await expectAccessibleInBothThemes(page)
