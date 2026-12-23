@@ -276,7 +276,7 @@ export function CronDialog({ job, onClose }: { job: CronJob | null; onClose: () 
       <FormField label="Command" description="The program and its arguments. Put quotes around an argument that has spaces." error={commandProblem ?? errorAt(errors, "command")}>
         <TextInput mono value={command} onValueChange={(value: string) => setCommand(value)} placeholder='sh -c "./report --since yesterday"' spellCheck={false} name="cron-command" />
       </FormField>
-      <Disclosure title="Overlap and time limits" defaultOpen={setAtStart || timingWrong} key={timingWrong ? "wrong" : "fine"}>
+      <Disclosure title="Overlap and time limits" defaultOpen={setAtStart} invalid={timingWrong}>
         <div className={styles.form}>
           <RadioField label="If the last run is still going" name="concurrency" value={concurrency} onValueChange={(value) => setConcurrency(value as Concurrency)} options={overlapOptions} />
           <div className={styles.formPair}>

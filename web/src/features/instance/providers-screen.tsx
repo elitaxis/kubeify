@@ -396,7 +396,7 @@ function ProviderForm({ view }: { view: ProviderView | null }) {
             </FormField>
           ) : null}
         {oidc ? (
-          <Disclosure title="Advanced" summary={advancedSet ? "Customized" : "Standard"} defaultOpen={advancedSet || advancedInvalid}>
+          <Disclosure title="Advanced" summary={advancedSet ? "Customized" : "Standard"} defaultOpen={advancedSet} invalid={advancedInvalid}>
             <div className={styles.form}>
               <FormField label="Permissions to request (scopes)" description="Separate with spaces. Default: openid email profile." error={errors.scopes}>
                 <TextInput name="scopes" mono spellCheck={false} autoCapitalize="off" placeholder="openid email profile" value={draft.scopes} onValueChange={(value: string) => set("scopes", value)} />

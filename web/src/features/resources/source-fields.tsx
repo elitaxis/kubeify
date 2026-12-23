@@ -264,8 +264,8 @@ export function SourceEditor({
           ) : null}
           <Disclosure
             title="Dockerfile and build settings"
-            defaultOpen={setAtStart || dockerfileWrong}
-            key={dockerfileWrong ? "wrong" : "fine"}
+            defaultOpen={setAtStart}
+            invalid={dockerfileWrong}
           >
             <div className={styles.form}>
               <div className={styles.formRow}>

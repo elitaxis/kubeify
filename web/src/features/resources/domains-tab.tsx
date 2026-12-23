@@ -691,7 +691,7 @@ function DomainDialog({
         <SwitchField label="Remove the prefix" description={`The app sees /x instead of ${pathPrefix.trim()}/x.`} checked={strip} onCheckedChange={(checked: boolean) => setStrip(checked)} />
       ) : null}
       <div className={styles.folds}>
-        <Disclosure title="HTTPS and Cloudflare" defaultOpen={httpsOpen || httpsWrong} key={httpsWrong ? "https-wrong" : "https"}>
+        <Disclosure title="HTTPS and Cloudflare" defaultOpen={httpsOpen} invalid={httpsWrong}>
           <div className={styles.form}>
             {isDatabase ? null : (
               <FormField
@@ -776,7 +776,7 @@ function DomainDialog({
             ) : null}
           </div>
         </Disclosure>
-        <Disclosure title="Who can visit" defaultOpen={accessOpen || accessWrong} key={accessWrong ? "access-wrong" : "access"}>
+        <Disclosure title="Who can visit" defaultOpen={accessOpen} invalid={accessWrong}>
           <div className={styles.form}>
             {isDatabase ? null : (
               <MiddlewarePicker chain={chain} onChange={setChain} available={available.data?.middlewares ?? []} error={errors.middlewares} loading={!available.data && !available.error} />
@@ -798,7 +798,7 @@ function DomainDialog({
             ) : null}
           </div>
         </Disclosure>
-        <Disclosure title="HTTP headers" defaultOpen={headersOpen || headersWrong} key={headersWrong ? "headers-wrong" : "headers"}>
+        <Disclosure title="HTTP headers" defaultOpen={headersOpen} invalid={headersWrong}>
           <div className={styles.form}>
             <FormField label="Request headers" error={errors.request_headers} description="Sent to the app. One Name: value per line. An empty value removes the header.">
               <CodeEditor rows={3} value={requestHeaders} onChange={(event) => setRequestHeaders(event.target.value)} spellCheck={false} name="domain-request-headers" />

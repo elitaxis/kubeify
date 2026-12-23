@@ -443,7 +443,8 @@ export function DestinationDialog({
           <Disclosure
             title="More options"
             summary="Folder, request style, certificate"
-            defaultOpen={Boolean(state.prefix || state.pathStyle || state.caPem || fieldError(errors, "prefix") || fieldError(errors, "ca_pem"))}
+            defaultOpen={Boolean(state.prefix || state.pathStyle || state.caPem)}
+            invalid={Boolean(fieldError(errors, "prefix") || fieldError(errors, "ca_pem"))}
           >
             <FormField label="Prefix" error={fieldError(errors, "prefix")} description="Optional folder inside the bucket.">
               <TextInput mono value={state.prefix} onValueChange={(value: string) => set("prefix", value)} name="s3-prefix" placeholder="kubeify/" spellCheck={false} />

@@ -69,6 +69,8 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
       if (removed) announce("Limits removed")
       else attempt.saved()
       await invalidate(path)
+      // Unsaved edits would keep the old numbers in the fields (KeepDraft), as if they were still to be saved.
+      if (removed) setDraft(body)
     } catch (caught) {
       const byField = fieldErrors(caught)
       setErrors(byField)

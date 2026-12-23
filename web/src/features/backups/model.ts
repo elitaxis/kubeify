@@ -2,6 +2,7 @@ import type { Route } from "next"
 import type { Tone } from "@/components/ui/status"
 import type { components } from "@/lib/api/schema"
 import { formatRelative, plural } from "@/lib/format"
+import { failureReason } from "./failure-reason"
 
 type S = components["schemas"]
 
@@ -130,16 +131,6 @@ export function backupStatus(backup: Pick<Backup, "status" | "method" | "copies"
   }
   if (backup.status === "failed") return { tone: "danger", label: "Failed", detail: backup.error ? failureReason(backup.error) : undefined }
   return { tone: statusTone(backup.status), label: statusWord(backup.status) }
-}
-
-// The reason a backup failed in plain words, where the raw error is one we recognise. The full text is on the
-// backup's own page; a list never shows raw tool output.
-export function failureReason(error: string): string | undefined {
-  if (/NOAUTH|authentication required|authentication failed|access denied|password/i.test(error)) return "The database refused the password"
-  if (/timed out|timeout/i.test(error)) return "The connection timed out"
-  if (/no space left|disk full/i.test(error)) return "The disk is full"
-  if (/connection refused|could not connect|cannot connect/i.test(error)) return "Couldn’t connect"
-  return undefined
 }
 
 // A sentence from the API’s lowercase reason: "the previous backup was still running" → "The previous backup was still running."

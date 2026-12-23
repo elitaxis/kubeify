@@ -461,7 +461,7 @@ export function ScheduleDialog({
 
       <RetentionFields value={form.retention} onChange={(retention) => set("retention", retention)} errors={{ ...errors, ...live }} />
 
-      <Disclosure title="More options" summary={form.restoreTest ? "Tests every backup" : undefined} defaultOpen={form.restoreTest || Boolean(error("missed_after_seconds"))}>
+      <Disclosure title="More options" summary={form.restoreTest ? "Tests every backup" : undefined} defaultOpen={form.restoreTest} invalid={Boolean(error("missed_after_seconds"))}>
         {snapshot ? null : (
           <SwitchField
             label="Test every backup"

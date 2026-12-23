@@ -452,11 +452,14 @@ impl BackupAgent {
         if !destinations.iter().any(|d| d.ok) {
             return Err(RuntimeError::new(
                 "backup_destinations_failed",
-                destinations
-                    .iter()
-                    .map(|o| format!("{}: {}", o.id, o.error))
-                    .collect::<Vec<_>>()
-                    .join("; "),
+                format!(
+                    "Kubeify couldn’t save the backup to any backup destination. Details: {}",
+                    destinations
+                        .iter()
+                        .map(|o| format!("{}: {}", o.id, o.error))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
             ));
         }
         Ok(pb::BackupRunResult {

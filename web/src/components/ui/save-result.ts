@@ -104,8 +104,10 @@ export function startSave(source: FormEvent<HTMLFormElement> | HTMLFormElement |
       done()
       const own = typeof shown === "string" ? [shown] : Object.values(shown)
       const say = () => {
-        if (form?.isConnected && own.some((words) => form.textContent.includes(words))) return
-        const words = own[0] ?? message
+        // Every error the form shows is said already; one of them doesn't speak for the others.
+        const unsaid = form?.isConnected ? own.filter((words) => !form.textContent.includes(words)) : own
+        if (own.length > 0 && unsaid.length === 0) return
+        const words = unsaid[0] ?? message
         if (!settle({ kind: "failed", message: words })) notify.error(`Couldn’t save “${what}”`, { description: about(words) })
       }
       // The form draws its own errors first.

@@ -414,8 +414,8 @@ function NewResourceForm({
                 <Disclosure
                   title="Ports and health check"
                   summary={ports.length ? `${ports.length === 1 ? "1 port" : `${ports.length} ports`}${health ? ", health check on" : ""}` : undefined}
-                  defaultOpen={ports.length > 0 || hasError("ports", "health_check")}
-                  key={hasError("ports", "health_check") ? "wrong-traffic" : "traffic"}
+                  defaultOpen={ports.length > 0}
+                  invalid={hasError("ports", "health_check")}
                 >
                   <div className={styles.form}>
                     <PortsEditor value={ports} onChange={setPorts} errors={errors} />
@@ -423,7 +423,7 @@ function NewResourceForm({
                   </div>
                 </Disclosure>
               ) : null}
-              <Disclosure title={compose || kind === "database" ? "CPU and memory limits" : "Copies and limits"} defaultOpen={hasError("replicas", "limits")} key={hasError("replicas", "limits") ? "wrong-limits" : "limits"}>
+              <Disclosure title={compose || kind === "database" ? "CPU and memory limits" : "Copies and limits"} invalid={hasError("replicas", "limits")}>
                 <LimitsEditor value={limits} onChange={setLimits} errors={errors} showReplicas={!compose && kind !== "database"} showRestart={!compose && kind !== "database"} />
               </Disclosure>
               {(kind === "app" || kind === "service") && !compose ? (
@@ -431,15 +431,15 @@ function NewResourceForm({
                   <Disclosure
                     title="Storage and files"
                     summary={volumes.length + files.length ? `${volumes.length} storage, ${files.length} files` : undefined}
-                    defaultOpen={volumes.length + files.length > 0 || hasError("volumes", "files")}
-                    key={hasError("volumes", "files") ? "wrong-storage" : "storage"}
+                    defaultOpen={volumes.length + files.length > 0}
+                    invalid={hasError("volumes", "files")}
                   >
                     <div className={styles.form}>
                       <VolumesEditor value={volumes} onChange={setVolumes} errors={errors} />
                       <FilesEditor value={files} onChange={setFiles} errors={errors} />
                     </div>
                   </Disclosure>
-                  <Disclosure title="Commands before and after a deploy" summary={preDeploy || postDeploy ? "Set" : undefined} defaultOpen={Boolean(preDeploy || postDeploy) || hasError("pre_deploy", "post_deploy")} key={hasError("pre_deploy", "post_deploy") ? "wrong-hooks" : "hooks"}>
+                  <Disclosure title="Commands before and after a deploy" summary={preDeploy || postDeploy ? "Set" : undefined} defaultOpen={Boolean(preDeploy || postDeploy)} invalid={hasError("pre_deploy", "post_deploy")}>
                     <div className={styles.form}>
                       <HookEditor label="Before a deploy" description="Runs once before the new version starts serving, for example to migrate a database." value={preDeploy ?? null} onChange={setPreDeploy} errors={errors} path="pre_deploy" />
                       <HookEditor label="After a deploy" description="Runs once after the new copies are healthy." placeholder={'sh -c "./notify-release"'} value={postDeploy ?? null} onChange={setPostDeploy} errors={errors} path="post_deploy" />

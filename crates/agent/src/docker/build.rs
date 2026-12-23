@@ -3375,9 +3375,9 @@ async fn build_in(
             return Err(RuntimeError::new(
                 code,
                 format!(
-                    "{}: {}",
+                    "{} Details: {}",
                     if code == "push_failed" {
-                        "pushing the image failed"
+                        "Kubeify couldn’t upload the image."
                     } else {
                         "The build failed."
                     },

@@ -103,20 +103,8 @@ export function shortVersion(v: string | null | undefined): string {
   return v
 }
 
-// The plan's notes arrive as sentences from the API. Each known one is said once in plain words; the planned
-// outage is left out because the dialog lists what stops. Unknown notes are shown as they are.
+// The plan's notes arrive as plain sentences from the API and are shown as they are; the planned outage is left out
+// because the dialog lists what stops.
 export function planNote(note: string): string | null {
-  if (note.startsWith("Planned outage")) return null
-  if (note.startsWith("The Docker Engine restarts; no Kubeify workloads")) return "Docker restarts. No Kubeify apps run on this server."
-  if (note.startsWith("This server runs the control plane: the dashboard and API are unavailable")) return "This server runs Kubeify itself, so the dashboard is unavailable while Docker restarts."
-  if (note.startsWith("This server runs the control plane: the dashboard and API are down")) return "This server runs Kubeify itself, so the dashboard is unavailable until it is back."
-  const upgrade = /^Upgrades (.+?): control-plane nodes first/.exec(note)
-  if (upgrade) return `Upgrades the cluster ${upgrade[1]} one server at a time, managers first. Each server has its apps moved off first, is upgraded and checked, then takes apps again. A server that fails gets its previous k3s back.`
-  if (note.startsWith("The new kernel is only installed")) return "The new kernel is only installed. It runs after you restart the server, which you do separately."
-  if (note.startsWith("This server's agent is older than the control plane")) {
-    return "The Kubeify agent on this server is older than this Kubeify, so it doesn’t check what an update pulls in or stop at the end of a maintenance window. Update the agent first."
-  }
-  const node = /^Node (.+?) of cluster (.+?) is drained first/.exec(note)
-  if (node) return `Apps on ${node[1]} (cluster ${node[2]}) are moved off first, and it takes apps again after the restart.`
-  return note
+  return note.startsWith("Planned outage") ? null : note
 }

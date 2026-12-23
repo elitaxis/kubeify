@@ -23,11 +23,9 @@ test("cluster events name the operation in words, whatever the API calls it", ()
   assert.equal(operationName({ kind: "some_new_kind" }), "Some new kind")
 })
 
-test("update plan notes are said once, in plain words", () => {
-  assert.equal(planNote("Planned outage: 2 resource(s) stop before the reboot (apps first, databases last) and start after it (databases first)."), null)
+test("the planned outage is left to the list of what stops; other update notes are shown as they are", () => {
+  assert.equal(planNote("Planned outage during the Docker update. Resources that will stop: 2. There’s nowhere to move them in Docker mode. Kubeify restarts databases first and checks that everything works."), null)
   assert.equal(planNote("Planned outage during the restart. Resources that will stop: 2. Apps stop first and databases last. Databases start again before apps."), null)
-  assert.match(planNote("This server's agent is older than the control plane: it does not check what the update pulls in."), /Kubeify agent on this server is older/)
-  assert.match(planNote("Upgrades v1.35: control-plane nodes first, one node at a time; each node is drained"), /one server at a time, managers first/)
   assert.equal(planNote("Something the API added later."), "Something the API added later.")
 })
 

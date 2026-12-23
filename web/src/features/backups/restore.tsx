@@ -16,7 +16,7 @@ import { resourceHref } from "@/features/resources/model"
 import { pathErrors, type FieldErrors } from "@/features/resources/spec-fields"
 import { EnvironmentPicker, ResourceSelect, type Place } from "./pickers"
 import { volumesOf } from "./schedules"
-import { engineLabel, restoreStatus, running, sourceWords, type Backup, type Restore, type RestoreMode, type RestoreRequest } from "./model"
+import { engineLabel, restoreStatus, running, sentence, sourceWords, type Backup, type Restore, type RestoreMode, type RestoreRequest } from "./model"
 import styles from "./backups.module.css"
 
 const REDIS = new Set(["redis", "valkey"])
@@ -330,7 +330,7 @@ export function RestoreProgress({ restore: initial, onClose }: { restore: Restor
         </ol>
         {restore.recovery ? (
           <Notice tone="warning" title="The original storage is already replaced. Kubeify keeps retrying to finish the restore.">
-            {restore.recovery}. The app stays stopped until the restored storage is in place.
+            {sentence(restore.recovery)} The app stays stopped until the restored storage is in place.
           </Notice>
         ) : null}
         {restore.error ? <pre className={styles.error}>{restore.error}</pre> : null}

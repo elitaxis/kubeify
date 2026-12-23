@@ -38,7 +38,7 @@ import type {
   UpdatesOverview,
 } from "@/lib/api/types"
 import { invalidate, setCached, useApi, usePolling } from "@/lib/data"
-import { formatRelative, formatTimestamp, plural } from "@/lib/format"
+import { formatRelative, formatTimestamp } from "@/lib/format"
 import styles from "@/features/shared/screens.module.css"
 import u from "./updates.module.css"
 
@@ -78,22 +78,6 @@ function sentence(text: string): string {
   const t = text.trim()
   if (!t) return t
   return `${t.charAt(0).toUpperCase()}${t.slice(1)}${/[.!?]$/.test(t) ? "" : "."}`
-}
-
-// The update plan's blockers and warnings come as lower-case fragments with no code. The known ones are said in plain
-// words (crates/server/src/selfupdate/plan.rs); any other is shown as a sentence.
-function planMessage(text: string): string {
-  const t = text.trim()
-  if (/^no control-plane host is enrolled/.test(t)) return "No main Kubeify server is connected to run the update. Run `kubeify update` on the main Kubeify server instead."
-  const offlineHost = /^the agent of control-plane host (.+) is offline$/.exec(t)
-  if (offlineHost) return `The Kubeify agent on the main server ${offlineHost[1]} isn’t connected.`
-  if (/^this control plane is a development build/.test(t)) return "This is a development build, so it only accepts releases signed with the development key."
-  if (/^this release's manifest does not list its migrations/.test(t)) return "This version’s release file doesn’t list its database changes, so they can’t be shown here."
-  if (/^several control-plane hosts but fewer than two live instances/.test(t)) return "There are several main servers but fewer than two are running, so the dashboard is unavailable while one is replaced."
-  const offlineAgents = /^(\d+) agent\(s\) are offline and will not be updated by this run$/.exec(t)
-  if (offlineAgents) return `${plural(Number(offlineAgents[1]), "server isn’t", "servers aren’t")} connected and won’t be updated by this run.`
-  if (/^no recent Kubeify self-backup/.test(t)) return "There is no recent backup of Kubeify. It is best to take one before updating."
-  return sentence(t)
 }
 
 function runTone(state: string): Tone {
@@ -348,12 +332,12 @@ function PlanView({ plan }: { plan: UpdatePlan }) {
     <div className={u.plan}>
       {plan.blockers.map((b) => (
         <Notice key={b} tone="danger" title="Can’t update yet">
-          {planMessage(b)}
+          {sentence(b)}
         </Notice>
       ))}
       {plan.warnings.map((w) => (
         <Notice key={w} tone="warning" title="Good to know">
-          {planMessage(w)}
+          {sentence(w)}
         </Notice>
       ))}
       <DetailList

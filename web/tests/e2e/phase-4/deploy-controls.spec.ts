@@ -275,6 +275,27 @@ test("deploy controls: protection, deploy freezes, allowed sources and limits, w
   await limits.getByRole("button", { name: "Save limits" }).click()
   await expect(limits.getByText("Saved", { exact: true })).toBeVisible()
   await expect(limits.getByLabel("CPU", { exact: true })).toHaveValue("")
+  // One refused field has a place in the form and the other doesn't: both are said.
+  await page.route("**/quota", async (route) => {
+    if (route.request().method() !== "PUT") return route.continue()
+    await route.fulfill({
+      status: 422,
+      contentType: "application/problem+json",
+      json: {
+        type: "about:blank", title: "Invalid input", status: 422, code: "invalid_input", detail: "invalid input",
+        errors: [{ field: "/max_resources", message: "use at most 8" }, { field: "/something_else", message: "set a plan first" }],
+      },
+    })
+  })
+  await limits.getByLabel("Resources", { exact: true }).fill("9")
+  await limits.getByRole("button", { name: "Save limits" }).click()
+  await expect(limits.getByText("Use at most 8.")).toBeVisible()
+  await expect(limits.getByText("Couldn’t save. Set a plan first.")).toBeVisible()
+  await page.unroute("**/quota")
+  // Removing every limit also gives up an unsaved edit: nothing is left in the fields to save again.
+  await limits.getByRole("button", { name: "Remove all limits" }).click()
+  await expect(limits.getByLabel("Resources", { exact: true })).toHaveValue("")
+  await expect(limits.getByRole("button", { name: "Save limits" })).toHaveCount(0)
   await expect(page.getByRole("form", { name: "Protection" }).getByRole("switch", { name: "Require approval to deploy" })).toBeChecked()
   await expect(page.getByRole("form", { name: "Allowed sources" })).toContainText("mirror.gcr.io/library/*")
 

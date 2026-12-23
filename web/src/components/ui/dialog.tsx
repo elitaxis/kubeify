@@ -19,7 +19,7 @@ import {
   DialogTrigger,
 } from "@ui-sdk/react/dialog"
 import { useId, useRef, useState, type ReactNode } from "react"
-import { errorMessage } from "@/lib/api/messages"
+import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import { Button, buttonClass, type ButtonVariant } from "./button"
 import { FormField, TextInput } from "./forms"
 import styles from "./dialog.module.css"
@@ -38,6 +38,9 @@ function focused(): HTMLElement | null {
   const element = typeof document === "undefined" ? null : document.activeElement
   return element instanceof HTMLElement && element !== document.body ? element : null
 }
+
+// The same error may be written with or without its capital and period.
+const comparable = (words: string) => words.trim().toLowerCase().replace(/[.!?]$/, "")
 
 export interface DialogTriggerSpec {
   label: ReactNode
@@ -125,7 +128,12 @@ export function TaskDialog({
                 // or the button would look like it does nothing.
                 const { refused } = result
                 window.setTimeout(() => {
-                  if (form.current && !form.current.querySelector("[data-invalid], [aria-invalid='true'], [role='alert']")) setError(errorMessage(refused))
+                  if (!form.current) return
+                  if (!form.current.querySelector("[data-invalid], [aria-invalid='true'], [role='alert']")) return setError(errorMessage(refused))
+                  // Some of it has a field here; the rest is said too.
+                  const shown = comparable(form.current.textContent)
+                  const unsaid = Object.values(fieldErrors(refused)).find((words) => !shown.includes(comparable(words)))
+                  if (unsaid) setError(unsaid)
                 }, 50)
               }
             } catch (caught) {
