@@ -150,7 +150,7 @@ test.describe("signed in", () => {
     await open(page, "/projects")
     await page.getByRole("button", { name: "New project" }).first().click()
     const project = page.getByRole("dialog", { name: "New project" })
-    await project.getByLabel("Name").fill("Storefront")
+    await project.getByLabel("Name", { exact: true }).fill("Storefront")
     await project.getByLabel("Environments").fill("production")
     await project.getByRole("button", { name: "Create project" }).click()
     await expect(page).toHaveURL(/\/projects\/[0-9a-f-]+/)
