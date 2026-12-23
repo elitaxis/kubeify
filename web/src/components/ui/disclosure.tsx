@@ -9,17 +9,15 @@ export interface DisclosureProps {
   summary?: ReactNode
   // Open from the start: use it when anything inside is required, invalid or already set.
   defaultOpen?: boolean
-  // A band of the page between rules, instead of a line inside a form.
-  ruled?: boolean
   id?: string
   children: ReactNode
 }
 
 // Rarely used or technical content folded behind one plain-worded line. Native <details>, so it works without
 // script and keeps its own keyboard handling.
-export function Disclosure({ title, summary, defaultOpen = false, ruled = false, id, children }: DisclosureProps) {
+export function Disclosure({ title, summary, defaultOpen = false, id, children }: DisclosureProps) {
   return (
-    <details className={styles.disclosure} data-ruled={ruled ? "" : undefined} open={defaultOpen || undefined} id={id}>
+    <details className={styles.disclosure} open={defaultOpen || undefined} id={id}>
       <summary>
         <ChevronRight aria-hidden="true" className={styles.chevron} />
         <span className={styles.title}>{title}</span>

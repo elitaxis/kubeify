@@ -476,7 +476,7 @@ function ScaleDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
       }}
     >
       <FormField label="Copies">
-        <NumberField value={replicas} onValueChange={(value: number | null) => setReplicas(value)} min={0} max={50} stepper />
+        <NumberField value={replicas} onValueChange={(value: number | null) => setReplicas(value)} min={0} max={50} />
       </FormField>
     </TaskDialog>
   )

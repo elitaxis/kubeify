@@ -30,6 +30,7 @@
 }
 
 a.figure {
+  transition: background-color var(--duration-fast) ease;
 }
 
 a.figure:hover .figureLabel {
@@ -55,6 +56,7 @@ a.figure:hover .figureLabel {
   color: var(--color-text-2);
   font-size: var(--text-xs);
   line-height: var(--leading-xs);
+  transition: color var(--duration-fast) ease;
 }
 
 /* Rows divided by hairlines: a dot, the sentence and its quieter rest, the time at the end. */
@@ -80,6 +82,7 @@ a.figure:hover .figureLabel {
 }
 
 a.row {
+  transition: background-color var(--duration-fast) ease;
 }
 
 a.row:hover {
@@ -192,10 +195,4 @@ a.row:focus-visible {
     font-size: var(--text-lg);
     line-height: var(--leading-lg);
   }
-}
-
-/* Right under the numbers, whose own rule is already there. */
-.figures + section:has(> h2) {
-  padding-top: 0;
-  border-top: 0;
 }

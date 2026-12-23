@@ -35,6 +35,9 @@ export interface OverviewViewProps {
   // null: the person can't see the server pool (it isn't shown).
   servers: readonly Server[] | null | undefined
   backups: readonly Backup[] | undefined
+  // The running Kubeify version; `instanceUpdates` when the person can see updates of the instance.
+  version?: string
+  instanceUpdates?: boolean
   now: number
   // Links to the pages that add the first project or server; left out without the permission.
   newProjectHref?: Route
@@ -82,16 +85,16 @@ function totals(projects: readonly Project[]) {
 }
 
 const projectColumns: Column<Project>[] = [
-  { key: "name", header: "Project", cell: (row) => <StackedCell primary={<span translate="no">{row.name}</span>} secondary={row.summary?.resources ? plural(row.summary.resources, "resource") : undefined} /> },
+  { key: "name", header: "Project", cell: (row) => <StackedCell primary={<span translate="no">{row.name}</span>} secondary={row.summary ? plural(row.summary.resources, "resource") : undefined} /> },
   {
     key: "status",
     header: "Status",
     cell: (row) => {
       const status = projectStatus(row.summary)
-      return status ? <Status tone={status.tone} label={status.label} /> : null
+      return status ? <Status tone={status.tone} label={status.label} /> : "—"
     },
   },
-  { key: "deployed", header: "Last deploy", cell: (row) => (row.summary?.last_deployed_at ? formatRelative(row.summary.last_deployed_at) : null), muted: true, align: "end", hideOnNarrow: true },
+  { key: "deployed", header: "Last deploy", cell: (row) => formatRelative(row.summary?.last_deployed_at), muted: true, align: "end", hideOnNarrow: true },
 ]
 
 // Worst first, then the most recently deployed.
@@ -100,7 +103,9 @@ function byAttention(a: Project, b: Project): number {
   return rank(b) - rank(a) || (b.summary?.last_deployed_at ?? "").localeCompare(a.summary?.last_deployed_at ?? "") || a.name.localeCompare(b.name)
 }
 
-export function AttentionList({ entries, now }: { entries: readonly AttentionEntry[]; now: number }) {
+export function AttentionList({ entries, now, loading = false }: { entries: readonly AttentionEntry[]; now: number; loading?: boolean }) {
+  if (loading) return <SkeletonLines lines={3} label="Loading what needs attention…" />
+  if (entries.length === 0) return <Status tone="success" label="Nothing needs attention." />
   return (
     <ul className={styles.list} data-attention-list="">
       {entries.map((entry) => (
@@ -132,12 +137,15 @@ function Line({ tone, children, href, time }: { tone: Tone; children: ReactNode;
 }
 
 // The org at a glance: counts, what needs attention, then each area with a link to its page. Everything links.
-export function OverviewView({ attention, attentionLoading = false, projects, deploys, servers, backups, now, newProjectHref, addServerHref }: OverviewViewProps) {
+export function OverviewView({ attention, attentionLoading = false, projects, deploys, servers, backups, version, instanceUpdates = false, now, newProjectHref, addServerHref }: OverviewViewProps) {
   const sum = projects ? totals(projects) : null
   const online = servers ? servers.filter((server) => server.status === "online").length : 0
   const problems = attention.filter((entry) => entry.tone === "danger").length
   const fresh = projects !== undefined && projects.length === 0 && (servers === null || (servers !== undefined && servers.length === 0))
   const ofKind = (...kinds: string[]) => attention.filter((entry) => kinds.includes(entry.kind ?? ""))
+  const release = ofKind("kubeify_update")[0]
+  const hostUpdates = ofKind("security_updates", "reboot_required", "host_update_failed", "auto_security_update_failed")
+  const certificates = ofKind("certificate_expired", "certificate_failed", "certificate_expiring", "certificate_renewal_failing")
   const backupProblems = attention.filter((entry) => entry.section === "/backups")
   const failedDeploys = ofKind("resource_failed", "deploy_failed").length
 
@@ -158,112 +166,147 @@ export function OverviewView({ attention, attentionLoading = false, projects, de
         <Figure value={attentionLoading ? "—" : String(attention.length)} label={`${attention.length === 1 ? "needs" : "need"} attention${problems ? `, ${problems} failing` : ""}`} tone={problems ? "danger" : attention.length ? "warning" : undefined} />
       </div>
 
-      {attention.length > 0 ? (
-        <Section id="attention" title="Needs attention">
-          <AttentionList entries={attention} now={now} />
-        </Section>
-      ) : null}
-
       {fresh ? (
         <EmptyState id="overview-empty" title="Nothing to show yet" action={newProjectHref ? { label: "Create a project", href: newProjectHref } : addServerHref ? { label: "Add a server", href: addServerHref } : undefined}>
           {servers !== null ? "Add a server, then create a project to deploy on it." : "Projects you can open will appear here."}
         </EmptyState>
-      ) : (
-        <>
-          <div className={styles.columns}>
-            <Section
-              id="projects"
-              title="Projects"
-              actions={
-                <Link href={"/projects" as Route} className="link muted">
-                  All projects
-                </Link>
-              }
-            >
-              <DataTable
-                label="Projects"
-                columns={projectColumns}
-                rows={[...(projects ?? [])].sort(byAttention).slice(0, PROJECT_ROWS)}
-                rowKey={(row) => row.id}
-                rowHref={(row) => `/projects/${row.id}` as Route}
-                loading={projects === undefined}
-                empty="Projects will appear here once one is created."
-                dense
-              />
-            </Section>
+      ) : null}
 
-            <Section id="deploys" title="Recent deploys" description={failedDeploys ? `${failedDeploys} failing` : undefined}>
-              {deploys === undefined ? (
-                <SkeletonLines lines={4} label="Loading deploys…" />
-              ) : deploys.length === 0 ? (
-                <p className={styles.quiet}>Deploys will appear here after the first one.</p>
-              ) : (
-                <ul className={styles.list} aria-label="Recent deploys">
-                  {deploys.slice(0, LIST_ROWS).map((deploy) => (
-                    <li key={deploy.id}>
-                      <div className={styles.row}>
-                        <StatusDot tone={deploy.tone ?? "idle"} className={styles.rowDot} />
-                        <span className={styles.rowText}>
-                          <span className={styles.rowTitle}>{deploy.text}</span>
-                          <span className={styles.rowDetail} translate="no">
-                            {deploy.project}
-                          </span>
-                        </span>
-                        {now ? <span className={styles.rowTime}>{formatRelative(deploy.at, now)}</span> : null}
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </Section>
-          </div>
+      <div className={styles.columns}>
+        <Section id="attention" title="Needs attention">
+          <AttentionList entries={attention} now={now} loading={attentionLoading} />
+        </Section>
 
-          {servers !== null ? (
-            <Section
-              id="servers"
-              title="Servers"
-              actions={
-                <Link href={"/servers" as Route} className="link muted">
-                  All servers
-                </Link>
-              }
-            >
-              <ServersTable servers={servers ?? []} loading={servers === undefined} now={now} empty={addServerHref ? "No servers yet. Add the first one on the Servers page." : "Servers will appear here once one is added."} hrefFor={serverHref} />
-            </Section>
-          ) : null}
+        <Section
+          id="projects"
+          title="Projects"
+          actions={
+            <Link href={"/projects" as Route} className="link muted">
+              All projects
+            </Link>
+          }
+        >
+          <DataTable
+            label="Projects"
+            columns={projectColumns}
+            rows={[...(projects ?? [])].sort(byAttention).slice(0, PROJECT_ROWS)}
+            rowKey={(row) => row.id}
+            rowHref={(row) => `/projects/${row.id}` as Route}
+            loading={projects === undefined}
+            empty="Projects will appear here once one is created."
+            dense
+          />
+        </Section>
+      </div>
 
-          <Section
-            id="backups"
-            title="Backups"
-            description={backupProblems.length ? `${backupProblems.length} ${backupProblems.length === 1 ? "needs" : "need"} attention` : undefined}
-            actions={
-              <Link href={backupRoutes.overview} className="link muted">
-                All backups
-              </Link>
-            }
-          >
-            {backups === undefined ? (
-              <SkeletonLines lines={4} label="Loading backups…" />
-            ) : backups.length === 0 ? (
-              <p className={styles.quiet}>Backups will appear here once a backup has run.</p>
-            ) : (
-              <ul className={styles.list} aria-label="Backups">
-                {backups.slice(0, LIST_ROWS).map((backup) => {
-                  const status = backupStatus(backup)
-                  return (
-                    <Line key={backup.id} tone={status.tone} href={backupRoutes.backup(backup.id)} time={now ? formatRelative(backup.finished_at ?? backup.created_at, now) : undefined}>
-                      <span className={styles.rowTitle}>
-                        <span translate="no">{backup.resource_name}</span>
+      <div className={styles.columns}>
+        <Section id="deploys" title="Recent deploys" description={failedDeploys ? `${failedDeploys} failing` : undefined}>
+          {deploys === undefined ? (
+            <SkeletonLines lines={4} label="Loading deploys…" />
+          ) : deploys.length === 0 ? (
+            <p className={styles.quiet}>Deploys will appear here after the first one.</p>
+          ) : (
+            <ul className={styles.list} aria-label="Recent deploys">
+              {deploys.slice(0, LIST_ROWS).map((deploy) => (
+                <li key={deploy.id}>
+                  <div className={styles.row}>
+                    <StatusDot tone={deploy.tone ?? "idle"} className={styles.rowDot} />
+                    <span className={styles.rowText}>
+                      <span className={styles.rowTitle}>{deploy.text}</span>
+                      <span className={styles.rowDetail} translate="no">
+                        {deploy.project}
                       </span>
-                      <span className={styles.rowDetail}>{status.label}</span>
-                    </Line>
-                  )
-                })}
-              </ul>
-            )}
-          </Section>
-        </>
-      )}
+                    </span>
+                    {now ? <span className={styles.rowTime}>{formatRelative(deploy.at, now)}</span> : null}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Section>
+
+        <Section
+          id="backups"
+          title="Backups"
+          description={backupProblems.length ? `${backupProblems.length} ${backupProblems.length === 1 ? "needs" : "need"} attention` : undefined}
+          actions={
+            <Link href={backupRoutes.overview} className="link muted">
+              All backups
+            </Link>
+          }
+        >
+          {backups === undefined ? (
+            <SkeletonLines lines={4} label="Loading backups…" />
+          ) : backups.length === 0 ? (
+            <p className={styles.quiet}>Backups will appear here once a backup has run.</p>
+          ) : (
+            <ul className={styles.list} aria-label="Backups">
+              {backups.slice(0, LIST_ROWS).map((backup) => {
+                const status = backupStatus(backup)
+                return (
+                  <Line key={backup.id} tone={status.tone} href={backupRoutes.backup(backup.id)} time={now ? formatRelative(backup.finished_at ?? backup.created_at, now) : undefined}>
+                    <span className={styles.rowTitle}>
+                      <span translate="no">{backup.resource_name}</span>
+                    </span>
+                    <span className={styles.rowDetail}>{status.label}</span>
+                  </Line>
+                )
+              })}
+            </ul>
+          )}
+        </Section>
+      </div>
+
+      {servers !== null ? (
+        <Section
+          id="servers"
+          title="Servers"
+          actions={
+            <Link href={"/servers" as Route} className="link muted">
+              All servers
+            </Link>
+          }
+        >
+          <ServersTable servers={servers ?? []} loading={servers === undefined} now={now} empty={addServerHref ? "No servers yet. Add the first one on the Servers page." : "Servers will appear here once one is added."} hrefFor={serverHref} />
+        </Section>
+      ) : null}
+
+      <Section id="maintenance" title="Updates and HTTPS certificates">
+        <ul className={styles.list} aria-label="Updates and HTTPS certificates">
+          {version ? (
+            <Line tone={release ? "warning" : "success"} href={instanceUpdates ? ("/settings/instance/updates" as Route) : undefined}>
+              <span className={styles.rowTitle}>
+                <span translate="no">Kubeify {version}</span>
+              </span>
+              {release || instanceUpdates ? <span className={styles.rowDetail}>{release ? release.title : "Up to date"}</span> : null}
+            </Line>
+          ) : null}
+          {servers === null ? null : hostUpdates.length === 0 ? (
+            <Line tone="success" href={"/servers" as Route}>
+              <span className={styles.rowTitle}>No security updates waiting or restarts needed</span>
+            </Line>
+          ) : (
+            hostUpdates.map((entry) => (
+              <Line key={entry.id} tone={entry.tone} href={entry.href}>
+                <span className={styles.rowTitle}>{entry.title}</span>
+                {entry.detail ? <span className={styles.rowDetail}>{entry.detail}</span> : null}
+              </Line>
+            ))
+          )}
+          {certificates.length === 0 ? (
+            <Line tone="success" href={"/settings/certificates" as Route}>
+              <span className={styles.rowTitle}>No HTTPS certificates expiring or failing</span>
+            </Line>
+          ) : (
+            certificates.map((entry) => (
+              <Line key={entry.id} tone={entry.tone} href={entry.href} time={entry.at && now ? formatRelative(entry.at, now) : undefined}>
+                <span className={styles.rowTitle}>{entry.title}</span>
+                {entry.detail ? <span className={styles.rowDetail}>{entry.detail}</span> : null}
+              </Line>
+            ))
+          )}
+        </ul>
+      </Section>
     </div>
   )
 }

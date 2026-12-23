@@ -9,7 +9,7 @@ import styles from "./save-bar.module.css"
 export interface SaveBarProps {
   // Something in the section changed. The Save and Discard buttons appear only then (and while saving).
   dirty: boolean
-  // The save is running: Save shows its spinner and nothing can be pressed twice.
+  // The save is running: Save shows the pending bar and nothing can be pressed twice.
   pending?: boolean
   // Resets the draft to what is saved. Leave it out where a reset isn't trivial: the row shows Save only.
   onDiscard?: () => void

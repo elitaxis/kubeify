@@ -1,74 +1,72 @@
-/* Fields (n90): the label above its control, the message and the hint under it. Every one-line control is the same box
-   (.ctl): --control-height tall, a 1px edge at 3:1, 6px corners, and the same states whatever is inside it. */
+/* Ruled controls (n74, n89): every field is the same squared cell. A field in a form is one cell: the label at the
+   top inside the frame, the value under it, hint and error under the cell. A control with no label (a toolbar
+   filter) is the same frame on one line. States are identical for every field type (hover, focus, filled,
+   invalid, disabled, read-only). Corners are square (--radius-* are 0). */
 
-/* ---- A field: label, control, error, hint ---- */
 .field {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
   align-content: start;
-  gap: var(--field-gap);
-  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   overflow-wrap: anywhere;
-}
-
-/* How wide the control is says what goes in it, on one grid: a form's column (--form-max), half of it, or a few
-   characters. The hint under it may run on to a readable line. */
-.field > :is(.ctl, .comboRow, .iconInput) {
-  max-width: var(--field-width, var(--form-max));
-}
-
-.field[data-width="xs"] {
-  --field-width: 7rem;
-}
-
-.field[data-width="sm"] {
-  --field-width: 10rem;
-}
-
-.field[data-width="md"] {
-  --field-width: calc((var(--form-max) - var(--space-4)) / 2);
-}
-
-.field[data-width="full"] {
-  --field-width: none;
-}
-
-.head {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
   min-width: 0;
+}
+
+/* Cell geometry. A cell is 52px tall: 1 + 7 + 16 (label) + 27 (value row with its bottom padding) + 1. */
+.cell {
+  --cell-inset: 0.75rem;
+  --cell-pad-top: 7px;
+  --cell-pad-bottom: 7px;
+  --cell-label-h: 1rem;
+  --cell-label-size: var(--text-xs);
+  --cell-value-size: var(--text-sm);
+  --cell-value-h: 1.25rem;
+  --cell-row-h: calc(var(--cell-value-h) + var(--cell-pad-bottom));
+  --cell-total: calc(2px + var(--cell-pad-top) + var(--cell-label-h) + var(--cell-row-h));
+  --cell-edge: var(--color-control-edge);
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+/* Signing in and setting up: a larger cell (label 13px, value 15px). */
+.cell:has(.ctl[data-size="lg"], .code[data-size="lg"]) {
+  --cell-inset: calc(var(--space-4) - 1px);
+  --cell-pad-top: var(--space-2);
+  --cell-pad-bottom: var(--space-2);
+  --cell-label-h: 1.5rem;
+  --cell-label-size: var(--text-sm);
+  --cell-value-size: var(--text-md);
+  --cell-value-h: 1.75rem;
+}
+
+/* Marks a focusable field control (text, select, number, token and code editors) for the cell and standalone frames. */
+.ctl {
+  box-sizing: border-box;
 }
 
 .label {
   justify-self: start;
-  color: var(--color-text);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-  line-height: var(--leading-sm);
-}
-
-.field[data-disabled] > .head > .label {
   color: var(--color-text-2);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-xs);
 }
 
-.optional {
+.label[data-disabled] {
   color: var(--color-text-3);
-  font-size: var(--text-xs);
-  line-height: var(--leading-xs);
+}
+
+.labelRow {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
 }
 
 .labelAside {
   margin-left: auto;
   color: var(--color-text-2);
-}
-
-/* A link in the label row keeps a 24px target without making the row taller. */
-.labelAside > :is(a, button) {
-  display: inline-flex;
-  align-items: center;
-  margin-block: -4px;
-  padding-block: 4px;
 }
 
 .description {
@@ -88,71 +86,208 @@
   display: none;
 }
 
-/* ---- The box every text-like control shares ---- */
-.ctl {
-  box-sizing: border-box;
-  width: 100%;
-  min-width: 0;
-  min-height: var(--control-height);
-  padding: 0 0.625rem;
-  border: 1px solid var(--color-control-edge);
-  border-radius: var(--radius-md);
+/* A field with something other than a framed control in it (a segmented control, a block to copy): the label
+   sits above it on the same grid, no frame. */
+.cell:not(:has(.ctl, .code)) > :is(.label, .labelRow) {
+  margin-bottom: var(--space-1);
+}
+
+/* ---- A framed cell: label inside at the top, value under it ---- */
+.cell:has(.ctl, .code) {
+  border: 1px solid var(--cell-edge);
   background: var(--color-surface);
+  transition: border-color var(--duration-fast) ease, box-shadow var(--duration-fast) ease;
+}
+
+.cell:has(.ctl, .code) > :is(.label, .labelRow) {
+  display: flex;
+  align-items: center;
+  min-height: var(--cell-label-h);
+  padding: var(--cell-pad-top) var(--cell-inset) 0;
+  box-sizing: content-box;
+  color: var(--color-text-2);
+  font-size: var(--cell-label-size);
+  line-height: var(--leading-xs);
+  transition: color var(--duration-fast) ease;
+}
+
+.cell:has(.ctl, .code) > .label {
+  justify-self: stretch;
+}
+
+/* A label in a cell never wraps (cells in a row stay the same height): one line, an ellipsis as a last resort. */
+.cell:has(.ctl, .code) > .label,
+.cell:has(.ctl, .code) > .labelRow > .label {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cell:has(.ctl, .code) > .labelRow > .label {
+  flex: 0 1 auto;
+}
+
+.cell:has(.ctl, .code) > .labelRow > .label {
+  color: inherit;
+  font-size: inherit;
+}
+
+/* The control fills the whole cell and the label sits on top of it, out of the way of the pointer, so the focusable
+   element itself is the click target (a full 52px, 56px on touch). Code editors and one-time codes keep the label
+   in its own row above their area; there the label covers the cell instead. */
+.cell:has(.ctl:not(.codeEditor)):not(:has(.codeEditor, .code)) > :is(.label, .labelRow) {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  right: 0;
+  left: 0;
+  pointer-events: none;
+}
+
+.cell:has(.ctl:not(.codeEditor)):not(:has(.codeEditor, .code)) > :is(.label, .labelRow) .labelAside {
+  pointer-events: auto;
+}
+
+.cell:has(.ctl:not(.codeEditor)):not(:has(.codeEditor, .code)) > .label::after,
+.cell:has(.ctl:not(.codeEditor)):not(:has(.codeEditor, .code)) > .labelRow > .label::after {
+  content: none;
+}
+
+.cell:has(.codeEditor, .code) > .label::after,
+.cell:has(.codeEditor, .code) > .labelRow > .label::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  cursor: text;
+}
+
+.cell:has(.ctl, .code) .labelAside {
+  position: relative;
+  z-index: 3;
+}
+
+/* A link in the label row keeps a 24px target without making the row taller. */
+.labelAside > :is(a, button) {
+  display: inline-flex;
+  align-items: center;
+  margin-block: -4px;
+  padding-block: 4px;
+}
+
+/* The control fills the rest of the cell, borderless. */
+.cell .ctl {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  min-height: calc(var(--cell-total) - 2px);
+  padding: calc(var(--cell-pad-top) + var(--cell-label-h)) var(--cell-inset) var(--cell-pad-bottom);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   color: var(--color-text);
-  font-size: var(--text-sm);
-  line-height: var(--leading-sm);
+  font-size: var(--cell-value-size);
+  line-height: var(--cell-value-h);
 }
 
-input.ctl,
-.selectTrigger {
-  height: var(--control-height);
+.cell input.ctl,
+.cell .selectTrigger {
+  height: calc(var(--cell-total) - 2px);
 }
 
-/* Signing in and setting up: a step larger. */
-.ctl[data-size="lg"] {
-  height: max(2.5rem, var(--control-height));
-  padding-inline: var(--space-3);
+/* Hover: frame text-2. */
+.cell:has(.ctl, .code):hover {
+  --cell-edge: var(--color-text-2);
+  z-index: 1;
 }
 
-.ctl:hover,
-:global([data-force="hover"]) .ctl {
-  border-color: var(--color-text-2);
+/* Focus (keyboard or typing) and an open select: a 2px ink frame drawn inside the cell's bounds, label full ink. */
+.cell:has(.ctl:focus-visible, .ctl[data-open], .ctl[aria-expanded="true"], .code:focus-within),
+:global([data-force="focus"]) .cell:has(.ctl, .code) {
+  --cell-edge: var(--color-ink);
+  z-index: 2;
+  box-shadow: inset 0 0 0 1px var(--color-ink);
 }
 
-/* Focus, and a select or combobox while it's open: a 2px ink ring over the edge, so nothing moves. */
-.ctl:is(:focus-visible, [data-open], [aria-expanded="true"]),
-:global([data-force="focus"]) .ctl {
-  border-color: var(--color-ink);
-  outline: 2px solid var(--color-ink);
-  outline-offset: -1px;
+.cell:has(.ctl:focus-visible, .ctl[data-open], .ctl[aria-expanded="true"], .code:focus-within) > :is(.label, .labelRow),
+:global([data-force="focus"]) .cell > :is(.label, .labelRow) {
+  color: var(--color-text);
 }
 
-.ctl:is([aria-invalid="true"], [data-invalid]),
-.field[data-invalid] .ctl {
-  border-color: var(--color-bad);
+:global([data-force="hover"]) .cell:has(.ctl, .code) {
+  --cell-edge: var(--color-text-2);
 }
 
-.ctl:is([aria-invalid="true"], [data-invalid]):focus-visible,
-.field[data-invalid] .ctl:is(:focus-visible, [data-open], [aria-expanded="true"]),
-:global([data-force="invalid-focus"]) .ctl {
-  outline-color: var(--color-bad);
+.cell .ctl:focus,
+.cell .ctl:focus-visible {
+  outline: none;
 }
 
-/* Disabled and read-only: no field to type in, so no field-like edge. Read-only text can still be selected. */
-.ctl:is(:disabled, [data-disabled], [readonly], [data-readonly]),
-.field[data-disabled] .ctl {
-  border-color: var(--color-border);
+/* Invalid: a red frame, 2px while focused; the message sits under the cell. */
+.field[data-invalid] .cell:has(.ctl, .code),
+.cell:has(.ctl[aria-invalid="true"]) {
+  --cell-edge: var(--color-bad);
+}
+
+.field[data-invalid] .cell:has(.ctl:focus-visible, .ctl[data-open], .ctl[aria-expanded="true"], .code:focus-within),
+.cell:has(.ctl[aria-invalid="true"]:focus-visible),
+:global([data-force="invalid-focus"]) .cell:has(.ctl, .code) {
+  --cell-edge: var(--color-bad);
+  box-shadow: inset 0 0 0 1px var(--color-bad);
+}
+
+/* Disabled: sunken ground, a quiet frame, no hover. Read-only is the same with selectable text. */
+.field[data-disabled] .cell:has(.ctl, .code),
+.cell:has(.ctl:disabled, .ctl[data-disabled], .ctl[readonly], .ctl[data-readonly]) {
+  --cell-edge: var(--color-border-strong);
   background: var(--color-bg-sunken);
+  box-shadow: none;
+}
+
+.field[data-disabled] .cell:has(.ctl, .code) > :is(.label, .labelRow),
+.cell:has(.ctl:disabled, .ctl[data-disabled], .ctl[readonly], .ctl[data-readonly]) > :is(.label, .labelRow) {
+  color: var(--color-text-2);
+}
+
+.field[data-disabled] .cell .ctl,
+.cell .ctl:disabled,
+.cell .ctl[data-disabled],
+.cell .ctl[readonly],
+.cell .ctl[data-readonly] {
+  background: transparent;
   color: var(--color-text-2);
   -webkit-text-fill-color: var(--color-text-2);
 }
 
-.ctl:is(:disabled, [data-disabled]),
-.field[data-disabled] .ctl {
+.field[data-disabled] .cell:has(.ctl, .code),
+.cell:has(.ctl:disabled, .ctl[data-disabled]) {
   cursor: not-allowed;
 }
 
-/* Autofill keeps the field's ground instead of the browser's tint. */
+.field[data-disabled] .cell .ctl,
+.cell .ctl:disabled,
+.cell .ctl[data-disabled] {
+  cursor: not-allowed;
+}
+
+.field[data-disabled] .cell > .label::after,
+.cell:has(.ctl:disabled, .ctl[data-disabled]) > .label::after,
+.cell:has(.ctl:disabled, .ctl[data-disabled]) > .labelRow > .label::after {
+  cursor: not-allowed;
+}
+
+.cell:has(.ctl[readonly], .ctl[data-readonly]) .ctl {
+  cursor: text;
+}
+
+.field[data-disabled] .cell:has(.ctl, .code):hover,
+.cell:has(.ctl:disabled, .ctl[data-disabled], .ctl[readonly], .ctl[data-readonly]):hover {
+  --cell-edge: var(--color-border-strong);
+}
+
+/* Autofill keeps the cell's ground instead of the browser's tint. */
 .ctl:autofill,
 .ctl:-webkit-autofill {
   box-shadow: inset 0 0 0 2.5rem var(--color-surface);
@@ -160,50 +295,138 @@ input.ctl,
   caret-color: var(--color-text);
 }
 
+/* ---- A control with no label (a filter, a search box): the same frame on one line ---- */
+.ctl:not(.cell *) {
+  width: 100%;
+  min-height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-control-edge);
+  border-radius: 0;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  transition:
+    border-color var(--duration-fast) ease,
+    box-shadow var(--duration-fast) ease;
+}
+
+input.ctl:not(.cell *),
+.selectTrigger:not(.cell *) {
+  height: var(--control-height);
+}
+
+.ctl:not(.cell *):hover,
+:global([data-force="hover"]) .ctl:not(.cell *) {
+  border-color: var(--color-text-2);
+}
+
+.ctl:not(.cell *):is(:focus-visible, [data-open], [aria-expanded="true"]),
+:global([data-force="focus"]) .ctl:not(.cell *) {
+  border-color: var(--color-ink);
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--color-ink);
+}
+
+.ctl:not(.cell *):is([aria-invalid="true"], [data-invalid]) {
+  border-color: var(--color-bad);
+}
+
+.ctl:not(.cell *):is([aria-invalid="true"], [data-invalid]):focus-visible {
+  box-shadow: inset 0 0 0 1px var(--color-bad);
+}
+
+.ctl:not(.cell *):is(:disabled, [data-disabled], [readonly], [data-readonly]) {
+  border-color: var(--color-border-strong);
+  background: var(--color-bg-sunken);
+  color: var(--color-text-2);
+  -webkit-text-fill-color: var(--color-text-2);
+  box-shadow: none;
+}
+
+.ctl:not(.cell *):is(:disabled, [data-disabled]) {
+  cursor: not-allowed;
+}
+
+/* Text */
 .control[data-mono],
-.codeEditor[data-mono],
+.codeEditor,
 .tokenEditor,
 .comboInput[data-mono] {
   font-family: var(--font-mono);
   font-size: var(--text-mono);
 }
 
-.control::-webkit-search-cancel-button {
-  display: none;
+.cell .control[data-mono],
+.cell .codeEditor,
+.cell .tokenEditor,
+.cell .comboInput[data-mono] {
+  font-size: var(--text-mono);
+  line-height: var(--cell-value-h);
 }
 
-/* ---- Code, configuration and pasted text ---- */
+/* Code and configuration fields: the label row on top, separated from the code area by a hairline. */
 .codeEditor {
+  composes: ctl;
   display: block;
-  height: auto;
-  min-height: 4.5rem;
-  padding-block: 0.4375rem;
+  min-width: 0;
+  min-height: var(--editor-height, 6rem);
+  line-height: var(--leading-sm);
   tab-size: 2;
   resize: vertical;
 }
 
-/* ---- Select ---- */
+.cell .codeEditor {
+  height: auto;
+  min-height: var(--editor-height, 6rem);
+  padding: var(--space-3) var(--cell-inset);
+  border-top: 1px solid var(--color-border);
+  line-height: var(--leading-sm);
+}
+
+.cell:has(.codeEditor) > :is(.label, .labelRow) {
+  padding-bottom: var(--space-2);
+}
+
+.codeEditor:not(.cell *) {
+  padding: var(--space-3);
+  height: auto;
+  min-height: var(--editor-height, 6rem);
+}
+
+/* Select */
 .selectTrigger {
   display: inline-flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: var(--space-2);
-  padding-right: var(--space-2);
-  font-family: inherit;
+  min-width: 0;
+  font: inherit;
   text-align: start;
   cursor: pointer;
+}
+
+.selectTrigger:not(.cell *) {
+  align-items: center;
+  padding-right: var(--space-2);
+}
+
+.cell .selectTrigger {
+  font-size: var(--cell-value-size);
+  line-height: var(--cell-value-h);
 }
 
 .selectTrigger [data-placeholder] {
   color: var(--color-text-3);
 }
 
-.selectTrigger svg,
-.comboTrigger svg {
+.selectTrigger svg {
   flex: none;
-  width: 0.875rem;
-  height: 0.875rem;
   color: var(--color-text-3);
+}
+
+.cell .selectTrigger svg {
+  margin-top: calc((var(--cell-value-h) - 1rem) / 2);
 }
 
 .selectTrigger > :first-child {
@@ -213,30 +436,30 @@ input.ctl,
   white-space: nowrap;
 }
 
-/* ---- Popups (select, combobox, token menus) ---- */
+/* Popups (select, combobox, menus, token menus): square, a strong edge, a 1px gap under the cell. */
 .popup {
   z-index: 60;
   min-width: min(var(--anchor-width), calc(100vw - 2rem));
   max-width: calc(100vw - 2rem);
   max-height: min(20rem, var(--available-height));
   margin: 0;
-  padding: var(--space-1);
+  padding: 0;
   overflow-y: auto;
   border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: var(--color-surface);
   box-shadow: var(--shadow-float);
   overscroll-behavior: contain;
   transform-origin: var(--transform-origin);
   transition:
-    opacity var(--duration-fast) var(--ease-out),
-    scale var(--duration-fast) var(--ease-out);
+    opacity var(--duration-fast) ease,
+    scale var(--duration-fast) ease;
 }
 
 .popup[data-starting-style],
 .popup[data-ending-style] {
   opacity: 0;
-  scale: 0.98;
+  scale: 0.99;
 }
 
 .option {
@@ -244,10 +467,10 @@ input.ctl,
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  min-height: 1.75rem;
-  padding: var(--space-1) var(--space-2);
+  min-height: 2rem;
+  padding: var(--space-1) var(--space-3);
   overflow-wrap: anywhere;
-  border-radius: var(--radius-sm);
+  border-radius: 0;
   color: var(--color-text);
   cursor: pointer;
 }
@@ -266,88 +489,149 @@ input.ctl,
 }
 
 .optionCheck {
-  display: block;
   width: 0.875rem !important;
   height: 0.875rem !important;
 }
 
-/* ---- Number: as wide as a number, with a quiet unit at the end ---- */
+/* Number field: the value on the left like any field; the steppers at the right end, split by hairlines. */
 .numberGroup {
+  --stepper: 1.75rem;
   position: relative;
   display: block;
-  width: 7rem;
-  max-width: 100%;
+  width: 100%;
 }
 
-.numberGroup .control,
-.comboRow .control {
-  display: block;
+.numberGroup:not(.cell *) {
+  width: 8.5rem;
 }
 
-.numberGroup:has(.unit) {
-  width: max(7rem, calc(var(--unit-chars, 2) * 1ch + 4.5rem));
+.numberGroup .control {
+  padding-right: calc(var(--stepper) * 2 + var(--space-3));
 }
 
+/* A quiet unit after the value, just left of the steppers; the value's padding leaves room for it. */
 .numberGroup:has(.unit) .control {
-  padding-right: calc(var(--unit-chars, 2) * 1ch + 1rem);
+  padding-right: calc(var(--stepper) * 2 + var(--space-3) + var(--unit-chars, 2) * 1ch + var(--space-2));
 }
 
 .unit {
   position: absolute;
-  inset-block: 0;
-  right: 0.625rem;
-  display: flex;
-  align-items: center;
+  z-index: 2;
+  right: calc(var(--stepper) * 2 + var(--space-3));
+  bottom: var(--cell-pad-bottom, 0);
   color: var(--color-text-3);
-  font-size: var(--text-sm);
+  font-size: var(--cell-value-size, var(--text-sm));
+  line-height: var(--cell-value-h, var(--control-height));
   white-space: nowrap;
   pointer-events: none;
 }
 
-/* Where stepping is how people use it (copies): − and + at the end, inside the same box. */
-.numberGroup:has(.stepper) {
-  --stepper: 1.75rem;
-  width: 8rem;
+.numberGroup:not(.cell *) .unit {
+  bottom: 0;
 }
 
-.numberGroup:has(.stepper) .control {
-  padding-right: calc(var(--stepper) * 2 + var(--space-2));
+/* The value always has room for five digits. When the unit, the value and the steppers don't fit in a number's
+   cell, the unit goes (never overlaps). Sizes: short (MB, %), medium (cores, seconds), long (per second). */
+.field:not([data-fit]):has(> .cell .numberGroup) {
+  container: numcell / inline-size;
 }
 
-.numberGroup:has(.stepper):has(.unit) {
-  width: calc(var(--unit-chars, 2) * 1ch + 7.5rem);
+@container numcell (max-width: 10rem) {
+  .unit[data-len="s"] {
+    display: none;
+  }
+
+  .numberGroup:has(.unit[data-len="s"]) .control {
+    padding-right: calc(var(--stepper) * 2 + var(--space-3));
+  }
 }
 
-.numberGroup:has(.stepper):has(.unit) .control {
-  padding-right: calc(var(--stepper) * 2 + var(--unit-chars, 2) * 1ch + 1rem);
+@container numcell (max-width: 12rem) {
+  .unit[data-len="m"] {
+    display: none;
+  }
+
+  .numberGroup:has(.unit[data-len="m"]) .control {
+    padding-right: calc(var(--stepper) * 2 + var(--space-3));
+  }
 }
 
-.numberGroup:has(.stepper) .unit {
-  right: calc(var(--stepper) * 2 + var(--space-2));
+@container numcell (max-width: 14rem) {
+  .unit[data-len="l"] {
+    display: none;
+  }
+
+  .numberGroup:has(.unit[data-len="l"]) .control {
+    padding-right: calc(var(--stepper) * 2 + var(--space-3));
+  }
+}
+
+/* Phones and touch: the steppers are 44px each, so the unit needs more room. */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  @container numcell (max-width: 12rem) {
+    .unit[data-len="s"] {
+      display: none;
+    }
+
+    .numberGroup:has(.unit[data-len="s"]) .control {
+      padding-right: calc(var(--stepper) * 2 + var(--space-3));
+    }
+  }
+
+  @container numcell (max-width: 13.5rem) {
+    .unit[data-len="m"] {
+      display: none;
+    }
+
+    .numberGroup:has(.unit[data-len="m"]) .control {
+      padding-right: calc(var(--stepper) * 2 + var(--space-3));
+    }
+  }
+
+  @container numcell (max-width: 15.5rem) {
+    .unit[data-len="l"] {
+      display: none;
+    }
+
+    .numberGroup:has(.unit[data-len="l"]) .control {
+      padding-right: calc(var(--stepper) * 2 + var(--space-3));
+    }
+  }
+}
+
+.cell .numberGroup {
+  position: static;
+}
+
+/* The label stops short of the steppers. */
+.cell:has(.numberGroup) > :is(.label, .labelRow) {
+  padding-right: 4.25rem;
 }
 
 .stepper {
   position: absolute;
-  z-index: 1;
-  top: 2px;
-  bottom: 2px;
-  display: inline-grid;
-  place-items: center;
+  z-index: 3;
+  top: 0;
+  bottom: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: var(--stepper);
   padding: 0;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-left: 1px solid var(--color-border);
   background: transparent;
   color: var(--color-text-2);
   cursor: pointer;
+  transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
 }
 
 .stepper:first-of-type {
-  right: calc(var(--stepper) + 2px);
+  right: var(--stepper);
 }
 
 .stepper:last-of-type {
-  right: 2px;
+  right: 0;
 }
 
 .stepper:hover:not([data-disabled]) {
@@ -360,6 +644,7 @@ input.ctl,
 }
 
 .stepper:focus-visible {
+  outline: 2px solid var(--color-focus);
   outline-offset: -2px;
 }
 
@@ -373,12 +658,25 @@ input.ctl,
   height: 0.875rem;
 }
 
-/* ---- Tokens (variable references, labels) ---- */
+/* The group sits inside a standalone control's frame: the steppers take the frame's height. */
+.numberGroup:not(.cell *) .stepper:first-of-type {
+  right: calc(var(--stepper) - 1px);
+}
+
+/* Token inputs (variable references, labels) */
 .tokenEditor {
-  padding-block: 0.3125rem;
-  line-height: 1.25rem;
+  min-height: calc(var(--cell-total, var(--control-height)) - 2px);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.tokenEditor:not(.cell *) {
+  padding: 5px var(--space-3);
+  line-height: 1.25rem;
+}
+
+.cell .tokenEditor {
+  padding-top: calc(var(--cell-pad-top) + var(--cell-label-h));
 }
 
 .tokenEditor[data-empty]::before {
@@ -392,12 +690,13 @@ input.ctl,
   align-items: center;
   margin: 0 1px;
   padding: 0 var(--space-1);
-  border-radius: var(--radius-xs);
-  background: var(--color-fill-current);
+  border: 1px solid var(--color-border-strong);
+  border-radius: 0;
+  background: var(--color-bg-sunken);
   color: var(--color-text);
   font-family: var(--font-mono);
   font-size: var(--text-mono);
-  line-height: 1.25rem;
+  line-height: 1.125rem;
   white-space: nowrap;
 }
 
@@ -408,7 +707,7 @@ input.ctl,
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--color-text-2);
+  color: var(--color-text-3);
   cursor: pointer;
 }
 
@@ -426,7 +725,11 @@ input.ctl,
   outline-offset: 1px;
 }
 
-/* ---- Search: the icon sits at the start ---- */
+.control::-webkit-search-cancel-button {
+  display: none;
+}
+
+/* A search box: the icon sits at the start of the frame. */
 .iconInput {
   position: relative;
   display: flex;
@@ -436,16 +739,23 @@ input.ctl,
 
 .iconInput > svg {
   position: absolute;
-  z-index: 1;
-  left: 0.625rem;
-  width: 0.875rem;
-  height: 0.875rem;
+  z-index: 2;
+  left: 10px;
   color: var(--color-text-3);
   pointer-events: none;
 }
 
-.iconInput .control {
-  padding-left: 2rem;
+.iconInput .control:not(.cell *) {
+  padding-left: 2.25rem;
+}
+
+.cell .iconInput > svg {
+  bottom: calc(var(--cell-pad-bottom) + (var(--cell-value-h) - 1rem) / 2);
+  left: var(--cell-inset);
+}
+
+.cell .iconInput .control {
+  padding-left: calc(var(--cell-inset) + 1.5rem);
 }
 
 /* ---- Combobox ---- */
@@ -457,11 +767,12 @@ input.ctl,
 }
 
 .comboInput {
-  padding-right: var(--control-height);
+  padding-right: calc(var(--control-height) + var(--space-1));
 }
 
 .comboTrigger {
   position: absolute;
+  z-index: 3;
   top: 0;
   right: 0;
   display: inline-grid;
@@ -470,226 +781,68 @@ input.ctl,
   height: var(--control-height);
   padding: 0;
   border: 0;
+  border-radius: 0;
   background: transparent;
+  color: var(--color-text-3);
   cursor: pointer;
 }
 
-.comboTrigger:hover svg {
+.cell .comboRow {
+  position: static;
+}
+
+.cell .comboInput {
+  padding-right: calc(var(--control-height) + var(--space-1));
+}
+
+.cell .comboTrigger {
+  top: 0;
+  bottom: 0;
+  height: auto;
+  place-items: start center;
+  padding-top: calc(var(--cell-pad-top) + var(--cell-label-h) + (var(--cell-value-h) - 1rem) / 2);
+}
+
+.comboTrigger:hover {
   color: var(--color-text);
 }
 
 .comboTrigger:focus-visible {
-  border-radius: var(--radius-md);
+  outline: 2px solid var(--color-focus);
   outline-offset: -2px;
 }
 
-/* ---- One-time code: six boxes of the same family ---- */
-.code {
-  justify-self: start;
-  min-width: 0;
-  max-width: 100%;
+.comboTrigger svg {
+  width: 1rem;
+  height: 1rem;
 }
 
-.codeGroup {
-  display: flex;
-  gap: var(--space-2);
-}
-
-.codeSlot {
-  display: grid;
-  flex: 0 1 2.5rem;
-  place-items: center;
-  width: 2.5rem;
-  min-width: 0;
-  height: 2.75rem;
-  border: 1px solid var(--color-control-edge);
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
-  font-family: var(--font-mono);
-  font-size: var(--text-md);
-}
-
-:global([data-force="hover"]) .codeSlot,
-.code:hover .codeSlot {
-  border-color: var(--color-text-2);
-}
-
-.codeSlot[data-active],
-:global([data-force="focus"]) .codeSlot:first-child {
-  border-color: var(--color-ink);
-  outline: 2px solid var(--color-ink);
-  outline-offset: -1px;
-}
-
-.codeSlot[data-fake-caret]::after {
-  content: "";
-  width: 1px;
-  height: 1.125rem;
-  background: var(--color-text);
-  animation: caret 1s step-end infinite;
-}
-
-.field[data-invalid] .codeSlot {
-  border-color: var(--color-bad);
-  outline-color: var(--color-bad);
-}
-
-.field[data-disabled] .codeSlot {
-  border-color: var(--color-border);
-  background: var(--color-bg-sunken);
-  color: var(--color-text-2);
-  cursor: not-allowed;
-}
-
-@keyframes caret {
-  50% {
-    opacity: 0;
-  }
-}
-
-/* ---- Segmented: pick one. A sunken trough with the choice raised out of it, so it reads as neither a button nor a
-   tab. The raised piece's edge is what marks the choice (3:1), not only its fill. ---- */
-.segmented {
-  position: relative;
-  justify-self: start;
-  align-self: start;
-  display: inline-flex;
-  max-width: 100%;
-  height: var(--control-height);
-  padding: 2px;
-  border-radius: var(--radius-md);
-  background: var(--color-track);
-  box-shadow: inset 0 0 0 1px var(--color-border);
-}
-
-.segment {
-  position: relative;
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  min-height: 0;
-  padding: 0 0.6875rem;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-2);
-  font: inherit;
-  font-weight: var(--weight-medium);
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.segment:hover:not([data-disabled]) {
-  color: var(--color-text);
-}
-
-.segment[data-checked] {
-  border-color: var(--color-control-edge);
-  background: var(--color-raised);
-  color: var(--color-text);
-}
-
-.segment:active:not([data-disabled], [data-checked]) {
-  background: var(--color-fill-current);
-}
-
-.segment:focus-visible,
-:global([data-force="focus"]) .segment[data-checked] {
-  z-index: 1;
-  outline: 2px solid var(--color-focus);
-  outline-offset: 1px;
-}
-
-:global([data-force="hover"]) .segment {
-  color: var(--color-text);
-}
-
-.segment[data-disabled] {
-  color: var(--color-text-3);
-  cursor: not-allowed;
-}
-
-.segment[data-disabled][data-checked] {
-  border-color: var(--color-border-strong);
-  background: transparent;
-  color: var(--color-text-2);
-}
-
-/* Options that don't fit on one line stack as full-width rows (set by Segmented). */
-.segmented[data-stacked] {
-  display: flex;
-  flex-direction: column;
-  align-self: stretch;
-  justify-self: stretch;
-  gap: 2px;
-  height: auto;
-}
-
-.segmented[data-stacked] .segment {
-  justify-content: flex-start;
-  min-height: calc(var(--control-height) - 2px);
-  white-space: normal;
-  text-align: start;
-}
-
-/* ---- Switch, checkbox, radio: the whole row toggles ---- */
-.switchField,
-.checkField {
-  position: relative;
-}
-
-/* The label covers its row, so the space around the words and the description toggle too. The control itself and any
-   link in the description stay above it. */
-.switchField > .label::after,
-.checkLabel::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  cursor: pointer;
-}
-
-.switchField[data-disabled] > .label::after,
-.checkField[data-disabled] .checkLabel::after {
-  cursor: not-allowed;
-}
-
-:is(.switchField, .checkField) :is(.switch, .checkbox, .radio),
-:is(.switchField, .checkField) .description :is(a, button) {
-  position: relative;
-  z-index: 1;
-}
-
+/* ---- Switch ---- */
 .switchField {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  align-content: start;
   align-items: center;
-  /* A switch stays within reach of its words, however wide the page's column is. */
-  max-width: var(--form-max);
-  gap: 2px var(--space-5);
+  gap: var(--space-1) var(--space-5);
 }
 
-.switchField > .label {
+.switchField .label {
   grid-row: 1;
   grid-column: 1;
-  cursor: pointer;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
 }
 
-.switchField > .description {
+.switchField .description {
   grid-row: 2;
   grid-column: 1;
 }
 
-.switchField > .switch {
-  grid-row: 1;
+.switchField .switch {
+  grid-row: 1 / span 2;
   grid-column: 2;
-}
-
-.switchField[data-disabled] > .label,
-.checkField[data-disabled] .checkLabel {
-  color: var(--color-text-3);
-  cursor: not-allowed;
+  align-self: start;
+  margin-top: 2px;
 }
 
 .switch {
@@ -697,27 +850,31 @@ input.ctl,
   display: inline-flex;
   flex: none;
   align-items: center;
-  width: 1.875rem;
-  height: 1.125rem;
+  width: 1.75rem;
+  height: 1rem;
   padding: 2px;
   border: 0;
-  border-radius: var(--radius-full);
+  border-radius: 0;
   background: var(--color-control-edge);
   cursor: pointer;
+  transition: background-color var(--duration-base) ease;
 }
 
-.switch:hover:not([data-disabled]),
-.switchField:hover .switch:not([data-disabled], [data-checked]),
-:global([data-force="hover"]) .switch:not([data-disabled], [data-checked]) {
-  background: var(--color-text-2);
+.switch:hover:not([data-disabled]) {
+  background: var(--color-ink);
 }
 
-.switch[data-checked]:not([data-disabled]) {
+.switch[data-checked] {
   background: var(--color-ink);
 }
 
 .switch[data-checked]:hover:not([data-disabled]) {
   background: var(--color-ink-hover);
+}
+
+.switch:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
 }
 
 .switch[data-disabled] {
@@ -731,9 +888,9 @@ input.ctl,
 
 .thumb {
   display: block;
-  width: 0.875rem;
-  height: 0.875rem;
-  border-radius: 50%;
+  width: 0.75rem;
+  height: 0.75rem;
+  border-radius: 0;
   background: var(--color-surface);
   transition: translate var(--duration-base) var(--ease-out);
 }
@@ -751,25 +908,198 @@ input.ctl,
   translate: -0.75rem 0;
 }
 
+/* ---- Segmented: cells divided by hairlines in one 1px frame; the chosen cell is full ink on the hover fill with
+   the same 2px ink rule along its bottom edge as tabs and the code field ---- */
+.segmented {
+  position: relative;
+  justify-self: start;
+  align-self: start;
+  display: inline-flex;
+  max-width: 100%;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  height: var(--control-height);
+  border: 1px solid var(--color-control-edge);
+  border-radius: 0;
+  background: var(--color-surface);
+}
+
+.segment {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: calc(var(--control-height) - 2px);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--color-text-2);
+  font: inherit;
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+
+.segment + .segment {
+  border-left: 1px solid var(--color-border);
+}
+
+.segment {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* Options that don't fit on one line stack as full-width rows split by hairlines (set by Segmented). */
+.segmented[data-stacked] {
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+  justify-self: stretch;
+  width: 100%;
+  height: auto;
+}
+
+.segmented[data-stacked] .segment {
+  flex: 0 0 auto;
+  justify-content: flex-start;
+  width: 100%;
+  min-height: var(--control-height);
+  padding-inline: var(--space-3);
+  white-space: normal;
+  text-align: start;
+}
+
+.segmented[data-stacked] .segment + .segment {
+  border-top: 1px solid var(--color-border);
+  border-left: 0;
+}
+
+.segment:hover:not([data-disabled]),
+.segment[data-checked] {
+  color: var(--color-text);
+}
+
+.segment[data-checked] {
+  background: var(--color-fill-hover);
+  box-shadow: inset 0 -2px 0 var(--color-ink);
+}
+
+.segment:active:not([data-disabled]) {
+  background: var(--color-fill-current);
+}
+
+.segment:focus-visible {
+  z-index: 1;
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.segment[data-disabled] {
+  color: var(--color-text-3);
+  cursor: not-allowed;
+}
+
+.segmented:has(.segment:hover:not([data-disabled])),
+:global([data-force="hover"]) .segmented {
+  border-color: var(--color-text-2);
+}
+
+/* ---- One-time code: the digits are columns of the cell, split by hairlines ---- */
+.code {
+  position: relative;
+  z-index: 1;
+  justify-self: stretch;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: var(--space-1);
+  border-top: 1px solid var(--color-border);
+}
+
+.codeGroup {
+  display: flex;
+  gap: 0;
+}
+
+.codeSlot {
+  position: relative;
+  display: grid;
+  flex: 1 1 0;
+  place-items: center;
+  min-width: 0;
+  height: 3rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: var(--text-lg);
+  transition: background-color var(--duration-fast) ease, box-shadow var(--duration-fast) ease;
+}
+
+.codeSlot + .codeSlot {
+  border-left: 1px solid var(--color-border);
+}
+
+.codeSlot[data-active] {
+  background: var(--color-fill-hover);
+  box-shadow: inset 0 -2px 0 var(--color-ink);
+}
+
+.codeSlot[data-fake-caret]::after {
+  content: "";
+  width: 1px;
+  height: 1.25rem;
+  background: var(--color-text);
+  animation: caret 1s step-end infinite;
+}
+
+.field[data-invalid] .codeSlot[data-active] {
+  box-shadow: inset 0 -2px 0 var(--color-bad);
+}
+
+.field[data-disabled] .codeSlot {
+  color: var(--color-text-2);
+  cursor: not-allowed;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .codeSlot[data-fake-caret]::after {
+    animation: none;
+  }
+}
+
+@keyframes caret {
+  50% {
+    opacity: 0;
+  }
+}
+
+/* ---- Checkbox and radio: the same 3:1 edge, hover ink edge, on = ink ---- */
 .checkField {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  align-content: start;
   align-items: start;
-  gap: var(--space-2);
+  gap: var(--space-2) var(--space-3);
 }
 
 .checkText {
   display: grid;
-  gap: 2px;
-  min-width: 0;
+  gap: var(--space-1);
   overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .checkLabel {
   justify-self: start;
   color: var(--color-text);
   cursor: pointer;
+}
+
+.checkField[data-disabled] .checkLabel {
+  color: var(--color-text-3);
+  cursor: not-allowed;
 }
 
 .checkbox,
@@ -781,20 +1111,22 @@ input.ctl,
   margin-top: 2px;
   padding: 0;
   border: 1px solid var(--color-control-edge);
-  border-radius: var(--radius-sm);
+  border-radius: 0;
   background: var(--color-surface);
   color: var(--color-ink-text);
   cursor: pointer;
+  transition:
+    background-color var(--duration-fast) ease,
+    border-color var(--duration-fast) ease;
+}
+
+.checkbox:hover:not([data-disabled]),
+.radio:hover:not([data-disabled]) {
+  border-color: var(--color-ink);
 }
 
 .radio {
   border-radius: 50%;
-}
-
-.checkField:hover :is(.checkbox, .radio):not([data-disabled]),
-:is(.checkbox, .radio):hover:not([data-disabled]),
-:global([data-force="hover"]) :is(.checkbox, .radio):not([data-disabled]) {
-  border-color: var(--color-ink);
 }
 
 .checkbox[data-checked],
@@ -804,7 +1136,8 @@ input.ctl,
   background: var(--color-ink);
 }
 
-:global([data-force="focus"]) :is(.switch, .checkbox, .radio) {
+.checkbox:focus-visible,
+.radio:focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: 2px;
 }
@@ -817,7 +1150,8 @@ input.ctl,
   cursor: not-allowed;
 }
 
-.checkbox[data-disabled]:is([data-checked], [data-indeterminate]),
+.checkbox[data-disabled][data-checked],
+.checkbox[data-disabled][data-indeterminate],
 .radio[data-disabled][data-checked] {
   background: var(--color-fill-current);
 }
@@ -846,7 +1180,26 @@ input.ctl,
 
 .radioGroup {
   display: grid;
-  gap: var(--space-2);
+  gap: var(--space-3);
+}
+
+/* The gallery forces these states with data-force on a wrapper; nothing else sets it. */
+:global([data-force="hover"]) .switch:not([data-disabled], [data-checked]) {
+  background: var(--color-ink);
+}
+
+:global([data-force="hover"]) :is(.checkbox, .radio):not([data-disabled]) {
+  border-color: var(--color-ink);
+}
+
+:global([data-force="focus"]) :is(.switch, .checkbox, .radio) {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+:global([data-force="focus"]) .segment[data-checked] {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
 }
 
 /* A file picker is a label drawn as a button; its hidden input takes the keyboard focus. */
@@ -855,8 +1208,59 @@ input.ctl,
   outline-offset: 2px;
 }
 
-/* ---- Fields side by side: each as wide as what it holds; a button beside them lines up with the controls, not
-   their labels ---- */
+/* ---- Groups: cells that share their borders (sign-in pages, a host and its port) ---- */
+.group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.group[data-direction="row"] {
+  display: flex;
+}
+
+.group > .field {
+  min-width: 0;
+}
+
+.group[data-direction="row"] > .field {
+  flex: 1 1 0;
+}
+
+.group[data-direction="row"] > .field[data-fit] {
+  flex: 0 0 auto;
+}
+
+.group > .field {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.group:not([data-direction="row"]) > .field + .field > .cell {
+  margin-top: -1px;
+}
+
+.group[data-direction="row"] > .field + .field > .cell {
+  margin-left: -1px;
+}
+
+/* Inside a group the hint and error sit in the cell's frame. */
+.cellNote {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  padding: 0 var(--cell-inset) var(--space-2);
+}
+
+.cellNote:empty {
+  display: none;
+}
+
+.cellNote .description,
+.cellNote .error {
+  max-width: none;
+}
+
+/* ---- A row of fields: equal heights, tops and bottoms aligned; an action beside a cell lines up with the cell's
+   bottom edge, not its label ---- */
 .fieldRow {
   display: flex;
   flex-wrap: wrap;
@@ -868,35 +1272,53 @@ input.ctl,
   flex: 1 1 10rem;
 }
 
-.fieldRow > .field:is([data-width="xs"], [data-width="sm"]) {
-  flex: 0 1 var(--field-width);
-}
-
-.fieldRow > .field[data-width="md"] {
-  flex: 0 1 calc((100% - var(--space-4)) / 2);
-}
-
-.fieldRow > .field:has(.numberGroup) {
+.fieldRow > .field[data-fit] {
   flex: 0 0 auto;
+}
+
+/* A number's cell is 13rem wide, wider when its own label needs it (never clipped), and never wider than the form
+   (a parent can set --number-cell-width so cells in a pair share one width):
+   a unit would float far from its value in a wide cell. Cells that share a row, or a group, take their share. */
+.field:has(> .cell .numberGroup) {
+  width: var(--number-cell-width, max(13rem, calc(var(--label-ch, 12) * 0.5rem + 6rem)));
   max-width: 100%;
 }
 
-/* A number whose hint is a sentence takes half the row, so the sentence reads as one. */
-.fieldRow > .field[data-sentence]:has(.numberGroup) {
-  flex: 0 1 calc((100% - var(--space-4)) / 2);
+.fieldRow > .field:has(> .cell .numberGroup),
+.group[data-direction="row"] > .field:has(> .cell .numberGroup) {
+  width: auto;
+  max-width: none;
 }
 
-/* A hint wraps under its number instead of pushing the next field away. */
-.fieldRow > .field:has(.numberGroup) > :is(.description, .error) {
-  width: 0;
-  min-width: 100%;
+/* In a row a number's cell is never narrower than its label and the steppers need, so the row wraps instead of
+   clipping the label. */
+.fieldRow > .field:has(> .cell .numberGroup) {
+  min-width: min(100%, max(8rem, calc(var(--label-ch, 12) * 0.5rem + 5.5rem)));
+}
+
+/* On a phone the steppers are 44px each, so the cell is wider to keep room for five digits and a unit. */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .field:has(> .cell .numberGroup) {
+    width: var(--number-cell-width, max(15rem, calc(var(--label-ch, 12) * 0.5rem + 6rem)));
+  }
+
+  .fieldRow > .field:has(> .cell .numberGroup),
+  .group[data-direction="row"] > .field:has(> .cell .numberGroup) {
+    width: auto;
+  }
+
+  /* Five digits, two 44px steppers and the cell's padding. */
+  .fieldRow > .field:has(> .cell .numberGroup) {
+    min-width: min(100%, max(10rem, calc(var(--label-ch, 12) * 0.5rem + 5.5rem)));
+  }
 }
 
 .fieldRow > :not(.field) {
   flex: none;
-  margin-top: var(--field-label);
+  margin-top: calc(var(--cell-height) - var(--control-height));
 }
 
+/* ---- A form's fields, 16px apart ---- */
 .stack {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -906,66 +1328,38 @@ input.ctl,
 /* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size) and values are 16px, so
    iOS doesn't zoom in. */
 @media (max-width: 56.25rem), (pointer: coarse) {
-  .ctl,
-  .control[data-mono],
-  .codeEditor[data-mono],
-  .tokenEditor,
-  .comboInput[data-mono] {
+  .cell {
+    --cell-value-size: 1rem;
+    --cell-value-h: 1.5rem;
+  }
+
+  .cell:has(.ctl[data-size="lg"], .code[data-size="lg"]) {
+    --cell-value-h: 1.75rem;
+  }
+
+  .ctl:not(.cell *) {
     font-size: 1rem;
   }
 
-  .field:not([data-width="xs"]) {
-    --field-width: none;
-  }
-
-  /* Side by side only where both values fit. */
-  .fieldRow > .field:not([data-width="xs"], [data-width="sm"], :has(.numberGroup)) {
-    flex: 1 1 14rem;
-  }
-
-  .tokenEditor {
-    padding-block: 0.6875rem;
-  }
-
-  .iconInput .control {
-    padding-left: 2.25rem;
-  }
-
-  .unit {
+  .cell .control[data-mono],
+  .cell .codeEditor,
+  .cell .tokenEditor,
+  .cell .comboInput[data-mono],
+  .control[data-mono]:not(.cell *),
+  .codeEditor:not(.cell *),
+  .tokenEditor:not(.cell *) {
     font-size: 1rem;
   }
 
   .numberGroup {
-    font-size: 1rem;
-  }
-
-  .numberGroup:has(.unit) {
-    width: max(8rem, calc(var(--unit-chars, 2) * 1ch + 6rem));
-  }
-
-  .numberGroup:has(.stepper) {
-    --stepper: 2.75rem;
-    width: 10rem;
-  }
-
-  .numberGroup:has(.stepper):has(.unit) {
-    width: calc(var(--unit-chars, 2) * 1ch + 10.5rem);
-  }
-
-  .stepper {
-    top: 0;
-    bottom: 0;
+    --stepper: var(--control-height);
   }
 
   .option {
     min-height: var(--control-height);
   }
 
-  .codeSlot {
-    height: var(--control-height);
-  }
-
-  /* 44px segments inside the trough. */
+  /* 44px cells inside the 1px frame (a 46px control). */
   .segmented {
     height: auto;
   }
@@ -976,38 +1370,33 @@ input.ctl,
     padding-inline: var(--space-2);
   }
 
-  .segmented[data-stacked] .segment {
+  /* A switch is toggled by its label too: the label row is the 44 px target. */
+  .switchField .label {
+    display: inline-flex;
+    align-items: center;
     min-height: var(--control-height);
-    padding-inline: var(--space-3);
   }
 
-  /* The label row of a switch, checkbox or radio is the 44 px target, with the control centred on it. */
-  .switchField > .label,
+  .switchField .switch {
+    margin-top: calc((var(--control-height) - 1rem) / 2);
+  }
+
+  .switchField .description {
+    margin-top: calc(-1 * var(--space-2));
+  }
+
+  /* Checkboxes and radios likewise: their label toggles them, so the label is a 44 px row and the box sits
+     centred on its first line. */
+  .checkField {
+    column-gap: var(--space-2);
+  }
+
   .checkLabel {
     display: inline-flex;
     align-items: center;
+    min-height: var(--control-height);
+    /* A one-character label still makes a 44 px wide row with its box. */
     min-width: var(--control-height);
-    /* One line makes 44px; a second one keeps the same room under it for the description. */
-    padding-block: calc((var(--control-height) - var(--leading-sm)) / 2);
-  }
-
-  .switchField > .description,
-  .checkField .description {
-    margin-top: calc(var(--space-2) * -1);
-  }
-
-  .switch {
-    width: 2.25rem;
-    height: 1.375rem;
-  }
-
-  .thumb {
-    width: 1.125rem;
-    height: 1.125rem;
-  }
-
-  .thumb[data-checked] {
-    translate: 0.875rem 0;
   }
 
   .checkbox,
@@ -1017,44 +1406,30 @@ input.ctl,
     margin-top: calc((var(--control-height) - 1.25rem) / 2);
   }
 
-  .radioGroup {
-    gap: 0;
+  .checkField .description {
+    margin-top: calc(var(--space-2) * -1);
+  }
+
+  .fieldRow > :not(.field) {
+    margin-top: calc(var(--cell-height) - var(--control-height));
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .codeSlot[data-fake-caret]::after {
-    animation: none;
-  }
-}
-
-/* High contrast: fills are gone, so the choice and the switch need a line of their own. */
+/* High contrast: the frame's inset line is a shadow, which these modes remove. */
 @media (forced-colors: active) {
-  .segmented {
-    outline: 1px solid ButtonBorder;
+  .cell:has(.ctl:focus-visible, .ctl[data-open], .ctl[aria-expanded="true"], .code:focus-within),
+  .ctl:not(.cell *):is(:focus-visible, [data-open], [aria-expanded="true"]) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
   }
 
   .segment[data-checked] {
-    border-color: Highlight;
-    outline: 1px solid Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
   }
 
-  .switch {
-    border: 1px solid ButtonText;
-    padding: 1px;
-  }
-
-  .thumb {
-    background: ButtonText;
-  }
-
-  .switch[data-checked] {
-    background: Highlight;
-  }
-
-  .checkbox[data-checked],
-  .checkbox[data-indeterminate],
-  .radio[data-checked] {
-    border-color: Highlight;
+  .codeSlot[data-active] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
   }
 }

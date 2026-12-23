@@ -375,7 +375,7 @@ function PlanView({ plan }: { plan: UpdatePlan }) {
           },
         ]}
       />
-      <Disclosure title="Update details" ruled>
+      <Disclosure title="Update details">
         <div className={u.plan}>
           <DetailList termWidth="9rem" label="Main Kubeify servers" items={[{ term: "Main servers", value: plan.control_plane.map((h) => h.name).join(", ") || "No main Kubeify server has joined" }]} />
           <DetailList
@@ -684,17 +684,15 @@ function SettingsForm({ settings }: { settings: UpdateSettingsView }) {
       </Section>
       <Section id="batches" title="Update batches" description="One server goes first as a test, then the rest in batches. The update stops once too many fail." layout="aside">
         <div className={styles.form}>
-          <FieldRow>
-            <FormField label="Servers per batch" error={errors.agent_batch_size}>
-              <NumberField name="agent-batch" value={batch} onValueChange={(value: number | null) => setBatch(value)} min={1} max={100} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-            </FormField>
-            <FormField label="Pause between batches" error={errors.agent_batch_pause_seconds}>
-              <NumberField name="agent-pause" value={pause} onValueChange={(value: number | null) => setPause(value)} min={0} max={3600} unit="seconds" format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-            </FormField>
-            <FormField label="Failures allowed" description="A server whose update fails keeps its previous version." error={errors.agent_failure_threshold}>
-              <NumberField name="agent-threshold" value={threshold} onValueChange={(value: number | null) => setThreshold(value)} min={0} max={1000} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-            </FormField>
-          </FieldRow>
+          <FormField label="Servers per batch" error={errors.agent_batch_size}>
+            <NumberField name="agent-batch" value={batch} onValueChange={(value: number | null) => setBatch(value)} min={1} max={100} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
+          </FormField>
+          <FormField label="Pause between batches" error={errors.agent_batch_pause_seconds}>
+            <NumberField name="agent-pause" value={pause} onValueChange={(value: number | null) => setPause(value)} min={0} max={3600} unit="seconds" format={{ useGrouping: false, maximumFractionDigits: 0 }} />
+          </FormField>
+          <FormField label="Failures allowed" description="A server whose update fails keeps its previous version." error={errors.agent_failure_threshold}>
+            <NumberField name="agent-threshold" value={threshold} onValueChange={(value: number | null) => setThreshold(value)} min={0} max={1000} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
+          </FormField>
         </div>
       </Section>
       <SaveBar dirty={dirty} pending={saving} saveLabel="Save update settings" />

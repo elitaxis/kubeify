@@ -5300,3 +5300,18 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   no limit" is now the placeholder "No limit"). Rejected: a filled gray field (no
   3:1 edge without adding one back), softer field edges (they fail 3:1), and a
   floating save bar (it would cover the fields it saves on phones).
+
+- <a id="n91"></a>**2026-12-22, spec §12 (dashboard): back to the square ruled
+  controls and the two-column settings rows of [n89](#n89); supersedes
+  [n90](#n90) on looks and layout, keeps its feedback rules.** Shown both, the
+  owner preferred n89's look. Back: the cell with its label inside, square
+  corners, hairline segmented controls, steppers on numbers, the pending bar, a
+  settings row's title beside its fields, the sign-in pages' ruled style, and
+  the Overview and project settings in their earlier order. Kept from n90,
+  because they are behavior and not looks: a save's result on its own row
+  (`startSave`), toasts only for what happened elsewhere, later or out of sight
+  (now square like the rest), toasts that move above bars marked
+  `data-toast-clear`, Undo after a restorable delete, `disabledReason`, and
+  Enter in the type-the-name confirm. Gone with n90: `SettingsColumn`,
+  `FormField`'s `optional` and `width`, `NumberField`'s `stepper`, `arrowStep`
+  and `placeholder`, `Section`'s `hideTitle` and `Disclosure`'s `ruled`.

@@ -10,7 +10,6 @@ import { FormField, RadioField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
-import { SettingsColumn } from "@/components/ui/settings-column"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { announce } from "@/components/ui/announce"
 import { LoadError } from "@/features/shared/load-error"
@@ -41,31 +40,29 @@ export function ProjectNotificationsScreen({ projectId }: { projectId: string })
   return (
     <>
       <PageHeader title="Notifications" trail={trail} />
-      <SettingsColumn>
-        <Section
-          id="project-channels"
-          title="Channels"
-          description={
-            <>
-              Each channel follows the{" "}
-              <Link href={notificationsHref} className="link">
-                organization’s defaults
-              </Link>{" "}
-              unless this project chooses differently.
-            </>
-          }
-        >
-          {(rules.error && !rules.data) || (channels.error && !channels.data) ? (
-            <LoadError error={rules.error ?? channels.error} onRetry={() => Promise.all([rules.reload(), channels.reload()]).then(() => undefined)} what="notification rules" />
-          ) : !rules.data || !channels.data || !catalogue.data ? (
-            <SkeletonLines lines={4} label="Loading notification rules…" />
-          ) : channels.data.channels.length === 0 ? (
-            <p className={styles.summary}>The organization has no channels yet. Add one in <Link href={notificationsHref} className="link">Settings</Link>.</p>
-          ) : (
-            <ProjectRules projectId={projectId} rules={rules.data} channels={channels.data.channels} catalogue={catalogue.data} />
-          )}
-        </Section>
-      </SettingsColumn>
+      <Section
+        id="project-channels"
+        title="Channels"
+        description={
+          <>
+            Each channel follows the{" "}
+            <Link href={notificationsHref} className="link">
+              organization’s defaults
+            </Link>{" "}
+            unless this project chooses differently.
+          </>
+        }
+      >
+        {(rules.error && !rules.data) || (channels.error && !channels.data) ? (
+          <LoadError error={rules.error ?? channels.error} onRetry={() => Promise.all([rules.reload(), channels.reload()]).then(() => undefined)} what="notification rules" />
+        ) : !rules.data || !channels.data || !catalogue.data ? (
+          <SkeletonLines lines={4} label="Loading notification rules…" />
+        ) : channels.data.channels.length === 0 ? (
+          <p className={styles.summary}>The organization has no channels yet. Add one in <Link href={notificationsHref} className="link">Settings</Link>.</p>
+        ) : (
+          <ProjectRules projectId={projectId} rules={rules.data} channels={channels.data.channels} catalogue={catalogue.data} />
+        )}
+      </Section>
     </>
   )
 }

@@ -39,7 +39,6 @@
 
 /* The Servers page: the list (or its empty state), clusters and join commands, 40px apart. */
 .blocks {
-  --section-gap: 0px;
   display: grid;
   gap: var(--space-7);
   min-width: 0;
@@ -73,7 +72,6 @@
 /* Server page */
 
 .overview {
-  --section-gap: 0px;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--space-7);
@@ -86,7 +84,6 @@
 
 /* The network, firewall and system facts behind "Technical details", 40px apart like page sections. */
 .technical {
-  --section-gap: 0px;
   display: grid;
   gap: var(--space-7);
   min-width: 0;

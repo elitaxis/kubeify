@@ -54,6 +54,9 @@
   padding: 6px var(--space-2);
   border-radius: var(--radius-sm);
   color: var(--color-text-2);
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
 }
 
 .link:hover {

@@ -8,6 +8,7 @@ import { apiKey, useApi, useNow } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { backupRoutes, healthByResource, healthLine, type BackupList, type PolicyList } from "./model"
 import { canBackUp } from "./schedules"
+import styles from "./backups.module.css"
 
 // Resource → Settings: where its backups are configured, in one line, with the way there.
 // `level` is 3 where it sits under a heading of its own (the resource Settings tab's Backups group).
@@ -17,19 +18,16 @@ export function ResourceBackupsSettings({ resource, canRead, level }: { resource
   const items = policies.data?.items ?? []
   const active = items.filter((item) => item.enabled && item.schedule).length
   return (
-    <Section
-      id="backups"
-      title="Backup schedules"
-      layout="aside"
-      level={level}
-      hideTitle={level === 3}
-      description={!policies.data ? "Loading…" : items.length === 0 ? "No schedules yet." : `${plural(items.length, "schedule")}, ${active} running on a schedule.`}
-      actions={
-        <Link className="link" href={backupRoutes.resource(resource.id)}>
-          Manage backups of {resource.name}
-        </Link>
-      }
-    />
+    <Section id="backups" title="Backup schedules" layout="aside" level={level}>
+      <div className={styles.stack}>
+        <p className={styles.muted}>{!policies.data ? "Loading…" : items.length === 0 ? "No schedules yet." : `${plural(items.length, "schedule")}, ${active} running on a schedule.`}</p>
+        <p>
+          <Link className="link" href={backupRoutes.resource(resource.id)}>
+            Manage backups of {resource.name}
+          </Link>
+        </p>
+      </div>
+    </Section>
   )
 }
 

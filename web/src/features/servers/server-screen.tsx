@@ -10,7 +10,6 @@ import { FormField, LabelsInput, RadioField, TextInput } from "@/components/ui/f
 import { PageHeader } from "@/components/ui/page-header"
 import { ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
 import { Section } from "@/components/ui/section"
-import { SettingsColumn } from "@/components/ui/settings-column"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { startSave } from "@/components/ui/save-result"
@@ -89,7 +88,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
   const dirty = name.trim() !== server.name || !sameLabels(parsed.labels, server.labels)
 
   return (
-    <SettingsColumn>
+    <div>
       <Section
         id="server-details"
         title="Name and labels"
@@ -178,7 +177,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
           </div>
         </Section>
       ) : null}
-    </SettingsColumn>
+    </div>
   )
 }
 

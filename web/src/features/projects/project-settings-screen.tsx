@@ -11,11 +11,10 @@ import { DataTable, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { Tag } from "@/components/ui/tag"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FieldRow, FormField, TextInput } from "@/components/ui/forms"
+import { FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
-import { SettingsColumn } from "@/components/ui/settings-column"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { announce } from "@/components/ui/announce"
 import { startSave } from "@/components/ui/save-result"
@@ -141,8 +140,6 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
         }
         description={project.description || undefined}
       />
-      <SettingsColumn>
-      <ProjectDetails key={project.updated_at} project={project} canUpdate={perms.can("project:update")} />
       <Section
         id="environments"
         title="Environments"
@@ -171,6 +168,25 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
           <DataTable label="Preview environments" columns={columns} rows={previews} rowKey={(env) => env.id} dense defaultSort={{ key: "created", direction: "descending" }} />
         </Section>
       ) : null}
+      <Section
+        id="project-policy"
+        title="Safety rules and limits"
+        layout="aside"
+        description="What every app in this project must follow, and how much it may use."
+      >
+        <div>
+          <Link href={projectPolicyHref(project.id)} className="link">
+            {perms.can("settings:manage") ? "Edit rules and limits" : "View rules and limits"}
+          </Link>
+        </div>
+      </Section>
+      <Section id="project-notifications" title="Notifications" layout="aside" description="Which of this project’s events go to the organization’s channels.">
+        <div>
+          <Link href={projectNotificationsHref(project.id)} className="link">
+            {perms.can("project:update") || perms.can("notification:manage") ? "Edit notifications" : "View notifications"}
+          </Link>
+        </div>
+      </Section>
       {recentlyDeleted.length > 0 ? (
         <Section id="deleted-environments" title="Recently deleted">
           <DataTable
@@ -209,30 +225,10 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
       ) : null}
       <DeletedResources project={project} environments={environments} />
       <ProjectMembers project={project} />
-      <Section
-        id="project-policy"
-        title="Safety rules and limits"
-        layout="aside"
-        description="What every app in this project must follow, and how much it may use."
-        actions={
-          <Link href={projectPolicyHref(project.id)} className="link">
-            {perms.can("settings:manage") ? "Edit rules and limits" : "View rules and limits"}
-          </Link>
-        }
-      />
-      <Section
-        id="project-notifications"
-        title="Notifications"
-        layout="aside"
-        description="Which of this project’s events go to the organization’s channels."
-        actions={
-          <Link href={projectNotificationsHref(project.id)} className="link">
-            {perms.can("project:update") || perms.can("notification:manage") ? "Edit notifications" : "View notifications"}
-          </Link>
-        }
-      />
-      {perms.can("project:delete") ? <DeleteProject project={project} environmentCount={environments.length} onDeleted={() => router.push("/projects" as Route)} /> : null}
-      </SettingsColumn>
+      <div>
+        <ProjectDetails key={project.updated_at} project={project} canUpdate={perms.can("project:update")} />
+        {perms.can("project:delete") ? <DeleteProject project={project} environmentCount={environments.length} onDeleted={() => router.push("/projects" as Route)} /> : null}
+      </div>
       <EnvironmentDialogs
         key={action ? (action.kind === "create" ? "create" : `${action.kind}-${action.env.id}`) : "none"}
         projectId={projectId}
@@ -330,15 +326,13 @@ function ProjectDetails({ project, canUpdate }: { project: Project; canUpdate: b
           }
         }}
       >
-        <FieldRow>
-          <FormField label="Name" width="md" error={errors.name} disabled={!canUpdate}>
-            <TextInput name="name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!canUpdate} />
-          </FormField>
-          <FormField label="Short name" width="md" description="Used in web addresses and commands. Changing it changes those addresses." error={errors.slug} disabled={!canUpdate}>
-            <TextInput name="slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} disabled={!canUpdate} />
-          </FormField>
-        </FieldRow>
-        <FormField label="Description" optional error={errors.description} disabled={!canUpdate}>
+        <FormField label="Name" error={errors.name} disabled={!canUpdate}>
+          <TextInput name="name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!canUpdate} />
+        </FormField>
+        <FormField label="Short name" description="Used in web addresses and commands. Changing it changes those addresses." error={errors.slug} disabled={!canUpdate}>
+          <TextInput name="slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} disabled={!canUpdate} />
+        </FormField>
+        <FormField label="Description" error={errors.description} disabled={!canUpdate}>
           <TextInput name="description" value={description} onValueChange={(value: string) => setDescription(value)} disabled={!canUpdate} />
         </FormField>
         <SaveBar canEdit={canUpdate} dirty={dirty} pending={saving} />

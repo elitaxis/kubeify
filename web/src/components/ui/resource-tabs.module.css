@@ -24,13 +24,15 @@
   margin-inline: calc(var(--space-2) * -1);
   border: 0;
   background: transparent;
-  border-radius: var(--radius-md) var(--radius-md) 0 0;
   color: var(--color-text-2);
   font: inherit;
   font-weight: var(--weight-medium);
   text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
 }
 
 .tab:hover,
@@ -73,10 +75,17 @@
   z-index: 1;
   height: 2px;
   background: var(--color-ink);
+  transition-property: left, width;
+  transition-duration: var(--duration-base);
+  transition-timing-function: var(--ease-out);
 }
 
 .indicator:not([data-visible]) {
   visibility: hidden;
+}
+
+.indicator[data-activation-direction="none"] {
+  transition: none;
 }
 
 .panel:focus-visible {

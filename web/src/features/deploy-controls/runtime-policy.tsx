@@ -9,7 +9,6 @@ import { SwitchField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
-import { SettingsColumn } from "@/components/ui/settings-column"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { startSave } from "@/components/ui/save-result"
 import { SettingsBody } from "@/features/settings/settings-body"
@@ -111,10 +110,10 @@ export function ProjectPolicyScreen({ projectId }: { projectId: string }) {
       {!project || perms.loading ? (
         <SkeletonLines lines={8} label="Loading…" />
       ) : (
-        <SettingsColumn>
+        <>
           <ProjectPolicySection projectId={project.id} canEdit={perms.can("settings:manage")} canLoosen={orgPerms.can("settings:manage")} />
           <QuotaSection path={`/projects/${project.id}/quota`} scopeLabel="project" canEdit={perms.can("settings:manage")} />
-        </SettingsColumn>
+        </>
       )}
     </>
   )

@@ -273,7 +273,7 @@ function FileDetails({ backup, snapshot }: { backup: Backup; snapshot: boolean }
   const claim = backup.kubernetes?.claim
   const snapshotName = backup.kubernetes?.snapshot
   return (
-    <Disclosure title="File details" ruled>
+    <Disclosure title="File details">
       <DetailList
         termWidth="8.5rem"
         items={[

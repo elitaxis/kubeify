@@ -362,7 +362,7 @@ test("server Workloads and Terminal, and the new settings pages", async ({ page 
   }
 })
 
-// Limits are typed; the arrow keys nudge them. Only counts people step through (copies) have + and − buttons.
+// The + and − buttons sit beside their input in the same group.
 const stepper = (field: Locator, name: "Increase" | "Decrease") => field.locator(`xpath=../button[@aria-label='${name}']`)
 
 test("a resource's CPU and memory limits keep what is typed, and step by useful amounts", async ({ page }) => {
@@ -385,52 +385,42 @@ test("a resource's CPU and memory limits keep what is typed, and step by useful 
   // One press moves by 0.25 cores and 64 MB, from the current value.
   await cpu.fill("0.25")
   await cpu.blur()
-  await expect(stepper(cpu, "Increase")).toHaveCount(0)
-  await cpu.press("ArrowUp")
+  await stepper(cpu, "Increase").click()
   await expect(cpu).toHaveValue("0.5")
-  await cpu.press("ArrowDown")
+  await stepper(cpu, "Decrease").click()
   await expect(cpu).toHaveValue("0.25")
-  await memory.press("ArrowUp")
+  await stepper(memory, "Increase").click()
   await expect(memory).toHaveValue("164")
-  // No floating-point noise.
+  // Arrow keys step the same way; no floating-point noise.
   await cpu.fill("0.1")
   await cpu.press("ArrowUp")
   await expect(cpu).toHaveValue("0.35")
   await memory.focus()
   await memory.press("ArrowDown")
   await expect(memory).toHaveValue("100")
-  // Bounds: the lowest value is the minimum, and stepping down stops there.
+  // Bounds: the lowest value is the minimum, and the button is off there.
   await memory.fill("20")
   await memory.blur()
-  await memory.press("ArrowDown")
+  await stepper(memory, "Decrease").click()
   await expect(memory).toHaveValue("16")
-  await memory.press("ArrowDown")
-  await expect(memory).toHaveValue("16")
-  // Empty starts at the first useful value.
+  await expect(stepper(memory, "Decrease")).toBeDisabled()
+  // Empty starts at the first useful value; there is nothing to step down from.
   await memory.fill("")
   await memory.blur()
-  await memory.press("ArrowUp")
+  await expect(stepper(memory, "Decrease")).toBeDisabled()
+  await stepper(memory, "Increase").click()
   await expect(memory).toHaveValue("64")
-  // Copies are stepped: a button moves by one, holding it repeats, and it stops when it's let go.
-  const copies = page.getByLabel("Copies", { exact: true })
-  const before = Number(await copies.inputValue())
-  await stepper(copies, "Increase").click()
-  await expect(copies).toHaveValue(String(before + 1))
-  await stepper(copies, "Decrease").click()
-  await expect(copies).toHaveValue(String(before))
-  const box = (await stepper(copies, "Increase").boundingBox())!
+  // Holding the button repeats.
+  const box = (await stepper(memory, "Increase").boundingBox())!
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
   await page.mouse.down()
   await page.waitForTimeout(1200)
   await page.mouse.up()
-  const held = Number(await copies.inputValue())
-  expect(held).toBeGreaterThanOrEqual(before + 4)
+  const held = Number(await memory.inputValue())
+  expect(held).toBeGreaterThanOrEqual(64 + 64 * 4)
+  expect(held % 64).toBe(0)
   await page.waitForTimeout(300)
-  expect(Number(await copies.inputValue())).toBe(held)
-  // At the lowest value there is nothing to step down to.
-  await copies.fill("0")
-  await copies.blur()
-  await expect(stepper(copies, "Decrease")).toBeDisabled()
+  expect(Number(await memory.inputValue())).toBe(held)
 })
 
 test("a build server's CPU and memory limits keep what is typed, and step by useful amounts", async ({ page }) => {
@@ -448,25 +438,23 @@ test("a build server's CPU and memory limits keep what is typed, and step by use
   await memory.fill("1000")
   await memory.blur()
   await expect(memory).toHaveValue("1000")
-  await cpu.press("ArrowUp")
+  await stepper(cpu, "Increase").click()
   await expect(cpu).toHaveValue("1.7")
-  await memory.press("ArrowUp")
+  await stepper(memory, "Increase").click()
   await expect(memory).toHaveValue("1512")
   // Empty: the first press gives half a core (and 512 MB), then it goes down to the minimum and stops.
   await cpu.fill("")
   await cpu.blur()
-  await cpu.press("ArrowUp")
+  await stepper(cpu, "Increase").click()
   await expect(cpu).toHaveValue("0.5")
-  await cpu.press("ArrowDown")
+  await stepper(cpu, "Decrease").click()
   await expect(cpu).toHaveValue("0.1")
-  await cpu.press("ArrowDown")
-  await expect(cpu).toHaveValue("0.1")
+  await expect(stepper(cpu, "Decrease")).toBeDisabled()
   await memory.fill("600")
   await memory.blur()
-  await memory.press("ArrowDown")
+  await stepper(memory, "Decrease").click()
   await expect(memory).toHaveValue("512")
-  await memory.press("ArrowDown")
-  await expect(memory).toHaveValue("512")
+  await expect(stepper(memory, "Decrease")).toBeDisabled()
 })
 
 async function asViewer(browser: Browser): Promise<Page> {

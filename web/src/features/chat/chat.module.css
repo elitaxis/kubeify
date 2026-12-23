@@ -172,6 +172,7 @@
   color: var(--color-text-2);
   cursor: pointer;
   list-style: none;
+  transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
 }
 
 .disclosure > summary::-webkit-details-marker,
@@ -328,6 +329,7 @@ details[open] > summary > .chevron {
   border: 1px solid var(--color-control-edge);
   border-radius: var(--radius-sm);
   background: var(--color-surface);
+  transition: border-color var(--duration-fast) ease, box-shadow var(--duration-fast) ease;
 }
 
 .composer:hover {
@@ -383,6 +385,7 @@ details[open] > summary > .chevron {
   font-weight: var(--weight-medium);
   white-space: nowrap;
   cursor: pointer;
+  transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease, color var(--duration-fast) ease;
 }
 
 .picker svg {

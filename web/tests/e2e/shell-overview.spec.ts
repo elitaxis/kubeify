@@ -158,9 +158,7 @@ test.describe("overview", () => {
     await page.goto("/")
     await expect(page).toHaveURL(/\/overview$/)
     await hydrated(page)
-    // Nothing to look at: the numbers say so, and there is no section to say it again.
-    await expect(page.getByRole("group", { name: "At a glance" })).toContainText("0need attention")
-    await expect(page.getByRole("region", { name: "Needs attention" })).toHaveCount(0)
+    await expect(page.getByRole("region", { name: "Needs attention" })).toContainText("Nothing needs attention.")
     await page.goto("/servers")
     await hydrated(page)
     await page.locator("body").click({ position: { x: 700, y: 600 } })
@@ -195,8 +193,10 @@ test("security findings link to the resource's Security and Settings tabs and th
   await expect(list.getByRole("link", { name: /Checking api for a newer image failed/ })).toHaveAttribute("href", `/resources/${sampleIds.res.api}/settings`)
   const automatic = list.getByRole("link", { name: /The automatic security update of fra-1 failed/ })
   await expect(automatic).toHaveAttribute("href", `/servers/${sampleIds.servers.fra1}/updates`)
-  // Said once on the page.
-  await expect(page.getByText("The automatic security update of fra-1 failed")).toHaveCount(1)
+  // Also among the host updates, not "nothing pending".
+  const maintenance = page.getByRole("list", { name: "Updates and HTTPS certificates" })
+  await expect(maintenance).toContainText("The automatic security update of fra-1 failed")
+  await expect(maintenance).not.toContainText("No security updates waiting or restarts needed")
   await expect(mainNav(page).getByRole("link", { name: "Projects — 2 items need attention" })).toBeVisible()
 
   await page.goto(`/resources/${sampleIds.res.api}/security`)

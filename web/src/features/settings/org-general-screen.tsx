@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation"
 import { useState } from "react"
 import { HOME_ROUTE } from "@/components/shell/nav-items"
 import { DestructiveConfirm } from "@/components/ui/dialog"
-import { FieldRow, FormField, TextInput } from "@/components/ui/forms"
+import { FormField, TextInput } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
@@ -84,14 +84,12 @@ function OrgSettings({ org }: { org: Org }) {
                   }
                 }}
               >
-                <FieldRow>
-                  <FormField label="Name" width="md" error={errors.name} disabled={!canManage}>
-                    <TextInput name="org-name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!canManage} />
-                  </FormField>
-                  <FormField label="Short name" width="md" error={errors.slug} disabled={!canManage}>
-                    <TextInput name="org-slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} disabled={!canManage} />
-                  </FormField>
-                </FieldRow>
+                <FormField label="Name" error={errors.name} disabled={!canManage}>
+                  <TextInput name="org-name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!canManage} />
+                </FormField>
+                <FormField label="Short name" error={errors.slug} disabled={!canManage}>
+                  <TextInput name="org-slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} disabled={!canManage} />
+                </FormField>
                 <SaveBar canEdit={canManage} dirty={dirty} pending={saving} primary />
               </form>
             </Section>

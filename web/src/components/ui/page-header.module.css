@@ -43,6 +43,7 @@
 
 .crumbLink {
   border-radius: var(--radius-xs);
+  transition: color var(--duration-fast) ease;
 }
 
 .crumbLink:hover {

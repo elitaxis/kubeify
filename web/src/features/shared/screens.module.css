@@ -29,13 +29,13 @@
 .form {
   display: grid;
   gap: var(--space-4);
-  max-width: var(--form-max);
+  max-width: 30rem;
 }
 
 .formWide {
   display: grid;
   gap: var(--space-4);
-  max-width: var(--form-max);
+  max-width: 40rem;
 }
 
 .formActions {

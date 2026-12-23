@@ -72,9 +72,6 @@ const swatches = [
   ["--color-border", "Line", "#E7E7E4", "#262624"],
   ["--color-border-strong", "Line, strong", "#D3D3CF", "#363633"],
   ["--color-fill-current", "Current item", "#E6E6E2", "#292927"],
-  ["--color-button", "Button", "#FFFFFF", "#20201F"],
-  ["--color-track", "Pick-one track", "#F0F0EE", "#1C1C1B"],
-  ["--color-raised", "Chosen segment", "#FFFFFF", "#30302D"],
   ["--color-control-edge", "Control edge", "#8A8A85", "#6A6A66"],
   ["--color-text", "Text", "#121212", "#EDEDEA"],
   ["--color-text-2", "Text 2", "#52524E", "#ACACA7"],
@@ -107,14 +104,6 @@ const space = [
   ["--space-7", "40"],
   ["--space-8", "48"],
   ["--space-9", "64"],
-] as const
-
-const radii = [
-  ["--radius-xs", "3", "tags"],
-  ["--radius-sm", "4", "parts"],
-  ["--radius-md", "6", "controls"],
-  ["--radius-lg", "8", "popups"],
-  ["--radius-xl", "10", "dialogs"],
 ] as const
 
 const legend: { tone: Tone; label: string }[] = [
@@ -193,7 +182,7 @@ function SampleSettings() {
         setSaving(false)
       }}
     >
-      <FormField label="Name" width="md">
+      <FormField label="Name">
         <TextInput name="sample-name" value={name} onValueChange={(value: string) => setName(value)} />
       </FormField>
       <SaveBar dirty={name !== stored} pending={saving} onDiscard={() => setName(stored)} />
@@ -255,7 +244,7 @@ export function KitGallery() {
               </div>
             </div>
           </Specimen>
-          <Specimen name="Space and radius" note="8px grid with a 4px half step; one corner scale">
+          <Specimen name="Space and radius" note="8px grid with a 4px half step; every corner is square">
             <div className={styles.spaceScale}>
               {space.map(([token, px]) => (
                 <div key={token} className={styles.spaceRow}>
@@ -266,11 +255,6 @@ export function KitGallery() {
             </div>
             <div className={styles.row}>
               <BrandMark />
-              {radii.map(([token, px, use]) => (
-                <span key={token} className={styles.radius} style={{ borderRadius: `var(${token})` }}>
-                  {px} · {use}
-                </span>
-              ))}
             </div>
           </Specimen>
           <Specimen name="Status" note="A 6px dot and a plain sentence. The words carry the meaning.">
@@ -333,30 +317,18 @@ export function KitGallery() {
         </div>
       </Section>
 
-      <Section id="forms" title="Forms" description="The label above, the control as wide as what goes in it, the message and the hint under it">
+      <Section id="forms" title="Forms" description="Label, control, hint, then the error in the same place">
         <div className={styles.grid2}>
           <div className={styles.stack}>
-            <FormField label="App name" width="md" description="Lowercase letters, numbers and dashes.">
+            <FormField label="App name" description="Lowercase letters, numbers and dashes.">
               <TextInput mono defaultValue="api" name="app-name" />
-            </FormField>
-            <FormField label="Description" optional>
-              <TextInput name="app-description" />
             </FormField>
             <FormField label="Health check path" error="Start the path with a slash, like /healthz.">
               <TextInput mono defaultValue="healthz" name="health-path" />
             </FormField>
-            <FieldRow>
-              <FormField label="Copies">
-                <NumberField value={replicas} onValueChange={(value: number | null) => setReplicas(value)} min={0} max={20} name="replicas" stepper />
-              </FormField>
-              <FormField label="Memory" description="Per copy.">
-                <NumberField defaultValue={null} min={16} unit="MB" name="memory" placeholder="No limit" arrowStep={64} />
-              </FormField>
-              <FormField label="Port">
-                <NumberField defaultValue={8080} min={1} max={65535} name="port" format={{ useGrouping: false }} />
-              </FormField>
-              <Button>Add port</Button>
-            </FieldRow>
+            <FormField label="Copies">
+              <NumberField value={replicas} onValueChange={(value: number | null) => setReplicas(value)} min={0} max={20} name="replicas" />
+            </FormField>
             <FormField label="Deleted projects and environments" description="They can be restored until then.">
               <NumberField defaultValue={30} min={1} unit="days" name="soft-delete-days" />
             </FormField>

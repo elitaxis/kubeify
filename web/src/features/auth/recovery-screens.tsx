@@ -5,7 +5,7 @@ import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { Button, buttonClass } from "@/components/ui/button"
-import { FormField, TextInput, FieldStack } from "@/components/ui/forms"
+import { FormField, TextInput, FieldGroup } from "@/components/ui/forms"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
@@ -13,7 +13,7 @@ import type { SignInOptions, SignInResponse } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { clearFragment, clearPendingInvite, pendingInvite, storePendingInvite, useLocationParams } from "@/lib/location"
 import { DEFAULT_ROUTE, useSession } from "@/lib/session"
-import { PasswordInput } from "./auth-controls"
+import { BarTrail, PasswordInput } from "./auth-controls"
 import { AuthHeading, FormError, authStyles as styles } from "./auth-frame"
 import { mfaRoute, useLeaveWhenSignedIn } from "./login-screen"
 
@@ -62,6 +62,7 @@ export function SignupScreen() {
         <AuthHeading title="Your account is ready" lead="Sign in with your email and password to continue." />
         <Link href="/login" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
           Sign in
+          <BarTrail />
         </Link>
       </div>
     )
@@ -122,7 +123,7 @@ export function SignupScreen() {
         title="Create your account"
         lead={invite ? "Use the email address the invite was sent to." : mode === "email_domain" ? "Sign-up is limited to your organization’s email domains." : undefined}
       />
-      <FieldStack>
+      <FieldGroup>
         <FormField label="Your name" error={errors.display_name}>
           <TextInput name="name" autoComplete="name" inputSize="lg" required value={name} onValueChange={(value: string) => setName(value)} />
         </FormField>
@@ -132,9 +133,10 @@ export function SignupScreen() {
         <FormField label="Password" description="At least 12 characters. A few unrelated words work well." error={errors.password}>
           <PasswordInput name="new-password" autoComplete="new-password" required minLength={12} value={password} onValueChange={(value: string) => setPassword(value)} />
         </FormField>
-      </FieldStack>
+      </FieldGroup>
       <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={pending}>
         Create account
+        <BarTrail enter />
       </Button>
       {error ? <FormError>{error}</FormError> : null}
       <p className={styles.switch}>
@@ -180,13 +182,14 @@ export function ForgotPasswordScreen() {
       }}
     >
       <AuthHeading title="Reset your password" lead="We’ll email you a link to choose a new one." />
-      <FieldStack>
+      <FieldGroup>
         <FormField label="Email">
           <TextInput type="email" name="email" autoComplete="email" spellCheck={false} autoCapitalize="off" inputSize="lg" required value={email} onValueChange={(value: string) => setEmail(value)} />
         </FormField>
-      </FieldStack>
+      </FieldGroup>
       <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={sending}>
         Send reset link
+        <BarTrail enter />
       </Button>
       {error ? <FormError>{error}</FormError> : null}
       <BackToSignIn />
@@ -230,6 +233,7 @@ export function ResetPasswordScreen() {
       <InvalidLink title="Can’t reset the password">
         <Link href="/forgot-password" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
           Request a new link
+          <BarTrail />
         </Link>
       </InvalidLink>
     )
@@ -240,6 +244,7 @@ export function ResetPasswordScreen() {
         <AuthHeading title="Password changed" lead="Other sessions were signed out. Sign in with your new password." />
         <Link href="/login" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
           Sign in
+          <BarTrail />
         </Link>
       </div>
     )
@@ -271,16 +276,17 @@ export function ResetPasswordScreen() {
       }}
     >
       <AuthHeading title="Choose a new password" />
-      <FieldStack>
+      <FieldGroup>
         <FormField label="New password" description="At least 12 characters." error={errors.password}>
           <PasswordInput name="new-password" autoComplete="new-password" required minLength={12} value={password} onValueChange={(value: string) => setPassword(value)} />
         </FormField>
         <FormField label="Confirm new password" error={errors.confirm}>
           <PasswordInput name="confirm-password" autoComplete="new-password" required value={confirm} onValueChange={(value: string) => setConfirm(value)} />
         </FormField>
-      </FieldStack>
+      </FieldGroup>
       <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={changing}>
         Change password
+        <BarTrail enter />
       </Button>
       {error ? <FormError>{error}</FormError> : null}
     </form>
@@ -315,6 +321,7 @@ export function VerifyEmailScreen() {
         <AuthHeading title="Email verified" lead={signedIn ? "You’re all set." : "Sign in to continue."} />
         <Link href={signedIn ? DEFAULT_ROUTE : "/login"} className={buttonClass({ variant: "primary", size: "lg", block: true })}>
           {signedIn ? "Go to Projects" : "Sign in"}
+          <BarTrail />
         </Link>
       </div>
     )
@@ -353,13 +360,14 @@ function ResendVerification() {
         }
       }}
     >
-      <FieldStack>
+      <FieldGroup>
         <FormField label="Email">
           <TextInput type="email" name="email" autoComplete="email" spellCheck={false} autoCapitalize="off" inputSize="lg" required value={email} onValueChange={(value: string) => setEmail(value)} />
         </FormField>
-      </FieldStack>
+      </FieldGroup>
       <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={sending}>
         Send a new link
+        <BarTrail enter />
       </Button>
     </form>
   )
@@ -392,9 +400,11 @@ export function InviteScreen() {
         <div className={styles.actions}>
           <Link href={"/signup?invite=1" as Route} className={buttonClass({ variant: "primary", size: "lg", block: true })}>
             Create account
+            <BarTrail />
           </Link>
           <Link href={"/login?return_to=%2Finvite" as Route} className={buttonClass({ size: "lg", block: true })}>
             Sign in
+            <BarTrail />
           </Link>
         </div>
       </div>
@@ -421,6 +431,7 @@ export function InviteScreen() {
         }}
       >
         Accept invite
+        <BarTrail />
       </Button>
       {error ? <FormError>{error}</FormError> : null}
     </div>

@@ -4,10 +4,10 @@
   border-bottom: 1px solid var(--color-border);
 }
 
-/* Under a Section's own title: no second title, and no band of its own. */
+/* Under a Section's own title and rule: no second title and no second rule. */
 .empty[data-untitled] {
-  padding: 0;
-  border: 0;
+  padding-top: var(--space-4);
+  border-top: 0;
 }
 
 .empty[data-untitled] .body {
@@ -43,7 +43,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2) var(--space-3);
-  margin-top: var(--space-3);
+  margin-top: var(--space-4);
 }
 
 .reason {

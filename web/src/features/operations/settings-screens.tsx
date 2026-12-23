@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { DetailList } from "@/components/ui/detail-list"
-import { FieldRow, FormField, NumberField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { FormField, NumberField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -373,20 +373,18 @@ function OperationsForm({ data }: { data: OperationsSettings }) {
       </Section>
       <Section id="log-retention" title="App logs" description="Defaults for every app. An app can set lower limits." layout="aside">
         <div className={styles.panel}>
-          <FieldRow>
-            <FormField label="Keep logs">
-              <NumberField unit="days" value={form.log_retention_days} onValueChange={(value: number | null) => set({ log_retention_days: value ?? 7 })} min={1} max={90} />
-            </FormField>
-            <FormField label="Size limit per app">
-              <NumberField
-                unit="MB"
-                value={Math.round(form.log_max_bytes_per_resource / 1024 ** 2)}
-                onValueChange={(value: number | null) => set({ log_max_bytes_per_resource: (value ?? 1024) * 1024 ** 2 })}
-                min={1}
-                format={{ useGrouping: false }}
-              />
-            </FormField>
-          </FieldRow>
+          <FormField label="Keep logs">
+            <NumberField unit="days" value={form.log_retention_days} onValueChange={(value: number | null) => set({ log_retention_days: value ?? 7 })} min={1} max={90} />
+          </FormField>
+          <FormField label="Size limit per app">
+            <NumberField
+              unit="MB"
+              value={Math.round(form.log_max_bytes_per_resource / 1024 ** 2)}
+              onValueChange={(value: number | null) => set({ log_max_bytes_per_resource: (value ?? 1024) * 1024 ** 2 })}
+              min={1}
+              format={{ useGrouping: false }}
+            />
+          </FormField>
           <SaveBar dirty={dirty} pending={saving} primary />
         </div>
       </Section>

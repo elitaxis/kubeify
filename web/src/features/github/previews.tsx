@@ -5,7 +5,7 @@ import type { Route } from "next"
 import Link from "next/link"
 import { useState } from "react"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
-import { FieldRow, FormField, NumberField, SwitchField } from "@/components/ui/forms"
+import { FormField, NumberField, SwitchField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
@@ -85,14 +85,14 @@ function PreviewForm({ data, path, canEdit, canReadSecrets }: { data: PreviewSet
     >
       {!canEdit ? <p className={styles.note}>Ask an organization admin to change previews.</p> : null}
       <SwitchField label="Preview pull requests" checked={draft.enabled} onCheckedChange={(checked: boolean) => set({ enabled: checked })} disabled={!canEdit} />
-      <FieldRow>
+      <div className={styles.pickerRow}>
         <FormField label="Most previews at once" description="Between 1 and 50." error={errors.max_previews} disabled={off}>
           <NumberField value={draft.max_previews} onValueChange={(value: number | null) => set({ max_previews: value ?? 1 })} min={1} max={50} disabled={off} />
         </FormField>
         <FormField label="Remove after" description="If there are no new commits. Between 1 and 720 hours." error={errors.ttl_hours} disabled={off}>
           <NumberField value={draft.ttl_hours} onValueChange={(value: number | null) => set({ ttl_hours: value ?? 1 })} min={1} max={720} unit="hours" disabled={off} />
         </FormField>
-      </FieldRow>
+      </div>
       <SwitchField
         label="Include secrets"
         description={canReadSecrets ? "Only for pull requests from this repository. Forks never get secrets." : "Your role can’t read secrets. Only for pull requests from this repository; forks never get secrets."}

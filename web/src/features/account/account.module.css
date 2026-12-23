@@ -1,7 +1,7 @@
 .flow {
   display: grid;
   gap: var(--space-5);
-  max-width: var(--form-max);
+  max-width: 34rem;
 }
 
 .qrRow {
@@ -71,12 +71,13 @@
 .stack {
   display: grid;
   gap: var(--space-4);
+  max-width: 34rem;
 }
 
 .form {
   display: grid;
   gap: var(--space-4);
-  max-width: var(--form-max);
+  max-width: 26rem;
 }
 
 .formActions {

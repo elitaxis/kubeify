@@ -4,7 +4,7 @@ import type { Route } from "next"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react"
-import { Button, buttonClass } from "@/components/ui/button"
+import { Button } from "@/components/ui/button"
 import { Disclosure } from "@/components/ui/disclosure"
 import { CheckboxField, FormField, RadioField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -315,7 +315,7 @@ function NewResourceForm({
     <>
       <PageHeader title="New resource" trail={resourceTrail(detail.project, environment)} meta={<span>in {environment.name}</span>} />
       <form
-        className={styles.newForm}
+        className={styles.panel}
         noValidate
         onSubmit={(event) => {
           event.preventDefault()
@@ -335,7 +335,7 @@ function NewResourceForm({
                 { value: "volume", label: "Storage" },
               ]}
             />
-            <div className={styles.formPair}>
+            <div className={styles.formRow}>
               <FormField label="Name" error={errorAt(errors, "name")}>
                 <TextInput name="resource-name" required value={name} onValueChange={(next: string) => setName(next)} autoFocus placeholder={kind === "database" ? "postgres" : "api"} />
               </FormField>
@@ -364,7 +364,7 @@ function NewResourceForm({
                   }}
                   options={engines.map((item) => ({ value: item.engine, label: item.label, description: `Port ${item.port}` }))}
                 />
-                <FormField label="Version" width="sm" error={errorAt(errors, "version")}>
+                <FormField label="Version" error={errorAt(errors, "version")}>
                   <SelectInput options={versions.map((item) => ({ value: item.version, label: item.default ? `${item.version} (default)` : item.version }))} value={chosenVersion} onValueChange={setVersion} />
                 </FormField>
               </div>
@@ -398,9 +398,9 @@ function NewResourceForm({
           </Section>
         ) : null}
 
-        <Section id="placement" title="Where it runs" layout="aside" hideTitle>
+        <Section id="placement" title="Where it runs" description="All copies run on the same server." layout="aside">
           <div className={styles.form}>
-            <FormField label="Server" width="md" description="All copies run on the same server." error={errorAt(errors, "placement/server_id")}>
+            <FormField label="Server" error={errorAt(errors, "placement/server_id")}>
               <SelectInput options={serverOptions} value={serverId} onValueChange={(next) => setServerId(next ?? "auto")} />
             </FormField>
             {onlineServers.length === 0 && servers.data ? <p className={styles.warning}>No servers yet. Add one under Servers before creating anything.</p> : null}
@@ -411,7 +411,7 @@ function NewResourceForm({
           <Section id="more" title="More options" description="You can also change all of these later in Settings." layout="aside">
             <div className={styles.folds}>
               {(kind === "app" || kind === "service") && !compose ? (
-                <Disclosure ruled
+                <Disclosure
                   title="Ports and health check"
                   summary={ports.length ? `${ports.length === 1 ? "1 port" : `${ports.length} ports`}${health ? ", health check on" : ""}` : undefined}
                   defaultOpen={ports.length > 0 || hasError("ports", "health_check")}
@@ -423,12 +423,12 @@ function NewResourceForm({
                   </div>
                 </Disclosure>
               ) : null}
-              <Disclosure ruled title={compose || kind === "database" ? "CPU and memory limits" : "Copies and limits"} defaultOpen={hasError("replicas", "limits")} key={hasError("replicas", "limits") ? "wrong-limits" : "limits"}>
+              <Disclosure title={compose || kind === "database" ? "CPU and memory limits" : "Copies and limits"} defaultOpen={hasError("replicas", "limits")} key={hasError("replicas", "limits") ? "wrong-limits" : "limits"}>
                 <LimitsEditor value={limits} onChange={setLimits} errors={errors} showReplicas={!compose && kind !== "database"} showRestart={!compose && kind !== "database"} />
               </Disclosure>
               {(kind === "app" || kind === "service") && !compose ? (
                 <>
-                  <Disclosure ruled
+                  <Disclosure
                     title="Storage and files"
                     summary={volumes.length + files.length ? `${volumes.length} storage, ${files.length} files` : undefined}
                     defaultOpen={volumes.length + files.length > 0 || hasError("volumes", "files")}
@@ -439,7 +439,7 @@ function NewResourceForm({
                       <FilesEditor value={files} onChange={setFiles} errors={errors} />
                     </div>
                   </Disclosure>
-                  <Disclosure ruled title="Commands before and after a deploy" summary={preDeploy || postDeploy ? "Set" : undefined} defaultOpen={Boolean(preDeploy || postDeploy) || hasError("pre_deploy", "post_deploy")} key={hasError("pre_deploy", "post_deploy") ? "wrong-hooks" : "hooks"}>
+                  <Disclosure title="Commands before and after a deploy" summary={preDeploy || postDeploy ? "Set" : undefined} defaultOpen={Boolean(preDeploy || postDeploy) || hasError("pre_deploy", "post_deploy")} key={hasError("pre_deploy", "post_deploy") ? "wrong-hooks" : "hooks"}>
                     <div className={styles.form}>
                       <HookEditor label="Before a deploy" description="Runs once before the new version starts serving, for example to migrate a database." value={preDeploy ?? null} onChange={setPreDeploy} errors={errors} path="pre_deploy" />
                       <HookEditor label="After a deploy" description="Runs once after the new copies are healthy." placeholder={'sh -c "./notify-release"'} value={postDeploy ?? null} onChange={setPostDeploy} errors={errors} path="post_deploy" />
@@ -451,11 +451,11 @@ function NewResourceForm({
           </Section>
         ) : null}
 
-        <div className={styles.submitBar} data-toast-clear="">
+        <div className={styles.formActions}>
           <Button type="submit" variant="primary" disabled={!name.trim()} pending={pending}>
             Create {label}
           </Button>
-          <Link href={`/projects/${projectId}?environment=${encodeURIComponent(environment.slug)}` as Route} className={buttonClass({ variant: "ghost" })}>
+          <Link href={`/projects/${projectId}?environment=${encodeURIComponent(environment.slug)}` as Route} className="link muted">
             Cancel
           </Link>
           {failure ? (
@@ -463,7 +463,7 @@ function NewResourceForm({
               {failure}
             </p>
           ) : (
-            <p className={styles.note}>{!name.trim() ? "Give it a name." : kind === "database" ? "It starts right away." : kind === "volume" ? "" : "Nothing runs until you deploy it."}</p>
+            <p className={styles.note}>{kind === "database" ? "It starts right away." : kind === "volume" ? "" : "Nothing runs until you deploy it."}</p>
           )}
         </div>
       </form>

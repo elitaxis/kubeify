@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "@playwright/test"
 import { Api, defaultOrg, inviteMember, ownerStatePath, roleId, sql, unique } from "../support/backend"
 import { phaseFourShots, review, settledPage } from "../support/ui"
 
@@ -239,19 +239,20 @@ test("deploy controls: protection, deploy freezes, allowed sources and limits, w
   await memory.fill("1100")
   await memory.blur()
   await expect(memory).toHaveValue("1100")
-  // The arrow keys move by half a core and 256 MB from the current value, and stop at the minimum.
-  await cpu.press("ArrowUp")
+  // The buttons move by half a core and 256 MB from the current value, and stop at the minimum.
+  const up = (field: Locator) => field.locator("xpath=../button[@aria-label='Increase']")
+  const down = (field: Locator) => field.locator("xpath=../button[@aria-label='Decrease']")
+  await up(cpu).click()
   await expect(cpu).toHaveValue("0.75")
-  await cpu.press("ArrowDown")
-  await cpu.press("ArrowDown")
+  await down(cpu).click()
+  await down(cpu).click()
   await expect(cpu).toHaveValue("0")
-  await cpu.press("ArrowDown")
-  await expect(cpu).toHaveValue("0")
-  await cpu.press("ArrowUp")
+  await expect(down(cpu)).toBeDisabled()
+  await up(cpu).click()
   await expect(cpu).toHaveValue("0.5")
   await cpu.fill("0.25")
   await cpu.blur()
-  await memory.press("ArrowUp")
+  await up(memory).click()
   await expect(memory).toHaveValue("1356")
   await memory.press("ArrowDown")
   await expect(memory).toHaveValue("1100")

@@ -5,7 +5,6 @@ import { useState } from "react"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { ResourceTabs } from "@/components/ui/resource-tabs"
-import { SettingsColumn } from "@/components/ui/settings-column"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { PreviewSettingsSection } from "@/features/github/previews"
 import { EnvironmentDomains } from "@/features/resources/environment-domains"
@@ -80,16 +79,12 @@ export function EnvironmentSettingsScreen({ projectId, environmentId }: { projec
         }}
       >
         {(value) =>
-          value !== tab ? null : (
-            <SettingsColumn>
-              {value === "domains" ? (
-                <EnvironmentDomains environment={environment} canEdit={perms.can("domain:manage")} />
-              ) : value === "previews" ? (
-                <PreviewSettingsSection environment={environment} canEdit={perms.can("settings:manage")} canReadSecrets={perms.can("env:read_secret")} />
-              ) : (
-                <DeployControls environment={environment} canEdit={perms.can("settings:manage")} />
-              )}
-            </SettingsColumn>
+          value !== tab ? null : value === "domains" ? (
+            <EnvironmentDomains environment={environment} canEdit={perms.can("domain:manage")} />
+          ) : value === "previews" ? (
+            <PreviewSettingsSection environment={environment} canEdit={perms.can("settings:manage")} canReadSecrets={perms.can("env:read_secret")} />
+          ) : (
+            <DeployControls environment={environment} canEdit={perms.can("settings:manage")} />
           )
         }
       </ResourceTabs>

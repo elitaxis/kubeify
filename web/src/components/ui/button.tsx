@@ -13,8 +13,8 @@ export interface ButtonProps extends Omit<ComponentProps<typeof BaseButton>, "cl
   size?: ButtonSize
   iconOnly?: boolean
   block?: boolean
-  // The action is running (a save, a submit). The button keeps its colors, width and focus, shows a spinner in
-  // place of its label, and ignores presses and form submits until it clears. Prefer it to a "Saving…" label.
+  // The action is running (a save, a submit). The button keeps its colors, width and focus, shows a 2px bar along
+  // its bottom edge, and ignores presses and form submits until it clears. Prefer it to a "Saving…" label.
   pending?: boolean
   // Why it can't be pressed right now, when that isn't plain from what's around it: shown on hover and focus. The
   // button is disabled while there is one.

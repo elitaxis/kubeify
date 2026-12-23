@@ -86,8 +86,6 @@ function zones(): string[] {
   }
 }
 
-const NO_JOBS = "No scheduled jobs yet. A job runs a command in this app on a schedule."
-
 // In a settings group that already carries the heading, `bare` leaves out the section around the table.
 export function CronJobs({ bare = false }: { bare?: boolean }) {
   const { resource, perms } = useResource()
@@ -125,17 +123,16 @@ export function CronJobs({ bare = false }: { bare?: boolean }) {
   ) : undefined
   const content = (
     <>
+      {bare && add ? <div className={styles.groupActions}>{add}</div> : null}
       {jobs.error ? (
         <LoadError error={jobs.error} onRetry={() => jobs.reload()} what="scheduled jobs" />
-      ) : bare && jobs.data?.items.length === 0 ? (
-        <p className={styles.later}>{NO_JOBS}</p>
       ) : (
         <DataTable<CronJob>
           label="Scheduled jobs"
           rows={jobs.data?.items ?? []}
           rowKey={(row) => row.id}
           loading={jobs.loading && !jobs.data}
-          empty={NO_JOBS}
+          empty="No scheduled jobs yet. A job runs a command in this app on a schedule."
           onRowSelect={(row) => setHistory(row)}
           columns={[
             { key: "name", header: "Job", cell: (row) => <StackedCell primary={row.name} secondary={joinCommand(row.command)} mono hideSecondaryOnNarrow /> },
@@ -175,7 +172,6 @@ export function CronJobs({ bare = false }: { bare?: boolean }) {
           ]}
         />
       )}
-      {bare && add ? <div className={styles.groupActions}>{add}</div> : null}
       {editing ? <CronDialog key={editing === "new" ? "new" : editing.id} job={editing === "new" ? null : editing} onClose={() => setEditing(null)} /> : null}
       {history ? <RunHistory job={history} onClose={() => setHistory(null)} canCancel={canRun} /> : null}
       {deleting ? (

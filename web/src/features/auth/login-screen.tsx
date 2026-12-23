@@ -6,7 +6,7 @@ import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { Button } from "@/components/ui/button"
-import { FormField, TextInput, FieldStack } from "@/components/ui/forms"
+import { FormField, TextInput, FieldGroup } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
@@ -16,7 +16,7 @@ import { useApi } from "@/lib/data"
 import { useLocationParams } from "@/lib/location"
 import { DEFAULT_ROUTE, safeReturnTo, useSession } from "@/lib/session"
 import { conditionalMediationAvailable, getPasskey, PasskeyCancelled, passkeysSupported } from "@/lib/webauthn"
-import { PasswordInput } from "./auth-controls"
+import { BarTrail, PasswordInput } from "./auth-controls"
 import { AuthHeading, FormError, authStyles as styles, useInstanceHost } from "./auth-frame"
 import { ProviderButton, startOAuth } from "./provider-button"
 
@@ -150,7 +150,7 @@ export function LoginScreen() {
       ) : null}
       {passwordOn ? (
         <form onSubmit={submit}>
-          <FieldStack>
+          <FieldGroup>
             <FormField label="Email">
               <TextInput
                 type="email"
@@ -182,9 +182,10 @@ export function LoginScreen() {
                 onValueChange={(value: string) => setPassword(value)}
               />
             </FormField>
-          </FieldStack>
-          <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={pending}>
+          </FieldGroup>
+          <Button variant="primary" type="submit" size="lg" block className={styles.signIn} pending={pending}>
             Sign in
+            <BarTrail enter />
           </Button>
         </form>
       ) : null}
@@ -210,9 +211,10 @@ export function LoginScreen() {
           {passwordOn ? <div className={styles.or}>or</div> : null}
           <div className={styles.alts}>
             {passkeys ? (
-              <Button size="lg" block onClick={passkeySignIn} pendingAnnouncement="Waiting for your passkey">
+              <Button size="lg" block className={styles.alt} onClick={passkeySignIn} pendingAnnouncement="Waiting for your passkey">
                 <Fingerprint aria-hidden="true" />
                 Sign in with a passkey
+                <BarTrail />
               </Button>
             ) : null}
             {providers.map((provider) => (

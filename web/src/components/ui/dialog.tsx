@@ -299,7 +299,7 @@ export function ConfirmDialog({ title, description, confirmLabel, onConfirm, ope
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogBackdrop className={styles.backdrop} data-layer="" />
-      <AlertDialogContent className={styles.content} data-layer="" data-size="sm">
+      <AlertDialogContent className={styles.content} data-layer="">
         <div className={styles.header}>
           <AlertDialogTitle className={styles.title}>{title}</AlertDialogTitle>
           <AlertDialogDescription className={styles.description}>{description}</AlertDialogDescription>

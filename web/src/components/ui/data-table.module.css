@@ -100,6 +100,7 @@
 
 .row {
   position: relative;
+  transition: background-color var(--duration-fast) ease;
 }
 
 .td {
@@ -222,6 +223,7 @@
 .chevron {
   width: 1rem;
   color: var(--color-text-3);
+  transition: color var(--duration-fast) ease;
 }
 
 /* The hover nudge moves the icon, never the cell, and the cell keeps room for it: the chevron column is the

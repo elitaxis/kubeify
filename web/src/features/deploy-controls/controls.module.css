@@ -1,7 +1,7 @@
 .form {
   display: grid;
   gap: var(--space-4);
-  max-width: var(--form-max);
+  max-width: 36rem;
 }
 
 .formRow {
@@ -28,17 +28,20 @@
   line-height: var(--leading-xs);
 }
 
-/* The weekday toggles are the kit's Segmented in a multiple choice: the same trough, each chosen day raised. */
+/* The weekday toggles are the kit's Segmented in a multiple choice: one frame, hairlines between, the chosen days
+   on the hover fill with the 2px ink rule along the bottom. */
 .inline {
   display: inline-flex;
   max-width: 100%;
   flex-wrap: wrap;
   align-items: stretch;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-md);
-  background: var(--color-track);
-  box-shadow: inset 0 0 0 1px var(--color-border);
+  height: var(--control-height);
+  border: 1px solid var(--color-control-edge);
+  background: var(--color-surface);
+}
+
+.inline:has(.day:hover) {
+  border-color: var(--color-text-2);
 }
 
 .mono {
@@ -70,15 +73,22 @@
   align-items: center;
   justify-content: center;
   min-width: 3rem;
-  min-height: calc(var(--control-height) - 4px);
+  min-height: calc(var(--control-height) - 2px);
   padding: 0 var(--space-2);
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
+  border: 0;
+  border-radius: 0;
   background: transparent;
   color: var(--color-text-2);
   font: inherit;
   font-weight: var(--weight-medium);
   cursor: pointer;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+
+.day + .day {
+  border-left: 1px solid var(--color-border);
 }
 
 .day:hover,
@@ -87,8 +97,8 @@
 }
 
 .day[data-pressed] {
-  border-color: var(--color-control-edge);
-  background: var(--color-raised);
+  background: var(--color-fill-hover);
+  box-shadow: inset 0 -2px 0 var(--color-ink);
 }
 
 .day:active {
@@ -98,7 +108,7 @@
 .day:focus-visible {
   z-index: 1;
   outline: 2px solid var(--color-focus);
-  outline-offset: 1px;
+  outline-offset: -2px;
 }
 
 .rules {
@@ -121,20 +131,18 @@
   gap: var(--space-4);
 }
 
-/* The limit's field and what's in use read as one line: the reading is centered on the control, not on its label. */
+/* The limit's cell and what's in use read as one line: the reading is centered on the cell, not on its label. */
 .quotaRow {
   display: grid;
-  grid-template-columns: 9rem minmax(0, 1fr);
+  grid-template-columns: minmax(0, 14rem) minmax(0, 1fr);
   align-items: start;
-  max-width: var(--form-max);
   gap: var(--space-4);
 }
 
 .quotaRow > :last-child {
   display: grid;
   align-content: center;
-  min-height: var(--control-height);
-  margin-top: var(--field-label);
+  min-height: var(--cell-height);
 }
 
 .policyList {
@@ -150,11 +158,16 @@
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--color-border);
 }
 
 /* The project form reserves a column for Reset, so every switch sits in the same place. */
 .policyRowReset {
   grid-template-columns: minmax(0, 1fr) 4rem;
+}
+
+.policyRow:last-child {
+  border-bottom: 0;
 }
 
 .policyMeta {
