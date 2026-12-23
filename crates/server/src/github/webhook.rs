@@ -545,7 +545,7 @@ impl JobHandler for WebhookHandler {
             Ok(Outcome::Processed(t)) => ("processed", t),
             Ok(Outcome::Ignored(t)) => ("ignored", t),
             Err(e) if ctx.attempt() < WebhookJob::MAX_ATTEMPTS => {
-                gdb::finish_delivery(&state.pool, d.id, "queued", &format!("retrying: {e}"))
+                gdb::finish_delivery(&state.pool, d.id, "queued", &format!("Trying again. {e}"))
                     .await?;
                 return Err(JobError::retryable(e.to_string()));
             }
@@ -633,37 +633,47 @@ async fn process(
         "workflow_job" => {
             if observe_workflow_job(state, app.id, payload).await? {
                 Ok(Outcome::Processed(
-                    "updated GitHub Actions runner demand".into(),
+                    "Updated the GitHub Actions runners.".into(),
                 ))
             } else {
-                Ok(Outcome::Ignored(
-                    "no matching GitHub Actions runner pool or label".into(),
-                ))
+                Ok(Outcome::Ignored("No runners here match this job.".into()))
             }
         }
         "pull_request" => {
             let Some(pr) = events::pull_request(payload) else {
                 return Ok(Outcome::Ignored(format!(
-                    "pull_request action '{}' is not used",
+                    "Kubeify doesn’t use this pull request event ({}).",
                     payload["action"].as_str().unwrap_or("?")
                 )));
             };
             let Some(inst) =
                 gdb::installation_by_github_id(&state.pool, app.id, pr.installation_id).await?
             else {
-                return Ok(Outcome::Ignored("unknown installation".into()));
+                return Ok(Outcome::Ignored(
+                    "Kubeify doesn’t know this GitHub installation.".into(),
+                ));
             };
             // A suspended installation previews nothing, but a pull request
             // closed meanwhile still tears its previews down.
             if inst.suspended && pr.action != events::PrAction::Close {
-                return Ok(Outcome::Ignored("the installation is suspended".into()));
+                return Ok(Outcome::Ignored(
+                    "The GitHub App is suspended for this account.".into(),
+                ));
             }
             preview::on_pull_request(state, app, &inst, &pr, ev)
                 .await
                 .map(Outcome::Processed)
         }
-        other => Ok(Outcome::Ignored(format!("event '{other}' is not used"))),
+        other => Ok(Outcome::Ignored(format!(
+            "Kubeify doesn’t use this event ({other})."
+        ))),
     }
+}
+
+/// "1 preview", "3 previews".
+pub(super) fn counted(n: impl TryInto<u64>, one: &str, many: &str) -> String {
+    let n = n.try_into().unwrap_or(u64::MAX);
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 fn repo_writes(repos: &[events::RepoInfo]) -> Vec<RepositoryWrite<'_>> {
@@ -718,7 +728,9 @@ async fn installation(
 ) -> Result<Outcome, kubeify_core::Error> {
     let action = payload["action"].as_str().unwrap_or_default();
     let Some(gh_id) = payload["installation"]["id"].as_i64() else {
-        return Ok(Outcome::Ignored("no installation in the payload".into()));
+        return Ok(Outcome::Ignored(
+            "The event doesn’t say which GitHub installation it’s for.".into(),
+        ));
     };
     match action {
         "deleted" => {
@@ -735,7 +747,8 @@ async fn installation(
             tx.commit().await.map_err(kubeify_db::DbError::from)?;
             super::client::forget_app(app.id);
             Ok(Outcome::Processed(format!(
-                "installation {gh_id} removed ({n} preview(s) removed)"
+                "The GitHub App was uninstalled. Removed {}.",
+                counted(n, "preview", "previews")
             )))
         }
         "suspend" => {
@@ -763,19 +776,21 @@ async fn installation(
             tx.commit().await.map_err(kubeify_db::DbError::from)?;
             super::client::forget_app(app.id);
             Ok(Outcome::Processed(format!(
-                "installation {gh_id} suspended ({n} preview(s) removed, {waiting} waiting deploy(s) dropped)"
+                "The GitHub App was suspended. Removed {} and cancelled {}.",
+                counted(n, "preview", "previews"),
+                counted(waiting, "waiting deploy", "waiting deploys")
             )))
         }
         "unsuspend" => {
             gdb::set_installation_suspended(&state.pool, app.id, gh_id, false).await?;
-            Ok(Outcome::Processed(format!(
-                "installation {gh_id} unsuspended"
-            )))
+            Ok(Outcome::Processed("The GitHub App works again.".into()))
         }
         _ => {
             let Some(inst) = record_installation(state, app, &payload["installation"]).await?
             else {
-                return Ok(Outcome::Ignored("malformed installation".into()));
+                return Ok(Outcome::Ignored(
+                    "Kubeify couldn’t read the installation in this event.".into(),
+                ));
             };
             let repos: Vec<events::RepoInfo> = payload["repositories"]
                 .as_array()
@@ -791,14 +806,14 @@ async fn installation(
             // Clone URLs come from a listing (best effort here; saving a
             // resource retries).
             let synced = match source::sync_repositories(state, app, &inst).await {
-                Ok(n) => format!(", {n} repositories listed"),
+                Ok(n) => format!("Found {}.", counted(n, "repository", "repositories")),
                 Err(e) => format!(
-                    ", listing failed: {}",
+                    "Couldn’t list its repositories. {}",
                     e.to_problem().detail.unwrap_or_default()
                 ),
             };
             Ok(Outcome::Processed(format!(
-                "installation {gh_id} on {} recorded ({action}){synced}",
+                "Updated the GitHub App on {}. {synced}",
                 inst.account_login
             )))
         }
@@ -811,7 +826,9 @@ async fn installation_repositories(
     payload: &Value,
 ) -> Result<Outcome, kubeify_core::Error> {
     let Some(inst) = record_installation(state, app, &payload["installation"]).await? else {
-        return Ok(Outcome::Ignored("malformed installation".into()));
+        return Ok(Outcome::Ignored(
+            "Kubeify couldn’t read the installation in this event.".into(),
+        ));
     };
     let added: Vec<events::RepoInfo> = payload["repositories_added"]
         .as_array()
@@ -833,9 +850,9 @@ async fn installation_repositories(
         let _ = source::sync_repositories(state, app, &inst).await;
     }
     Ok(Outcome::Processed(format!(
-        "{} repositories added, {} removed",
-        added.len(),
-        removed.len()
+        "Added {} and removed {}.",
+        counted(added.len(), "repository", "repositories"),
+        counted(removed.len(), "repository", "repositories")
     )))
 }
 
@@ -846,17 +863,24 @@ async fn push(
     ev: &trigger::Event,
 ) -> Result<Outcome, kubeify_core::Error> {
     let Some(p) = events::push(payload) else {
-        return Ok(Outcome::Ignored("not a branch push".into()));
+        return Ok(Outcome::Ignored("This push isn’t to a branch.".into()));
     };
     if p.deleted {
-        return Ok(Outcome::Ignored(format!("branch {} deleted", p.branch)));
+        return Ok(Outcome::Ignored(format!(
+            "The branch {} was deleted.",
+            p.branch
+        )));
     }
     let Some(inst) = gdb::installation_by_github_id(&state.pool, app.id, p.installation_id).await?
     else {
-        return Ok(Outcome::Ignored("unknown installation".into()));
+        return Ok(Outcome::Ignored(
+            "Kubeify doesn’t know this GitHub installation.".into(),
+        ));
     };
     if inst.suspended {
-        return Ok(Outcome::Ignored("the installation is suspended".into()));
+        return Ok(Outcome::Ignored(
+            "The GitHub App is suspended for this account.".into(),
+        ));
     }
     // The repository list sorts by last push (GitHub sets `pushed_at`).
     if let Some(at) = events::pushed_at(&payload["repository"]["pushed_at"]) {
@@ -876,14 +900,14 @@ async fn push(
         .collect();
     if targets.is_empty() {
         return Ok(Outcome::Ignored(format!(
-            "no resource deploys {} on push to {}",
+            "Nothing deploys when {} gets a push to {}.",
             p.repository, p.branch
         )));
     }
     if events::skip_requested(&p.message) {
         return Ok(Outcome::Ignored(format!(
-            "skipped by the commit message ({} resource(s))",
-            targets.len()
+            "The commit message asks to skip deploys. Skipped {}.",
+            counted(targets.len(), "app", "apps")
         )));
     }
     let origin = DeployOrigin {
@@ -902,21 +926,29 @@ async fn push(
     };
     let mut out = Vec::new();
     for r in targets {
+        let name = kubeify_db::deploy::get_resource(&state.pool, r.id)
+            .await?
+            .map_or_else(|| "A deleted app".to_owned(), |r| r.name);
         // Preview copies track pull request refs and never match a branch.
         let started = trigger::deploy(state, r.id, inst.id, origin.clone(), ev).await?;
         out.push(match started {
-            trigger::Started::Queued(d) => format!("{}: deployment {d} queued", r.id),
-            trigger::Started::AwaitingApproval(q) => format!("{}: awaiting approval ({q})", r.id),
-            trigger::Started::Refused(c, m) => format!("{}: refused {c}: {m}", r.id),
+            trigger::Started::Queued(_) => format!("{name}: deploy started."),
+            trigger::Started::AwaitingApproval(_) => format!("{name}: waiting for approval."),
+            trigger::Started::Refused(_, m) => {
+                format!(
+                    "{name}: not deployed. {}.",
+                    m.trim_end().trim_end_matches('.')
+                )
+            }
             trigger::Started::Waiting => {
-                format!("{}: waiting for the running deploy", r.id)
+                format!("{name}: waiting for the running deploy to finish.")
             }
             trigger::Started::Superseded => {
-                format!("{}: superseded by a newer push", r.id)
+                format!("{name}: skipped for a newer push.")
             }
         });
     }
-    Ok(Outcome::Processed(out.join("; ")))
+    Ok(Outcome::Processed(out.join(" ")))
 }
 
 #[cfg(test)]

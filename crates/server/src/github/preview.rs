@@ -139,7 +139,7 @@ pub async fn on_pull_request(
     }
     let templates = templates(state, inst, pr.repository_id).await?;
     if templates.is_empty() {
-        return Ok("no environment previews this repository".into());
+        return Ok("No environment makes previews for this repository.".into());
     }
     let mut notes = Vec::new();
     for (template, settings) in templates {
@@ -175,7 +175,7 @@ async fn close(
     let number = i32::try_from(pr.number).unwrap_or(i32::MAX);
     let ids = gdb::previews_of_pull_request(&state.pool, inst.id, pr.repository_id, number).await?;
     if ids.is_empty() {
-        return Ok("no preview of this pull request".into());
+        return Ok("This pull request had no preview.".into());
     }
     let how = if pr.merged { "merged" } else { "closed" };
     let mut tx = state.pool.begin().await.map_err(DbError::from)?;
@@ -207,9 +207,9 @@ async fn close(
     }
     tx.commit().await.map_err(DbError::from)?;
     Ok(format!(
-        "{} preview(s) of #{} removed ({how})",
-        ids.len(),
-        pr.number
+        "Pull request #{} was {how}. Removed {}.",
+        pr.number,
+        super::webhook::counted(ids.len(), "preview", "previews")
     ))
 }
 
@@ -312,7 +312,7 @@ async fn update(
             >= i64::from(settings.max_previews)
     {
         Some(skip(format!(
-            "the limit of {} concurrent previews is reached",
+            "the limit of {} previews at once is reached",
             settings.max_previews
         )))
     } else {
@@ -443,21 +443,21 @@ async fn update(
             | Started::AwaitingApproval(_)
             | Started::Waiting
             | Started::Superseded => queued += 1,
-            Started::Refused(c, m) => refused.push(format!("{}: {c} ({m})", r.slug)),
+            Started::Refused(_, m) => refused.push(format!(
+                "{}: {}",
+                r.slug,
+                m.trim_end().trim_end_matches('.')
+            )),
         }
     }
     let mut note = format!(
-        "preview {} ({} deploy(s) started{})",
+        "preview {}, {} started, secret values {}",
         if created { "created" } else { "updated" },
-        queued,
-        if secrets {
-            ", secrets included"
-        } else {
-            ", secrets withheld"
-        }
+        super::webhook::counted(queued, "deploy", "deploys"),
+        if secrets { "included" } else { "left out" }
     );
     if !refused.is_empty() {
-        note.push_str(&format!("; refused: {}", refused.join(", ")));
+        note.push_str(&format!(". Not deployed: {}", refused.join("; ")));
         // Only while still active: the pull request may have been closed
         // meanwhile, and a late note must not bring the preview back.
         gdb::set_active_preview_note(&state.pool, p.id, &note).await?;

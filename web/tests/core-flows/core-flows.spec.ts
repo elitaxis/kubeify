@@ -299,6 +299,7 @@ test.describe("signed in", () => {
     await dialog.getByLabel("Bucket").fill(minioBucket)
     await dialog.getByLabel("Access key ID").fill(minioAccessKey)
     await dialog.getByLabel("Secret access key").fill(minioSecretKey)
+    await dialog.getByText("More options", { exact: true }).click()
     const pathStyle = dialog.getByRole("switch", { name: "Path-style requests" })
     if (!(await pathStyle.isChecked())) await pathStyle.click()
     await dialog.getByRole("button", { name: "Add destination" }).click()

@@ -537,7 +537,7 @@ async fn webhooks_sources_and_push_deploys() {
         .await;
     let (st, res) = processed(api, app, &d).await;
     assert_eq!(st, "ignored");
-    assert!(res.contains("skipped"), "{res}");
+    assert!(res.contains("Skipped 1 app."), "{res}");
     assert!(deployments(&c.db, &rid).await.is_empty());
 
     // A push to main deploys through the shared entry point, pinned to
@@ -957,7 +957,7 @@ async fn pull_request_previews() {
         .send("pull_request", &pr_payload("opened", 7, SHA1, 501, false))
         .await;
     let (_, res) = processed(api, app, &d).await;
-    assert!(res.contains("no environment previews"), "{res}");
+    assert!(res.contains("No environment makes previews"), "{res}");
 
     // Settings validation and permissions.
     expect(
@@ -1095,7 +1095,7 @@ async fn pull_request_previews() {
         .send("pull_request", &pr_payload("opened", 8, SHA3, 999, false))
         .await;
     let (_, res) = processed(api, app, &d).await;
-    assert!(res.contains("secrets withheld"), "{res}");
+    assert!(res.contains("secret values left out"), "{res}");
     let fenv = env_by_slug(api, &c.project, &pslug(8))
         .await
         .expect("fork preview env");
@@ -1110,7 +1110,10 @@ async fn pull_request_previews() {
     let frid = fres["items"][0]["id"].as_str().unwrap().to_owned();
     assert_eq!(secret_value(api, &frid, "API_KEY").await, "");
     assert_eq!(secret_value(api, &frid, "MODE").await, "preview");
-    assert!(res.contains("source_not_allowed"), "{res}");
+    assert!(
+        res.contains("blocks deploys from pull requests made from forks"),
+        "{res}"
+    );
 
     // The limit (2 active previews) skips a third pull request.
     let (_, _, d) = hook
@@ -1166,7 +1169,12 @@ async fn pull_request_previews() {
     let (_, _, d) = hook
         .send("pull_request", &pr_payload("closed", 7, SHA2, 501, true))
         .await;
-    assert!(processed(api, app, &d).await.1.contains("removed (merged)"));
+    assert!(
+        processed(api, app, &d)
+            .await
+            .1
+            .contains("was merged. Removed 1 preview.")
+    );
     assert!(env_by_slug(api, &c.project, &pslug(7)).await.is_none());
     let teardown: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM jobs WHERE kind = 'resource.teardown' AND payload->>'resource_id' = $1",
@@ -1835,7 +1843,7 @@ async fn previews_follow_quotas_and_their_owners() {
         .send("pull_request", &pr_payload("closed", 21, SHA1, 501, false))
         .await;
     let (_, res) = processed(api, app, &d).await;
-    assert!(res.contains("removed"), "{res}");
+    assert!(res.contains("Removed 1 preview."), "{res}");
     assert!(!live(21).await);
     expect(&api.put(&settings, json!({"enabled": true})).await, 200);
 
@@ -1858,7 +1866,7 @@ async fn previews_follow_quotas_and_their_owners() {
     uninstall["action"] = json!("deleted");
     let (_, _, d) = hook.send("installation", &uninstall).await;
     let (_, res) = processed(api, app, &d).await;
-    assert!(res.contains("1 preview(s) removed"), "{res}");
+    assert!(res.contains("Removed 1 preview."), "{res}");
     assert!(!live(23).await);
 
     // Installed again; the app removed from Kubeify: previews go first.
@@ -2594,7 +2602,7 @@ async fn previews_are_revoked_by_settings_and_suspension() {
     let (st, res) = processed(api, app, &d).await;
     assert_eq!(st, "processed", "{res}");
     assert!(
-        res.contains("1 preview(s) removed") && res.contains("1 waiting deploy(s) dropped"),
+        res.contains("Removed 1 preview and cancelled 1 waiting deploy."),
         "{res}"
     );
     assert_eq!(previews().await[&13], "closed");
