@@ -664,6 +664,28 @@ pub async fn workload_progress(
     name: &str,
     resource: uuid::Uuid,
 ) -> Result<Progress, kube::Error> {
+    observe(client, ns, kind, name, resource)
+        .await
+        .map(|(p, _)| p)
+}
+
+/// How often the containers of `pods` restarted, all together.
+fn restarts(pods: &[Pod]) -> i32 {
+    pods.iter()
+        .filter_map(|p| p.status.as_ref()?.container_statuses.as_ref())
+        .flatten()
+        .map(|c| c.restart_count)
+        .sum()
+}
+
+/// [`workload_progress`], and the restarts of the pods it judged.
+async fn observe(
+    client: &kube::Client,
+    ns: &str,
+    kind: Kind,
+    name: &str,
+    resource: uuid::Uuid,
+) -> Result<(Progress, i32), kube::Error> {
     let selector = format!(
         "{}={resource},{}={name}",
         super::labels::RESOURCE,
@@ -730,29 +752,38 @@ pub async fn workload_progress(
     } else {
         revision_pods(client, ns, &selector, &revision).await
     };
-    if let Some(p) = pod_problem(&pods) {
-        return Ok(Progress::Failed(p));
-    }
-    if deadline {
-        return Ok(Progress::Failed(
-            "The update timed out without making progress.".into(),
-        ));
-    }
-    if observed < generation {
-        return Ok(Progress::Waiting("waiting for the controller".into()));
-    }
-    if updated >= desired && available >= desired && ready >= desired {
+    let restarts = restarts(&pods);
+    let progress = if let Some(p) = pod_problem(&pods) {
+        Progress::Failed(p)
+    } else if deadline {
+        Progress::Failed("The update timed out without making progress.".into())
+    } else if observed < generation {
+        Progress::Waiting("waiting for the controller".into())
+    } else if updated >= desired && available >= desired && ready >= desired {
         // Old pods of a rolling update may still terminate; they no longer
         // serve once the new ones are ready.
-        return Ok(Progress::Ready);
-    }
-    Ok(Progress::Waiting(format!(
-        "{ready} of {desired} ready ({updated} updated)"
-    )))
+        Progress::Ready
+    } else {
+        Progress::Waiting(format!("{ready} of {desired} ready ({updated} updated)"))
+    };
+    Ok((progress, restarts))
 }
 
-/// Waits until a workload is ready, fails, or `timeout` passes. `tick`
-/// is called with plain-language progress.
+/// Whether a workload seen ready with `restarts` restarts was also ready,
+/// with as many, the last time it was looked at (`last`: `None` when it was
+/// not ready then).
+///
+/// Without a health check a pod is ready as soon as its container runs, and
+/// Kubernetes learns only a moment later that it exited. A container that
+/// exits at once can therefore count as available for a few seconds, also
+/// right after each restart, so one look is not enough.
+fn still_ready(last: &mut Option<i32>, restarts: i32) -> bool {
+    last.replace(restarts) == Some(restarts)
+}
+
+/// Waits until a workload is ready (on two looks in a row, see
+/// [`still_ready`]), fails, or `timeout` passes. `tick` is called with
+/// plain-language progress.
 #[allow(clippy::too_many_arguments, reason = "plain parameters of one wait")]
 pub async fn wait_workload(
     client: &kube::Client,
@@ -766,23 +797,37 @@ pub async fn wait_workload(
 ) -> Progress {
     let started = tokio::time::Instant::now();
     let mut last = String::new();
+    let mut last_ready = None;
     loop {
-        let p = match workload_progress(client, ns, kind, name, resource).await {
-            Ok(p) => p,
-            Err(e) => Progress::Waiting(format!(
-                "Kubeify couldn’t read the app settings. Details: {e}"
-            )),
+        let mut first_look = false;
+        let (p, restarts) = match observe(client, ns, kind, name, resource).await {
+            Ok(seen) => seen,
+            Err(e) => (
+                Progress::Waiting(format!(
+                    "Kubeify couldn’t read the app settings. Details: {e}"
+                )),
+                0,
+            ),
         };
         match &p {
-            Progress::Ready | Progress::Failed(_) => return p,
+            Progress::Failed(_) => return p,
+            Progress::Ready => {
+                first_look = last_ready.is_none();
+                if still_ready(&mut last_ready, restarts) {
+                    return p;
+                }
+                "ready, but it keeps restarting".clone_into(&mut last);
+            }
             Progress::Waiting(msg) => {
+                last_ready = None;
                 if *msg != last {
                     tick(msg);
                     last.clone_from(msg);
                 }
             }
         }
-        if started.elapsed() >= timeout {
+        // Ready for the first time right at the deadline: look once more.
+        if !first_look && started.elapsed() >= timeout {
             return Progress::Failed(format!("not ready after {} s ({last})", timeout.as_secs()));
         }
         tokio::select! {
@@ -991,6 +1036,23 @@ mod tests {
             }),
             ..Pod::default()
         }
+    }
+
+    #[test]
+    fn ready_counts_on_the_second_look_without_a_restart_in_between() {
+        let mut last = None;
+        assert!(!still_ready(&mut last, 0), "one look is not enough");
+        assert!(still_ready(&mut last, 0));
+
+        // Crash-looping: ready each time it was looked at, but restarting.
+        let mut last = None;
+        for restarts in 0..5 {
+            assert!(!still_ready(&mut last, restarts), "{restarts}");
+        }
+        // One that recovers after a few crashes deploys.
+        assert!(still_ready(&mut last, 4));
+
+        assert_eq!(restarts(&[pod("x", 2), Pod::default(), pod("x", 1)]), 3);
     }
 
     #[test]

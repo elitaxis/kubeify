@@ -2703,7 +2703,7 @@ during blue-green and canary rollouts. Output: typed `k8s-openapi` objects
 | variables | plain → ConfigMap `<workload>-env`, secret → Secret `<workload>-secret-env` (`envFrom`; `secret_env: file` mounts them at `/run/secrets` plus `<NAME>_FILE`) |
 | file mounts | ConfigMap / Secret `<workload>-files` / `-secret-files`, one key per file, `subPath` mounts with the file's mode |
 | restarts on change | `kubeify.dev/config-hash` (SHA-256 of release, environment and files) on the pod template; "restart" sets `kubeify.dev/restarted-at` |
-| health check | readiness + liveness (`retries` failures), startup probe when `start_period_seconds` > 0; none → `minReadySeconds: 2` |
+| health check | readiness + liveness (`retries` failures), startup probe when `start_period_seconds` > 0; none → `minReadySeconds: 2`; a rollout is done when it is ready on two looks 2 s apart with no container restart in between |
 | limits | requests = limits (`cpu` m, `memory` Mi) |
 | volumes | PVC `<slug>-<volume>` (size: `storage_mb` split over the private volumes, default 1 GiB), `vol-<slug>` for volume resources (labelled as theirs); StorageClass from `kubernetes.storage_class` or the cluster default; created once, never patched or pruned |
 | ports | Service `<slug>` (ClusterIP, `sessionAffinity: ClientIP` with `session_affinity`); published ports → Service `<slug>-public` (LoadBalancer when the cluster has MetalLB/ServiceLB, else NodePort; in the node port range 30000–32767 the `nodePort` is the published number, so it answers on every node — required without a load balancer) + a NetworkPolicy admitting them; the nodes' firewalls open them (`K3sInstall.public_ports`) and a port is published by one resource per cluster |
