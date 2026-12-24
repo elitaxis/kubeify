@@ -15,6 +15,13 @@ import styles from "./resources.module.css"
 
 export type SourceType = "image" | "dockerfile" | "compose" | "github"
 
+const sourceHelp: Record<SourceType, string> = {
+  image: "Run one ready-made app using its Docker image, such as wordpress:latest.",
+  dockerfile: "For code hosted elsewhere, paste the Git URL from a service such as GitLab or Bitbucket.",
+  compose: "Run several apps together using a Docker Compose file.",
+  github: "Choose a website or app from your connected GitHub account.",
+}
+
 export interface SourceDraft {
   type: SourceType
   image: string
@@ -200,6 +207,7 @@ export function SourceEditor({
               { value: "github", label: "GitHub" },
             ]}
           />
+          <p className={styles.note}>{sourceHelp[value.type]}</p>
         </div>
       )}
       {value.type === "github" ? (

@@ -13,7 +13,7 @@ import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
 import { FormField, NumberField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader, type TrailItem } from "@/components/ui/page-header"
-import { RESOURCE_TABS, ResourceTabs, tabsFrom, tabValue as tabValueOf } from "@/components/ui/resource-tabs"
+import { RESOURCE_TABS, ResourceTabs, tabsFrom } from "@/components/ui/resource-tabs"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { Hint } from "@/components/ui/tooltip"
@@ -42,6 +42,7 @@ export interface ResourceContextValue {
   perms: Permissions
   servers: Server[]
   deployments: Deployment[]
+  deploymentsKnown?: boolean
   preview?: DeployPreview
   reload: () => Promise<void>
 }
@@ -109,11 +110,12 @@ export function useResourceData(resourceId: string) {
             perms,
             servers: servers.data ?? [],
             deployments: deployments.data?.items ?? [],
+            deploymentsKnown: Boolean(deployments.data && !deployments.error),
             preview,
             reload: () => invalidate(key, `/databases/${resourceId}`),
           }
         : null,
-    [resource, projectDetail.data, database.data, perms, servers.data, deployments.data, preview, key, resourceId],
+    [resource, projectDetail.data, database.data, perms, servers.data, deployments.data, deployments.error, preview, key, resourceId],
   )
   return { detail, value }
 }
@@ -192,19 +194,37 @@ export function ResourceFrame({
   panel?: PanelChrome
   children: (tab: string) => ReactNode
 }) {
-  const tabs = panel
-    ? RESOURCE_TABS.map((label) => {
-        const tabValue = tabValueOf(label)
-        return { value: tabValue, label, href: panel.tabHref(tabValue), attentionHref: resourceHref(value.resource.id, tabValue === "overview" ? undefined : tabValue) }
-      })
-    : tabsFrom(RESOURCE_TABS, hrefBase)
+  // Use the original page URLs for both levels so bookmarks and browser history still work.
+  const section = tab === "terminal" ? "logs" : tab === "environment" ? "settings" : tab
+  const storage = value.resource.kind === "volume"
+  const linksFor = (labels: readonly string[]) =>
+    tabsFrom(labels, hrefBase).map((item) => ({
+      ...item,
+      href: onTabChange ? undefined : panel ? panel.tabHref(item.value) : item.href,
+      attentionHref: resourceHref(value.resource.id, item.value === "overview" ? undefined : item.value),
+    }))
+  const groups: Record<string, ReturnType<typeof linksFor>> = storage
+    ? {}
+    : { logs: linksFor(["Logs", "Terminal"]), settings: linksFor(["General", "Variables"]) }
+  const tabs = linksFor(RESOURCE_TABS)
+    // Keep the explanation on old storage links, but don't offer actions storage can't perform.
+    .filter((item) => !storage || item.value === "overview" || item.value === "settings" || item.value === section)
+    .map((item) => ({
+      ...item,
+      also: groups[item.value]?.slice(1).map((child) => child.attentionHref),
+    }))
+  const subtabs = groups[section]
   return (
     <ResourceProvider value={value}>
       <ResourceHeader topbarEnd={topbarEnd} panel={panel} />
       {/* In the canvas, the canvas registers most of every resource's tabs; the panel adds the rest and its deploy actions. */}
       <ResourceCommands tabHref={panel?.tabHref} links={!panel} />
-      <ResourceTabs label={panel ? `${value.resource.name} sections` : value.resource.name} tabs={tabs} value={tab} onValueChange={onTabChange} variant={panel ? "panel" : "page"}>
-        {children}
+      <ResourceTabs label={panel ? `${value.resource.name} sections` : value.resource.name} tabs={tabs} wrapOnNarrow={!storage} value={section} onValueChange={onTabChange} variant={panel ? "panel" : "page"}>
+        {(current) => current !== section ? null : subtabs ? (
+          <ResourceTabs label={section === "logs" ? "Troubleshooting tools" : "Resource settings"} tabs={subtabs} value={tab} onValueChange={onTabChange} variant="subsection">
+            {children}
+          </ResourceTabs>
+        ) : children(tab)}
       </ResourceTabs>
     </ResourceProvider>
   )
@@ -493,9 +513,9 @@ function ResourceCommands({ tabHref, links = true }: { tabHref?: (tab: string) =
       commands: [
         { kind: "link", id: "resource:overview", label: `Open ${resource.name}`, href: href(), keywords: ["overview", resource.slug] },
         { kind: "link", id: "resource:deployments", label: `${resource.name} deployments`, href: href("deployments"), keywords: ["deploy", "history", "rollback"] },
-        ...(perms.can("log:read") ? [{ kind: "link" as const, id: "resource:logs", label: `${resource.name} logs`, href: href("logs"), icon: FileText, keywords: ["tail", "output"] }] : []),
+        ...(perms.can("log:read") ? [{ kind: "link" as const, id: "resource:logs", label: `${resource.name} logs`, href: href("logs"), icon: FileText, keywords: ["troubleshoot", "tail", "output"] }] : []),
         ...(perms.can("terminal:open")
-          ? [{ kind: "link" as const, id: "resource:terminal", label: `Open a terminal in ${resource.name}`, href: href("terminal"), icon: SquareTerminal, keywords: ["shell", "exec", "console"] }]
+          ? [{ kind: "link" as const, id: "resource:terminal", label: `Open a terminal in ${resource.name}`, href: href("terminal"), icon: SquareTerminal, keywords: ["troubleshoot", "shell", "exec", "console"] }]
           : []),
         { kind: "link", id: "resource:environment", label: `${resource.name} variables`, href: href("environment"), keywords: ["env", "secrets", "variables"] },
         ...(resource.kind !== "volume"
@@ -505,15 +525,15 @@ function ResourceCommands({ tabHref, links = true }: { tabHref?: (tab: string) =
       ],
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `href` follows tabHref, which changes with the URL
-    [resource.id, resource.name, resource.slug, perms, tabHref],
+    [resource.id, resource.kind, resource.name, resource.slug, perms, tabHref],
   )
   // In the canvas the canvas registers every resource's logs, deployments, variables and terminal; the panel
-  // keeps the two it doesn't: open (to Overview) and settings.
+  // keeps Overview and Settings. Those are also the only destinations for storage.
   const panelGroup = useMemo<PaletteGroup>(
     () => ({ ...group, commands: group.commands.filter((command) => command.id === "resource:overview" || command.id === "resource:settings") }),
     [group],
   )
-  useRegisterCommands(links ? group : panelGroup)
+  useRegisterCommands(links && resource.kind !== "volume" ? group : panelGroup)
   return <DeployCommands />
 }
 

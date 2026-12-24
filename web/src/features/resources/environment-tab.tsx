@@ -123,6 +123,7 @@ function EnvironmentPanel() {
 
   return (
     <div className={styles.panel}>
+      <p className={styles.settingsNote}>Variables are named settings, such as a database address or an API key. Mark sensitive values as secrets.</p>
       {warnings.length > 0 ? (
         <Notice tone="warning" title={warnings.every(isShortSecretWarning) ? "Saved, but not masked in logs" : "Saved, but a deploy would fail until this is fixed"} live>
           {warnings.join(" ")}

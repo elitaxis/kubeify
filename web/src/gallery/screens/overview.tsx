@@ -8,7 +8,6 @@ import { PageHeader } from "@/components/ui/page-header"
 import { OverviewView, type OverviewDeploy } from "@/features/overview/overview-view"
 import type { Project } from "@/lib/api/types"
 import { useNow } from "@/lib/data"
-import { mockRoutes } from "../fixtures"
 import { SampleTag } from "../sample-tag"
 import { sampleBackupList } from "./backups"
 import { samplePool } from "./server-pool"
@@ -67,7 +66,6 @@ export function OverviewSample() {
         version="1.2.0"
         instanceUpdates
         now={now}
-        newProjectHref={mockRoutes.projects}
         addServerHref={"/_gallery/screens/server-pool" as Route}
       />
     </>

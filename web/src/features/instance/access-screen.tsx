@@ -169,7 +169,7 @@ function Retention({ settings }: { settings: InstanceSettings }) {
           }
         }}
       >
-        <FormField label="Deleted projects and environments" description="They can be restored until then.">
+        <FormField label="Time to restore" description="You can restore deleted projects and environments for this many days.">
           <NumberField value={softDelete} onValueChange={(value: number | null) => setSoftDelete(value)} min={1} max={365} unit="days" name="soft-delete-days" />
         </FormField>
         <FormField label="Audit log entries" description="Enter 0 to keep them forever.">

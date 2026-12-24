@@ -239,7 +239,7 @@ test("needs attention: the Overview lists both, and the Security and Updates tab
   await settledPage(page)
   const tabs = page.getByRole("tablist", { name: "pyapi" })
   await expect(tabs.getByRole("tab", { name: /^Security/ })).toHaveAccessibleName(/needs attention/)
-  await expect(tabs.getByRole("tab", { name: /^Logs/ })).not.toHaveAccessibleName(/needs attention/)
+  await expect(tabs.getByRole("tab", { name: /^Troubleshoot/ })).not.toHaveAccessibleName(/needs attention/)
   await expect(tabs.getByRole("tab", { name: /^Security/ }).locator("[data-attention-dot]")).toHaveAttribute("data-tone", "danger")
 
   // The canvas panel's tabs link into the canvas but carry the same dot.

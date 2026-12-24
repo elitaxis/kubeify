@@ -18,7 +18,7 @@ import { LoadError } from "@/features/shared/load-error"
 import { applyPendingFocus, type PendingFocus } from "./focus"
 import styles from "@/features/resources/resources.module.css"
 
-// The open resource beside the canvas, with the same eight tabs and content as its own page.
+// The open resource beside the canvas, with the same tabs and content as its own page.
 export function ResourcePanel({
   pendingFocus,
   resourceId,

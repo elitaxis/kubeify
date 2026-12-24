@@ -105,7 +105,7 @@ export function VariablesFold({ value, onChange, canWrite, hint, open = false }:
           <CodeEditor value={value} onChange={(event) => onChange(event.target.value)} spellCheck={false} name="variables" rows={4} placeholder={"DATABASE_URL=${{ postgres.DATABASE_URL }}\nLOG_LEVEL=info"} />
         </FormField>
       ) : (
-        <p className={styles.note}>Your role can’t set variables here. Ask an organization admin to add them later, on the Variables tab.</p>
+        <p className={styles.note}>Your role can’t set variables here. Ask an organization admin to add them later, under Settings → Variables.</p>
       )}
     </Fold>
   )

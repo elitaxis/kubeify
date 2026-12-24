@@ -114,7 +114,7 @@
   min-height: 0;
 }
 
-.tabs[data-variant="panel"] .list {
+.tabs[data-variant="panel"] > .list {
   flex: none;
   background: var(--color-bg-sunken);
   gap: var(--space-4);
@@ -122,7 +122,7 @@
   scroll-padding-inline: var(--panel-gutter, var(--space-5));
 }
 
-.tabs[data-variant="panel"] .panel {
+.tabs[data-variant="panel"] > .panel {
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -130,6 +130,58 @@
   overscroll-behavior: contain;
 }
 
-.tabs[data-variant="panel"] .panel[hidden] {
+.tabs[data-variant="panel"] > .panel[hidden] {
   display: none;
+}
+
+/* Within a section, distinguish the smaller switch from the main tab strip. */
+.tabs[data-variant="subsection"] > .list {
+  width: fit-content;
+  max-width: 100%;
+  gap: 0;
+  box-shadow: none;
+}
+
+.tabs[data-variant="subsection"] > .list .tab {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+}
+
+.tabs[data-variant="subsection"] > .list .tab[data-selected] {
+  background: var(--color-fill-current);
+}
+
+.tabs[data-variant="subsection"] > .list .indicator {
+  display: none;
+}
+
+/* Keep all six resource destinations in sight, including in the narrow canvas panel. */
+.tabs[data-wrap] {
+  container: resource-tabs / inline-size;
+}
+
+@container resource-tabs (max-width: 35rem) {
+  .tabs[data-wrap] > .list {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0;
+  }
+
+  .tabs[data-wrap] > .list > .tab {
+    justify-content: center;
+    min-height: 2.75rem;
+    padding-inline: 0;
+    margin: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+
+  .tabs[data-wrap] > .list > .tab[data-selected] {
+    box-shadow: inset 0 -2px var(--color-ink);
+  }
+
+  .tabs[data-wrap] > .list > .indicator {
+    display: none;
+  }
 }

@@ -6,6 +6,7 @@ import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { Copyable, Ref } from "@/components/ui/copyable"
 import { DataTable, type Column } from "@/components/ui/data-table"
+import { Disclosure } from "@/components/ui/disclosure"
 import { DeployStages } from "@/components/ui/deploy-stages"
 import { RolloutProgress, strategyShort } from "@/components/ui/rollout-progress"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
@@ -109,6 +110,8 @@ export function OverviewView({
   const now = useNow(active ? 1000 : 30_000)
   const current = deployments.find((item) => item.current)
 
+  const hasRuntime = Boolean(resource.current_deployment_id || current || containers?.length || containersError)
+
   if (resource.kind === "volume") {
     return (
       <p className={styles.later}>
@@ -122,13 +125,13 @@ export function OverviewView({
       <div className={styles.stack}>
         {approvals}
         {active ? <ActiveDeploy deployment={active} now={now} /> : null}
-        <CurrentRelease deployment={current} now={now} />
-        {replicas ?? <Replicas containers={containers} error={containersError} loading={containersLoading} reportedAt={reportedAt} />}
+        {current || !active ? <CurrentRelease deployment={current} now={now} /> : null}
+        {replicas ?? (hasRuntime ? <Replicas containers={containers} error={containersError} loading={containersLoading} reportedAt={reportedAt} /> : null)}
         {database ? <Connection database={database} /> : null}
       </div>
       <div className={styles.stack}>
-        {aside ?? <Usage containers={containers} loading={containersLoading} />}
-        {aside ? null : database ? <PublicAccess database={database} /> : <Networking />}
+        {aside ?? (database ? <PublicAccess database={database} /> : <Networking />)}
+        {!aside && hasRuntime ? <Usage containers={containers} loading={containersLoading} /> : null}
         {database ? (
           <ResourceBackupsCard resource={resource} canRead={perms.can("backup:read")} />
         ) : null}
@@ -167,33 +170,27 @@ function ActiveDeploy({ deployment, now }: { deployment: Deployment; now: number
 }
 
 function CurrentRelease({ deployment, now }: { deployment: Deployment | undefined; now: number }) {
-  const { resource } = useResource()
+  const { resource, perms, deployments, deploymentsKnown } = useResource()
   const links = useResourceLinks()
   const actor = useActorName(resource.org_id)
   if (!deployment) {
+    const first = deploymentsKnown && !resource.current_deployment_id && !deployments.length
     return (
-      <Section id="current-deploy" title="Running version">
-        <p className={styles.muted}>Not deployed yet.</p>
+      <Section id="current-deploy" title={first ? "First deployment" : "Running version"}>
+        <p className={styles.later}>
+          {first ? (
+            perms.can("deploy:create") ? "Choose Deploy to review the settings and start the first version." : "Someone with permission to deploy can start the first version."
+          ) : (
+            <>Check <Link className="link" href={links.tab(resource.id, "deployments")}>Deployments</Link> for the latest result.</>
+          )}
+        </p>
       </Section>
     )
   }
   const commit = shortCommit(deployment.commit)
   const strategy = strategyShort(rolloutOf(deployment) ?? {})
-  const items: DetailItem[] = [
-    {
-      term: "Deploy",
-      value: (
-        <span className={styles.inline}>
-          <Link href={links.deployment(resource.id, deployment.id)} className="link">
-            #{deployment.number}
-          </Link>
-          <span className={styles.muted}>
-            {deployPast(deployment)} by {actor(deployment)} · {formatRelative(deployment.finished_at ?? deployment.created_at, now)}
-          </span>
-        </span>
-      ),
-    },
-    { term: "Took", value: formatDuration(deploymentDuration(deployment, now)) },
+  const details: DetailItem[] = [
+    { term: "Time to deploy", value: formatDuration(deploymentDuration(deployment, now)) },
     ...(commit ? [{ term: "Commit", value: <Ref>{commit}</Ref> }] : []),
     ...(deployment.image ? [{ term: "Image", value: <span className="mono">{deployment.image}</span> }] : []),
     ...(strategy ? [{ term: "How it was updated", value: strategy }] : []),
@@ -209,9 +206,15 @@ function CurrentRelease({ deployment, now }: { deployment: Deployment | undefine
         </Link>
       }
     >
-      <DetailList items={items} />
+      <p className={styles.later}>
+        <Link href={links.deployment(resource.id, deployment.id)} className="link">#{deployment.number}</Link>
+        {" · "}{deployPast(deployment)} by {actor(deployment)} · {formatRelative(deployment.finished_at ?? deployment.created_at, now)}
+      </p>
       <div className={styles.after}>
-        <DeployStages label={`Deploy #${deployment.number} stages, each as wide as it took`} layout="proportional" stages={deployStages(deployment.stages, now)} />
+        <Disclosure title="Deployment details">
+          <DetailList items={details} />
+          <DeployStages label={`Deploy #${deployment.number} stages, each as wide as it took`} layout="proportional" stages={deployStages(deployment.stages, now)} />
+        </Disclosure>
       </div>
     </Section>
   )
@@ -281,12 +284,12 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
       : []),
   ]
 
-  const ready = containers?.filter((item) => item.state === "running" && item.health !== "unhealthy").length ?? 0
+  const ready = containers?.filter((item) => containerTone(item) === "success").length ?? 0
   return (
     <Section
       id="replicas"
       title="Copies"
-      description={containers ? `${ready} of ${containers.length} ready${reportedAt ? ` · reported ${formatRelative(reportedAt).toLowerCase()}` : ""}` : undefined}
+      description={containers?.length ? `${ready} of ${containers.length} ready${reportedAt ? ` · reported ${formatRelative(reportedAt).toLowerCase()}` : ""}` : undefined}
     >
       {error && !containers ? (
         <Notice tone="warning" title="Couldn’t read the containers from the server">
@@ -294,15 +297,12 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
         </Notice>
       ) : loading ? (
         <SkeletonLines lines={Math.max(1, resource.status?.desired ?? 1)} label="Loading copies…" />
+      ) : containers?.length ? (
+        <Disclosure title="View individual copies" defaultOpen={ready < containers.length}>
+          <DataTable label="Copies" dense columns={columns} rows={containers} rowKey={(row) => row.id || row.name} />
+        </Disclosure>
       ) : (
-        <DataTable
-          label="Copies"
-          dense
-          columns={columns}
-          rows={containers ?? []}
-          rowKey={(row) => row.id || row.name}
-          empty={resource.current_deployment_id ? "No copies reported yet." : "No copies until the first deploy."}
-        />
+        <p className={styles.later}>No copies reported yet.</p>
       )}
       {removing ? (
         <DestructiveConfirm
@@ -364,7 +364,8 @@ function Usage({ containers, loading }: { containers?: ContainerView[]; loading:
 }
 
 function Networking() {
-  const { resource, environment, servers } = useResource()
+  const { resource, environment, servers, perms } = useResource()
+  const links = useResourceLinks()
   const ports = resource.spec.ports ?? []
   const probe = resource.spec.health_check?.probe
   const server = serverName(servers, resource.server_id)
@@ -375,11 +376,12 @@ function Networking() {
   const domains = useApi<DomainList>(placed && fallback ? domainsKey(resource.id) : null)
   const reach = exposure(resource, domains.data)
   const where = environment?.name ?? "this environment"
+  const showAccess = routed(resource) && (!placed || !fallback || domains.data)
   const items: DetailItem[] = [
-    ...(routed(resource) && (!placed || !fallback || domains.data)
+    ...(showAccess
       ? [
           {
-            term: "Public",
+            term: "Access",
             value:
               reach.kind === "public-domain" && isWildcard(reach.domain) ? (
                 <span className="mono" translate="no">
@@ -404,7 +406,7 @@ function Networking() {
         ]
       : []),
     ...ports.map((port) => ({
-      term: "Other apps connect to",
+      term: "Internal address",
       value: <Copyable value={`${resource.slug}:${port.container_port}`} label={`internal address for port ${port.container_port}`} />,
     })),
     ...resource.ports.map((port) => ({
@@ -444,9 +446,15 @@ function Networking() {
     },
   ]
   return (
-    <Section id="networking" title="Networking">
+    <Section id="networking" title="Connections">
       <DetailList items={items} termWidth="8.5rem" />
-      <p className={`${styles.note} ${styles.after}`}>To make it public, add a domain in the Domains tab.</p>
+      {showAccess ? (
+        <div className={styles.after}>
+          <Link className="link" href={links.tab(resource.id, "domains")}>
+            {reach.kind === "private" && perms.can("domain:manage") ? "Set up a public address" : "View domains"}
+          </Link>
+        </div>
+      ) : null}
     </Section>
   )
 }

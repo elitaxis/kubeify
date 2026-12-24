@@ -344,7 +344,7 @@ They are on the [owner checklist](owner-checklist.md).
 | Responsive to tablet; phones: monitoring, logs, approvals, redeploy/rollback | Done | `web/tests/e2e/phase-9-mobile` | [n36](decisions.md#n36) |
 | Fully accessible | Done | axe in every e2e screen review | — |
 | Sidebar: Projects, Servers, Backups, Settings | Deviation: Overview added above them; collapsible; attention dots on sections, sub-navigation and tabs (security findings included) | `components/shell/sidebar-nav.tsx`, `features/overview/`, `api/attention.rs`; `attention.rs`, `shell-overview.spec.ts`, phase-8 `security.spec.ts` | [n66](decisions.md#n66), [n73](decisions.md#n73) |
-| Resource tabs Overview, Deployments, Logs, Terminal, Environment, Domains, Settings | Deviation: a Security tab (image vulnerability scans) before Settings | `web/src/app/(app)/resources/[resourceId]/` | [n71](decisions.md#n71), [n72](decisions.md#n72) |
+| Resource tabs Overview, Deployments, Logs, Terminal, Environment, Domains, Settings | Logs and Terminal share Troubleshoot. Variables lives under Settings. Security shows image scans. Storage has only Overview and Settings. | `web/src/app/(app)/resources/[resourceId]/` | [n71](decisions.md#n71), [n72](decisions.md#n72) |
 | Server tabs Overview, Workloads, Updates, Terminal, Settings | Done | `web/src/app/(app)/servers/[serverId]/` | — |
 | One Activity feed per project | Done | `api/activity.rs`; `activity.rs`, phase-9 e2e | [n36](decisions.md#n36) |
 

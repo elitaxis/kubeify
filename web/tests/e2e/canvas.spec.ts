@@ -52,7 +52,7 @@ test.describe("canvas", () => {
     const heading = panel(page).getByRole("heading", { level: 2, name: "api" })
     await expect(heading).toBeFocused()
     await expect(panel(page)).not.toHaveAttribute("role", "dialog")
-    await expect(panel(page).getByRole("tablist", { name: "api sections" }).getByRole("tab")).toHaveText(["Overview", "Deployments", "Logs", "Terminal", "Variables", "Domains", "Security", "Settings"])
+    await expect(panel(page).getByRole("tablist", { name: "api sections" }).getByRole("tab")).toHaveText(["Overview", "Deployments", "Domains", "Troubleshoot", "Security", "Settings"])
     await expect(panel(page).getByRole("button", { name: "Redeploy" })).toHaveCount(1)
     await expect(panel(page).getByRole("button", { name: "Roll back to #1481" })).toBeVisible()
     // The canvas stays visible beside the panel, and the open tile is marked.
@@ -134,12 +134,35 @@ test.describe("canvas", () => {
     await expect(page).toHaveURL(/resource=api/)
   })
 
-  test("every tab has a URL in the panel, and the full page still exists", async ({ page }) => {
+  test("grouped resource tabs keep their URLs, selection and history in the panel and on the page", async ({ page }) => {
     await openCanvas(page, "&resource=api&tab=deployments")
     await expect(panel(page).getByRole("tab", { name: "Deployments" })).toHaveAttribute("aria-selected", "true")
-    await panel(page).getByRole("tab", { name: "Logs" }).click()
+    await panel(page).getByRole("tab", { name: "Troubleshoot" }).click()
     await expect(page).toHaveURL(/resource=api&tab=logs/)
     await expect(panel(page).getByRole("link", { name: "Open api as a page" })).toHaveAttribute("href", `/resources/${sampleIds.res.api}/logs`)
+    await panel(page).getByRole("tab", { name: "Terminal" }).click()
+    await expect(page).toHaveURL(/resource=api&tab=terminal/)
+    const tab = (name: string) => page.getByRole("tab", { name, exact: true })
+    await expect(tab("Troubleshoot")).toHaveAttribute("aria-selected", "true")
+    await expect(tab("Terminal")).toHaveAttribute("aria-selected", "true")
+    await tab("Logs").click()
+    await expect(page).toHaveURL(/resource=api&tab=logs/)
+    await tab("Settings").click()
+    await tab("Variables").click()
+    await expect(page).toHaveURL(/resource=api&tab=environment/)
+    await expect(tab("Settings")).toHaveAttribute("aria-selected", "true")
+    await expect(tab("Variables")).toHaveAttribute("aria-selected", "true")
+    await page.goBack()
+    await expect(tab("General")).toHaveAttribute("aria-selected", "true")
+
+    await page.goto(`/resources/${sampleIds.res.api}/environment`)
+    await hydrated(page)
+    await expect(tab("Variables")).toHaveAttribute("aria-selected", "true")
+    await tab("Troubleshoot").click()
+    await expect(page).toHaveURL(/\/logs$/)
+    await tab("Terminal").click()
+    await expect(page).toHaveURL(/\/terminal$/)
+    await expect(tab("Troubleshoot")).toHaveAttribute("aria-selected", "true")
   })
 
   test("the live deploy: stage bar on the tile, deploy detail with its log, scoped to this environment", async ({ page }) => {
@@ -394,6 +417,7 @@ test.describe("canvas", () => {
     const edges = page.locator("[data-canvas-world] > svg path")
     await expect(edges).toHaveCount(4)
     await tile(page, "worker").click()
+    await panel(page).getByRole("tab", { name: "Settings" }).click()
     await panel(page).getByRole("tab", { name: "Variables" }).click()
     await panel(page).getByRole("button", { name: "Add variable" }).click()
     const dialog = page.getByRole("dialog", { name: "Add variable" })
@@ -536,7 +560,7 @@ test.describe("canvas", () => {
     await page.goto(canvasPath())
     await expect(page.locator("[data-node-id]").first()).toBeAttached()
     await tile(page, "api").click()
-    await panel(page).getByRole("tab", { name: "Logs" }).click()
+    await panel(page).getByRole("tab", { name: "Troubleshoot" }).click()
     await expect(page).toHaveURL(/tab=logs/)
     await panel(page).getByRole("tab", { name: "Deployments" }).click()
     await expect(page).toHaveURL(/tab=deployments/)
@@ -682,6 +706,7 @@ test.describe("canvas", () => {
     await expect(page.locator("[data-node-id]").first()).toBeAttached()
     // Four slots busy; nightly-report's key waits. Its panel reads it and a new variable invalidates it.
     await tile(page, "nightly-report").click()
+    await panel(page).getByRole("tab", { name: "Settings" }).click()
     await panel(page).getByRole("tab", { name: "Variables" }).click()
     await panel(page).getByRole("button", { name: "Add variable" }).click()
     const dialog = page.getByRole("dialog", { name: "Add variable" })
@@ -732,6 +757,7 @@ test.describe("canvas", () => {
     await expect(page.locator("[data-node-id]").first()).toBeAttached()
     await expect.poll(() => gets).toBe(1)
     await tile(page, "worker").click()
+    await panel(page).getByRole("tab", { name: "Settings" }).click()
     await panel(page).getByRole("tab", { name: "Variables" }).click()
     await panel(page).getByRole("region", { name: "Set on this app", exact: true }).getByRole("button", { name: "Try again" }).click()
     await expect.poll(() => gets).toBe(2)
@@ -756,6 +782,7 @@ test.describe("canvas", () => {
     await hydrated(page)
     await expect(page.locator("[data-node-id]").first()).toBeAttached()
     await tile(page, "nightly-report").click()
+    await panel(page).getByRole("tab", { name: "Settings" }).click()
     await panel(page).getByRole("tab", { name: "Variables" }).click()
     // The tab is up and its read is waiting in the batch's queue (its table shows only loading rows).
     await expect(panel(page).getByRole("table", { name: "Variables of nightly-report", exact: true })).toBeVisible()
@@ -774,14 +801,14 @@ test.describe("phone breakpoint", () => {
 
   test("crossing 900px with the panel open keeps focus and switches modality both ways", async ({ page }) => {
     await openCanvas(page, "&resource=api")
-    const logs = panel(page).getByRole("tab", { name: "Logs" })
-    await logs.focus()
+    const tools = panel(page).getByRole("tab", { name: "Troubleshoot" })
+    await tools.focus()
     await page.setViewportSize({ width: 390, height: 844 })
     await expect(panel(page)).toHaveAttribute("role", "dialog")
     await expect(panel(page)).toHaveAttribute("aria-modal", "true")
     await expect(page.getByRole("complementary", { name: "Sidebar" })).toBeHidden()
     expect(await page.locator("header[data-shell-chrome]").getAttribute("inert")).not.toBeNull()
-    await expect(logs).toBeFocused()
+    await expect(tools).toBeFocused()
     // Tab stays inside the dialog.
     for (let i = 0; i < 25; i++) {
       await page.keyboard.press("Tab")

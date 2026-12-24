@@ -78,7 +78,7 @@ export function NewProjectDialog({
       <FormField label="Description" error={errors.description}>
         <TextInput name="project-description" value={description} onValueChange={(value: string) => setDescription(value)} />
       </FormField>
-      <FormField label="Environments" description="Separate names with commas. You can add more later." error={errors.environments}>
+      <FormField label="Environments" description="Keep “production” for your live app. To add a separate place for testing, enter “production, testing”." error={errors.environments}>
         <TextInput name="project-environments" spellCheck={false} autoCapitalize="off" value={environments} onValueChange={(value: string) => setEnvironments(value)} />
       </FormField>
     </TaskDialog>

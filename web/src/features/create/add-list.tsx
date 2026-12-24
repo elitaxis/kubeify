@@ -7,16 +7,23 @@ import type { CatalogueEngine } from "@/lib/api/types"
 import { useNow } from "@/lib/data"
 import { rank, type Rankable } from "@/lib/rank"
 import type { RepoChoice } from "./github"
-import { pushedAgo, repoName, type AddStep } from "./model"
+import { pushedAgo, repoName, sourceLabels, type AddStep } from "./model"
 import styles from "./create.module.css"
+
+// What the person has or needs, in the order the list shows them.
+const groupOrder = ["code", "app", "data"] as const
+type AddGroup = (typeof groupOrder)[number]
+const groupLabels: Record<AddGroup, string> = { code: "Your own code", app: "Ready-made apps", data: "Databases and storage" }
 
 export interface AddItem extends Rankable {
   value: string
   // "loading" holds the first place while repositories load, so Enter right after N waits instead of picking
   // whatever row happened to be first.
   step: AddStep | "all-repos" | "loading"
-  group: "github" | "database" | "other"
+  group: AddGroup
   label: string
+  // One plain line under the label: what it's for, with the technical name or examples people may know.
+  description?: string
   icon: LucideIcon
   mono?: boolean
   meta?: string
@@ -25,27 +32,74 @@ export interface AddItem extends Rankable {
   engine?: string
 }
 
-const others: AddItem[] = [
-  { value: "image", step: "image", group: "other", label: "Docker image", names: ["Docker image"], keywords: ["container", "registry", "ghcr", "pull"], icon: Box, meta: "from any registry" },
-  { value: "compose", step: "compose", group: "other", label: "Docker Compose", names: ["Docker Compose"], keywords: ["stack", "yaml", "services"], icon: Layers, meta: "paste or from a repository" },
-  { value: "git", step: "git", group: "other", label: "Git URL", names: ["Git URL"], keywords: ["gitlab", "gitea", "bitbucket", "ssh", "repository"], icon: GitBranch, meta: "from any Git host" },
-  { value: "volume", step: "volume", group: "other", label: "Storage", names: ["Storage", "Volume"], keywords: ["volume", "storage", "disk", "data"], icon: HardDrive, meta: "shared by apps" },
+// The technical names stay searchable, and so does every example a description mentions.
+const otherCode: AddItem = {
+  value: "git",
+  step: "git",
+  group: "code",
+  label: sourceLabels.git,
+  description: "Use a Git URL, such as one from GitLab or Bitbucket",
+  names: ["Git URL", sourceLabels.git],
+  keywords: ["gitlab", "gitea", "bitbucket", "ssh", "repository"],
+  icon: GitBranch,
+}
+const readyMade: AddItem[] = [
+  {
+    value: "image",
+    step: "image",
+    group: "app",
+    label: sourceLabels.image,
+    description: "Run a Docker image, such as WordPress or Grafana",
+    names: ["Docker image", sourceLabels.image],
+    keywords: ["container", "registry", "ghcr", "pull", "wordpress", "grafana"],
+    icon: Box,
+  },
+  {
+    value: "compose",
+    step: "compose",
+    group: "app",
+    label: sourceLabels.compose,
+    description: "Use a Docker Compose file, pasted or from a repository",
+    names: ["Docker Compose", sourceLabels.compose],
+    keywords: ["stack", "yaml", "services"],
+    icon: Layers,
+  },
 ]
+const storage: AddItem = {
+  value: "volume",
+  step: "volume",
+  group: "data",
+  label: "Storage",
+  description: "Keep files that several apps can use",
+  names: ["Storage", "Volume"],
+  keywords: ["volume", "storage", "disk", "data", "files"],
+  icon: HardDrive,
+}
 
 const engineKeywords: Record<string, string[]> = {
   postgres: ["sql", "database", "db", "pg"],
-  mysql: ["sql", "database", "db"],
+  mysql: ["sql", "database", "db", "wordpress"],
   mariadb: ["sql", "database", "db", "mysql"],
   mongodb: ["nosql", "database", "db", "mongo"],
   redis: ["cache", "queue", "database", "kv"],
   valkey: ["cache", "redis", "database", "kv"],
 }
 
+// An engine the catalogue adds later shows its name and version alone.
+const engineDescriptions: Record<string, string> = {
+  postgres: "A good first choice for most apps",
+  mysql: "Used by WordPress and many other websites",
+  mariadb: "Works with most apps made for MySQL",
+  mongodb: "Stores flexible documents instead of tables",
+  redis: "Fast data for caches and queues",
+  valkey: "Open-source alternative to Redis",
+}
+
 export function repoRows(repos: readonly RepoChoice[], deployedIn: Readonly<Record<string, string[]>>, now: number): AddItem[] {
   return repos.map((repo) => ({
     value: `repo:${repo.full_name}`,
     step: "github",
-    group: "github",
+    group: "code",
     label: repo.full_name,
     names: [repoName(repo.full_name), repo.full_name],
     keywords: ["github", "repository", "deploy"],
@@ -77,26 +131,28 @@ export function buildItems({
   const repoItems = repoRows(repos, deployedIn, now)
   const connect: AddItem[] = connected
     ? []
-    : [{ value: "connect", step: "github", group: "github", label: "Connect GitHub", names: ["Connect GitHub", "GitHub"], keywords: ["repository", "deploy", "app", "install"], icon: FolderGit2, meta: "deploy on every push" }]
+    : [{ value: "connect", step: "github", group: "code", label: "Connect GitHub", names: ["Connect GitHub", "GitHub"], keywords: ["repository", "deploy", "app", "install"], icon: FolderGit2, description: "Choose a website or app from your GitHub account" }]
   const databases: AddItem[] = engines.map((engine) => ({
     value: `database:${engine.engine}`,
     step: "database",
-    group: "database",
+    group: "data",
     label: engine.label,
+    description: engineDescriptions[engine.engine],
     names: [engine.label],
     keywords: [engine.engine, ...(engineKeywords[engine.engine] ?? ["database"])],
     icon: Database,
     meta: engine.versions.find((version) => version.default)?.version ?? engine.versions[0]?.version,
     engine: engine.engine,
   }))
-  const all = [...repoItems, ...connect, ...databases, ...others]
+  const rest = [...connect, otherCode, ...readyMade, ...databases, storage]
+  const all = [...repoItems, ...rest]
   const shownRepos = showAllRepos ? repoItems : repoItems.slice(0, 3)
   const more: AddItem[] =
     !showAllRepos && repoItems.length > 3
-      ? [{ value: "all-repos", step: "all-repos", group: "github", label: "All repositories", names: ["All repositories"], icon: ChevronRight, meta: String(repoItems.length) }]
+      ? [{ value: "all-repos", step: "all-repos", group: "code", label: "All repositories", names: ["All repositories"], icon: ChevronRight, meta: String(repoItems.length) }]
       : []
-  const wait: AddItem[] = loading && repoItems.length === 0 ? [{ value: "loading-repos", step: "loading", group: "github", label: "Loading repositories…", names: [], icon: LoaderCircle }] : []
-  return { all, visible: [...wait, ...shownRepos, ...more, ...connect, ...databases, ...others] }
+  const wait: AddItem[] = loading && repoItems.length === 0 ? [{ value: "loading-repos", step: "loading", group: "code", label: "Loading repositories…", names: [], icon: LoaderCircle }] : []
+  return { all, visible: [...wait, ...shownRepos, ...more, ...rest] }
 }
 
 function Row({ item, disabled, environment }: { item: AddItem; disabled: boolean; environment: string }) {
@@ -106,21 +162,22 @@ function Row({ item, disabled, environment }: { item: AddItem; disabled: boolean
       <CommandItemIcon className={styles.rowIcon}>
         <Icon aria-hidden="true" className={item.step === "loading" ? styles.spin : undefined} />
       </CommandItemIcon>
-      <span className={item.mono ? `${styles.rowLabel} mono` : styles.rowLabel} translate={item.mono ? "no" : undefined}>
-        {item.label}
+      <span className={styles.rowText}>
+        <span className={item.mono ? `${styles.rowLabel} mono` : styles.rowLabel} translate={item.mono ? "no" : undefined}>
+          {item.label}
+        </span>
+        {item.description ? <span className={styles.rowDescription}>{item.description}</span> : null}
       </span>
       {item.tag ? (
         <span className={styles.rowTag}>
           in {environment} as {item.tag}
         </span>
       ) : null}
-      {item.meta ? <span className={item.group === "database" || item.step === "all-repos" ? `${styles.rowMeta} mono` : styles.rowMeta}>{item.meta}</span> : null}
+      {item.meta ? <span className={item.step === "database" || item.step === "all-repos" ? `${styles.rowMeta} mono` : styles.rowMeta}>{item.meta}</span> : null}
       <CornerDownLeft aria-hidden="true" className={styles.rowEnter} />
     </CommandItem>
   )
 }
-
-const groupLabels: Record<AddItem["group"], string> = { github: "Deploy from GitHub", database: "Databases", other: "Other ways to add" }
 
 export function AddList({
   items,
@@ -133,6 +190,7 @@ export function AddList({
   environment,
   githubAccount,
   autoFocus,
+  repositoriesOnly = false,
   notice,
 }: {
   items: readonly AddItem[]
@@ -146,11 +204,12 @@ export function AddList({
   environment: string
   githubAccount?: string
   autoFocus: boolean
+  repositoriesOnly?: boolean
   notice?: ReactNode
 }) {
   const ranked = useMemo(() => (query.trim() ? rank(items, query) : null), [items, query])
   const byValue = useMemo(() => new Map([...items, ...visible].map((item) => [item.value, item])), [items, visible])
-  const groups = (["github", "database", "other"] as const).map((group) => ({ group, rows: visible.filter((item) => item.group === group) })).filter((entry) => entry.rows.length > 0)
+  const groups = groupOrder.map((group) => ({ group, rows: visible.filter((item) => item.group === group) })).filter((entry) => entry.rows.length > 0)
   // The first row stays highlighted while rows arrive (repositories load after databases), so N then Enter picks
   // the newest repository, until the person moves the highlight themselves.
   const order = ranked ?? groups.flatMap((entry) => entry.rows)
@@ -184,17 +243,17 @@ export function AddList({
         <Search aria-hidden="true" />
         <CommandInput
           className={styles.search}
-          aria-label="Search repositories, databases and images"
-          placeholder="Search repositories, databases, images…"
+          aria-label={repositoriesOnly ? "Search repositories" : "Search repositories, apps, databases and storage"}
+          placeholder={repositoriesOnly ? "Search repositories…" : "Search code, apps, databases, storage…"}
           autoComplete="off"
           spellCheck={false}
           autoFocus={autoFocus}
           data-add-search=""
         />
       </div>
-      <div className={styles.listBody}>
+      <div className={styles.listBody} tabIndex={0} role="region" aria-label="Choices">
         {notice}
-        <CommandEmpty className={styles.empty}>Nothing matches “{query.trim()}”. Try a repository name, a database or “image”.</CommandEmpty>
+        <CommandEmpty className={styles.empty}>Nothing matches “{query.trim()}”. {repositoriesOnly ? "Try another repository name." : "Try a repository name, “database” or “storage”."}</CommandEmpty>
         <CommandList className={styles.listbox} aria-label="Things you can add" data-add-list="">
           {ranked ? (
             <CommandGroup className={styles.group}>
@@ -208,7 +267,7 @@ export function AddList({
               <CommandGroup key={group} className={styles.group}>
                 <CommandGroupLabel className={styles.groupLabel}>
                   {groupLabels[group]}
-                  {group === "github" && githubAccount ? <span className={styles.groupHint}> · {githubAccount}</span> : null}
+                  {group === "code" && githubAccount ? <span className={styles.groupHint}> · {githubAccount} on GitHub</span> : null}
                 </CommandGroupLabel>
                 {rows.map((item) => (
                   <Row key={item.value} item={item} disabled={!canCreate && item.step !== "all-repos" && item.step !== "loading"} environment={environment} />
