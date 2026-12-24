@@ -1785,7 +1785,16 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   use release settings without fat LTO and one codegen unit. Published
   binaries and the reproducible-build check stay on `release`. (4)
   *Caches*: saved from `main` only. Builds that are exactly alike share one
-  cache, and Zig's per-run cache is off. Details: [testing/ci.md](testing/ci.md).
+  cache, and Zig's per-run cache is off. (5) *2026-12-24, compile less*:
+  binaries whose inputs did not change are reused under an exact content
+  fingerprint, checked against the compiler's dep-info; the shards run
+  waiting tests side by side.
+  *Why not compile all tests once*: measured slower than compiling per
+  shard, because 4.4 GB of test binaries have to be moved. *Why not one
+  release job per binary*: `kubeify-server` alone takes as long as all
+  three, 18 of 22 minutes in its own single-threaded code generation and
+  LTO. Details:
+  [testing/ci.md](testing/ci.md).
 - <a id="n53"></a>**2026-12-06, spec §5 (Railpack zero-config builds).**
   Git sources (`git`, `dockerfile` with a `git` or `github` repository)
   take `builder` `auto`/`dockerfile`/`railpack` and Railpack-only

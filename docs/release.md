@@ -47,7 +47,8 @@ release build starts from a clean runner.
    - Checks that `deploy/release/minisign.pub` is committed.
    - Fails if `MINISIGN_SECRET_KEY` is missing or does not match that public
      key (`cargo xtask check-signing-key`).
-2. **binaries** (x86_64, aarch64): `cargo xtask dist` builds the release
+2. **binaries** (x86_64, aarch64; next to `prepare`, whose checks `images`
+   and everything after it still wait for): `cargo xtask dist` builds the release
    binaries with `cargo-zigbuild` (pinned zig) and these reproducibility
    settings:
    - `--locked` and the pinned toolchain
