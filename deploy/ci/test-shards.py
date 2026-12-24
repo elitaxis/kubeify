@@ -2,88 +2,170 @@
 """Splits `cargo test --workspace` into shards that CI runs in parallel jobs.
 
 A shard is a list of integration test target names (the files under
-`crates/*/tests/`), or a single test slice of a heavy target listed in
-`SPLIT_TARGETS` (plus any whole targets `SPLIT_EXTRAS` adds to that slice). The catch-all shard `rest` runs everything else: every
-test target not listed here, the lib and bin unit tests, and the doctests. So
-a new test file runs in `rest` until someone moves it into a shard of its own.
+`crates/*/tests/`), or single parts of a heavy target listed in
+`SPLIT_TARGETS`. Two shards are special: `unit` runs the lib and bin unit
+tests and the doctests, and the catch-all `rest` runs every test target not
+listed here. So a new test file runs in `rest` until someone moves it.
+
+`run` compiles the shard's test binaries with one cargo command, then starts
+them itself instead of leaving that to cargo, which runs one binary after
+another: tests that mostly wait (for containers, leader ticks) share the
+runner, tests that need the CPUs or their own k3s cluster do not (WEIGHTS).
 
 Every command first checks the table against `cargo metadata` and fails when
 a listed target no longer exists or is listed twice. A name is the unit of
-assignment: `--test mesh` runs the `mesh` target of every package that has
-one, so a name shared by two packages lands in one shard.
+assignment: `mesh` stands for the `mesh` target of every package that has
+one, so a name shared by two packages lands in one shard. `run` also fails
+unless cargo produced exactly the executables the shard should run and every
+one of them ran.
 
-For targets in `SPLIT_TARGETS`, exactly one sub-shard must be `None` (the
+For targets in `SPLIT_TARGETS`, exactly one part must be `None` (the
 catch-all, which runs `--skip` for every named sibling), so newly added tests
-inside a split file are never dropped. Named sub-shards verify via `--list`
-that their test still exists so renames fail loudly instead of passing 0 tests.
+inside a split file are never dropped. Named parts verify via `--list` that
+their test still exists, so renames fail loudly instead of passing 0 tests.
 
-Every shard runs `cargo test --workspace --locked` with target filters, so the
-dependency graph and its features are the same as one unsharded run; only
-which test binaries are built and run differs. Examples are not built here
-(`cargo clippy --all-targets` compiles them).
+Every shard compiles with `cargo test --workspace --locked` and target
+filters, so the dependency graph and its features are the same as one
+unsharded run; only which test binaries are built and run differs. Examples
+are not built here (`cargo clippy --all-targets` compiles them).
 
     test-shards.py names                 JSON list of shard names (CI matrix; no cargo)
     test-shards.py check                 validate the table against cargo metadata
     test-shards.py plan                  print each shard's targets
     test-shards.py images SHARD          pinned Docker images referenced by SHARD's tests
     test-shards.py prepull SHARD         best-effort parallel docker pull of SHARD's images
-    test-shards.py run [--no-run] SHARD  run one shard's cargo test commands
-    test-shards.py commands [--no-run] SHARD  print them instead
-
-Timings (test-step seconds on GitHub's 4-vCPU ubuntu-24.04 runner, run
-48968106481, plus local runs of the k3s tests after they were split) size the
-11 shards so every job (~30 s setup, 2-3 min compile, tests) ends in about
-8.5 minutes, with peak workflow concurrency within 20 jobs. The three k3s
-tests are each about 2-4 minutes; the comments give each target's seconds.
+    test-shards.py run [--no-run] SHARD  compile (and run) one shard's tests
 """
 
 import concurrent.futures
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 
 REST = "rest"
+UNIT = "unit"
 
-# Multi-test integration binaries split across shards so concurrent k3s clusters
-# do not contend on one 4-vCPU runner. Each target maps {shard_name: exact_test
-# or None}. Exactly one entry per target must be None (catch-all via --skip).
+# Integration test targets run in parts: {target: {part: exact_test or None}}.
+# Exactly one part per target must be None (catch-all via --skip). A part is
+# listed in SHARDS as `target:part`, so the parts can run on different runners
+# (each starts its own k3s cluster).
 SPLIT_TARGETS = {
     "k8s_workloads": {
-        # kubernetes_workloads_rollouts, ~230 s
-        "k8s-workloads": None,
-        # ~140 s
-        "k8s-workloads-isolation": "kubernetes_workloads_cron_storage_and_isolation",
+        "rollouts": None,
+        "isolation": "kubernetes_workloads_cron_storage_and_isolation",
     },
 }
 
+# What runs where. Each job prints a "shard summary" to balance the shards by:
+# about 45 s of setup, 2 minutes until the server library is compiled and 3 s
+# per test binary come before the tests. The longest single tests (about 5 min)
+# are the floor, so fill the other shards up to that and no further.
+# SHARED_EDGE tests run one at a time within a shard, so spread them.
 SHARDS = {
-    "k8s-edge": ["k8s_edge", "github", "certs_e2e", "vulnscan"],  # 215 (local)+29+27+19
-    "hostmaint-auto": ["hostmaint_auto", "hostmaint"],  # 302+39
-    "k8s-backups": ["k8s_backups", "k8s_council", "k8s_lock", "self_backup", "auth", "certs"],  # 276+14+4+6+15+16
-    "railpack": ["railpack", "clusters"],  # 197+87
-    "backups": ["backups", "backup_review", "routing"],  # 186+38+55
-    "server-ops": ["operations", "builds", "routing_review", "docker_reconcile"],  # 139+121+18+17
-    # The fastest compile (~105 s) leaves room for more test time.
-    "server-deploy": ["project_summary", "rolling", "deploy", "hardening", "deploy_controls"],  # 192+97+47+16+15
-    "server-flows": ["isolation", "github_e2e", "self_update"],  # 129+89+71 (faster w/ shared PG)
-    # REST: everything else (~50 fast binaries + lib/bin unit tests + doctests,
-    # ~3 min w/ shared PG; its compile is the longest, ~5 min).
+    "k3s-backups": ["k8s_backups", "project_summary"],
+    "k3s-rollouts": ["k8s_workloads:rollouts"],
+    "k3s-edge": ["k8s_edge", "hostmaint_auto", "k8s_council", "vulnscan"],
+    "k3s-clusters": ["k8s_workloads:isolation", "clusters", "k8s_lock"],
+    "edge-backups": ["backups", "routing", "deploy_controls", "hostmaint", "certs_e2e"],
+    "edge-rolling": ["operations", "rolling", "github_e2e", "cli_build_e2e", "self_update"],
+    "builds": ["railpack", "build_cache", "builds", "build_multiarch_e2e", "deploy"],
+    "server-access": ["isolation", "railpack_gates"],
+    "server-cloudflare": ["cloudflare_dns", "cloudflare_saas", "agents", "cloudflare"],
+    "server-api": [
+        "api",
+        "build_multiarch",
+        "chat",
+        "build_placement",
+        "github",
+        "auth",
+        "certs",
+        "backup_review",
+        "hardening",
+        "routing_review",
+    ],
+    # UNIT: lib and bin unit tests, doctests.
+    # REST: everything else (~45 fast binaries).
 }
 
-# Whole test targets that also run on a split sub-shard (after its test), to
-# use the time a k3s test leaves on its runner.
-SPLIT_EXTRAS = {
-    "k8s-workloads": ["agents"],  # 56
-    "k8s-workloads-isolation": ["railpack_gates"],  # 129
+# How `run` packs a shard: (seconds, weight) per unit, for units that are long
+# or do not have the default weight. Longest first; the weights of the
+# binaries running at one time add up to at most CPUs + 1. A test that only
+# waits weighs 1, one that drives containers 2, and a binary that keeps the
+# CPUs busy or starts a k3s cluster 4: on a 4-vCPU runner it shares the
+# machine with a waiting test at most, because timing-sensitive tests fail
+# when two of them compete. Wrong seconds cost time, never coverage.
+DEFAULT_WEIGHT = (15, 4)
+WEIGHTS = {
+    "hostmaint_auto": (303, 1),  # waits for the leader's one-minute ticks
+    "project_summary": (193, 1),
+    "k8s_backups": (267, 4),
+    "k8s_workloads:rollouts": (232, 4),
+    "k8s_edge": (183, 4),
+    "k8s_workloads:isolation": (120, 4),
+    "clusters": (86, 4),
+    "railpack": (178, 2),
+    "backups": (174, 2),
+    "operations": (136, 2),
+    "build_cache": (134, 2),
+    "rolling": (108, 2),
+    "builds": (100, 2),
+    "github_e2e": (83, 2),
+    "self_update": (64, 2),
+    "cli_build_e2e": (62, 2),
+    "build_multiarch_e2e": (56, 2),
+    "routing": (54, 2),
+    "deploy": (50, 2),
+    "hostmaint": (40, 2),
+    "vulnscan": (29, 2),
+    "certs_e2e": (25, 2),
+    "docker_reconcile": (25, 2),
+    "deploy_controls": (21, 2),
+    "container_usage": (10, 2),
+    "upload_sweep": (4, 2),
+    "probe_half_close": (3, 2),
+    "probe_redirects": (3, 2),
+    "image_index": (3, 2),
+    "edge_api_listing": (4, 2),
+    "route_from_any_server": (14, 2),
+    "traefik_templates": (10, 2),
+    "unknown_host_page": (3, 2),
+    "cloudflare_origin": (14, 2),
+    "cloudflare_aop": (3, 2),
+    "workload_purge": (2, 2),
+    "secret_snapshots": (3, 2),
+    "command_payloads": (2, 2),
+    "expand_contract": (3, 2),
+    "resource_errors": (2, 2),
+    "server_metrics": (2, 2),
+    "cloudflare_evidence": (2, 2),
+    "db_pool": (4, 2),
+    "oauth_public_url": (4, 2),
+    "isolation": (116, 4),
+    "railpack_gates": (124, 4),
+    "cloudflare_dns": (111, 4),
+    "agents": (66, 4),
+    "cloudflare_saas": (53, 4),
+    "api": (54, 4),
 }
+
+# Tests that deploy through an agent on the runner's own Docker Engine share
+# the edge's fixed container names (and remove them when they finish), so only
+# one of them runs at a time. Read from the source: a new test that names one
+# of these containers is serialized without anyone listing it.
+SHARED_EDGE_RE = re.compile(r'"kubeify-(?:edge|probe)(?:-next)?"')
 
 # Target kinds `cargo test` runs by default and how the catch-all selects them.
 UNIT_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro", "bin"}
 
 # Pinned container image references inside integration test source files that
-# can be pre-pulled in the background while Cargo compiles.
+# can be pre-pulled while something else is running.
 IMAGE_RE = re.compile(
     r'"((?:mirror\.gcr\.io|ghcr\.io)/[a-zA-Z0-9._/-]+'
     r'(?::[a-zA-Z0-9._-]+(?:@sha256:[0-9a-f]{64})?|@sha256:[0-9a-f]{64})'
@@ -100,12 +182,7 @@ def cargo():
 
 
 def shard_names():
-    names = []
-    for subshards in SPLIT_TARGETS.values():
-        names.extend(subshards.keys())
-    names.extend(SHARDS.keys())
-    names.append(REST)
-    return names
+    return [*SHARDS, UNIT, REST]
 
 
 def test_targets(metadata):
@@ -140,146 +217,130 @@ def test_targets(metadata):
     return tests
 
 
-def plan(metadata, shards=SHARDS, split_targets=SPLIT_TARGETS, split_extras=SPLIT_EXTRAS):
-    """Returns ({shard: ShardSpec}, tests) with every test target placed exactly once.
+def unit_targets(metadata):
+    """The (package, target name, kind) of every lib and bin `cargo test` tests."""
+    members = set(metadata["workspace_members"])
+    units = set()
+    for pkg in metadata["packages"]:
+        if pkg["id"] not in members:
+            continue
+        for t in pkg["targets"]:
+            if set(t["kind"]) & UNIT_KINDS and t.get("test"):
+                units.add((pkg["name"], t["name"], "bin" if "bin" in t["kind"] else "lib"))
+    return units
 
-    Each ShardSpec is a dict with:
-      - targets: list of integration test target names
-      - filter_args: optional list of test-harness args after `--`
-      - exact_test: optional test name whose presence must be verified via `--list`
-      - extra_targets: whole targets run in a second command (split sub-shards only)
-    """
+
+def split_unit(unit):
+    """`target:part` -> (target, part); `target` -> (target, None)."""
+    target, _, part = unit.partition(":")
+    return target, part or None
+
+
+def plan(metadata, shards=SHARDS, split_targets=SPLIT_TARGETS):
+    """Returns ({shard: [unit, ...]}, tests) with every test target placed exactly once."""
     tests = test_targets(metadata)
     errors = []
-    if REST in shards:
-        errors.append(f"'{REST}' is the catch-all shard; do not list it")
+    for special in (REST, UNIT):
+        if special in shards:
+            errors.append(f"'{special}' is filled automatically; do not list it")
 
-    seen_targets = {}
-    seen_shards = set()
-    out = {}
-
-    for target, subshards in split_targets.items():
+    for target, parts in split_targets.items():
         if target not in tests:
             errors.append(f"split target {target} is not a test target of any workspace package")
-        elif target in seen_targets:
-            errors.append(f"test target {target} is split more than once")
-        seen_targets[target] = f"split({target})"
-
-        catch_alls = [s for s, test_name in subshards.items() if test_name is None]
-        named = [test_name for test_name in subshards.values() if test_name is not None]
-        if len(catch_alls) != 1:
-            errors.append(f"split target {target} must have exactly one catch-all (None) shard, found {len(catch_alls)}")
+        named = [t for t in parts.values() if t is not None]
+        if len(parts) - len(named) != 1:
+            errors.append(
+                f"split target {target} must have exactly one catch-all (None) part, "
+                f"found {len(parts) - len(named)}"
+            )
+        if not named:
+            errors.append(f"split target {target} has no named parts")
         if len(named) != len(set(named)):
             errors.append(f"split target {target} lists duplicate test names")
-        if not named:
-            errors.append(f"split target {target} has no named sub-shards")
 
-        for shard, test_name in subshards.items():
-            if shard == REST:
-                errors.append(f"'{REST}' is the catch-all shard; do not use it in SPLIT_TARGETS")
-            if shard in seen_shards:
-                errors.append(f"shard {shard} is defined more than once")
-            seen_shards.add(shard)
-            if test_name is not None:
-                out[shard] = {
-                    "targets": [target],
-                    "filter_args": ["--exact", test_name],
-                    "exact_test": test_name,
-                    "extra_targets": [],
-                }
-            else:
-                skip_args = [arg for n in named for arg in ("--skip", n)]
-                out[shard] = {
-                    "targets": [target],
-                    "filter_args": skip_args,
-                    "exact_test": None,
-                    "extra_targets": [],
-                }
-
-    for shard, names in split_extras.items():
-        if shard not in out:
-            errors.append(f"SPLIT_EXTRAS names {shard}, which is not a split sub-shard")
-            continue
-        for name in names:
-            if name in seen_targets:
-                errors.append(f"test target {name} is in {seen_targets[name]} and {shard}")
-                continue
-            seen_targets[name] = shard
-            if name not in tests:
-                errors.append(f"shard {shard} lists {name}, which is not a test target of any workspace package")
-        out[shard]["extra_targets"] = list(names)
-
-    for shard, names in shards.items():
-        if shard in seen_shards:
-            errors.append(f"shard {shard} is defined more than once")
-        seen_shards.add(shard)
-        for name in names:
-            if name in seen_targets:
-                errors.append(f"test target {name} is in {seen_targets[name]} and {shard}")
-                continue
-            seen_targets[name] = shard
-            if name not in tests:
-                errors.append(f"shard {shard} lists {name}, which is not a test target of any workspace package")
-        if not names:
+    seen = {}
+    out = {}
+    for shard, units in shards.items():
+        if not units:
             errors.append(f"shard {shard} is empty")
-        out[shard] = {
-            "targets": list(names),
-            "filter_args": [],
-            "exact_test": None,
-            "extra_targets": [],
-        }
+        for unit in units:
+            if unit in seen:
+                errors.append(f"test target {unit} is in {seen[unit]} and {shard}")
+                continue
+            seen[unit] = shard
+            target, part = split_unit(unit)
+            if target not in tests:
+                errors.append(f"shard {shard} lists {unit}, which is not a test target of any workspace package")
+            elif target in split_targets and part is None:
+                errors.append(f"shard {shard} lists {target}, which is split; list its parts")
+            elif part is not None and part not in split_targets.get(target, {}):
+                errors.append(f"shard {shard} lists {unit}, which is not a part in SPLIT_TARGETS")
+        out[shard] = list(units)
 
+    # The catch-all takes whole targets and parts nobody listed.
+    every_unit = []
+    for target in sorted(tests):
+        parts = split_targets.get(target)
+        every_unit += [f"{target}:{p}" for p in parts] if parts else [target]
+    out[UNIT] = []
+    out[REST] = [u for u in every_unit if u not in seen]
+
+    for unit in WEIGHTS:
+        if unit not in every_unit:
+            errors.append(f"WEIGHTS lists {unit}, which is not a test target or part")
     if errors:
         raise ShardError("\n".join(errors))
-
-    out[REST] = {
-        "targets": sorted(n for n in tests if n not in seen_targets),
-        "filter_args": [],
-        "exact_test": None,
-        "extra_targets": [],
-    }
-    # Every test name lands in at least one shard (split targets appear once per sub-shard).
-    placed = {n for spec in out.values() for n in spec["targets"] + spec["extra_targets"]}
-    assert placed == set(tests), "shard plan lost or duplicated a target"
+    placed = [u for units in out.values() for u in units]
+    assert sorted(placed) == sorted(every_unit), "shard plan lost or duplicated a target"
     return out, tests
 
 
-def commands(shard, planned, no_run=False):
-    base = [cargo(), "test", "--workspace", "--locked"]
+def filter_args(unit, split_targets=SPLIT_TARGETS):
+    """The test-harness arguments that select a unit's tests in its binary."""
+    target, part = split_unit(unit)
+    if part is None:
+        return []
+    exact = split_targets[target][part]
+    if exact is not None:
+        return ["--exact", exact]
+    return [arg for t in split_targets[target].values() if t is not None for arg in ("--skip", t)]
+
+
+def exact_test(unit, split_targets=SPLIT_TARGETS):
+    target, part = split_unit(unit)
+    return split_targets[target][part] if part is not None else None
+
+
+def units_of(shard, planned):
     if shard not in planned:
         raise ShardError(f"unknown shard {shard}; expected one of {list(planned)}")
-    spec = planned[shard]
-    filters = [arg for name in spec["targets"] for arg in ("--test", name)]
-    extras = [arg for name in spec["extra_targets"] for arg in ("--test", name)]
-    if shard != REST:
-        cmd = base + filters
-        if no_run:
-            return [cmd + extras + ["--no-run"]]
-        if spec["filter_args"]:
-            cmd = cmd + ["--"] + spec["filter_args"]
-        # Extras run whole, in their own command: the harness filters above
-        # (`--exact`/`--skip`) would apply to every binary of one command.
-        return [cmd] + ([base + extras] if extras else [])
-    # `--doc` cannot be combined with other target filters, and `--no-run` does
-    # not apply to doctests (`cargo test --doc --no-run` is unsupported).
-    unit_and_tests = base + ["--lib", "--bins"] + filters
-    if no_run:
-        return [unit_and_tests + ["--no-run"]]
-    return [unit_and_tests, base + ["--doc"]]
+    return planned[shard]
+
+
+def build_command(shard, planned):
+    """The cargo command that compiles everything a shard runs."""
+    if shard == UNIT:
+        filters = ["--lib", "--bins"]
+    else:
+        targets = dict.fromkeys(split_unit(u)[0] for u in units_of(shard, planned))
+        filters = [arg for t in targets for arg in ("--test", t)]
+    return [cargo(), "test", "--workspace", "--locked", *filters, "--no-run"]
+
+
+def test_sources(unit, tests):
+    for _, src_path in tests[split_unit(unit)[0]]:
+        try:
+            with open(src_path, encoding="utf-8") as fh:
+                yield fh.read()
+        except OSError:
+            continue
 
 
 def shard_images(shard, planned, tests):
     """Returns pinned Docker image references found in this shard's test files."""
-    if shard not in planned:
-        raise ShardError(f"unknown shard {shard}; expected one of {list(planned)}")
     images = set()
-    for target in planned[shard]["targets"] + planned[shard]["extra_targets"]:
-        for _, src_path in tests[target]:
-            try:
-                with open(src_path, encoding="utf-8") as fh:
-                    text = fh.read()
-            except OSError:
-                continue
+    for unit in units_of(shard, planned):
+        for text in test_sources(unit, tests):
             for m in IMAGE_RE.finditer(text):
                 ref = m.group(1)
                 if "{" not in ref and "}" not in ref and not ref.endswith("0" * 32):
@@ -305,20 +366,25 @@ def prepull_images(images):
         )
 
 
-def verify_exact_test(shard, planned):
-    """Ensure a named sub-shard's test actually exists (catches renames)."""
-    spec = planned[shard]
-    exact = spec["exact_test"]
-    if not exact:
+def verify_exact_test(unit, path, cwd, env):
+    """Ensure a named part's test actually exists (catches renames)."""
+    exact = exact_test(unit)
+    if exact is None:
         return
-    filters = [arg for name in spec["targets"] for arg in ("--test", name)]
-    cmd = [cargo(), "test", "--workspace", "--locked"] + filters + ["--", "--list", "--exact", exact]
-    res = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(
+        [path, "--list", "--exact", exact],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        env=env,
+    )
     if res.returncode != 0:
-        raise ShardError(f"failed to list tests for {shard}: {res.stderr.strip()}")
+        raise ShardError(f"failed to list the tests of {unit}: {res.stderr.strip()}")
     if f"{exact}: test" not in res.stdout:
         raise ShardError(
-            f"shard {shard} expects test '{exact}' in {spec['targets']}, but `--list` did not find it; "
+            f"{unit} expects test '{exact}', but `--list` did not find it; "
             "update SPLIT_TARGETS in deploy/ci/test-shards.py"
         )
 
@@ -332,60 +398,278 @@ def load_metadata():
     return json.loads(out.stdout)
 
 
+def expected_binaries(shard, planned, metadata):
+    """{(package, target, kind)} of the test executables a shard runs."""
+    if shard == UNIT:
+        return unit_targets(metadata)
+    tests = test_targets(metadata)
+    targets = {split_unit(u)[0] for u in units_of(shard, planned)}
+    return {(pkg, t, "test") for t in targets for pkg, _ in tests[t]}
+
+
+def collect_binaries(messages, metadata, want):
+    """Maps cargo's JSON messages to the test executables it produced.
+
+    Fails unless they are exactly the ones in `want`.
+    """
+    packages = {p["id"]: p for p in metadata["packages"]}
+    found = {}
+    for line in messages:
+        if not line.startswith("{"):
+            continue
+        m = json.loads(line)
+        if m.get("reason") != "compiler-artifact" or not m.get("executable") or not m["profile"]["test"]:
+            continue
+        pkg = packages.get(m["package_id"])
+        if pkg is None:
+            continue
+        kinds = set(m["target"]["kind"])
+        key = (pkg["name"], m["target"]["name"], "test" if "test" in kinds else "bin" if "bin" in kinds else "lib")
+        if key in found and found[key]["path"] != m["executable"]:
+            raise ShardError(f"cargo built {key} twice")
+        found[key] = {
+            "package": key[0],
+            "target": key[1],
+            "kind": key[2],
+            "path": m["executable"],
+            "manifest": pkg["manifest_path"],
+            "version": pkg["version"],
+        }
+    if set(found) != want:
+        raise ShardError(
+            f"cargo's test executables are not the shard's: missing {sorted(want - set(found))}, "
+            f"unexpected {sorted(set(found) - want)}"
+        )
+    return [found[k] for k in sorted(found)]
+
+
+def compile_shard(shard, planned):
+    """Compiles a shard; returns (exit code, cargo's JSON messages)."""
+    cmd = build_command(shard, planned)
+    print("+ " + " ".join(cmd), file=sys.stderr, flush=True)
+    res = subprocess.run(
+        [*cmd, "--message-format=json-render-diagnostics"], check=False, stdout=subprocess.PIPE, text=True
+    )
+    return res.returncode, res.stdout.splitlines()
+
+
+def shard_jobs(shard, planned, binaries):
+    """[(unit, binary)]: every binary of a shard, once per part it is split into."""
+    if shard == UNIT:
+        return [(f"{b['target']} ({b['kind']} unit tests)", b) for b in binaries]
+    return [(u, b) for u in units_of(shard, planned) for b in binaries if b["target"] == split_unit(u)[0]]
+
+
+class CpuMeter:
+    """Share of the machine's CPU time spent busy since construction."""
+
+    def __init__(self):
+        self.start = self.read()
+
+    @staticmethod
+    def read():
+        try:
+            with open("/proc/stat", encoding="ascii") as fh:
+                v = [int(x) for x in fh.readline().split()[1:9]]
+            return sum(v), v[3] + v[4]
+        except OSError:
+            return 0, 0
+
+    def busy(self):
+        total, idle = self.read()
+        total, idle = total - self.start[0], idle - self.start[1]
+        return 100 * (1 - idle / total) if total else 0.0
+
+
+def test_env(binary):
+    """The environment `cargo test` gives a test binary."""
+    return {
+        **os.environ,
+        "CARGO_MANIFEST_DIR": os.path.dirname(binary["manifest"]),
+        "CARGO_MANIFEST_PATH": binary["manifest"],
+        "CARGO_PKG_NAME": binary["package"],
+        "CARGO_PKG_VERSION": binary["version"],
+    }
+
+
+def shares_edge(unit, tests):
+    return split_unit(unit)[0] in tests and any(SHARED_EDGE_RE.search(t) for t in test_sources(unit, tests))
+
+
+def schedule(jobs, capacity, run):
+    """Runs jobs (dicts with name, seconds, weight, exclusive) in parallel.
+
+    Longest first; a job starts when its weight fits in what is left of
+    `capacity` and no other job of its `exclusive` group is running. Returns
+    {name: result of run(job)}.
+    """
+    waiting = sorted(jobs, key=lambda j: (-j["seconds"], j["name"]))
+    lock = threading.Condition()
+    running, results = [], {}
+
+    def fits(job):
+        if not running:
+            return True
+        if sum(r["weight"] for r in running) + job["weight"] > capacity:
+            return False
+        return job["exclusive"] is None or all(r["exclusive"] != job["exclusive"] for r in running)
+
+    def work(job):
+        try:
+            result = run(job)
+        except Exception as e:  # noqa: BLE001 (reported as this job's failure)
+            result = e
+        with lock:
+            results[job["name"]] = result
+            running.remove(job)
+            lock.notify_all()
+
+    with lock:
+        while waiting:
+            job = next((j for j in waiting if fits(j)), None)
+            if job is None:
+                lock.wait()
+                continue
+            waiting.remove(job)
+            running.append(job)
+            threading.Thread(target=work, args=(job,), daemon=True).start()
+        while running:
+            lock.wait()
+    return results
+
+
+def run_binaries(pairs, tests):
+    """Runs every binary of a shard and reports all failures, not just the first."""
+    jobs = []
+    for unit, b in pairs:
+        cwd, env = os.path.dirname(b["manifest"]), test_env(b)
+        is_test = b["kind"] == "test"
+        if is_test:
+            verify_exact_test(unit, b["path"], cwd, env)
+        seconds, weight = WEIGHTS.get(unit, DEFAULT_WEIGHT)
+        jobs.append(
+            {
+                "name": f"{b['package']} {unit}",
+                "cmd": [b["path"], *(filter_args(unit) if is_test else [])],
+                "cwd": cwd,
+                "env": env,
+                "seconds": seconds,
+                "weight": weight,
+                "exclusive": "edge" if is_test and shares_edge(unit, tests) else None,
+            }
+        )
+    if len({j["name"] for j in jobs}) != len(jobs):
+        raise ShardError("two test binaries share a name")
+
+    capacity = (os.cpu_count() or 4) + 1
+    logs = tempfile.mkdtemp(prefix="kubeify-shard-")
+    printing = threading.Lock()
+    active, took = {}, {}
+    began, meter = time.monotonic(), CpuMeter()
+
+    def show(name, log, title):
+        with printing:
+            print(f"::group::{title}", flush=True)
+            with open(log, "rb") as fh:
+                shutil.copyfileobj(fh, sys.stdout.buffer)
+            print("\n::endgroup::", flush=True)
+
+    def interrupted(signum, _frame):
+        # A cancelled or timed-out job: say what was still running.
+        for name, log in list(active.items()):
+            show(name, log, f"interrupted: {name}")
+        os._exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+
+    def run(job):
+        name = job["name"]
+        log = os.path.join(logs, re.sub(r"[^A-Za-z0-9_.-]+", "_", name) + ".log")
+        active[name] = log
+        t0 = time.monotonic()
+        with printing:
+            print(f"[{t0 - began:4.0f}s] start {name}", flush=True)
+        with open(log, "wb") as fh:
+            rc = subprocess.run(
+                job["cmd"], cwd=job["cwd"], env=job["env"], stdout=fh, stderr=subprocess.STDOUT, check=False
+            ).returncode
+        del active[name]
+        took[name] = time.monotonic() - t0
+        verdict = "ok" if rc == 0 else f"FAILED (exit {rc})"
+        show(name, log, f"[{time.monotonic() - began:4.0f}s] {verdict} {name} ({took[name]:.0f}s)")
+        return rc
+
+    results = schedule(jobs, capacity, run)
+    wall = time.monotonic() - began
+    print(
+        f"\nshard summary: {len(results)} binaries, {sum(took.values()):.0f}s of tests in {wall:.0f}s, "
+        f"CPUs {meter.busy():.0f}% busy"
+    )
+    for name in sorted(took, key=took.get, reverse=True)[:20]:
+        print(f"  {took[name]:5.0f}s {name}")
+    failed = sorted(n for n, rc in results.items() if rc != 0)
+    for name in failed:
+        print(f"::error title=Test binary failed::{name}: {results[name]}")
+    if set(results) != {j["name"] for j in jobs}:
+        raise ShardError("not every binary of the shard ran")
+    return 1 if failed else 0
+
+
+def run_shard(shard, metadata, planned, tests, no_run=False):
+    want = expected_binaries(shard, planned, metadata)
+    rc, messages = compile_shard(shard, planned)
+    if rc != 0:
+        return rc
+    binaries = collect_binaries(messages, metadata, want)
+    if no_run:
+        return 0
+    rc = run_binaries(shard_jobs(shard, planned, binaries), tests)
+    if shard == UNIT:
+        # Doctests need the compiler, so cargo runs them.
+        cmd = [cargo(), "test", "--workspace", "--locked", "--doc"]
+        print("+ " + " ".join(cmd), file=sys.stderr, flush=True)
+        rc = subprocess.run(cmd, check=False).returncode or rc
+    return rc
+
+
 def main(argv):
     if len(argv) < 2:
         print(__doc__, file=sys.stderr)
         return 2
-    cmd = argv[1]
+    cmd, args = argv[1], argv[2:]
     if cmd == "names":
         print(json.dumps(shard_names()))
         return 0
     try:
-        planned, tests = plan(load_metadata())
+        metadata = load_metadata()
+        planned, tests = plan(metadata)
         if cmd == "check":
             n = sum(len(v) for v in tests.values())
             print(f"ok: {len(tests)} test names ({n} targets) in {len(planned)} shards")
         elif cmd == "plan":
-            for shard, spec in planned.items():
-                extra = " + lib/bin unit tests + doctests" if shard == REST else ""
-                if spec["filter_args"]:
-                    extra = f" [{' '.join(spec['filter_args'])}]"
-                shown = [f"{n} ({', '.join(pkg for pkg, _ in tests[n])})" for n in spec["targets"]]
-                if spec["extra_targets"]:
-                    extra += f"; then {', '.join(spec['extra_targets'])}"
-                print(f"{shard}: {', '.join(shown) or '-'}{extra}")
-        elif cmd == "images" and len(argv) == 3:
-            for img in shard_images(argv[2], planned, tests):
+            for shard, units in planned.items():
+                shown = [f"{u} ({', '.join(pkg for pkg, _ in tests[split_unit(u)[0]])})" for u in units]
+                print(f"{shard}: {', '.join(shown) or 'lib and bin unit tests, doctests'}")
+        elif cmd == "images" and len(args) == 1:
+            for img in shard_images(args[0], planned, tests):
                 print(img)
-        elif cmd == "prepull" and len(argv) >= 3:
+        elif cmd == "prepull" and args:
             exclude = set()
-            args = argv[2:]
             while len(args) >= 2 and args[0] == "--exclude":
                 exclude.add(args[1])
                 args = args[2:]
             if len(args) != 1:
                 print(__doc__, file=sys.stderr)
                 return 2
-            imgs = [i for i in shard_images(args[0], planned, tests) if i not in exclude]
-            prepull_images(imgs)
-        elif cmd in ("run", "commands"):
-            args = argv[2:]
-            no_run = False
-            if args and args[0] == "--no-run":
-                no_run = True
-                args = args[1:]
+            prepull_images([i for i in shard_images(args[0], planned, tests) if i not in exclude])
+        elif cmd == "run" and args:
+            no_run = args[0] == "--no-run"
+            args = args[1:] if no_run else args
             if len(args) != 1:
                 print(__doc__, file=sys.stderr)
                 return 2
-            shard = args[0]
-            if cmd == "run" and not no_run:
-                verify_exact_test(shard, planned)
-            for c in commands(shard, planned, no_run=no_run):
-                print("+ " + " ".join(c), file=sys.stderr if cmd == "run" else sys.stdout, flush=True)
-                if cmd == "run":
-                    rc = subprocess.run(c, check=False).returncode
-                    if rc != 0:
-                        return rc
+            return run_shard(args[0], metadata, planned, tests, no_run)
         else:
             print(__doc__, file=sys.stderr)
             return 2

@@ -56,6 +56,8 @@ RULES = (
     # Drives Rust test sharding and post-test leak checks.
     ("deploy/ci/test-shards.py", {"rust"}),
     ("deploy/test/docker-leaks.sh", {"rust"}),
+    # Decides which binaries the web, image and installer jobs reuse.
+    ("deploy/ci/fingerprint.py", {"rust", "web"}),
     ("docs/*", {"docs"}),
     ("*.md", {"docs"}),
     ("LICENSE", set()),
