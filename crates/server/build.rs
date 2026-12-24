@@ -18,8 +18,16 @@ fn main() {
     ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
+    println!("cargo:rerun-if-changed=build.rs");
     let root = workspace_root();
-    watch_git(&root);
+    // Only builds that read git depend on it: with both values given, a new
+    // commit alone does not rebuild the server.
+    if env_nonempty("KUBEIFY_GIT_COMMIT").is_none()
+        || (env_nonempty("KUBEIFY_BUILD_DATE").is_none()
+            && env_nonempty("SOURCE_DATE_EPOCH").is_none())
+    {
+        watch_git(&root);
+    }
 
     let commit = env_nonempty("KUBEIFY_GIT_COMMIT")
         .or_else(|| git(&root, &["rev-parse", "HEAD"]))
