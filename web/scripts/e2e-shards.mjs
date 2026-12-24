@@ -34,14 +34,16 @@ const SHARDS = {
   "core-2": { projects: ["chromium"], shard: "2/4", env: {} },
   "core-3": { projects: ["chromium"], shard: "3/4", env: {} },
   "core-4": { projects: ["chromium"], shard: "4/4", env: {} },
-  // Seconds of tests on a 4-vCPU runner, after about 35 s of first-run:
-  "phases-1": { projects: ["phase-3", "phase-4"], shard: null, env: { E2E_PHASE3_ONLY: "1" } }, // 165+80
-  "phases-2": {
-    projects: ["phase-5", "phase-6-workloads", "phase-6-clusters", "phase-8", "phase-8-selfupdate"], // 72+25+26+78+28
+  // The projects of a chain run one after another. Seconds of the Playwright step on
+  // a 4-vCPU runner, first-run (about 35 s) included:
+  "phases-1": { projects: ["phase-3"], shard: null, env: { E2E_PHASE3_ONLY: "1" } }, // 187
+  "phases-2": { projects: ["phase-4", "phase-5"], shard: null, env: { E2E_PHASE4_ONLY: "1" } }, // 187
+  "phases-3": {
+    projects: ["phase-6-workloads", "phase-6-clusters", "phase-8", "phase-8-selfupdate"], // 171
     shard: null,
-    env: { E2E_PHASE5_ONLY: "1" },
+    env: { E2E_PHASE6W_ONLY: "1" },
   },
-  "phases-3": { projects: ["phase-7", "phase-9", "phase-9-mobile"], shard: null, env: { E2E_PHASE7_ONLY: "1" } }, // 76+73+82
+  "phases-4": { projects: ["phase-7", "phase-9", "phase-9-mobile"], shard: null, env: { E2E_PHASE7_ONLY: "1" } }, // 205
 }
 
 function configuredProjects() {

@@ -138,11 +138,11 @@ python3 deploy/ci/test_ci_scripts.py       # the scripts' own tests
 
 `web-build` builds the static export once (`KUBEIFY_GALLERY=1`) and
 `openapi` builds `kubeify-server` once and checks `openapi/openapi.json`
-drift. Both upload their outputs as short-lived artifacts reused by seven
+drift. Both upload their outputs as short-lived artifacts reused by eight
 parallel `web-e2e` jobs
 ([`web/scripts/e2e-shards.mjs`](../../web/scripts/e2e-shards.mjs)):
 `core-1` to `core-4` split the `chromium` project via Playwright's
-`--shard`, and `phases-1` to `phases-3` are consecutive pieces of the
+`--shard`, and `phases-1` to `phases-4` are consecutive pieces of the
 `phase-*` chain. The core flows use the same web build. Lint, type checks
 and unit tests run next to it in `web-check`, so the shards do not wait for
 them. `changes` runs `e2e-shards.mjs check` so adding a project to
