@@ -85,6 +85,26 @@ test.describe("add a resource", () => {
     await expect(options).toHaveText([/Redis/, /Valkey/])
   })
 
+  test("choices are grouped by task, say what they’re for, and are found by technical name or example", async ({ page }) => {
+    await open(page, canvas("staging", "&new="))
+    const group = (name: RegExp) => panel(page).getByRole("group", { name })
+    await expect(group(/^Your own code/).getByRole("option").first()).toContainText("larchwood/docs")
+    await expect(group(/^Your own code/).getByRole("option").last()).toContainText("Code hosted elsewhere")
+    await expect(group(/^Ready-made apps/).getByRole("option")).toHaveText([/One ready-made app.*Docker image/, /Several apps together.*Docker Compose/])
+    await expect(group(/^Databases and storage/).getByRole("option").first()).toContainText("A good first choice for most apps")
+    await expect(group(/^Databases and storage/).getByRole("option").last()).toContainText("Storage")
+
+    const first = panel(page).getByRole("option").first()
+    await search(page).fill("grafana")
+    await expect(first).toContainText("One ready-made app")
+    await search(page).fill("volume")
+    await expect(first).toContainText("Storage")
+    await page.keyboard.press("Enter")
+    await expect(page).toHaveURL(/new=volume/)
+    await panel(page).getByRole("button", { name: "Create data", exact: true }).click()
+    await expect(panel(page).getByRole("tablist", { name: "data sections" }).getByRole("tab")).toHaveText(["Overview", "Settings"])
+  })
+
   test("N ↵ ↵ never deploys past stale detection or a known problem", async ({ page }) => {
     const sample = await open(page, canvas(), { detectMs: 1500 })
     await expect(page.locator("[data-node-id]").first()).toBeVisible()
@@ -540,7 +560,7 @@ test.describe("council fixes", () => {
     await page.getByRole("option", { name: "ams-2" }).click()
     await panel(page).locator("summary").filter({ hasText: "Variables" }).click()
     await panel(page).getByRole("textbox", { name: "One per line, as NAME=value" }).fill("A=1")
-    await expect(panel(page).getByText("Pasted variables don’t carry over. Add them on the Variables tab after creating.")).toBeVisible()
+    await expect(panel(page).getByText("Pasted variables don’t carry over. Add them under Settings → Variables after creating.")).toBeVisible()
     await panel(page).getByRole("link", { name: "More options" }).click()
     await expect(page).toHaveURL(/\/new\?/)
     await expect(page.getByRole("switch", { name: "Deploy on every push" })).not.toBeChecked()

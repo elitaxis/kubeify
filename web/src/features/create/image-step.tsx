@@ -158,7 +158,7 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
               vars && registry.password
                 ? "Pasted variables and the registry password don’t carry over. Add them after creating."
                 : vars
-                  ? "Pasted variables don’t carry over. Add them on the Variables tab after creating."
+                  ? "Pasted variables don’t carry over. Add them under Settings → Variables after creating."
                   : registry.password
                     ? "The registry password doesn’t carry over. Enter it again there."
                     : null,

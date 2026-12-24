@@ -279,7 +279,7 @@ function PodLogDialog({ pod, onClose }: { pod: PodSummary; onClose: () => void }
     [log.data],
   )
   return (
-    <TaskDialog open onOpenChange={(open) => (open ? undefined : onClose())} title={`Log of ${pod.name}`} description="The last 500 lines from the cluster. For search and older logs, use the Logs tab." submitLabel="Close" onSubmit={() => true} size="lg">
+    <TaskDialog open onOpenChange={(open) => (open ? undefined : onClose())} title={`Log of ${pod.name}`} description="The last 500 lines from the cluster. For search and older logs, open Troubleshoot → Logs." submitLabel="Close" onSubmit={() => true} size="lg">
       <div className={styles.form}>
         <SwitchField label="Before the last restart" description="Shows the run before the last restart, to see why it crashed." checked={previous} onCheckedChange={setPrevious} disabled={pod.restarts === 0} />
         {log.error ? (

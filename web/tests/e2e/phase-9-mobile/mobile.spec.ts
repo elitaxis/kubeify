@@ -171,9 +171,10 @@ test("a resource: overview, deployments, logs, terminal, environment, domains, s
     await open(page, `/resources/${webId}${tab ? `/${tab}` : ""}`)
     await phone(page, file)
   }
-  // The tabs scroll sideways inside their own strip, never the page.
+  // Even the last resource tab is in view without a sideways swipe.
   const strip = page.getByRole("tablist").first()
-  await expect(strip).toBeVisible()
+  await expect(strip.getByRole("tab")).toHaveCount(6)
+  expect(await strip.evaluate((list) => list.scrollWidth <= list.clientWidth)).toBe(true)
 })
 
 test("dialogs open as full-width sheets", async ({ page }) => {

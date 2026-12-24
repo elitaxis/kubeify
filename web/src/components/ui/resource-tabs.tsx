@@ -16,14 +16,16 @@ export interface ResourceTab {
   // The page whose attention entries mark this tab, when `href` is somewhere else (a canvas panel's tab links
   // into the canvas, but its entries point at the resource's own page).
   attentionHref?: Route
+  // Other pages reached through this tab also mark it.
+  also?: readonly Route[]
   count?: number
 }
 
-export const RESOURCE_TABS = ["Overview", "Deployments", "Logs", "Terminal", "Variables", "Domains", "Security", "Settings"] as const
+export const RESOURCE_TABS = ["Overview", "Deployments", "Domains", "Troubleshoot", "Security", "Settings"] as const
 export const SERVER_TABS = ["Overview", "Apps", "Updates", "Terminal", "Settings"] as const
 
 // The address of a tab whose name isn't its address (Variables lives at /environment, Apps at /workloads).
-const TAB_VALUES: Record<string, string> = { Variables: "environment", Apps: "workloads" }
+const TAB_VALUES: Record<string, string> = { Troubleshoot: "logs", General: "settings", Variables: "environment", Apps: "workloads" }
 
 export function tabValue(label: string): string {
   return TAB_VALUES[label] ?? label.toLowerCase()
@@ -45,7 +47,8 @@ export interface ResourceTabsProps {
   // With hrefs, each tab is a link: pass the route's tab as `value` and render only its panel.
   children: (value: string) => ReactNode
   // In a panel the strip is flush with the panel's edges and the content scrolls under it.
-  variant?: "page" | "panel"
+  variant?: "page" | "panel" | "subsection"
+  wrapOnNarrow?: boolean
 }
 
 // Scrolls only the tab strip (never the page) so the selected tab is in view, when the selection or the tabs
@@ -69,7 +72,7 @@ function useSelectedTabInView(list: RefObject<HTMLDivElement | null>, selected: 
   }, [list, selected, tabsKey])
 }
 
-export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, children, variant = "page" }: ResourceTabsProps) {
+export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, children, variant = "page", wrapOnNarrow }: ResourceTabsProps) {
   const list = useRef<HTMLDivElement>(null)
   // Uncontrolled tabs: follow the selection here too, so the strip scrolls when it changes.
   const [chosen, setChosen] = useState(defaultValue ?? tabs[0]?.value)
@@ -79,11 +82,15 @@ export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, 
   const markHref = (tab: ResourceTab) => tab.attentionHref ?? tab.href
   const hrefs = tabs.flatMap((tab) => {
     const href = markHref(tab)
-    return href ? [href] : []
+    return href ? [href, ...(tab.also ?? [])] : []
   })
   const hrefsKey = hrefs.join("|")
   // eslint-disable-next-line react-hooks/exhaustive-deps -- `hrefsKey` stands for `hrefs`
   const marks = useMemo(() => marksByHref(entries, hrefs), [entries, hrefsKey])
+  function tabMark(tab: ResourceTab) {
+    const matches = [markHref(tab), ...(tab.also ?? [])].map((href) => marks.get(href ?? ""))
+    return matches.find((mark) => mark && mark.tone === "danger") ?? matches.find(Boolean)
+  }
   return (
     <Tabs
       {...(value === undefined ? { defaultValue: defaultValue ?? tabs[0]?.value } : { value })}
@@ -94,6 +101,7 @@ export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, 
       }}
       className={styles.tabs}
       data-variant={variant}
+      data-wrap={wrapOnNarrow || undefined}
     >
       <TabsList ref={list} aria-label={label} className={styles.list}>
         {tabs.map((tab) => (
@@ -105,9 +113,9 @@ export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, 
           >
             {tab.label}
             {tab.count !== undefined ? <span className={styles.count}>{tab.count}</span> : null}
-            {markHref(tab) && marks.get(markHref(tab) ?? "") ? (
+            {tabMark(tab) ? (
               <>
-                <AttentionDot mark={marks.get(markHref(tab) ?? "") ?? null} className={styles.attention} />
+                <AttentionDot mark={tabMark(tab) ?? null} className={styles.attention} />
                 <span className="visually-hidden"> — needs attention</span>
               </>
             ) : null}

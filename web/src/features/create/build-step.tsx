@@ -165,7 +165,7 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
     server: draft.server === "auto" ? null : draft.server,
     auto_deploy: mode === "github" ? String(draft.autoDeploy) : null,
     },
-    { note: variables ? "Pasted variables don’t carry over. Add them on the Variables tab after creating." : null },
+    { note: variables ? "Pasted variables don’t carry over. Add them under Settings → Variables after creating." : null },
   )
 
   const rootField = (

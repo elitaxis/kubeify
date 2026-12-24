@@ -5,6 +5,12 @@ import { slugify } from "@/lib/format"
 // The add panel's place in the URL: `?new=` is the list, `?new=github&repo=owner/name` a repository, and so on.
 export type AddStep = "list" | "github" | "git" | "image" | "compose" | "database" | "volume"
 
+export const sourceLabels = {
+  git: "Code hosted elsewhere",
+  image: "One ready-made app",
+  compose: "Several apps together",
+}
+
 export interface AddQuery {
   step: AddStep
   repo?: string | null

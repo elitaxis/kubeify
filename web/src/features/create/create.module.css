@@ -158,6 +158,10 @@
   padding: var(--space-3) calc(var(--panel-gutter) - var(--space-3)) var(--space-4);
 }
 
+.listBody:focus-visible {
+  outline-offset: -2px;
+}
+
 /* Notices above the list, and above a step's form. */
 .githubError,
 .denied {
@@ -229,7 +233,7 @@
   background: var(--color-fill-current);
 }
 
-.row[data-highlighted] :is(.rowMeta, .rowEnter) {
+.row[data-highlighted] :is(.rowDescription, .rowMeta, .rowEnter) {
   color: var(--color-text-2);
 }
 
@@ -252,6 +256,22 @@
 .rowIcon svg {
   width: 1rem;
   height: 1rem;
+}
+
+/* The label, and under it what the choice is for. It wraps rather than hiding words. */
+.rowText {
+  display: grid;
+  min-width: 0;
+}
+
+.rowText:has(.rowDescription) {
+  padding-block: var(--space-2);
+}
+
+.rowDescription {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
 }
 
 .rowLabel {

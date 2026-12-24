@@ -139,6 +139,11 @@ a.row:focus-visible {
   align-items: start;
 }
 
+/* A section whose pair has nothing to show yet takes the whole row. */
+.columns:has(> :only-child) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 /* Sections inside the columns are spaced by the grid, not by the stacked-section margin. */
 .columns.columns > :nth-child(n + 2) {
   margin-top: 0;

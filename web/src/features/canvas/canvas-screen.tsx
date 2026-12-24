@@ -27,7 +27,7 @@ import { ProjectRequests, projectRequestsKey } from "@/features/deploy-controls/
 import { notify } from "@/components/ui/toast"
 import { AddPanel } from "@/features/create/add-panel"
 import type { AwayResult, Bound, Outcome } from "@/features/create/flow"
-import { readAddQuery, writeAddQuery, type AddQuery } from "@/features/create/model"
+import { readAddQuery, sourceLabels, writeAddQuery, type AddQuery } from "@/features/create/model"
 import type { GhostDraft } from "@/features/create/parts"
 import { NewEnvironmentDialog } from "@/features/projects/new-environment"
 import { summarize, useAllResources } from "@/features/projects/project-overview"
@@ -35,9 +35,10 @@ import { ResourceLinksProvider, type ResourceLinks } from "@/features/resources/
 import { inFlight, resourceHref } from "@/features/resources/model"
 import { useServerAccess } from "@/features/servers/access"
 import { addServerHref } from "@/features/servers/add-intent"
+import { isBuildServer } from "@/features/servers/model"
 import { LoadError } from "@/features/shared/load-error"
 import { ApiError } from "@/lib/api"
-import type { Catalogue, DeploymentRequestList, DeploymentState, Environment, EnvironmentVulnerabilities, ItemList, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
+import type { Catalogue, DeploymentRequestList, DeploymentState, Environment, EnvironmentRuntime, EnvironmentVulnerabilities, ItemList, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
 import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useIsPhone } from "@/lib/media"
@@ -574,9 +575,11 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
 
   const heading = `${selected.name} resources`
   const [creatingEnv, setCreatingEnv] = useState(false)
-  // Nothing can run before a server joins: an empty environment says so first (New resource stays available).
+  // Dedicated build servers cannot host apps. Keep New resource available for other deployment targets.
   const servers = useApi<Server[]>("/servers")
-  const noServers = servers.data?.length === 0
+  const hosts = servers.data?.filter((server) => !server.removed_at)
+  const checkRuntime = list.data && resources.length === 0 && hosts && hosts.every(isBuildServer)
+  const runtime = useApi<EnvironmentRuntime>(checkRuntime ? `/environments/${selected.id}/runtime` : null)
   const serverAccess = useServerAccess()
   const newResourceButton = (
     <button
@@ -646,17 +649,17 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
               ) : null}
               {addOpen && !phone ? null : (
                 <div className={styles.stageNotice} data-empty-notice="">
-                  {noServers ? (
+                  {hosts && runtime.data?.mode === "docker" ? (
                     <EmptyState
                       id="resources-empty"
-                      title="Add a server first"
+                      title={hosts.length ? "Add a server for apps" : "Add a server first"}
                       action={serverAccess.canManage ? { label: "Add server", href: addServerHref() } : { label: "Add server", unavailableReason: "Ask a Kubeify admin to add one." }}
                     >
-                      Apps and databases need a server to run on. Add one, then deploy here.
+                      {hosts.length ? "The servers here only build apps. " : ""}Connect a Linux server to run apps and databases here.
                     </EmptyState>
                   ) : (
                     <EmptyState id="resources-empty" title={`Nothing in ${selected.name} yet`} action={{ label: "New resource", onAction: () => openAdd({ step: "list" }) }}>
-                      {canCreate || perms.loading ? "Deploy a repository, start a database or run a Docker image." : "Apps, databases, background services and storage will appear here. Your role can’t add them."}
+                      {canCreate || perms.loading ? "Choose New resource to add a website, app, database or storage." : "Apps, databases, background services and storage will appear here. Your role can’t add them."}
                     </EmptyState>
                   )}
                 </div>
@@ -878,9 +881,9 @@ function useCanvasCommands({
           }),
         ),
         ...(engines.length ? [] : [add("new-database", "Add a database", Database, { step: "database" }, ["postgres", "mysql", "redis", "database", "new"])]),
-        add("new-image", "Run a Docker image", Box, { step: "image" }, ["image", "container", "registry", "new"]),
-        add("new-compose", "Deploy Docker Compose", Layers, { step: "compose" }, ["compose", "stack", "yaml", "new"]),
-        add("new-git", "Deploy from a Git URL", GitBranch, { step: "git" }, ["git", "gitlab", "ssh", "url", "new"]),
+        add("new-image", sourceLabels.image, Box, { step: "image" }, ["Docker image", "image", "container", "registry", "new"]),
+        add("new-compose", sourceLabels.compose, Layers, { step: "compose" }, ["Docker Compose", "compose", "stack", "yaml", "new"]),
+        add("new-git", sourceLabels.git, GitBranch, { step: "git" }, ["Git URL", "git", "gitlab", "ssh", "url", "new"]),
         add("new-volume", "Add storage", HardDrive, { step: "volume" }, ["volume", "storage", "disk", "new"]),
       ],
     }
@@ -942,7 +945,7 @@ function useCanvasCommands({
           label: `Open a terminal in ${resource.name}`,
           hint: selected.name,
           icon: SquareTerminal,
-          keywords: ["shell", "exec", "console", resource.slug],
+          keywords: ["troubleshoot", "shell", "exec", "console", resource.slug],
           run: () => openResource(resource.id, "keyboard", { tab: "terminal" }),
         })
       }
@@ -955,7 +958,7 @@ function useCanvasCommands({
       .filter((resource) => resource.kind !== "volume")
       .flatMap((resource) => [
         ...(perms.can("log:read")
-          ? [{ kind: "action" as const, id: `logs:${resource.id}`, label: `${resource.name} logs`, icon: FileText, keywords: ["logs", "tail", resource.slug], run: () => openResource(resource.id, "keyboard", { tab: "logs" }) }]
+          ? [{ kind: "action" as const, id: `logs:${resource.id}`, label: `${resource.name} logs`, icon: FileText, keywords: ["logs", "troubleshoot", "tail", resource.slug], run: () => openResource(resource.id, "keyboard", { tab: "logs" }) }]
           : []),
         { kind: "action" as const, id: `deployments:${resource.id}`, label: `${resource.name} deployments`, icon: Rocket, keywords: ["history", "rollback", resource.slug], run: () => openResource(resource.id, "keyboard", { tab: "deployments" }) },
         { kind: "action" as const, id: `variables:${resource.id}`, label: `${resource.name} variables`, keywords: ["env", "environment", "secrets", resource.slug], run: () => openResource(resource.id, "keyboard", { tab: "environment" }) },

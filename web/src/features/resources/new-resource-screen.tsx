@@ -13,10 +13,11 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
+import { isBuildServer } from "@/features/servers/model"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { Builder, Catalogue, CreateResourceRequest, DatabaseView, Engine, HealthCheck, PortConfig, ProjectDetail, Resource, ResourceSpec, Server, VolumeMount } from "@/lib/api/types"
+import type { Builder, Catalogue, CreateResourceRequest, DatabaseView, Engine, EnvironmentRuntime, HealthCheck, PortConfig, ProjectDetail, Resource, ResourceSpec, Server, VolumeMount } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { slugify } from "@/lib/format"
 import { useLocationParams } from "@/lib/location"
@@ -224,7 +225,8 @@ function NewResourceForm({
   const [pending, setPending] = useState(false)
 
   const compose = kind !== "database" && kind !== "volume" && (source.type === "compose" || (source.type === "github" && source.githubBuild === "compose"))
-  const onlineServers = (servers.data ?? []).filter((server) => !server.removed_at)
+  const appServers = (servers.data ?? []).filter((server) => !server.removed_at && !isBuildServer(server))
+  const runtime = useApi<EnvironmentRuntime>(servers.data && !appServers.length ? `/environments/${environmentId}/runtime` : null)
   const engines = catalogue.data?.engines ?? []
   const chosenEngine = engines.find((item) => item.engine === engine) ?? engines[0]
   const versions = chosenEngine?.versions ?? []
@@ -237,9 +239,9 @@ function NewResourceForm({
   const serverOptions = useMemo(
     () => [
       { value: "auto", label: "Automatic (most free memory)" },
-      ...onlineServers.map((server) => ({ value: server.id, label: `${server.name}${server.status === "online" ? "" : ` (${server.status})`}` })),
+      ...appServers.map((server) => ({ value: server.id, label: `${server.name}${server.status === "online" ? "" : ` (${server.status})`}` })),
     ],
-    [onlineServers],
+    [appServers],
   )
 
   const submit = async () => {
@@ -403,7 +405,7 @@ function NewResourceForm({
             <FormField label="Server" error={errorAt(errors, "placement/server_id")}>
               <SelectInput options={serverOptions} value={serverId} onValueChange={(next) => setServerId(next ?? "auto")} />
             </FormField>
-            {onlineServers.length === 0 && servers.data ? <p className={styles.warning}>No servers yet. Add one under Servers before creating anything.</p> : null}
+            {runtime.data?.mode === "docker" ? <p className={styles.warning}>Add a server for apps under Servers before creating this resource.</p> : null}
           </div>
         </Section>
 

@@ -28,7 +28,7 @@ export function RepoPicker({ ctx, deployedIn, onChoose }: { ctx: StepContext; de
   const empty = github.loaded && !github.reposLoading && github.repos.length === 0
   const loading = !github.loaded || github.reposLoading
   const items = useMemo<AddItem[]>(
-    () => (loading && github.repos.length === 0 ? [{ value: "loading-repos", step: "loading", group: "github", label: "Loading repositories…", names: [], icon: LoaderCircle }] : repoRows(github.repos, deployedIn, now)),
+    () => (loading && github.repos.length === 0 ? [{ value: "loading-repos", step: "loading", group: "code", label: "Loading repositories…", names: [], icon: LoaderCircle }] : repoRows(github.repos, deployedIn, now)),
     [loading, github.repos, deployedIn, now],
   )
   const app = github.apps.find((item) => item.state === "active")
@@ -123,6 +123,7 @@ export function RepoPicker({ ctx, deployedIn, onChoose }: { ctx: StepContext; de
       environment={ctx.environment.name}
       githubAccount={github.active.length === 1 ? github.active[0]!.account_login : undefined}
       autoFocus={false}
+      repositoriesOnly
     />
   )
 }

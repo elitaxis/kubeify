@@ -84,8 +84,8 @@ test("an empty environment offers New resource; creating an image app lands on i
   await expect(page.getByRole("heading", { level: 1, name: "web" })).toBeVisible()
   await expect(page.getByText("Not deployed yet").first()).toBeVisible()
   const tabs = page.getByRole("tablist", { name: "web" })
-  for (const tab of ["Overview", "Deployments", "Logs", "Terminal", "Variables", "Domains", "Security", "Settings"]) await expect(tabs.getByRole("tab", { name: tab })).toBeVisible()
-  await expect(page.getByRole("region", { name: "Networking" }).getByText("web:80")).toBeVisible()
+  for (const tab of ["Overview", "Deployments", "Domains", "Troubleshoot", "Security", "Settings"]) await expect(tabs.getByRole("tab", { name: tab })).toBeVisible()
+  await expect(page.getByRole("region", { name: "Connections" }).getByText("web:80")).toBeVisible()
   await review(page, "resource-overview-new", phaseThreeShots)
 
   // The project's canvas shows it as a tile; the tile opens it beside the canvas, the table view lists it.
@@ -94,7 +94,7 @@ test("an empty environment offers New resource; creating an image app lands on i
   await expect(tile).toContainText("Not deployed yet")
   await tile.click()
   await expect(page.locator("[data-canvas-panel]").getByRole("heading", { level: 2, name: "web" })).toBeFocused()
-  await expect(page.locator("[data-canvas-panel]").getByRole("region", { name: "Networking" }).getByText("web:80")).toBeVisible()
+  await expect(page.locator("[data-canvas-panel]").getByRole("region", { name: "Connections" }).getByText("web:80")).toBeVisible()
   await page.getByRole("radio", { name: "Table" }).click()
   await expect(page.getByRole("table", { name: "Resources in production" }).getByRole("button", { name: /web/ })).toBeVisible()
 })
@@ -494,13 +494,16 @@ test("a Viewer sees resources but no deploy, write, reveal or terminal controls"
 test("populated states from the gallery: release timeline, deploy log, logs and terminal", async ({ page }) => {
   await page.goto("/_gallery/screens/resource-sample")
   await settledPage(page)
+  await expect(page.getByRole("list", { name: /Deploy #1482 stages/ })).toBeHidden()
+  await page.locator("summary").filter({ hasText: "Deployment details" }).click()
   await expect(page.getByRole("list", { name: /Deploy #1482 stages/ })).toBeVisible()
+  await page.locator("summary").filter({ hasText: "View individual copies" }).click()
   await expect(page.getByRole("table", { name: "Copies" }).getByRole("row")).toHaveCount(4)
   await review(page, "sample-resource-overview", phaseThreeShots)
 
   await page.getByRole("tab", { name: "Deployments" }).click()
   await review(page, "sample-resource-deployments", phaseThreeShots)
-  await page.getByRole("tab", { name: "Logs" }).click()
+  await page.getByRole("tab", { name: "Troubleshoot" }).click()
   await expect(page.getByRole("region", { name: "Logs of api" })).toBeVisible()
   await review(page, "sample-resource-logs", phaseThreeShots)
   await page.getByRole("tab", { name: "Terminal" }).click()

@@ -140,6 +140,7 @@ function LogsPanel() {
   // while the viewer and the filter input in its toolbar stay mounted, so typing never loses focus.
   return (
     <div className={styles.logs}>
+      <p className={styles.settingsNote}>Logs show messages from the app. Choose “Warnings and errors” to look for problems.</p>
       {applied.range === "live" ? (
         <LiveLogs key={JSON.stringify(applied)} filters={applied} showReplica={replicas.length > 1} onFeed={setFeed} />
       ) : (

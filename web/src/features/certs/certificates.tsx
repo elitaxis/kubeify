@@ -686,7 +686,7 @@ function AcmeSettingsForm({ settings }: { settings: AcmeSettings }) {
       <FormField label="Key type" description="Used for new certificates. Every certificate gets a fresh key." error={errors.key_type}>
         <SelectInput aria-label="Key type" value={keyType} onValueChange={(value) => value && setKeyType(value)} options={KEY_TYPES} />
       </FormField>
-      <FormField label="Renew this many days before expiry" description="Short-lived certificates renew at half their lifetime." error={errors.renew_before_days}>
+      <FormField label="Renew before expiry" description="Short-lived certificates renew at half their lifetime." error={errors.renew_before_days}>
         <NumberField unit="days" value={renew === "" ? null : Number(renew)} onValueChange={(value: number | null) => setRenew(value === null ? "" : String(value))} min={1} format={{ useGrouping: false }} />
       </FormField>
       <SwitchField label="Get certificates automatically" description="Each domain routed to a server gets one." checked={auto} onCheckedChange={(checked: boolean) => setAuto(checked)} />

@@ -14,6 +14,7 @@ import { invalidate } from "@/lib/data"
 import { PublicAddressFix } from "@/features/github/github-settings"
 import type { StepContext } from "./context"
 import { reposKey, useGithubRepos } from "./github"
+import { sourceLabels } from "./model"
 import styles from "./create.module.css"
 
 const TAB = "kubeify-github"
@@ -190,13 +191,13 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
         <h3 className={styles.blockTitle}>Or deploy without GitHub</h3>
         <div className={styles.withoutRow}>
           <Button onClick={() => ctx.goto("git")}>
-            Git URL
+            {sourceLabels.git}
           </Button>
           <Button onClick={() => ctx.goto("image")}>
-            Docker image
+            {sourceLabels.image}
           </Button>
           <Button onClick={() => ctx.goto("compose")}>
-            Docker Compose
+            {sourceLabels.compose}
           </Button>
           <Button onClick={() => ctx.goto("database")}>
             Database

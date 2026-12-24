@@ -17,6 +17,41 @@ const attention = [
   { kind: "kubeify_update", severity: "warning", section: "settings", instance: true, detail: "1.3.0" },
 ]
 
+interface OrgState {
+  projects?: unknown[]
+  servers?: unknown[]
+  instancePermissions?: string[]
+  permissions?: string[]
+}
+
+// The sample org early on: these answers replace the sample's own (a route added later wins).
+async function installEarlyOrg(page: Page, state: OrgState, items: Record<string, unknown>[] = []) {
+  await installSampleApi(page, { attention: items })
+  const answer = (path: string, body: unknown) =>
+    page.route(
+      (url) => url.pathname === `/api/v1${path}`,
+      (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) }),
+    )
+  await answer(`/orgs/${sampleIds.org}/backups`, { items: [], next_before: null })
+  if (state.projects) await answer(`/orgs/${sampleIds.org}/projects`, { items: state.projects })
+  if (state.servers) await answer("/servers", state.servers)
+  const permissions = state.permissions ?? ["project:read", "project:create", "resource:read", "resource:create"]
+  await answer("/me/permissions", { user_id: "sample", instance_admin: false, instance_permissions: state.instancePermissions ?? ["instance:servers"], permissions, held_anywhere: permissions })
+}
+
+const emptyProject = {
+  id: sampleIds.project,
+  org_id: sampleIds.org,
+  name: "larchwood",
+  slug: "larchwood",
+  description: "",
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+  summary: { resources: 0, running: 0, degraded: 0, failed: 0, deploying: 0, stopped: 0, not_deployed: 0, unknown: 0, last_deployed_at: null },
+}
+
+const overviewRegion = (page: Page, name: string) => page.getByRole("main").getByRole("region", { name, exact: true })
+
 test.describe("collapsible sidebar", () => {
   test("collapses to an icon rail and back, by button and by [, and remembers it after a reload", async ({ page }) => {
     await installSampleApi(page)
@@ -149,6 +184,9 @@ test.describe("overview", () => {
     await expect(list.getByRole("link", { name: /Kubeify 1\.3\.0 is available/ })).toHaveAttribute("href", "/settings/instance/updates")
     await expect(page.getByRole("group", { name: "At a glance" })).toContainText("need attention")
     await expect(page.getByRole("region", { name: "Projects" }).getByRole("table", { name: "Projects" })).toBeVisible()
+    // An org with apps shows every area and no first step.
+    for (const name of ["Recent deploys", "Backups", "Servers"]) await expect(overviewRegion(page, name)).toBeVisible()
+    await expect(page.getByRole("heading", { name: /^(Add a server first|Create your first project|Add your first app)$/ })).toHaveCount(0)
     await list.getByRole("link", { name: /Email isn’t set up/ }).click()
     await expect(page).toHaveURL(/\/settings\/instance\/mail$/)
   })
@@ -169,6 +207,78 @@ test.describe("overview", () => {
     await hydrated(page)
     await sidebar(page).getByRole("link", { name: "Larchwood" }).click()
     await expect(page).toHaveURL(/\/overview$/)
+  })
+})
+
+test.describe("overview, first run", () => {
+  test("without a server: adding one is the one step, alerts stay, and no empty areas repeat it", async ({ page }) => {
+    await installEarlyOrg(page, { projects: [], servers: [] }, [attention[3]!])
+    await page.goto("/overview")
+    await hydrated(page)
+    const step = overviewRegion(page, "Add a server first")
+    await expect(step.getByRole("link", { name: "Add server" })).toHaveAttribute("href", "/servers?add=1")
+    await expect(page.locator("[data-attention-list]").getByRole("link", { name: /Email isn’t set up/ })).toBeVisible()
+    for (const name of ["Projects", "Recent deploys", "Backups", "Servers"]) await expect(overviewRegion(page, name)).toHaveCount(0)
+    await expect(page.getByRole("main").getByRole("table")).toHaveCount(0)
+    await expect(page.getByRole("group", { name: "At a glance" })).toHaveCount(0)
+  })
+
+  test("with a server: creating a project opens right here, and the server stays listed", async ({ page }) => {
+    await installEarlyOrg(page, { projects: [] })
+    await page.goto("/overview")
+    await hydrated(page)
+    await expect(overviewRegion(page, "Servers").getByRole("table", { name: "Servers" })).toBeVisible()
+    await overviewRegion(page, "Create your first project").getByRole("button", { name: "Create project" }).click()
+    await expect(page.getByRole("dialog", { name: "New project" }).getByLabel("Name", { exact: true })).toBeFocused()
+  })
+
+  test("with an empty project: the step leads to adding an app to it", async ({ page }) => {
+    await installEarlyOrg(page, { projects: [emptyProject] })
+    await page.goto("/overview")
+    await hydrated(page)
+    const step = overviewRegion(page, "Add your first app")
+    await expect(step).toContainText("larchwood")
+    await expect(overviewRegion(page, "Projects").getByRole("table", { name: "Projects" })).toContainText("No apps yet")
+    for (const name of ["Recent deploys", "Backups"]) await expect(overviewRegion(page, name)).toHaveCount(0)
+    await expect(step.getByRole("link", { name: "Choose what to add" })).toHaveAttribute("href", `/projects/${sampleIds.project}?new=`)
+  })
+
+  test("without the permissions: says who can help and offers nothing that would be refused", async ({ page }) => {
+    await installEarlyOrg(page, { projects: [], instancePermissions: [], permissions: ["project:read"] })
+    await page.goto("/overview")
+    await hydrated(page)
+    const step = overviewRegion(page, "No projects yet")
+    await expect(step).toContainText("Ask an organization admin")
+    await expect(step.getByRole("button")).toHaveCount(0)
+    await expect(step.getByRole("link")).toHaveCount(0)
+    await expect(overviewRegion(page, "Servers")).toHaveCount(0)
+  })
+
+  test("someone who sees an empty server pool but can’t add to it is told who can", async ({ page }) => {
+    await installEarlyOrg(page, { projects: [emptyProject], servers: [], instancePermissions: [], permissions: ["project:read", "server:read"] })
+    await page.goto("/overview")
+    await hydrated(page)
+    const step = overviewRegion(page, "No servers yet")
+    await expect(step).toContainText("Ask a Kubeify admin to add a server for apps and databases.")
+    await expect(step.getByRole("link")).toHaveCount(0)
+    await expect(step.getByRole("button")).toHaveCount(0)
+  })
+
+  test("projects that couldn’t be loaded aren’t taken for none", async ({ page }) => {
+    await installEarlyOrg(page, {})
+    let failing = true
+    await page.route(
+      (url) => url.pathname === `/api/v1/orgs/${sampleIds.org}/projects`,
+      (route) => (failing ? route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ title: "Internal Server Error", status: 500 }) }) : route.fallback()),
+    )
+    await page.goto("/overview")
+    await hydrated(page)
+    const projects = overviewRegion(page, "Projects")
+    await expect(projects).toContainText("Couldn’t load projects")
+    await expect(page.getByRole("heading", { name: "Create your first project" })).toHaveCount(0)
+    failing = false
+    await projects.getByRole("button", { name: "Try again" }).click()
+    await expect(projects.getByRole("table", { name: "Projects" })).toContainText("larchwood")
   })
 })
 
@@ -204,7 +314,7 @@ test("security findings link to the resource's Security and Settings tabs and th
   const tabs = page.getByRole("tablist", { name: "api" })
   await expect(tabs.getByRole("tab", { name: /^Security/ })).toHaveAccessibleName(/needs attention/)
   await expect(tabs.getByRole("tab", { name: /^Settings/ })).toHaveAccessibleName(/needs attention/)
-  await expect(tabs.getByRole("tab", { name: /^Logs/ })).not.toHaveAccessibleName(/needs attention/)
+  await expect(tabs.getByRole("tab", { name: /^Troubleshoot/ })).not.toHaveAccessibleName(/needs attention/)
   // The server's Updates tab dot is covered against the real API (phase-8 `security.spec.ts`); the sample has no
   // server pages.
   await expect(mainNav(page).getByRole("link", { name: "Servers — 1 item needs attention" })).toBeVisible()
@@ -218,5 +328,6 @@ test("the live overview shows the real attention list", async ({ page }) => {
   const list = page.locator("[data-attention-list]")
   await expect(list.getByRole("link", { name: /Email isn’t set up/ })).toBeVisible()
   await expect(mainNav(page).getByRole("link", { name: /^Settings — \d+ items? needs? attention$/ })).toBeVisible()
-  await expect(page.getByRole("region", { name: "Projects" })).toBeVisible()
+  // Other specs may have made a project by now; until then the next step stands in for the list.
+  await expect(overviewRegion(page, "Projects").or(page.getByRole("heading", { name: /^(Add a server first|Create your first project)$/ })).first()).toBeVisible()
 })

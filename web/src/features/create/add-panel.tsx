@@ -23,16 +23,14 @@ import { useCreateFlow, type AwayResult, type Bound, type Outcome } from "./flow
 import { useGithubRepos } from "./github"
 import { ImageStep, VolumeStep } from "./image-step"
 import { RepoPicker } from "./repo-picker"
-import type { AddQuery, AddStep } from "./model"
+import { sourceLabels, type AddQuery, type AddStep } from "./model"
 import type { GhostDraft } from "./parts"
 import styles from "./create.module.css"
 
 const titles: Record<AddStep, string> = {
   list: "New resource",
   github: "Deploy from GitHub",
-  git: "Deploy from a Git URL",
-  image: "Run a Docker image",
-  compose: "Deploy Docker Compose",
+  ...sourceLabels,
   database: "New database",
   volume: "New storage",
 }

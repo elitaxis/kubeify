@@ -353,7 +353,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
         action={{ label, blocked, summary: summary.summary }}
         more={ctx.more(
           { kind: "app", source: from === "paste" ? "compose" : chosenRepo ? "github-compose" : "compose-repository", name: name.trim(), installation: chosenRepo?.installationId, repository: chosenRepo?.full_name, url: chosenRepo ? null : url.trim(), ref: branch.trim(), path: path.trim() },
-          { stash: { inline: from === "paste" ? text : null }, note: Object.values(values).some((value) => value.trim()) ? "The values for the file’s variables don’t carry over. Add them on the Variables tab after creating." : null },
+          { stash: { inline: from === "paste" ? text : null }, note: Object.values(values).some((value) => value.trim()) ? "The values for the file’s variables don’t carry over. Add them under Settings → Variables after creating." : null },
         )}
         environment={environment.name}
         resumeBlocked={resumeBlocked}
