@@ -49,6 +49,56 @@ async fn concurrent_instances_apply_each_migration_once() {
     assert_eq!(n, i64::try_from(all.len()).unwrap());
 }
 
+/// `TestDatabase::migrated` copies a migrated template on a shared server:
+/// the copies are what running the migrations gives, and independent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migrated_test_databases_match_a_real_migration_and_are_independent() {
+    async fn schema(db: &TestDatabase) -> (Vec<(i64, Vec<u8>)>, Vec<(String, String)>) {
+        let applied =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        let columns = sqlx::query_as(
+            "SELECT c.relname::text,
+                    string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ','
+                               ORDER BY a.attnum)
+               FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+              WHERE c.relnamespace = 'public'::regnamespace AND a.attnum > 0
+              GROUP BY c.oid, c.relname ORDER BY c.relname",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        (applied, columns)
+    }
+
+    init_tracing();
+    let fresh = TestDatabase::start().await.unwrap();
+    run_migrations(&fresh.pool, Duration::from_secs(60))
+        .await
+        .unwrap();
+    // At once, as parallel tests ask for them.
+    let (a, b) = tokio::join!(TestDatabase::migrated(), TestDatabase::migrated());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let want = schema(&fresh).await;
+    assert_eq!(want.0.len(), migrator().iter().count());
+    assert_eq!(schema(&a).await, want);
+    assert_eq!(schema(&b).await, want);
+
+    sqlx::query("CREATE TABLE only_in_a (id INT)")
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(schema(&b).await, want);
+    let later = TestDatabase::migrated().await.unwrap();
+    assert_eq!(
+        schema(&later).await,
+        want,
+        "a test never changes the template"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn waits_for_and_times_out_on_migration_lock() {
     init_tracing();
