@@ -658,6 +658,9 @@ fn base64_decode(s: &str) -> Vec<u8> {
 #[tokio::test]
 async fn scheduler_records_missed_slots_and_queues_due_ones() {
     let db = TestDatabase::migrated().await.unwrap();
+    // The test runs the scheduler pass itself: hold its leader role, so the
+    // server's own pass does not record these rows first.
+    let _scheduler = common::hold_role(&db, selfbackup::ROLE).await;
     // No job workers: the queued job stays queued.
     let s = start_with_key(
         &db,
@@ -712,6 +715,9 @@ async fn scheduler_records_missed_slots_and_queues_due_ones() {
 async fn stuck_runs_are_failed_and_slots_never_overlap() {
     use kubeify_db::self_backup as sdb;
     let db = TestDatabase::migrated().await.unwrap();
+    // The test runs the scheduler pass itself: hold its leader role, so the
+    // server's own pass does not record these rows first.
+    let _scheduler = common::hold_role(&db, selfbackup::ROLE).await;
     let s = start_with_key(
         &db,
         &common::master_key(),

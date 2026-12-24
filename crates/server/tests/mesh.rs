@@ -206,6 +206,9 @@ async fn wireguard_mesh_allocation_push_removal_rotation_and_relay() {
         control: free_port(),
         relay: free_port(),
     };
+    // The key rotation below is driven step by step: hold the leader role
+    // whose loop takes the same steps.
+    let _agents = common::hold_role(&db, kubeify_server::agents::ROLE).await;
     let s = server(&db, &ports).await;
     let api = Api::new(&s, Some(&owner));
     assert_eq!(hub(&s).mesh().provider(), "wireguard");

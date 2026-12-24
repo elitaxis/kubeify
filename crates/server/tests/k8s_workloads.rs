@@ -1523,6 +1523,11 @@ async fn cron_storage_and_isolation() {
     cron_rename_keeps_a_running_job(&kube, s, &ns_prod, &res, &job_id).await;
 
     // -------------------------------------------------------------- drift
+    // Under the resource's lock, which the server's own pass (every minute)
+    // skips: that pass would re-create the Service first.
+    let lock = kubeify_server::k8s::lock::ResourceLock::acquire(&s.state().pool, res.id.as_uuid())
+        .await
+        .unwrap();
     svcs.delete("web", &DeleteParams::default()).await.unwrap();
     let pass = Box::pin(kubeify_server::k8s::reconcile::reconcile_resource(
         s.state(),
@@ -1530,6 +1535,7 @@ async fn cron_storage_and_isolation() {
     ))
     .await
     .unwrap();
+    lock.release().await;
     assert!(pass.drift, "drift detected: {pass:?}");
     assert!(
         svcs.get_opt("web").await.unwrap().is_some(),
