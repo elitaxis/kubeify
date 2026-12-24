@@ -2178,9 +2178,11 @@ async fn join_address_avoids_a_cloudflare_proxied_panel_domain() {
     let ports = Ports::new();
     let enroll = format!("127.0.0.1:{}", ports.enroll);
     let control = format!("127.0.0.1:{}", ports.control);
-    // No agent.join_address: the default comes from the public URL (a
-    // name that does not resolve: a lookup is no evidence).
+    // No agent.join_address: the default comes from the public URL.
     let host = "panel.kubeify-join.test";
+    // The evidence below is this test's. This instance is not behind
+    // Cloudflare, so each pass of the DNS leader would delete it.
+    let _dns = common::hold_role(&db, kubeify_server::cloudflare::dns::ROLE).await;
     let base = format!("https://{host}");
     let env = [
         ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll.as_str()),

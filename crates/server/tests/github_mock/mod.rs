@@ -589,6 +589,28 @@ impl Hook {
         (status, r.json().await.unwrap_or(Value::Null))
     }
 
+    /// The status for a delivery that declares a body of `len` bytes, read
+    /// before any of the body is sent. The server refuses an oversized one
+    /// from its headers and closes the connection; a client busy sending
+    /// would race that and may see a broken pipe instead of the answer.
+    pub(crate) async fn declare_body(&self, delivery: &str, len: usize) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let url = reqwest::Url::parse(&self.url).unwrap();
+        let host = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
+        let mut conn = tokio::net::TcpStream::connect(&host).await.unwrap();
+        let head = format!(
+            "POST {} HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\n\
+             x-github-event: push\r\nx-github-delivery: {delivery}\r\n\
+             content-length: {len}\r\n\r\n",
+            url.path()
+        );
+        conn.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = [0_u8; 12];
+        conn.read_exact(&mut answer).await.unwrap();
+        let line = std::str::from_utf8(&answer).unwrap();
+        line.strip_prefix("HTTP/1.1 ").unwrap().parse().unwrap()
+    }
+
     /// Sends an event as a new delivery. Like GitHub's, every delivery's
     /// body is unique (Kubeify refuses a signed body seen before under
     /// another delivery ID as a replay), so a test marker is added.

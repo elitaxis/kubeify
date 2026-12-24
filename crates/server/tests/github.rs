@@ -1637,15 +1637,7 @@ async fn pushes_replays_and_waiting_deploys() {
     big["padding"] = json!("x".repeat(3 * 1024 * 1024));
     let (s, v, _) = hook.send("push", &big).await;
     assert_eq!(s, 202, "{v}");
-    let huge = vec![b' '; 26 * 1024 * 1024];
-    let (s, _) = hook
-        .send_raw(
-            "push",
-            "huge",
-            &huge,
-            Some(&sign(WEBHOOK_SECRET.as_bytes(), &huge)),
-        )
-        .await;
+    let s = hook.declare_body("huge", 26 * 1024 * 1024).await;
     assert_eq!(s, 413);
 
     // Commit statuses are posted with tokens for that one repository.
