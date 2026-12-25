@@ -669,6 +669,48 @@ pub async fn workload_progress(
         .map(|(p, _)| p)
 }
 
+/// The pod counts in a workload's status (terminating pods are in none).
+#[derive(Debug, Clone, Copy)]
+struct Replicas {
+    /// Wanted.
+    desired: i32,
+    /// Of every revision.
+    total: i32,
+    /// Of the revision being rolled out.
+    updated: i32,
+    /// Available, of every revision.
+    available: i32,
+    /// Ready, of every revision.
+    ready: i32,
+}
+
+impl Replicas {
+    /// Whether the rollout is done (as `kubectl rollout status` decides
+    /// it). Kubernetes counts the pods of the previous revision as ready and
+    /// available too, so those counts say something about the new one only
+    /// once no older pod is left; until then an update that never starts
+    /// would look finished. Pods that already terminate do not count.
+    fn progress(self) -> Progress {
+        let Self {
+            desired,
+            total,
+            updated,
+            available,
+            ready,
+        } = self;
+        if updated >= desired && total > updated {
+            return Progress::Waiting(format!(
+                "{} of the previous version still running",
+                total - updated
+            ));
+        }
+        if updated >= desired && available >= desired && ready >= desired {
+            return Progress::Ready;
+        }
+        Progress::Waiting(format!("{ready} of {desired} ready ({updated} updated)"))
+    }
+}
+
 /// How often the containers of `pods` restarted, all together.
 fn restarts(pods: &[Pod]) -> i32 {
     pods.iter()
@@ -691,8 +733,7 @@ async fn observe(
         super::labels::RESOURCE,
         super::labels::WORKLOAD
     );
-    let (generation, observed, desired, updated, available, ready, deadline, revision) = match kind
-    {
+    let (generation, observed, replicas, deadline, revision) = match kind {
         Kind::StatefulSet => {
             let api: Api<StatefulSet> = Api::namespaced(client.clone(), ns);
             let s = api.get(name).await?;
@@ -702,14 +743,18 @@ async fn observe(
             (
                 s.metadata.generation.unwrap_or(0),
                 st.observed_generation.unwrap_or(0),
-                desired,
-                if same_rev {
-                    st.updated_replicas.unwrap_or(0)
-                } else {
-                    0
+                Replicas {
+                    desired,
+                    // Both revisions are the same once every pod is updated.
+                    total: st.updated_replicas.unwrap_or(0),
+                    updated: if same_rev {
+                        st.updated_replicas.unwrap_or(0)
+                    } else {
+                        0
+                    },
+                    available: st.available_replicas.unwrap_or(0),
+                    ready: st.ready_replicas.unwrap_or(0),
                 },
-                st.available_replicas.unwrap_or(0),
-                st.ready_replicas.unwrap_or(0),
                 false,
                 Revision::StatefulSet {
                     uid: s.metadata.uid.clone().unwrap_or_default(),
@@ -728,10 +773,13 @@ async fn observe(
             (
                 d.metadata.generation.unwrap_or(0),
                 st.observed_generation.unwrap_or(0),
-                desired,
-                st.updated_replicas.unwrap_or(0),
-                st.available_replicas.unwrap_or(0),
-                st.ready_replicas.unwrap_or(0),
+                Replicas {
+                    desired,
+                    total: st.replicas.unwrap_or(0),
+                    updated: st.updated_replicas.unwrap_or(0),
+                    available: st.available_replicas.unwrap_or(0),
+                    ready: st.ready_replicas.unwrap_or(0),
+                },
                 deadline,
                 Revision::Deployment {
                     uid: d.metadata.uid.clone().unwrap_or_default(),
@@ -759,12 +807,8 @@ async fn observe(
         Progress::Failed("The update timed out without making progress.".into())
     } else if observed < generation {
         Progress::Waiting("waiting for the controller".into())
-    } else if updated >= desired && available >= desired && ready >= desired {
-        // Old pods of a rolling update may still terminate; they no longer
-        // serve once the new ones are ready.
-        Progress::Ready
     } else {
-        Progress::Waiting(format!("{ready} of {desired} ready ({updated} updated)"))
+        replicas.progress()
     };
     Ok((progress, restarts))
 }
@@ -1036,6 +1080,38 @@ mod tests {
             }),
             ..Pod::default()
         }
+    }
+
+    #[test]
+    fn an_update_is_not_done_while_only_the_previous_version_is_ready() {
+        let replicas = |desired, total, updated, available, ready| Replicas {
+            desired,
+            total,
+            updated,
+            available,
+            ready,
+        };
+        // A new pod that does not start, next to the old one still serving.
+        assert_eq!(
+            replicas(1, 2, 1, 1, 1).progress(),
+            Progress::Waiting("1 of the previous version still running".into())
+        );
+        // Both ready: done once the old one is on its way out.
+        assert!(matches!(
+            replicas(1, 2, 1, 2, 2).progress(),
+            Progress::Waiting(_)
+        ));
+        assert_eq!(replicas(1, 1, 1, 1, 1).progress(), Progress::Ready);
+        // Half way, and a first release that is not up yet.
+        assert_eq!(
+            replicas(4, 5, 2, 4, 4).progress(),
+            Progress::Waiting("4 of 4 ready (2 updated)".into())
+        );
+        assert_eq!(
+            replicas(1, 1, 1, 0, 0).progress(),
+            Progress::Waiting("0 of 1 ready (1 updated)".into())
+        );
+        assert_eq!(replicas(0, 0, 0, 0, 0).progress(), Progress::Ready);
     }
 
     #[test]
