@@ -74,8 +74,15 @@ SHARDS = {
     "k3s-edge": ["k8s_edge", "hostmaint_auto", "k8s_council", "vulnscan"],
     "k3s-clusters": ["k8s_workloads:isolation", "clusters", "k8s_lock"],
     "edge-backups": ["backups", "routing", "deploy_controls", "hostmaint", "certs_e2e"],
-    "edge-rolling": ["operations", "rolling", "github_e2e", "cli_build_e2e", "self_update"],
-    "builds": ["railpack", "build_cache", "builds", "build_multiarch_e2e", "deploy"],
+    "edge-rolling": [
+        "operations",
+        "rolling",
+        "github_e2e",
+        "build_multiarch_e2e",
+        "cli_build_e2e",
+        "self_update",
+    ],
+    "builds": ["railpack", "build_cache", "builds", "deploy"],
     "server-access": ["isolation", "railpack_gates"],
     "server-cloudflare": ["cloudflare_dns", "cloudflare_saas", "agents", "cloudflare"],
     "server-api": [
@@ -89,6 +96,8 @@ SHARDS = {
         "backup_review",
         "hardening",
         "routing_review",
+        "attention",
+        "routing_middlewares",
     ],
     # UNIT: lib and bin unit tests, doctests.
     # REST: everything else (~45 fast binaries).
@@ -106,7 +115,7 @@ WEIGHTS = {
     "hostmaint_auto": (303, 1),  # waits for the leader's one-minute ticks
     "project_summary": (193, 1),
     "k8s_backups": (267, 4),
-    "k8s_workloads:rollouts": (232, 4),
+    "k8s_workloads:rollouts": (325, 4),
     "k8s_edge": (183, 4),
     "k8s_workloads:isolation": (120, 4),
     "clusters": (86, 4),
@@ -152,6 +161,7 @@ WEIGHTS = {
     "cloudflare_dns": (111, 4),
     "agents": (66, 4),
     "cloudflare_saas": (53, 4),
+    "attention": (62, 4),
     "api": (54, 4),
 }
 
