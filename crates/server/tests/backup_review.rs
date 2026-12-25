@@ -1438,7 +1438,8 @@ async fn takeover_body() {
     use kubeify_db::backups as bdb;
     use kubeify_db::queue::EnqueueOptions;
     use kubeify_server::backup::restore::RestoreJob;
-    let c = Box::pin(setup()).await;
+    // The scheduler pass is run by the test, never beside it by the server.
+    let c = setup_holding(kubeify_server::backup::ROLE, &[]).await;
     let owner = Api::new(&c.s, Some(&c.owner));
     let org = c.org.to_string();
     let (_, env) = project(&owner, &org, "Takeover").await;
@@ -1741,7 +1742,8 @@ async fn restore_test_takeover_body() {
     use kubeify_db::queue::EnqueueOptions;
     use kubeify_server::backup::restore::RestoreTestJob;
     use kubeify_server::backup::schedule::tick;
-    let c = Box::pin(setup()).await;
+    // The scheduler pass is run by the test, never beside it by the server.
+    let c = setup_holding(kubeify_server::backup::ROLE, &[]).await;
     let owner = Api::new(&c.s, Some(&c.owner));
     let (_, env) = project(&owner, &c.org.to_string(), "Tests").await;
     let state = c.s.state();

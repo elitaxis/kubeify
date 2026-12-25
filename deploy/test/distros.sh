@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installer tests on fresh distributions, in throwaway systemd containers.
 #
-#   deploy/test/distros.sh [--arch amd64|arm64] [--install-docker] <kubeify-binary> [distro ...]
+#   deploy/test/distros.sh [--arch amd64|arm64] [--install-docker] [--jobs N] <kubeify-binary> [distro ...]
 #
 # distro: ubuntu-22.04 ubuntu-24.04 debian-12 debian-13 rocky-9 rocky-10
 #         alma-9 alma-10 (default: ubuntu-22.04 ubuntu-24.04 debian-12 debian-13
@@ -17,6 +17,9 @@
 #      Docker CE (+ wireguard-tools) from download.docker.com, then the
 #      preflight reports Docker running and a second --fix has nothing to do.
 #
+# --jobs N checks N distributions at a time (default 1); each one's output is
+# printed in one piece when it finishes.
+#
 # Only objects named kubeify-distro-test-* are created and removed. The host's
 # Docker is used to run the containers; nothing else on the host changes
 # (the inner Docker's data lives in a named volume removed afterwards).
@@ -25,18 +28,22 @@ set -eu
 
 ARCH=amd64
 INSTALL_DOCKER=0
+JOBS=1
 while [ $# -gt 0 ]; do
   case $1 in
     --arch) ARCH=$2; shift 2 ;;
     --arch=*) ARCH=${1#--arch=}; shift ;;
     --install-docker) INSTALL_DOCKER=1; shift ;;
+    --jobs) JOBS=$2; shift 2 ;;
+    --jobs=*) JOBS=${1#--jobs=}; shift ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
 done
-[ $# -ge 1 ] || { echo "usage: $0 [--arch amd64|arm64] [--install-docker] <kubeify-binary> [distro ...]" >&2; exit 2; }
+[ $# -ge 1 ] || { echo "usage: $0 [--arch amd64|arm64] [--install-docker] [--jobs N] <kubeify-binary> [distro ...]" >&2; exit 2; }
 BIN=$1
 shift
+case $JOBS in '' | *[!0-9]* | 0) echo "--jobs needs a positive number" >&2; exit 2 ;; esac
 [ -x "$BIN" ] || { echo "$BIN is not an executable" >&2; exit 2; }
 [ $# -gt 0 ] || set -- ubuntu-22.04 ubuntu-24.04 debian-12 debian-13 rocky-9 alma-9
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -68,9 +75,14 @@ remove() {
   docker volume rm "$CURRENT-docker" >/dev/null 2>&1 || true
   CURRENT=""
 }
-cleanup() { remove; rm -rf "$WORK"; }
+PIDS=""
+cleanup() {
+  # shellcheck disable=SC2086 # a list of process ids
+  [ -z "$PIDS" ] || { kill $PIDS 2>/dev/null || true; wait $PIDS 2>/dev/null || true; }
+  rm -rf "$WORK"
+}
 trap cleanup EXIT
-trap 'cleanup; exit 130' INT TERM
+trap 'exit 130' INT TERM
 
 say() { printf '\n=== [%s/%s] %s\n' "$D" "$ARCH" "$*"; }
 in_c() { docker exec "$CURRENT" "$@"; }
@@ -156,13 +168,44 @@ EOF
   say "PASS"
 }
 
-for d in "$@"; do
-  if ! check_distro "$d"; then
-    FAILED="$FAILED $d"
+one() {
+  if check_distro "$1"; then
+    : >"$WORK/$1.ok"
+  else
+    D=$1
     say "FAIL"
   fi
-  remove
+}
+
+# One worker per job slot, each taking every JOBS-th distribution. A
+# distribution counts as passed only when its worker wrote "<distro>.ok".
+worker() {
+  slot=$1
+  shift
+  trap remove EXIT
+  trap 'exit 130' INT TERM
+  n=0
+  for d in "$@"; do
+    n=$((n + 1))
+    [ $((n % JOBS)) = $((slot % JOBS)) ] || continue
+    if [ "$JOBS" = 1 ]; then
+      one "$d"
+    else
+      one "$d" >"$WORK/$d.log" 2>&1
+      cat "$WORK/$d.log"
+    fi
+    remove
+  done
+}
+i=1
+while [ "$i" -le "$JOBS" ]; do
+  worker "$i" "$@" &
+  PIDS="$PIDS $!"
+  i=$((i + 1))
 done
+for pid in $PIDS; do wait "$pid" || true; done
+PIDS=""
+for d in "$@"; do [ -e "$WORK/$d.ok" ] || FAILED="$FAILED $d"; done
 if [ -n "$FAILED" ]; then
   printf '\nFAILED (%s):%s\n' "$ARCH" "$FAILED" >&2
   exit 1

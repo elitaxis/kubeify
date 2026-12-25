@@ -1,7 +1,7 @@
 # Release pipeline for tags v<semver> (see docs/release.md).
 #
-#   ci-passed ─┐
-#   prepare ───┴▶ binaries (x86_64, aarch64) ─▶ images (per arch, native runners)
+#   ci-passed ─▶ binaries (x86_64, aarch64) ─┐
+#   prepare ──────────────────────────────────┴▶ images (per arch, native runners)
 #                                             ─▶ publish-images (index, cosign sign, SBOM, provenance)
 #                                                  ─▶ release (manifest + minisign, SHA256SUMS (+ minisign),
 #                                                     cosign bundles, GitHub Release, channel tags)
@@ -116,9 +116,11 @@ jobs:
           fi
           cargo xtask check-signing-key
 
+  # Next to `prepare`: these jobs hold no secret and only leave workflow
+  # artifacts. Everything that signs or publishes needs both.
   binaries:
     name: Binaries (${{ matrix.target }})
-    needs: [ci-passed, prepare]
+    needs: ci-passed
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: true
@@ -140,11 +142,12 @@ jobs:
           tool: ${{ env.CARGO_ZIGBUILD }}
       - name: Reproducible release build (embeds the minisign public key)
         env:
-          SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.epoch }}
           KUBEIFY_GIT_COMMIT: ${{ github.sha }}
         run: |
+          # The commit time, as in `prepare` (which may still be running).
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           KUBEIFY_RELEASE_PUBKEY="$(cat deploy/release/minisign.pub)"
-          export KUBEIFY_RELEASE_PUBKEY
+          export SOURCE_DATE_EPOCH KUBEIFY_RELEASE_PUBKEY
           cargo xtask dist --target "${{ matrix.target }}" --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

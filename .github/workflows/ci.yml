@@ -4,8 +4,10 @@
 #
 # Pull requests run only the jobs their changes can affect (the `changes` job,
 # deploy/ci/changed-areas.py); pushes to main, the schedule and manual runs
-# run everything. Rust caches are saved from main only, and pull requests
-# restore them. See docs/testing/ci.md.
+# run everything. What several jobs need is compiled once per run and handed
+# on as an artifact, and a binary whose inputs did not change is not compiled
+# at all (deploy/ci/fingerprint.py). Caches are saved from main only, and pull
+# requests restore them. See docs/testing/ci.md.
 name: CI
 
 on:
@@ -33,8 +35,19 @@ env:
   # Release / ci-release profiles inherit debug = false from [profile.release].
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
   CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+  # Run proc macros and build scripts optimized: expanding the sqlx, serde and
+  # utoipa macros is a third of compiling kubeify-server. They are compiled
+  # once and cached, the workspace every time. Set here and not in Cargo.toml:
+  # rust-cache's key covers CARGO_* variables, but no profile in Cargo.toml (a
+  # change there would leave the old, no longer fitting caches in place).
+  CARGO_PROFILE_DEV_BUILD_OVERRIDE_OPT_LEVEL: "3"
+  CARGO_PROFILE_CI_RELEASE_BUILD_OVERRIDE_OPT_LEVEL: "3"
   # Compile-time checked SQL uses the committed .sqlx/ data; no database at build time.
   SQLX_OFFLINE: "true"
+  # The commit and date built into kubeify-server and the CLI. Fixed, so a new
+  # commit alone changes no binary; the reproducible job sets the real ones.
+  KUBEIFY_GIT_COMMIT: "0000000000000000000000000000000000000000"
+  KUBEIFY_BUILD_DATE: "1970-01-01T00:00:00Z"
 
 jobs:
   # Which areas a pull request touches (deploy/ci/changed-areas.py); every
@@ -78,7 +91,7 @@ jobs:
           echo "shards=$(node web/scripts/e2e-shards.mjs names)" | tee -a "$GITHUB_OUTPUT"
 
   rust-lint:
-    name: Rust format, clippy, SQLx offline build
+    name: Rust format, clippy, cargo deny
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
@@ -96,11 +109,19 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy (SQLX_OFFLINE, -D warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Its own check: it runs and reports whatever the steps above said.
+      - name: cargo deny
+        if: ${{ !cancelled() }}
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          arguments: --all-features
 
   # `cargo test --workspace`, split across parallel jobs
   # (deploy/ci/test-shards.py; tests not listed there run in `rest`). Each
-  # shard keeps the workspace-wide feature set, so the shared dependency cache
-  # fits every shard; `rest` builds a superset of the others and saves it.
+  # shard compiles only its own test binaries, with the workspace-wide feature
+  # set, so the shared dependency cache fits every shard; `unit` builds every
+  # crate's dev-dependencies and saves it.
   rust-test:
     name: Rust tests (${{ matrix.shard }})
     needs: changes
@@ -124,14 +145,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'rest' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'unit' }}
       - name: Build shard tests (overlap Postgres start and Docker image pulls)
         env:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           # Start one shared Postgres for TestDatabase (each test gets its own
-          # CREATE DATABASE, never dropped) and pre-pull this shard's pinned test images while
+          # database, copied from one migrated template, never dropped) and pre-pull this shard's pinned test images while
           # Cargo compiles the test binaries.
           (
             docker pull -q mirror.gcr.io/library/postgres:16-alpine >/dev/null
@@ -230,6 +251,7 @@ jobs:
 
   # Builds kubeify-server once for both the OpenAPI drift check and all
   # Playwright E2E shards (so web-e2e jobs never install Rust or recompile it).
+  # Built on its own, without the dev-only features `cargo test` turns on.
   openapi:
     name: OpenAPI drift and server binary
     needs: changes
@@ -241,18 +263,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The same inputs always give the same binary, so one that main already
+      # built is reused (exact key only). The weekly run compiles regardless.
+      - name: Fingerprint of everything the binary is built from
+        id: key
+        run: echo "key=server-bin-$ImageOS-$(python3 deploy/ci/fingerprint.py)" | tee -a "$GITHUB_OUTPUT"
+      - name: Reuse the binary if nothing it is built from changed
+        id: bin
+        if: github.event_name != 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/kubeify-server
+          key: ${{ steps.key.outputs.key }}
       - name: Install the pinned toolchain (rust-toolchain.toml)
+        if: steps.bin.outputs.cache-hit != 'true'
         run: rustup toolchain install && rustup show active-toolchain
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        if: steps.bin.outputs.cache-hit != 'true'
         with:
           tool: mold@3.0.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.bin.outputs.cache-hit != 'true'
         with:
           shared-key: server-bin
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build kubeify-server and compare with openapi/openapi.json
+      - name: Build kubeify-server
+        if: steps.bin.outputs.cache-hit != 'true'
         run: |
           cargo build --locked -p kubeify-server --bin kubeify-server
+          python3 deploy/ci/fingerprint.py verify target/debug/kubeify-server.d
+      - name: Compare with openapi/openapi.json
+        run: |
           ./target/debug/kubeify-server openapi > "$RUNNER_TEMP/openapi.json"
           if ! diff -u openapi/openapi.json "$RUNNER_TEMP/openapi.json"; then
             echo "::error file=openapi/openapi.json::openapi/openapi.json is out of date. Regenerate it with: cargo run -p kubeify-server -- openapi > openapi/openapi.json (then: cd web && pnpm gen:api)"
@@ -263,26 +304,56 @@ jobs:
         with:
           name: kubeify-server-bin
           path: target/debug/kubeify-server
+          compression-level: 1
           retention-days: 1
           if-no-files-found: error
+      - name: Keep the binary for runs that change none of its inputs
+        if: github.ref == 'refs/heads/main' && steps.bin.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/kubeify-server
+          key: ${{ steps.key.outputs.key }}
 
-  deny:
-    name: cargo deny
+  # The Next.js static export, built once for both Playwright suites. Apart
+  # from the checks below, so the shards do not wait for those.
+  web-build:
+    name: Web build
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.web == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          command: check
-          arguments: --all-features
+          package_json_file: web/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      # The Playwright suites reuse this build (E2E_SKIP_BUILD) and cover the
+      # design gallery, which only exists in builds made with KUBEIFY_GALLERY=1.
+      - run: pnpm build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+          KUBEIFY_GALLERY: "1"
+      - name: Upload static dashboard build for Playwright
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-out
+          path: web/out
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
 
-  # Static checks and Next.js static export (uploaded for the Playwright shards).
   web-check:
-    name: Web lint, typecheck, unit, build
+    name: Web lint, typecheck, unit
     needs: changes
     if: needs.changes.outputs.web == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
@@ -311,26 +382,13 @@ jobs:
           pnpm gen:api
           git diff --exit-code -- src/lib/api/schema.ts \
             || { echo "::error file=web/src/lib/api/schema.ts::schema.ts is stale; run: cd web && pnpm gen:api"; exit 1; }
-      # The Playwright shards reuse this build (E2E_SKIP_BUILD) and cover the
-      # design gallery, which only exists in builds made with KUBEIFY_GALLERY=1.
-      - run: pnpm build
-        env:
-          NEXT_TELEMETRY_DISABLED: "1"
-          KUBEIFY_GALLERY: "1"
-      - name: Upload static dashboard build for Playwright
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: web-out
-          path: web/out
-          retention-days: 1
-          if-no-files-found: error
 
   # Playwright runs against the prebuilt kubeify-server from `openapi` and the
-  # static export from `web-check`, sharded across parallel jobs
+  # static export from `web-build`, sharded across parallel jobs
   # (web/scripts/e2e-shards.mjs).
   web-e2e:
     name: Playwright (${{ matrix.shard }})
-    needs: [changes, web-check, openapi]
+    needs: [changes, web-build, openapi]
     if: needs.changes.outputs.web == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     strategy:
@@ -344,6 +402,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Pull the Postgres image in the background
+        run: docker pull -q mirror.gcr.io/library/postgres:16-alpine >/dev/null 2>&1 &
       - name: Download static dashboard build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -366,12 +426,10 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      - name: Install Chromium and pre-pull Postgres image
-        run: |
-          docker pull -q mirror.gcr.io/library/postgres:16-alpine >/dev/null 2>&1 &
-          pull_pid=$!
-          pnpm exec playwright install --with-deps chromium
-          wait "$pull_pid" || true
+      # Without --with-deps: the runner image has the libraries Chromium needs
+      # (it ships Chrome), and the apt run takes longer than the download.
+      - name: Install Chromium for Playwright
+        run: pnpm exec playwright install --only-shell chromium
       - name: Playwright (Chromium, ${{ matrix.shard }})
         run: node scripts/e2e-shards.mjs run "$SHARD"
         env:
@@ -392,10 +450,11 @@ jobs:
 
   # The core flows (setup, GitHub, deploy, rollback, backup/restore) in Chromium against a real
   # runtime: kubeify-server, an agent on the runner's Docker Engine, the GitHub mock and MinIO
-  # (docs/testing/core-flows.md).
+  # (docs/testing/core-flows.md). The runtime harness is reused like
+  # the binary in `openapi` when nothing it is built from changed.
   web-core-flows:
     name: Playwright core flows (real agent and Docker)
-    needs: changes
+    needs: [changes, web-build]
     if: needs.changes.outputs.web == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     env:
@@ -407,17 +466,47 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Download static dashboard build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-out
+          path: web/out
+      - name: Fingerprint of everything the harness is built from
+        id: key
+        working-directory: .
+        run: echo "key=e2e-runtime-$ImageOS-$(python3 deploy/ci/fingerprint.py)" | tee -a "$GITHUB_OUTPUT"
+      - name: Reuse the harness if nothing it is built from changed
+        id: bin
+        if: github.event_name != 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/examples/e2e_runtime
+          key: ${{ steps.key.outputs.key }}
       - name: Install the pinned toolchain (rust-toolchain.toml)
+        if: steps.bin.outputs.cache-hit != 'true'
         run: rustup toolchain install && rustup show active-toolchain
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        if: steps.bin.outputs.cache-hit != 'true'
         with:
           tool: mold@3.0.0
+      # The dev-dependency features of the test shards, so their cache fits.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.bin.outputs.cache-hit != 'true'
         with:
-          # Its own key: the e2e_runtime example pulls in dev-dependency
-          # features, so its units differ from the openapi job's.
-          shared-key: core-flows
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: test
+          save-if: false
+      - name: Build the runtime harness
+        if: steps.bin.outputs.cache-hit != 'true'
+        working-directory: .
+        run: |
+          cargo build --locked -p kubeify-server --example e2e_runtime
+          python3 deploy/ci/fingerprint.py verify target/debug/examples/e2e_runtime.d
+      - name: Keep the harness for runs that change none of its inputs
+        if: github.ref == 'refs/heads/main' && steps.bin.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/examples/e2e_runtime
+          key: ${{ steps.key.outputs.key }}
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
@@ -428,10 +517,12 @@ jobs:
           cache-dependency-path: web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - name: Install Chromium for Playwright
-        run: pnpm exec playwright install --with-deps chromium
-      - name: Playwright core flows (builds the dashboard and the runtime harness)
+        run: pnpm exec playwright install --only-shell chromium
+      - name: Playwright core flows
         run: pnpm test:e2e:core
         env:
+          E2E_SKIP_BUILD: "1"
+          KUBEIFY_E2E_RUNTIME_BIN: ${{ github.workspace }}/target/debug/examples/e2e_runtime
           NEXT_TELEMETRY_DISABLED: "1"
       - name: No Docker objects left behind
         if: always()
@@ -478,6 +569,8 @@ jobs:
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color
       - name: Documentation links (files and anchors)
         run: python3 deploy/ci/check-doc-links.py
+      - name: Unit tests of the CI scripts
+        run: python3 deploy/ci/test_ci_scripts.py
 
   containers:
     name: Images and installer end-to-end
@@ -492,36 +585,76 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # As in `openapi`: binaries main already built from the same inputs are
+      # reused (exact key only); the weekly run compiles regardless.
+      - name: Fingerprint of everything the binaries are built from
+        id: key
+        run: echo "key=dist-ci-$ImageOS-$(python3 deploy/ci/fingerprint.py)" | tee -a "$GITHUB_OUTPUT"
+      - name: Reuse the binaries if nothing they are built from changed
+        id: bin
+        if: github.event_name != 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: ${{ steps.key.outputs.key }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # The dashboard stage takes about a minute and needs no binary: build it
+      # in the background, into the builder's cache the image build below uses
+      # (that one fails if the stage does).
+      - name: Start the image's dashboard stage
+        run: |
+          nohup docker buildx build -f deploy/docker/server.Dockerfile --target web \
+            --build-arg KUBEIFY_BUILD_ID=ci --output type=cacheonly . \
+            > "$RUNNER_TEMP/web-stage.log" 2>&1 &
       - name: Install the pinned toolchain (rust-toolchain.toml)
+        if: steps.bin.outputs.cache-hit != 'true'
         run: rustup toolchain install && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.bin.outputs.cache-hit != 'true'
         with:
           shared-key: dist-ci-x86_64
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        if: steps.bin.outputs.cache-hit != 'true'
         with:
           version: ${{ env.ZIG_VERSION }}
           # Its global cache gets a new entry per run; rust-cache already keeps
           # the C objects zig builds for ring and aws-lc-sys.
           use-cache: false
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        if: steps.bin.outputs.cache-hit != 'true'
         with:
           tool: cargo-zigbuild@0.24.1
       # The ci-release profile (Cargo.toml) is release without optimization, fat
       # LTO and one codegen unit: these binaries only feed the smoke tests below.
       # Pinning SOURCE_DATE_EPOCH=0 on this dev build avoids busting cached C
       # dependencies (ring, aws-lc-sys, zstd-sys) on every commit timestamp.
+      # xtask goes along: the installer test signs its release mirror with it.
       - name: Static musl binaries (development build, no release key)
+        if: steps.bin.outputs.cache-hit != 'true'
         env:
           SOURCE_DATE_EPOCH: "0"
-        run: cargo xtask dist --target x86_64-unknown-linux-musl --dev --profile ci-release --out dist
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        run: |
+          cargo xtask dist --target x86_64-unknown-linux-musl --dev --profile ci-release --out dist
+          cp target/debug/xtask dist/xtask
+          python3 deploy/ci/fingerprint.py verify target/debug/xtask.d \
+            target/x86_64-unknown-linux-musl/ci-release/kubeify.d \
+            target/x86_64-unknown-linux-musl/ci-release/kubeify-server.d \
+            target/x86_64-unknown-linux-musl/ci-release/kubeify-agent.d
+      - name: Keep the binaries for runs that change none of their inputs
+        if: github.ref == 'refs/heads/main' && steps.bin.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: ${{ steps.key.outputs.key }}
       - name: Stage the server binary for the image build
         run: |
           mkdir -p dist/docker/amd64
           cp dist/kubeify-server-x86_64-unknown-linux-musl dist/docker/amd64/kubeify-server
       # The image carries the dashboard too (the web app's static export,
-      # built in the Dockerfile's web stage).
+      # built in the Dockerfile's web stage, started above with the same
+      # build ID). No layer cache is kept: it would only save pulling the base
+      # images, for about 500 MB of the repository's cache per version.
       - name: Build kubeify-server image (prebuilt binary)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -529,15 +662,12 @@ jobs:
           file: deploy/docker/server.Dockerfile
           build-args: |
             BIN_SOURCE=prebuilt
-            KUBEIFY_BUILD_ID=${{ github.sha }}
+            KUBEIFY_BUILD_ID=ci
           build-contexts: dist=dist/docker
           load: true
           tags: kubeify-server:ci
           provenance: false
           sbom: false
-          cache-from: type=gha,scope=server-amd64
-          # Written from main only; pull requests read it.
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=server-amd64' || '' }}
       - name: Image sizes
         run: docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E '^kubeify-server:ci'
       - name: Dev compose stack answers through Traefik
@@ -557,6 +687,7 @@ jobs:
       - name: install.sh + kubeify install / repair / status / uninstall on this disposable runner
         env:
           KUBEIFY_E2E_DISPOSABLE_HOST: "1"
+          XTASK: ${{ github.workspace }}/dist/xtask
         run: deploy/ci/install-e2e.sh kubeify-server:ci dist/kubeify-x86_64-unknown-linux-musl dist/kubeify-agent-x86_64-unknown-linux-musl
       - name: Install log
         if: always()
@@ -564,29 +695,27 @@ jobs:
 
   reproducible:
     # Release binaries are built with fixed paths, SOURCE_DATE_EPOCH and the
-    # pinned toolchain/zig (docs/release.md). This builds each target twice,
-    # from two checkouts at different paths, and requires identical bytes.
-    # Release-profile builds are slow, so only on a schedule and on demand.
+    # pinned toolchain/zig (docs/release.md). This builds each target twice, in
+    # parallel jobs from checkouts at different paths, and
+    # `reproducible-compare` requires identical bytes. Release-profile builds
+    # are slow, so only on a schedule and on demand.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    name: Reproducible release builds (${{ matrix.target }})
+    name: Release build (${{ matrix.target }}, ${{ matrix.checkout }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+        checkout: [a, elsewhere/b]
     env:
       ZIG_VERSION: 0.15.2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          path: a
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          path: elsewhere/b
+          path: ${{ matrix.checkout }}
       - name: Install the pinned toolchain (rust-toolchain.toml)
-        working-directory: a
+        working-directory: ${{ matrix.checkout }}
         run: rustup toolchain install && rustup show active-toolchain
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
@@ -595,19 +724,43 @@ jobs:
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-zigbuild@0.24.1
-      - name: Build twice and compare
+      - name: Release build
+        working-directory: ${{ matrix.checkout }}
         env:
           TARGET: ${{ matrix.target }}
+          KUBEIFY_GIT_COMMIT: ${{ github.sha }}
+          KUBEIFY_BUILD_DATE: ""
         run: |
-          SOURCE_DATE_EPOCH="$(git -C a log -1 --format=%ct)"
-          KUBEIFY_RELEASE_PUBKEY="$(cat a/deploy/release/minisign.pub)"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          KUBEIFY_RELEASE_PUBKEY="$(cat deploy/release/minisign.pub)"
           export SOURCE_DATE_EPOCH KUBEIFY_RELEASE_PUBKEY
-          (cd a && cargo xtask dist --target "$TARGET" --out "$RUNNER_TEMP/a")
-          (cd elsewhere/b && cargo xtask dist --target "$TARGET" --out "$RUNNER_TEMP/b")
-          (cd "$RUNNER_TEMP/a" && sha256sum kubeify*) | tee "$RUNNER_TEMP/a.sums"
-          (cd "$RUNNER_TEMP/b" && sha256sum kubeify*) | tee "$RUNNER_TEMP/b.sums"
-          diff -u "$RUNNER_TEMP/a.sums" "$RUNNER_TEMP/b.sums" \
-            || { echo "::error::release binaries for $TARGET differ between two builds"; exit 1; }
+          cargo xtask dist --target "$TARGET" --out "$RUNNER_TEMP/out"
+          cd "$RUNNER_TEMP/out" && sha256sum kubeify* | tee "$RUNNER_TEMP/sums"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sums-${{ matrix.target }}-${{ matrix.checkout == 'a' && 'a' || 'b' }}
+          path: ${{ runner.temp }}/sums
+          retention-days: 7
+          if-no-files-found: error
+
+  reproducible-compare:
+    name: Reproducible release builds
+    needs: reproducible
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-sums-*
+          path: sums
+      - name: Both builds of every binary have the same bytes
+        run: |
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            a="sums/release-sums-$target-a/sums" b="sums/release-sums-$target-b/sums"
+            cat "$a"
+            [ "$(wc -l < "$a")" = 3 ] || { echo "::error::expected 3 binaries for $target"; exit 1; }
+            diff -u "$a" "$b" \
+              || { echo "::error::release binaries for $target differ between two builds"; exit 1; }
+          done
 
   installer-distros:
     # Fresh Ubuntu, Debian, Rocky and AlmaLinux in systemd containers, on
@@ -651,6 +804,6 @@ jobs:
         run: cargo zigbuild --profile ci-release --locked --target "${{ matrix.target }}" -p kubeify-cli
       - name: Preflight, dry run and Docker install on each distribution
         run: >-
-          deploy/test/distros.sh --arch "${{ matrix.arch }}" --install-docker
+          deploy/test/distros.sh --arch "${{ matrix.arch }}" --install-docker --jobs 4
           "target/${{ matrix.target }}/ci-release/kubeify"
           ubuntu-22.04 ubuntu-24.04 debian-12 debian-13 rocky-9 rocky-10 alma-9 alma-10

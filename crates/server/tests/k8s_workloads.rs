@@ -9,7 +9,8 @@
 //!    PDB, HPA, blue-green switch (and a failed post-deploy hook), canary
 //!    with rollback on failed probes, pre-deploy hook failure and override
 //!    patches (privileged refused), one app through them in sequence; and,
-//!    concurrently, a crash-looping first release.
+//!    concurrently, a crash-looping first release and a crash-looping
+//!    update.
 //! 2. `kubernetes_workloads_cron_storage_and_isolation`: CronJob runs,
 //!    drift correction, pod logs (cluster and store), a pod terminal, a
 //!    database as StatefulSet with a claim and NetworkPolicy isolation
@@ -716,7 +717,11 @@ async fn rollouts() {
     // The crash-looping release fails only after the kubelet's back-off
     // (minutes of waiting): it runs alongside the sequence, which never
     // touches it.
-    tokio::join!(rollout_sequence(&w), crash_looping_first_release(&w));
+    tokio::join!(
+        rollout_sequence(&w),
+        crash_looping_first_release(&w),
+        crash_looping_update(&w)
+    );
     w.finish().await;
 }
 
@@ -1137,6 +1142,43 @@ async fn rollout_sequence(w: &World) {
     assert_eq!(anns["team"], "web");
 }
 
+/// An update that crash-loops fails and is rolled back, although the
+/// previous version stays ready all along (Kubernetes counts its pods as the
+/// Deployment's ready ones).
+async fn crash_looping_update(w: &World) {
+    let deps: Api<Deployment> = Api::namespaced(w.kube.clone(), &w.ns_prod);
+    let steady = create_app(
+        &w.api,
+        &w.prod,
+        "steady",
+        json!({"source": {"type": "image", "image": BUSYBOX}, "command": ["sleep", "3600"],
+               "replicas": 1, "stop_grace_seconds": 1}),
+    )
+    .await;
+    deploy_ok(&w.api, &steady).await;
+    let before = pod_names(&w.kube, &w.ns_prod, "steady").await;
+    patch_spec(&w.api, &steady, |s| {
+        s["command"] = json!(["sh", "-c", "echo crashing; exit 1"]);
+    })
+    .await;
+    let bad = deploy(&w.api, &steady).await;
+    assert_eq!(bad["state"], "failed", "{bad}");
+    assert_eq!(bad["error_code"], "rollout_failed", "{bad}");
+    wait_for("steady rolled back", Duration::from_secs(60), || async {
+        let d = deps.get("steady").await.unwrap();
+        let c = &d.spec.unwrap().template.spec.unwrap().containers[0];
+        c.command.as_deref() == Some(&["sleep".to_owned(), "3600".to_owned()])
+            || c.args.as_deref() == Some(&["sleep".to_owned(), "3600".to_owned()])
+    })
+    .await;
+    wait_for(
+        "only its first pod left",
+        Duration::from_secs(60),
+        || async { pod_names(&w.kube, &w.ns_prod, "steady").await == before },
+    )
+    .await;
+}
+
 async fn crash_looping_first_release(w: &World) {
     let (kube, api, prod) = (w.kube.clone(), w.api.clone(), w.prod.clone());
     let deps: Api<Deployment> = Api::namespaced(kube.clone(), &w.ns_prod);
@@ -1523,6 +1565,11 @@ async fn cron_storage_and_isolation() {
     cron_rename_keeps_a_running_job(&kube, s, &ns_prod, &res, &job_id).await;
 
     // -------------------------------------------------------------- drift
+    // Under the resource's lock, which the server's own pass (every minute)
+    // skips: that pass would re-create the Service first.
+    let lock = kubeify_server::k8s::lock::ResourceLock::acquire(&s.state().pool, res.id.as_uuid())
+        .await
+        .unwrap();
     svcs.delete("web", &DeleteParams::default()).await.unwrap();
     let pass = Box::pin(kubeify_server::k8s::reconcile::reconcile_resource(
         s.state(),
@@ -1530,6 +1577,7 @@ async fn cron_storage_and_isolation() {
     ))
     .await
     .unwrap();
+    lock.release().await;
     assert!(pass.drift, "drift detected: {pass:?}");
     assert!(
         svcs.get_opt("web").await.unwrap().is_some(),

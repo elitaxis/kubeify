@@ -5,7 +5,14 @@
 //! (e.g. a CI service container), a fresh database is created on that server
 //! instead. The Postgres image tag defaults to [`DEFAULT_PG_TAG`] and can be
 //! overridden with `KUBEIFY_TEST_PG_TAG`.
+//!
+//! On a shared server, [`TestDatabase::migrated`] does not run the
+//! migrations for every test: the first caller applies them to a template
+//! database named after their checksums, and every test gets a copy of it
+//! (`CREATE DATABASE ... TEMPLATE`). A changed, added or removed migration
+//! changes the name, so a template never serves another set of migrations.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, PgPool};
@@ -14,6 +21,8 @@ use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
 
+use crate::lock::LockKey;
+use crate::migrate::{MigrationScope, migrator_for};
 use crate::{DbConfig, DbError};
 
 /// Oldest supported Postgres major (spec: 16+), so tests catch use of newer
@@ -50,16 +59,8 @@ pub struct TestDatabase {
 impl TestDatabase {
     /// Starts an empty database (no migrations).
     pub async fn start() -> Result<Self, TestDbError> {
-        if let Ok(admin_url) = std::env::var("KUBEIFY_TEST_DATABASE_URL")
-            && !admin_url.is_empty()
-        {
-            let url = create_database(&admin_url).await?;
-            let pool = crate::connect(&test_config(&url)).await?;
-            return Ok(Self {
-                pool,
-                url,
-                container: None,
-            });
+        if let Some(admin_url) = admin_url() {
+            return Self::on_server(create_database(&admin_url, None).await?).await;
         }
         // Under heavy parallel container start-up a container occasionally
         // reports ready but never accepts connections; retry with a new one.
@@ -75,9 +76,22 @@ impl TestDatabase {
 
     /// Starts a database with all migrations applied.
     pub async fn migrated() -> Result<Self, TestDbError> {
+        if let Some(admin_url) = admin_url() {
+            let template = migrated_template(&admin_url).await?;
+            return Self::on_server(create_database(&admin_url, Some(&template)).await?).await;
+        }
         let db = Self::start().await?;
         crate::run_migrations(&db.pool, Duration::from_secs(60)).await?;
         Ok(db)
+    }
+
+    async fn on_server(url: String) -> Result<Self, TestDbError> {
+        let pool = crate::connect(&test_config(&url)).await?;
+        Ok(Self {
+            pool,
+            url,
+            container: None,
+        })
     }
 
     /// A [`DbConfig`] pointing at this database (for building extra pools).
@@ -138,18 +152,90 @@ async fn start_container() -> Result<TestDatabase, TestDbError> {
     })
 }
 
-async fn create_database(admin_url: &str) -> Result<String, TestDbError> {
+/// The shared Postgres server to create databases on, if one is configured.
+fn admin_url() -> Option<String> {
+    std::env::var("KUBEIFY_TEST_DATABASE_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+}
+
+/// Creates a database on the shared server: empty, or a copy of `template`.
+async fn create_database(admin_url: &str, template: Option<&str>) -> Result<String, TestDbError> {
     let name = format!("kubeify_test_{}", uuid::Uuid::now_v7().simple());
     let mut conn = PgConnection::connect(admin_url).await?;
-    // `name` is generated above (hex only), so this is not injectable.
-    conn.execute(AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+    // Both names are generated in this file, so this is not injectable.
+    let from = template.map_or_else(String::new, |t| format!(" TEMPLATE \"{t}\""));
+    conn.execute(AssertSqlSafe(format!("CREATE DATABASE \"{name}\"{from}")))
         .await?;
     let _ = conn.close().await;
+    Ok(database_url(admin_url, &name))
+}
+
+/// `admin_url` with its database replaced by `name`.
+fn database_url(admin_url: &str, name: &str) -> String {
     let base = admin_url.split('?').next().unwrap_or(admin_url);
     let query = admin_url
         .split_once('?')
         .map(|(_, q)| format!("?{q}"))
         .unwrap_or_default();
     let prefix = base.rsplit_once('/').map_or(base, |(p, _)| p);
-    Ok(format!("{prefix}/{name}{query}"))
+    format!("{prefix}/{name}{query}")
+}
+
+/// Serializes creating the template between test processes.
+const TEMPLATE_LOCK: LockKey = LockKey::named("kubeify.test_template");
+
+/// The template's name: one per exact set of migrations (versions and
+/// checksums).
+fn template_name() -> String {
+    let mut hash = DefaultHasher::new();
+    for m in migrator_for(MigrationScope::All).iter() {
+        (m.version, m.checksum.as_ref()).hash(&mut hash);
+    }
+    format!("kubeify_template_{:016x}", hash.finish())
+}
+
+/// The name of a database with all migrations applied, created by the first
+/// caller. It counts as finished once it is marked as a template: a run that
+/// died half way leaves an unmarked one, which the next caller replaces.
+async fn migrated_template(admin_url: &str) -> Result<String, TestDbError> {
+    let name = template_name();
+    let mut conn = PgConnection::connect(admin_url).await?;
+    if !is_template(&mut conn, &name).await? {
+        sqlx::query("SELECT pg_advisory_lock($1, $2)")
+            .bind(TEMPLATE_LOCK.namespace)
+            .bind(TEMPLATE_LOCK.id)
+            .execute(&mut conn)
+            .await?;
+        // Someone else may have finished it while this waited for the lock.
+        if !is_template(&mut conn, &name).await? {
+            conn.execute(AssertSqlSafe(format!(
+                "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+            )))
+            .await?;
+            conn.execute(AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+                .await?;
+            let pool = crate::connect(&test_config(&database_url(admin_url, &name))).await?;
+            let migrated = crate::run_migrations(&pool, Duration::from_secs(60)).await;
+            pool.close().await;
+            migrated?;
+            // Copying a database fails while anyone is connected to it.
+            conn.execute(AssertSqlSafe(format!(
+                "ALTER DATABASE \"{name}\" WITH ALLOW_CONNECTIONS false IS_TEMPLATE true"
+            )))
+            .await?;
+        }
+    }
+    // Closing the connection releases the lock.
+    let _ = conn.close().await;
+    Ok(name)
+}
+
+async fn is_template(conn: &mut PgConnection, name: &str) -> Result<bool, TestDbError> {
+    let marked: Option<bool> =
+        sqlx::query_scalar("SELECT datistemplate FROM pg_database WHERE datname = $1")
+            .bind(name)
+            .fetch_optional(conn)
+            .await?;
+    Ok(marked == Some(true))
 }

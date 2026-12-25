@@ -15,8 +15,9 @@ pnpm test:e2e:core                      # builds the dashboard and the runtime, 
 
 Needs Docker, `openssl`, `cargo` and Node 22+. A run takes about two
 minutes after the builds (image pulls from `mirror.gcr.io` on a cold
-machine add to that). CI runs it as the `web-core-flows` job, followed by
-`deploy/test/docker-leaks.sh --min-age 0`.
+machine add to that). CI runs it as the `web-core-flows` job with the
+dashboard from `web-build` ([ci.md](ci.md#what-is-not-compiled-again)),
+followed by `deploy/test/docker-leaks.sh --min-age 0`.
 
 ## What runs
 

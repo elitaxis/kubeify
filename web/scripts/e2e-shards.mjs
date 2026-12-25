@@ -6,9 +6,10 @@
 // `dependencies` so they share one Postgres database cleanly. Bare `--shard`
 // would pull the entire dependency chain onto every shard. Here, each CI shard
 // runs on its own runner with its own throwaway Postgres + kubeify-server:
-//   - core-1, core-2: `chromium` split 50/50 via Playwright's `--shard=1/2` and `2/2`
-//   - phases-1: phase-3 -> phase-4 -> phase-5 -> phase-6-workloads -> phase-6-clusters
-//   - phases-2: phase-8 -> phase-8-selfupdate -> phase-7 -> phase-9 -> phase-9-mobile
+//   - core-1..core-4: `chromium` split evenly via Playwright's `--shard=i/4`
+//   - phases-*: consecutive pieces of the phase-3 .. phase-9-mobile chain. The first
+//     project of a piece starts from `first-run` instead of its predecessor (the
+//     E2E_PHASE*_ONLY switches in playwright.config.ts).
 // Every shard automatically runs `first-run` (Playwright's setup dependency).
 //
 // `check` parses playwright.config.ts and fails if any project is missing from
@@ -29,26 +30,20 @@ const configPath = path.join(webRoot, "playwright.config.ts")
 const SETUP_PROJECT = "first-run"
 
 const SHARDS = {
-  "core-1": {
-    projects: ["chromium"],
-    shard: "1/2",
-    env: {},
-  },
-  "core-2": {
-    projects: ["chromium"],
-    shard: "2/2",
-    env: {},
-  },
-  "phases-1": {
-    projects: ["phase-3", "phase-4", "phase-5", "phase-6-workloads", "phase-6-clusters"],
+  "core-1": { projects: ["chromium"], shard: "1/4", env: {} },
+  "core-2": { projects: ["chromium"], shard: "2/4", env: {} },
+  "core-3": { projects: ["chromium"], shard: "3/4", env: {} },
+  "core-4": { projects: ["chromium"], shard: "4/4", env: {} },
+  // The projects of a chain run one after another. Seconds of the Playwright step on
+  // a 4-vCPU runner, first-run (about 35 s) included:
+  "phases-1": { projects: ["phase-3"], shard: null, env: { E2E_PHASE3_ONLY: "1" } }, // 187
+  "phases-2": { projects: ["phase-4", "phase-5"], shard: null, env: { E2E_PHASE4_ONLY: "1" } }, // 187
+  "phases-3": {
+    projects: ["phase-6-workloads", "phase-6-clusters", "phase-8", "phase-8-selfupdate"], // 171
     shard: null,
-    env: { E2E_PHASE3_ONLY: "1" },
+    env: { E2E_PHASE6W_ONLY: "1" },
   },
-  "phases-2": {
-    projects: ["phase-8", "phase-8-selfupdate", "phase-7", "phase-9", "phase-9-mobile"],
-    shard: null,
-    env: { E2E_PHASE8_ONLY: "1" },
-  },
+  "phases-4": { projects: ["phase-7", "phase-9", "phase-9-mobile"], shard: null, env: { E2E_PHASE7_ONLY: "1" } }, // 205
 }
 
 function configuredProjects() {

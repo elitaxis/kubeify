@@ -173,7 +173,10 @@ struct Ctx {
 }
 
 async fn setup(caps: &[&str]) -> Ctx {
-    let db = TestDatabase::migrated().await.unwrap();
+    setup_on(TestDatabase::migrated().await.unwrap(), caps).await
+}
+
+async fn setup_on(db: TestDatabase, caps: &[&str]) -> Ctx {
     let (owner, org) = common::first_owner(&db).await;
     let s = common::start(
         &db,
@@ -924,7 +927,12 @@ async fn build_only_rows_stay_readable_and_secrets_need_read_secret() {
 /// the idle timeout (a restarted control plane) hold no org slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deploys_need_read_secret_old_planes_block_and_dead_uploads_free_slots() {
-    let c = setup(&["host_facts"]).await;
+    let db = TestDatabase::migrated().await.unwrap();
+    // The server's housekeeping (every second here) would delete the dead
+    // uploads below while this test still looks at them; it runs that step
+    // itself at the end.
+    let _maintenance = common::hold_role(&db, kubeify_server::maintenance::ROLE).await;
+    let c = setup_on(db, &["host_facts"]).await;
     expect(
         &c.api
             .post(
