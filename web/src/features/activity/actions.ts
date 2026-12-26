@@ -181,6 +181,7 @@ export const verbs: Record<string, string | readonly [string, string]> = {
   "github_app.sync": "synced the GitHub app",
   "github_delivery.redeliver": "sent a GitHub event again from",
   "github_installation.sync": "synced the GitHub installation",
+  "github_installation.vulnerability_remediation": "changed automatic vulnerability pull requests and issues for",
   "host_update.cancel": "cancelled the updates on",
   "host_update.detect": "looked for updates on",
   "host_update.auto_request": "started automatic security updates on",

@@ -1,17 +1,21 @@
 //! GitHub App integration (Phase 4): app registration (manifest flow or
 //! import), installations and their repositories, webhook deliveries
-//! (with local redelivery), and pull request preview settings.
+//! (with local redelivery), the vulnerability pull request/issue policy,
+//! and pull request preview settings.
 //!
-//! Permissions: registering, changing and removing apps, syncing, and
-//! reading deliveries need `provider:manage` on the org (owners and
-//! admins); listing apps, installations and repositories needs only
-//! membership (`org:read`) so maintainers can pick a repository for a
-//! resource. Preview settings need `settings:manage` on the template
-//! environment (`env:read_secret` as well to turn `include_secrets` on);
-//! a change takes effect on live previews at once (previews or fork
-//! previews turned off close the previews they no longer allow; secret
-//! copying turned off blanks the copied secrets at the next housekeeping).
+//! Permissions: registering, changing and removing apps, syncing, setting
+//! the vulnerability policy, and reading deliveries need `provider:manage`
+//! on the org (owners and admins); listing apps, installations and
+//! repositories and reading the policy needs only membership (`org:read`)
+//! so maintainers can pick a repository for a resource. Preview settings
+//! need `settings:manage` on the template environment (`env:read_secret`
+//! as well to turn `include_secrets` on); a change takes effect on live
+//! previews at once (previews or fork previews turned off close the
+//! previews they no longer allow; secret copying turned off blanks the
+//! copied secrets at the next housekeeping).
 //! The webhook receiver itself is in [`crate::github::webhook`].
+
+use std::collections::HashSet;
 
 use axum::Json;
 use axum::extract::State;
@@ -1094,6 +1098,170 @@ pub async fn sync_repositories(
     )
     .await?;
     Ok(Json(repo_list(&state, i.id, RepositorySort::Name).await?))
+}
+
+// ---------------------------------------------- vulnerability remediation
+
+/// Which repositories of an installation automatically get pull requests
+/// and issues for image vulnerabilities (GitHub repository IDs).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GithubRemediationPolicy {
+    /// Echo the revision from GET on PUT to reject stale changes.
+    pub revision: Option<String>,
+    /// Whether repositories in neither list are enabled, including ones the
+    /// installation gets access to later.
+    pub default_enabled: bool,
+    /// Repositories that are always enabled.
+    pub included: Vec<i64>,
+    /// Repositories that are never enabled.
+    pub excluded: Vec<i64>,
+}
+
+impl From<gdb::RemediationPolicy> for GithubRemediationPolicy {
+    fn from(p: gdb::RemediationPolicy) -> Self {
+        use sha2::{Digest as _, Sha256};
+        // Include the bootstrap list, which can change without a database write.
+        let contents = json!([p.default_enabled, p.included, p.excluded]);
+        Self {
+            revision: Some(hex::encode(Sha256::digest(contents.to_string()))),
+            default_enabled: p.default_enabled,
+            included: p.included,
+            excluded: p.excluded,
+        }
+    }
+}
+
+/// The saved policy, or until the first save the repositories in
+/// `deploy.vulnerability_remediation`.
+async fn remediation_policy<'e>(
+    state: &AppState,
+    e: impl sqlx::PgExecutor<'e>,
+    installation: Uuid,
+) -> Result<GithubRemediationPolicy, ApiError> {
+    if let Some(p) = gdb::remediation_policy(e, installation).await? {
+        return Ok(p.into());
+    }
+    let mut included: Vec<i64> = state
+        .config
+        .deploy
+        .vulnerability_remediation
+        .iter()
+        .filter(|(i, _)| *i == installation)
+        .map(|&(_, repository)| repository)
+        .collect();
+    included.sort_unstable();
+    included.dedup();
+    Ok(gdb::RemediationPolicy {
+        default_enabled: false,
+        included,
+        excluded: Vec::new(),
+    }
+    .into())
+}
+
+/// Which repositories of an installation automatically get pull requests
+/// and issues for image vulnerabilities (members). Until first set, the
+/// repositories in the server's `deploy.vulnerability_remediation`.
+#[utoipa::path(
+    get, path = "/api/v1/github/installations/{installation_id}/vulnerability-remediation", tag = "github", operation_id = "getGithubRemediationPolicy",
+    params(("installation_id" = Uuid, Path, description = "Kubeify installation ID")),
+    responses(
+        (status = 200, description = "Policy.", body = GithubRemediationPolicy),
+        (status = 404, description = "No such installation (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_remediation_policy(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(installation_id): ApiPath<Uuid>,
+) -> Result<Json<GithubRemediationPolicy>, ApiError> {
+    let (i, _) = load_installation(&state, &caller, installation_id).await?;
+    caller.authorize(Permission::OrgRead, &org_target(i.org_id))?;
+    Ok(Json(remediation_policy(&state, &state.pool, i.id).await?))
+}
+
+/// Sets which repositories of an installation automatically get pull
+/// requests and issues for image vulnerabilities (`provider:manage`).
+/// Replaces the whole policy, including the repositories in the server's
+/// `deploy.vulnerability_remediation`. Repositories already in the policy
+/// may stay while they are missing from the installation's list.
+#[utoipa::path(
+    put, path = "/api/v1/github/installations/{installation_id}/vulnerability-remediation", tag = "github", operation_id = "setGithubRemediationPolicy",
+    params(("installation_id" = Uuid, Path, description = "Kubeify installation ID")),
+    request_body = GithubRemediationPolicy,
+    responses(
+        (status = 200, description = "Stored.", body = GithubRemediationPolicy),
+        (status = 409, description = "The policy has changed since the supplied revision.", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Missing provider:manage.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such installation (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "A repository is in both lists, or not one of the installation's.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn set_remediation_policy(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(installation_id): ApiPath<Uuid>,
+    ApiJson(mut req): ApiJson<GithubRemediationPolicy>,
+) -> Result<Json<GithubRemediationPolicy>, ApiError> {
+    let (i, _) = load_installation(&state, &caller, installation_id).await?;
+    caller.authorize(Permission::ProviderManage, &org_target(i.org_id))?;
+    for ids in [&mut req.included, &mut req.excluded] {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    if let Some(id) = req
+        .excluded
+        .iter()
+        .find(|id| req.included.binary_search(id).is_ok())
+    {
+        return Err(ApiError::invalid_field(
+            "excluded",
+            "overlap",
+            format!("repository {id} is also in `included`"),
+        ));
+    }
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if !gdb::lock_remediation_policy(m.conn(), i.id).await? {
+        return Err(not_found("github_installation", i.id));
+    }
+    let before = remediation_policy(&state, m.conn(), i.id).await?;
+    if req.revision.is_some() && req.revision != before.revision {
+        return Err(CoreError::Conflict(
+            "These settings changed. Reload the policy and review the repository choices before saving.".into(),
+        ).into());
+    }
+    let requested = [req.included.as_slice(), req.excluded.as_slice()].concat();
+    let mut allowed: HashSet<i64> = gdb::known_repository_ids(m.conn(), i.id, &requested)
+        .await?
+        .into_iter()
+        .collect();
+    allowed.extend(before.included.iter().chain(&before.excluded));
+    for (field, ids) in [("included", &req.included), ("excluded", &req.excluded)] {
+        if let Some(id) = ids.iter().find(|id| **id <= 0 || !allowed.contains(*id)) {
+            return Err(ApiError::invalid_field(
+                field,
+                "unknown_repository",
+                format!("the installation has no repository {id}; sync its repositories first"),
+            ));
+        }
+    }
+    let policy = gdb::RemediationPolicy {
+        default_enabled: req.default_enabled,
+        included: req.included,
+        excluded: req.excluded,
+    };
+    gdb::put_remediation_policy(m.conn(), i.id, &policy).await?;
+    let saved = GithubRemediationPolicy::from(policy);
+    m.commit(
+        AuditEntry::new(
+            "github_installation.vulnerability_remediation",
+            AuditTarget::org(i.org_id, "github_installation", i.id, &i.account_login),
+        )
+        .diff(Some(&before), Some(&saved)),
+    )
+    .await?;
+    Ok(Json(saved))
 }
 
 // ------------------------------------------------------------- deliveries

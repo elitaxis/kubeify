@@ -19,6 +19,10 @@
 //!            for that platform image → `vulnerability.found` on every
 //!            resource whose current release runs it (with its own
 //!            reference)
+//!  remediate every five minutes: high/critical findings (fixable or not)
+//!            of running releases enabled by the GitHub installation's
+//!            remediation policy → a pull request or
+//!            issue there (`github::remediation_delivery`)
 //!  retain    images no current release runs are deleted 30 days after
 //!            their last scan, with results nothing points at
 //! ```
@@ -59,6 +63,8 @@ pub const ROLE: &str = "vulnerability_scans";
 const TICK: Duration = Duration::from_secs(60);
 /// How often running images are checked for a due rescan.
 const SCHEDULE_EVERY: Duration = Duration::from_secs(30 * 60);
+/// How often stored findings are reported to opted-in GitHub repositories.
+const REMEDIATE_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Scans of images no current release runs are kept this long.
 pub const RETENTION_DAYS: i64 = 30;
 /// Images per agent command.
@@ -245,6 +251,8 @@ async fn run(state: AppState, leadership: Leadership) {
     );
     let busy: Arc<Mutex<HashSet<Uuid>>> = Arc::default();
     let mut last_schedule: Option<tokio::time::Instant> = None;
+    let mut last_remediation: Option<tokio::time::Instant> = None;
+    let mut remediation: Option<JoinHandle<()>> = None;
     loop {
         let enabled = db::policy(&state.pool).await.map(|p| p.enabled);
         if let Ok(true) = enabled {
@@ -253,6 +261,20 @@ async fn run(state: AppState, leadership: Leadership) {
                 if let Err(e) = schedule(&state).await {
                     tracing::warn!(error = %e, "vulnerability scans: scheduling failed");
                 }
+            }
+            // On its own task, one at a time: GitHub never delays scans.
+            if last_remediation.is_none_or(|t| t.elapsed() >= REMEDIATE_EVERY)
+                && remediation.as_ref().is_none_or(JoinHandle::is_finished)
+            {
+                last_remediation = Some(tokio::time::Instant::now());
+                let state = state.clone();
+                let lost = leadership.clone();
+                remediation = Some(tokio::spawn(async move {
+                    tokio::select! {
+                        () = crate::github::remediation_delivery::run(&state) => {}
+                        () = lost.lost() => {}
+                    }
+                }));
             }
             match db::servers_with_requests(&state.pool).await {
                 Ok(servers) => {

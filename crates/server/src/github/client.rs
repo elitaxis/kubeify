@@ -55,6 +55,13 @@ pub enum GithubError {
     /// The repository response could not establish eligibility.
     #[error("GitHub returned incomplete runner repository details")]
     InvalidRunnerRepository,
+    /// An accepted request whose answer lacks what it should hold, so its
+    /// outcome is unknown: look before repeating it.
+    #[error("GitHub returned an incomplete answer")]
+    InvalidAnswer,
+    /// The installation policy no longer authorizes a pending report.
+    #[error("GitHub remediation paused by installation policy")]
+    RemediationPaused,
     /// Unusable answer or local failure.
     #[error("{0}")]
     Other(String),
@@ -77,8 +84,16 @@ impl GithubError {
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Network(_) | Self::InvalidRunnerJob | Self::InvalidRunnerRepository => true,
-            Self::Status { status, .. } => *status == 429 || *status >= 500,
+            Self::Network(_)
+            | Self::InvalidRunnerJob
+            | Self::InvalidRunnerRepository
+            | Self::InvalidAnswer => true,
+            // GitHub also reports rate limits as 403.
+            Self::Status { status, message } => {
+                *status == 429
+                    || *status >= 500
+                    || (*status == 403 && message.to_ascii_lowercase().contains("rate limit"))
+            }
             _ => false,
         }
     }
@@ -664,26 +679,83 @@ pub async fn installation_repositories(
     Ok(out)
 }
 
-/// Pin the token by immutable repository ID so a rename followed by
-/// reuse of the old name cannot redirect it.
+/// An `Authorization` value with exactly `permissions`, pinned to the
+/// immutable repository ID so a rename followed by reuse of the old name
+/// cannot redirect it.
+async fn repository_id_auth(
+    state: &AppState,
+    app: &GithubApp,
+    installation: i64,
+    repo_id: i64,
+    permissions: &[(&str, &str)],
+) -> Result<Zeroizing<String>, GithubError> {
+    let mut scope = format!("id:{repo_id}");
+    let mut granted = serde_json::Map::new();
+    for (name, access) in permissions {
+        scope.push_str(&format!(":{name}={access}"));
+        granted.insert((*name).to_owned(), Value::from(*access));
+    }
+    let token = scoped_token(
+        state,
+        app,
+        installation,
+        Some(serde_json::json!({"repository_ids": [repo_id], "permissions": granted})),
+        scope,
+    )
+    .await?;
+    Ok(Zeroizing::new(format!("token {}", token.as_str())))
+}
+
 async fn runner_auth(
     state: &AppState,
     app: &GithubApp,
     installation: i64,
     repo_id: i64,
 ) -> Result<Zeroizing<String>, GithubError> {
-    let token = scoped_token(
-        state,
-        app,
-        installation,
-        Some(serde_json::json!({
-            "repository_ids": [repo_id],
-            "permissions": {"actions": "read", "administration": "write"}
-        })),
-        format!("runner:{}", repo_id),
-    )
-    .await?;
-    Ok(Zeroizing::new(format!("token {}", token.as_str())))
+    let permissions = [("actions", "read"), ("administration", "write")];
+    repository_id_auth(state, app, installation, repo_id, &permissions).await
+}
+
+/// One repository's REST API, with a token holding only the permissions
+/// it was opened with.
+pub(super) struct RepositoryApi<'a> {
+    state: &'a AppState,
+    base: String,
+    auth: Zeroizing<String>,
+}
+
+impl<'a> RepositoryApi<'a> {
+    /// GitHub refuses the token (422) when the installation lacks one of
+    /// `permissions`.
+    pub(super) async fn open(
+        state: &'a AppState,
+        app: &GithubApp,
+        installation: i64,
+        repo: &kubeify_db::github::Repository,
+        permissions: &[(&str, &str)],
+    ) -> Result<Self, GithubError> {
+        if !kubeify_core::deploy::spec::valid_github_repository(&repo.full_name) {
+            return Err(GithubError::Other("invalid repository name".into()));
+        }
+        Ok(Self {
+            state,
+            base: api(app, &format!("/repos/{}", repo.full_name)),
+            auth: repository_id_auth(state, app, installation, repo.repository_id, permissions)
+                .await?,
+        })
+    }
+
+    /// `path` follows `/repos/{owner}/{name}`.
+    pub(super) async fn get(&self, path: &str) -> Result<Value, GithubError> {
+        let url = format!("{}{path}", self.base);
+        send(self.state, Method::GET, &url, Some(&self.auth), None).await
+    }
+
+    /// `path` follows `/repos/{owner}/{name}`.
+    pub(super) async fn post(&self, path: &str, body: &Value) -> Result<Value, GithubError> {
+        let url = format!("{}{path}", self.base);
+        send(self.state, Method::POST, &url, Some(&self.auth), Some(body)).await
+    }
 }
 
 pub(super) struct Registration {
@@ -1036,6 +1108,13 @@ mod tests {
             }
             .is_transient()
         );
+        let forbidden = |message: &str| GithubError::Status {
+            status: 403,
+            message: message.into(),
+        };
+        assert!(forbidden("You have exceeded a secondary rate limit").is_transient());
+        assert!(!forbidden("Resource not accessible by integration").is_transient());
+        assert!(GithubError::InvalidAnswer.is_transient());
         assert!(
             !GithubError::Status {
                 status: 422,

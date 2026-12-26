@@ -2579,6 +2579,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/github/installations/{installation_id}/vulnerability-remediation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Which repositories of an installation automatically get pull requests
+         *     and issues for image vulnerabilities (members). Until first set, the
+         *     repositories in the server's `deploy.vulnerability_remediation`.
+         */
+        get: operations["getGithubRemediationPolicy"];
+        /**
+         * Sets which repositories of an installation automatically get pull
+         *     requests and issues for image vulnerabilities (`provider:manage`).
+         *     Replaces the whole policy, including the repositories in the server's
+         *     `deploy.vulnerability_remediation`. Repositories already in the policy
+         *     may stay while they are missing from the installation's list.
+         */
+        put: operations["setGithubRemediationPolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/github/webhooks/{app_id}": {
         parameters: {
             query?: never;
@@ -13027,6 +13055,23 @@ export interface components {
             /** @description Suspended on GitHub. */
             suspended: boolean;
         };
+        /**
+         * @description Which repositories of an installation automatically get pull requests
+         *     and issues for image vulnerabilities (GitHub repository IDs).
+         */
+        GithubRemediationPolicy: {
+            /**
+             * @description Whether repositories in neither list are enabled, including ones the
+             *     installation gets access to later.
+             */
+            default_enabled: boolean;
+            /** @description Repositories that are never enabled. */
+            excluded: number[];
+            /** @description Repositories that are always enabled. */
+            included: number[];
+            /** @description Echo the revision from GET on PUT to reject stale changes. */
+            revision?: string | null;
+        };
         /** @description A repository of a GitHub App installation. */
         GithubRepository: {
             /**
@@ -20924,6 +20969,7 @@ export type SchemaGithubDeliveryList = components['schemas']['GithubDeliveryList
 export type SchemaGithubDeliveryView = components['schemas']['GithubDeliveryView'];
 export type SchemaGithubInstallationList = components['schemas']['GithubInstallationList'];
 export type SchemaGithubInstallationView = components['schemas']['GithubInstallationView'];
+export type SchemaGithubRemediationPolicy = components['schemas']['GithubRemediationPolicy'];
 export type SchemaGithubRepository = components['schemas']['GithubRepository'];
 export type SchemaGithubRepositoryList = components['schemas']['GithubRepositoryList'];
 export type SchemaGithubRepositoryView = components['schemas']['GithubRepositoryView'];
@@ -27735,6 +27781,101 @@ export interface operations {
             };
             /** @description GitHub is unreachable or refused. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getGithubRemediationPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Kubeify installation ID */
+                installation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Policy. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubRemediationPolicy"];
+                };
+            };
+            /** @description No such installation (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setGithubRemediationPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Kubeify installation ID */
+                installation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GithubRemediationPolicy"];
+            };
+        };
+        responses: {
+            /** @description Stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubRemediationPolicy"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such installation (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The policy has changed since the supplied revision. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A repository is in both lists, or not one of the installation's. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

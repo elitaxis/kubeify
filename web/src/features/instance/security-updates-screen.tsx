@@ -3,6 +3,7 @@
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
 import type { Route } from "next"
+import Link from "next/link"
 import { useState } from "react"
 import { Disclosure } from "@/components/ui/disclosure"
 import { FormField, NumberField, SwitchField } from "@/components/ui/forms"
@@ -128,7 +129,12 @@ function ScanPolicyForm({ data }: { data: VulnerabilityScanPolicy }) {
       <Section
         id="image-scanning"
         title="Image scanning"
-        description="Checks the images your apps run for known vulnerabilities, after each deploy and again on a schedule."
+        description={
+          <>
+            Checks deployed images after each deploy and on a schedule. To open pull requests or issues for high and critical findings, choose an installation under{" "}
+            <Link className="link" href={"/settings/integrations/github" as Route}>GitHub Apps</Link>.
+          </>
+        }
         layout="aside"
       >
         <div className={styles.form}>

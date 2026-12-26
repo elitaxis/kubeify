@@ -1052,6 +1052,7 @@ container table, server Workloads and Terminal tabs).
 | `POST /github/apps/{id}/installations/sync` | `provider:manage` | re-list installations and repositories from GitHub |
 | `POST /github/apps/{id}/webhook/sync` | `provider:manage` | point the app's webhook on GitHub at `webhook_url` (`PATCH /app/hook/config`), whatever it was → the app with `webhook_sync`; a GitHub failure is `outcome: failed`, not an error status; `409` for a pending app or without `server.public_base_url`; audited `github_app.webhook_url_update` (or `github_app.webhook_check` when nothing changed). The server does the same at start-up, only for the URL it gave GitHub itself ([n84](decisions.md#n84)) |
 | `GET /github/installations/{id}/repositories` · `POST …/repositories/sync` | members · `provider:manage` | cached list; sync asks GitHub; each item has `pushed_at` (GitHub's last push, from syncs and push webhooks; `null` until known); `?sort=pushed` lists latest push first (default `name`) |
+| `GET/PUT /github/installations/{id}/vulnerability-remediation` | members · `provider:manage` | `{default_enabled, included, excluded, revision}`. PUT replaces the [installation policy](install.md#automatic-pull-requests-for-image-vulnerabilities). Echo the `revision` from GET to reject stale edits with 409. Omitting it allows unconditional replacement. Both lists contain numeric repository IDs and must be disjoint. The default applies to unlisted and future repositories. |
 | `GET /github/apps/{id}/deliveries[?before=&limit=]` · `GET /github/deliveries/{id}` · `POST /github/deliveries/{id}/redeliver` | `provider:manage` | state `queued`/`processed`/`ignored`/`failed` with a `result` line; the single-delivery read includes `payload`; redeliver → `202` |
 | `GET/PUT /environments/{id}/github/preview-settings` | `project:read` · `settings:manage` (+ `env:read_secret` for `include_secrets`) | `{enabled, include_secrets, fork_previews, max_previews 1–50, ttl_hours 1–720}`; `409` on a preview environment. Saving closes the live previews the new settings no longer allow (previews off: all; fork previews off: the forks'); with `include_secrets` off, housekeeping blanks the copied secret variables and secret files (turning it back on does not refill live previews) |
 | `GET /environments/{id}/github/previews` | `project:read` | previews of a template: `state` `active`/`closed`/`expired`/`skipped`, `note` (why a preview was skipped, e.g. quotas), `environment_id`, `pull_request_url` (on the app's GitHub host) |
@@ -1140,7 +1141,8 @@ detail) carry `origin`. Preview environments are named
   group them under their template ("Previews") rather than mixing them
   with long-lived environments.
 - **Activity / audit.** GitHub actions appear as `github_app.*`,
-  `github_installation.sync`, `github_delivery.redeliver`,
+  `github_installation.sync`, `github_installation.vulnerability_remediation`,
+  `github_delivery.redeliver`,
   `environment.preview_settings`, and system-actor `environment.create` /
   `environment.delete` / `resource.create` with `preview: true`.
 
@@ -2024,6 +2026,11 @@ server, disk) is a soft state that keeps the last results.
 Events: `vulnerability.found` (system audit entry on the resource and a
 notification, once per new set of fixable critical/high vulnerabilities in
 an image); `vulnerability_scanning.policy.update`.
+
+With [GitHub remediation](install.md#automatic-pull-requests-for-image-vulnerabilities)
+enabled for a repository, high and critical findings can also produce a
+pull request or an issue, including an issue when no fix is available.
+This runs independently of notification delivery.
 
 ### Updates screens (Phase 8)
 

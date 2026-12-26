@@ -402,6 +402,100 @@ async fn slow_webhook_deliveries_are_bounded() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remediation_policy_controls_running_repositories() {
+    use kubeify_db::vulnscan::remediation_targets;
+
+    let c = setup().await;
+    let path = format!(
+        "/api/v1/github/installations/{}/vulnerability-remediation",
+        c.installation
+    );
+    let disabled = json!({"default_enabled": false, "included": [], "excluded": []});
+    let initial = expect(&c.api.get(&path).await, 200);
+    assert!(initial["revision"].is_string());
+    assert_eq!(initial["default_enabled"], false);
+    let resource = expect(
+        &c.api
+            .post(
+                &format!("/api/v1/environments/{}/resources", c.env),
+                github_app_body("web", &c.installation, &c.server_id, "acme/api", "main"),
+            )
+            .await,
+        201,
+    );
+    let pool = &c.db.pool;
+    sqlx::query(
+        "WITH release AS (
+            INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id,
+                                     server_id, number, trigger, state, finished_at, config)
+            SELECT $1, org_id, project_id, environment_id, id, server_id,
+                   1, 'deploy', 'succeeded', now(), $3
+            FROM resources WHERE id = $2::uuid
+            RETURNING id, resource_id
+         )
+         UPDATE resources r SET current_deployment_id = d.id, desired_state = 'running'
+         FROM release d WHERE r.id = d.resource_id",
+    )
+    .bind(Uuid::now_v7())
+    .bind(resource["id"].as_str().unwrap())
+    .bind(json!({"source": resource["spec"]["source"]}))
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let configured = vec![(Uuid::parse_str(&c.installation).unwrap(), 501)];
+    assert_eq!(
+        remediation_targets(pool, &configured).await.unwrap(),
+        configured
+    );
+    let mut previous = initial.clone();
+    for (mut policy, enabled) in [
+        (
+            json!({"default_enabled": true, "included": [], "excluded": [501]}),
+            false,
+        ),
+        (
+            json!({"default_enabled": true, "included": [], "excluded": []}),
+            true,
+        ),
+        (
+            json!({"default_enabled": false, "included": [501], "excluded": []}),
+            true,
+        ),
+        (disabled, false),
+    ] {
+        policy["revision"] = previous["revision"].clone();
+        let saved = expect(&c.api.put(&path, policy).await, 200);
+        assert_eq!(expect(&c.api.get(&path).await, 200), saved);
+        if previous == initial {
+            // A second administrator's stale save cannot remove the exclusion.
+            expect(&c.api.put(&path, initial.clone()).await, 409);
+        }
+        previous = saved;
+        // A saved policy supersedes even a matching server configuration.
+        let expected = if enabled { configured.as_slice() } else { &[] };
+        assert_eq!(
+            remediation_targets(pool, &configured).await.unwrap(),
+            expected
+        );
+        assert_eq!(remediation_targets(pool, &[]).await.unwrap(), expected);
+    }
+    for invalid in [
+        json!({"default_enabled": true, "included": [501], "excluded": [501]}),
+        json!({"default_enabled": true, "included": [], "excluded": [987654]}),
+    ] {
+        expect(&c.api.put(&path, invalid).await, 422);
+    }
+    assert!(
+        remediation_targets(pool, &configured)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    c.s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn webhooks_sources_and_push_deploys() {
     let c = setup().await;

@@ -1657,6 +1657,77 @@ requests, installations). That needs:
 Webhook payloads larger than `server.body_limit` (2 MiB by default) are
 refused with `413`; raise it for very large pushes.
 
+### Automatic pull requests for image vulnerabilities
+
+Kubeify can open a pull request in a deployed image's GitHub source
+repository or file an issue when it can't propose a safe edit. This is
+off by default. **Anyone who can read the repository can see the findings**,
+including package names and installed versions. Use a private repository
+if these details are sensitive.
+
+1. Connect your GitHub App and enable image scanning under
+   **Settings → Updates → Security updates**. Choose trusted repositories only. A
+   branch or pull request can trigger the repository's normal workflows
+   and previews.
+2. In the GitHub App's repository permissions, set **Contents**, **Pull
+   requests** and **Issues** to **Read and write**. Approve the new
+   permissions on the installation. Enable Issues in the repository for
+   the fallback. For issue-only reporting, keep **Contents** read-only.
+3. Go to **Settings → GitHub → GitHub Apps**, open the app, and select
+   an account under **Installations**. You need `provider:manage`.
+4. Choose the default for this installation, review the repository list
+   and select **Save**. Changes apply without restarting the control plane.
+
+| Include repositories by default | Default | Always include | Exclude |
+|---|---|---|---|
+| Off (allowlist) | Off | On | Off |
+| On | On | On | Off |
+
+The default applies to repositories synced later, including public ones.
+Kubeify syncs up to 1,000 repositories per installation. Only synced
+repositories can receive reports.
+Overrides survive a change of default. To stop all reports, turn the
+default off and clear any **Always include** choices. This leaves existing
+pull requests and issues in place.
+
+**Optional server configuration.** Before the first save for an installation,
+Kubeify uses `deploy.vulnerability_remediation` as an initial allowlist.
+For example, in the server's TOML file, set
+
+```toml
+[deploy]
+vulnerability_remediation = ["59516caf-8df2-4144-9ef0-a4b46f49f023:12345678"]
+```
+
+Each pair combines the Kubeify installation's `id` from
+`GET /api/v1/orgs/{org_id}/github/installations` with the numeric
+`repository_id` from `GET /api/v1/github/installations/{id}/repositories`.
+The equivalent environment variable is `KUBEIFY_DEPLOY_VULNERABILITY_REMEDIATION`
+with comma-separated pairs. A saved policy replaces these entries for
+that installation, even if both lists are empty.
+
+Every five minutes, Kubeify checks recent successful scans of running
+Docker releases built from the repository. This includes existing scans
+when you first opt in. It skips pull request previews, uploaded builds
+and Compose services that only pull an image.
+
+Kubeify groups high and critical findings by repository, including those
+without a known fix. Each image summary holds up to 50 findings. For a
+build with the repository root as its Dockerfile context, Kubeify looks
+for matching exact version pins on the default branch in a root
+`requirements.txt` or `package.json`. It skips manifests with known
+lockfiles. Subdirectory builds and built Compose services get issues
+for manual review. A pull request lists findings that still need
+manual work. Changes can include major upgrades, so review compatibility
+before merging. Kubeify never merges these pull requests.
+
+Kubeify publishes up to 50 new findings per repository per pass. It
+skips findings already covered by a previous report, even if
+you closed it. A newly available fix can trigger a new report. If GitHub
+refuses a pull request after branch creation, the branch remains. If
+neither route succeeds, check the control-plane log for GitHub errors.
+Delivery retries up to ten times per set of findings.
+
 ### Self-hosted GitHub Actions runners
 
 Every server starts with runners disabled. Use a separate Linux Docker

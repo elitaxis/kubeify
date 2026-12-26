@@ -484,7 +484,7 @@ pub async fn list_installations<'e>(
 // ----------------------------------------------------------- repositories
 
 /// A repository an installation can access.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Repository {
     /// Installation.
     pub installation_ref: Uuid,
@@ -2194,4 +2194,242 @@ pub async fn prune_delivery_hashes<'e>(e: impl PgExecutor<'e>) -> Result<u64, Db
     .execute(e)
     .await?
     .rows_affected())
+}
+
+// ---------------------------------------------------------- remediations
+
+/// Attempts at reporting one set of findings before giving up on it.
+const REMEDIATION_ATTEMPTS: i32 = 10;
+
+/// A repository of an installation by GitHub's repository ID.
+pub async fn repository_by_id<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+    repository_id: i64,
+) -> Result<Option<Repository>, DbError> {
+    Ok(sqlx::query_as::<_, Repository>(
+        "SELECT installation_ref, repository_id, full_name, private, default_branch, clone_url,
+                html_url, archived, updated_at, pushed_at
+         FROM github_repositories WHERE installation_ref = $1 AND repository_id = $2",
+    )
+    .bind(installation)
+    .bind(repository_id)
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Hashes already covered by any report to this repository.
+pub async fn reported_findings<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+    repository_id: i64,
+) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT unnest(findings) FROM github_remediations
+         WHERE installation_ref = $1 AND repository_id = $2 AND delivered_at IS NOT NULL",
+    )
+    .bind(installation)
+    .bind(repository_id)
+    .fetch_all(e)
+    .await?)
+}
+
+/// Claims reporting the findings `key` (their hashes: `findings`) to a
+/// repository for 15 minutes, counting an attempt. Returns the keys of
+/// overlapping unresolved attempts to check at GitHub. None when already
+/// delivered (even in another set), another attempt holds the
+/// claim, the retry is not due, or the attempts are used up.
+pub async fn claim_remediation<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+    repository_id: i64,
+    key: &str,
+    findings: &[String],
+) -> Result<Option<Vec<String>>, DbError> {
+    Ok(sqlx::query_scalar(
+        "INSERT INTO github_remediations AS g
+             (installation_ref, repository_id, key, findings, attempts, next_attempt_at)
+         SELECT $1::uuid, $2::bigint, $3::text, $4::text[], 1, now() + interval '15 minutes'
+         WHERE NOT EXISTS (SELECT 1 FROM github_remediations p
+                           WHERE p.installation_ref = $1 AND p.repository_id = $2
+                             AND (p.delivered_at IS NOT NULL OR (p.next_attempt_at > now()))
+                             AND p.findings && $4)
+         ON CONFLICT (installation_ref, repository_id, key) DO UPDATE
+             SET attempts = g.attempts + 1, next_attempt_at = EXCLUDED.next_attempt_at
+           WHERE g.delivered_at IS NULL AND g.next_attempt_at <= now() AND g.attempts < $5
+         RETURNING ARRAY(SELECT p.key FROM github_remediations p
+                         WHERE p.installation_ref = $1 AND p.repository_id = $2
+                           AND p.delivered_at IS NULL AND p.key <> $3 AND p.findings && $4)",
+    )
+    .bind(installation)
+    .bind(repository_id)
+    .bind(key)
+    .bind(findings)
+    .bind(REMEDIATION_ATTEMPTS)
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Records what was opened for a claimed set of findings.
+pub async fn remediation_delivered<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+    repository_id: i64,
+    key: &str,
+    kind: &str,
+    number: i64,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "UPDATE github_remediations
+         SET kind = $4, number = $5, delivered_at = now(), last_error = NULL
+         WHERE installation_ref = $1 AND repository_id = $2 AND key = $3",
+    )
+    .bind(installation)
+    .bind(repository_id)
+    .bind(key)
+    .bind(kind)
+    .bind(number)
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// A policy change stopped publication. Undo the claim without losing
+/// the finding history needed to reconcile an earlier attempt.
+pub async fn release_remediation<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+    repository_id: i64,
+    key: &str,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "UPDATE github_remediations SET attempts = attempts - 1, next_attempt_at = now()
+         WHERE installation_ref = $1 AND repository_id = $2 AND key = $3
+           AND delivered_at IS NULL AND attempts > 0",
+    )
+    .bind(installation)
+    .bind(repository_id)
+    .bind(key)
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Records a failed attempt: a transient error is retried with exponential
+/// backoff (10 minutes to 6 hours), any other (a missing permission) a day
+/// later.
+pub async fn remediation_failed<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+    repository_id: i64,
+    key: &str,
+    error: &str,
+    transient: bool,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "UPDATE github_remediations
+         SET last_error = left($4, 500),
+             next_attempt_at = now() + CASE WHEN $5
+                 THEN make_interval(secs => least(21600, 300 * power(2, attempts)))
+                 ELSE interval '1 day' END
+         WHERE installation_ref = $1 AND repository_id = $2 AND key = $3
+           AND delivered_at IS NULL",
+    )
+    .bind(installation)
+    .bind(repository_id)
+    .bind(key)
+    .bind(error)
+    .bind(transient)
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Which repositories of an installation get vulnerability pull requests
+/// and issues (GitHub repository IDs).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct RemediationPolicy {
+    /// Repositories in neither list are enabled.
+    pub default_enabled: bool,
+    /// Always enabled.
+    pub included: Vec<i64>,
+    /// Never enabled.
+    pub excluded: Vec<i64>,
+}
+
+impl RemediationPolicy {
+    /// An exclusion wins even if an invalid policy contains both overrides.
+    #[must_use]
+    pub fn allows(&self, repository: i64) -> bool {
+        !self.excluded.contains(&repository)
+            && (self.default_enabled || self.included.contains(&repository))
+    }
+}
+
+/// The saved policy of an installation (None: never saved).
+pub async fn remediation_policy<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+) -> Result<Option<RemediationPolicy>, DbError> {
+    Ok(sqlx::query_as::<_, RemediationPolicy>(
+        "SELECT default_enabled, included, excluded
+         FROM github_remediation_policies WHERE installation_ref = $1",
+    )
+    .bind(installation)
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Serializes policy changes of an installation until the transaction ends.
+/// False when the installation is gone.
+pub async fn lock_remediation_policy<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+) -> Result<bool, DbError> {
+    Ok(
+        sqlx::query("SELECT 1 FROM github_installations WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(installation)
+            .fetch_optional(e)
+            .await?
+            .is_some(),
+    )
+}
+
+/// Saves the policy of an installation.
+pub async fn put_remediation_policy<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+    policy: &RemediationPolicy,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO github_remediation_policies
+             (installation_ref, default_enabled, included, excluded)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (installation_ref) DO UPDATE
+         SET default_enabled = EXCLUDED.default_enabled, included = EXCLUDED.included,
+             excluded = EXCLUDED.excluded",
+    )
+    .bind(installation)
+    .bind(policy.default_enabled)
+    .bind(&policy.included)
+    .bind(&policy.excluded)
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Those of `ids` that are recorded repositories of an installation.
+pub async fn known_repository_ids<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+    ids: &[i64],
+) -> Result<Vec<i64>, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT repository_id FROM github_repositories
+         WHERE installation_ref = $1 AND repository_id = ANY($2)",
+    )
+    .bind(installation)
+    .bind(ids)
+    .fetch_all(e)
+    .await?)
 }

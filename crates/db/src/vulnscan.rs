@@ -484,7 +484,7 @@ pub async fn delete_stale(
 }
 
 /// A resource's current release.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct CurrentRelease {
     /// Resource.
     pub resource_id: Uuid,
@@ -531,6 +531,83 @@ pub async fn current_releases<'e>(
         environment,
         resource
     )
+    .fetch_all(e)
+    .await?)
+}
+
+/// A pass only needs repositories with running deployments. An installation
+/// can grant access to thousands of other repositories. The caller checks
+/// each repository's latest policy again before publishing.
+pub async fn remediation_targets<'e>(
+    e: impl PgExecutor<'e>,
+    bootstrap: &[(Uuid, i64)],
+) -> Result<Vec<(Uuid, i64)>, DbError> {
+    let (installations, repositories): (Vec<_>, Vec<_>) = bootstrap.iter().copied().unzip();
+    Ok(sqlx::query_as(
+        "WITH configured AS (
+             SELECT installation_ref, default_enabled, included, excluded
+             FROM github_remediation_policies
+             WHERE default_enabled OR cardinality(included) > 0
+             UNION ALL
+             SELECT b.installation_ref, false, array_agg(b.repo), '{}'::bigint[]
+             FROM unnest($1::uuid[], $2::bigint[]) b(installation_ref, repo)
+             WHERE NOT EXISTS (SELECT 1 FROM github_remediation_policies p
+                               WHERE p.installation_ref = b.installation_ref)
+             GROUP BY b.installation_ref
+         )
+         SELECT DISTINCT i.id, gr.repository_id
+         FROM configured c
+         JOIN github_installations i ON i.id = c.installation_ref AND NOT i.suspended
+         JOIN resources r ON r.org_id = i.org_id AND r.deleted_at IS NULL
+         JOIN deployments d ON d.id = r.current_deployment_id AND d.resource_id = r.id
+         JOIN github_repositories gr ON gr.installation_ref = i.id
+             AND gr.repository_id::text = d.config #>> '{source,repository,repository_id}'
+         WHERE r.desired_state = 'running' AND NOT gr.archived
+           AND d.config #>> '{source,repository,installation_id}' = i.id::text
+           AND (c.default_enabled OR gr.repository_id = ANY(c.included))
+           AND gr.repository_id <> ALL(c.excluded)
+         ORDER BY i.id, gr.repository_id",
+    )
+    .bind(installations)
+    .bind(repositories)
+    .fetch_all(e)
+    .await?)
+}
+
+/// Current releases of `org`'s live, running resources whose snapshot was
+/// built from the GitHub repository `repository_id`, still named
+/// `full_name`, of `installation`. Never pull request previews.
+pub async fn releases_of_repository<'e>(
+    e: impl PgExecutor<'e>,
+    org: Uuid,
+    installation: Uuid,
+    repository_id: i64,
+    full_name: &str,
+) -> Result<Vec<CurrentRelease>, DbError> {
+    Ok(sqlx::query_as::<_, CurrentRelease>(
+        "SELECT r.id AS resource_id, r.slug, r.org_id, r.project_id, r.environment_id,
+                d.id AS deployment_id, d.server_id, COALESCE(s.arch, '') AS arch,
+                d.image_digest, d.config
+         FROM resources r
+         JOIN deployments d ON d.id = r.current_deployment_id AND d.resource_id = r.id
+         JOIN environments e ON e.id = r.environment_id AND e.deleted_at IS NULL
+         JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
+         LEFT JOIN servers s ON s.id = d.server_id
+         WHERE r.org_id = $1 AND r.deleted_at IS NULL AND r.desired_state = 'running'
+           AND d.config ->> 'upload' IS NULL
+           AND d.config #>> '{source,repository,type}' = 'github'
+           AND d.config #>> '{source,repository,installation_id}' = $2::uuid::text
+           AND d.config #>> '{source,repository,repository_id}' = $3::bigint::text
+           AND lower(d.config #>> '{source,repository,repository}') = lower($4)
+           AND d.config #>> '{origin,kind}' IS DISTINCT FROM 'pull_request'
+           AND NOT EXISTS (SELECT 1 FROM github_preview_environments m
+                           WHERE m.environment_id = r.environment_id)
+         ORDER BY r.id",
+    )
+    .bind(org)
+    .bind(installation)
+    .bind(repository_id)
+    .bind(full_name)
     .fetch_all(e)
     .await?)
 }
