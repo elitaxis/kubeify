@@ -27,12 +27,13 @@ import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api, apiFetch, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
-import type { GithubApp, GithubDelivery, GithubDeliveryList, GithubInstallation, GithubRepositoryView, ItemList, ManifestFlow } from "@/lib/api/types"
+import type { GithubApp, GithubDelivery, GithubDeliveryList, GithubInstallation, GithubRemediationPolicy, GithubRepositoryView, ItemList, ManifestFlow } from "@/lib/api/types"
 import { apiKey, invalidate, setCached, useApi } from "@/lib/data"
 import { formatDateTime, formatRelative, plural } from "@/lib/format"
 import { useLocationParams } from "@/lib/location"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "./github.module.css"
+import { remediationPath, VulnerabilityReports } from "./vulnerability-reports"
 
 export const INSTALL_GUIDE = "https://github.com/elitaxis/kubeify/blob/main/docs/install.md#connecting-github"
 const githubHref = "/settings/integrations/github" as Route
@@ -513,6 +514,9 @@ function Installations({ app, orgId, canManage }: { app: GithubApp; orgId: strin
         ) : undefined
       }
     >
+      {canManage && rows.length > 0 ? (
+        <p className={styles.hint}>Open an account to choose which repositories get pull requests and issues for image vulnerabilities.</p>
+      ) : null}
       {list.error ? (
         <LoadError error={list.error} onRetry={() => list.reload()} what="installations" />
       ) : (
@@ -554,6 +558,7 @@ function Installations({ app, orgId, canManage }: { app: GithubApp; orgId: strin
 function RepositoriesPanel({ installation, canManage, onClose }: { installation: GithubInstallation; canManage: boolean; onClose: () => void }) {
   const key = `/github/installations/${installation.id}/repositories`
   const repos = useApi<ItemList<GithubRepositoryView>>(key)
+  const policy = useApi<GithubRemediationPolicy>(canManage ? remediationPath(installation.id) : null)
   const [syncing, setSyncing] = useState(false)
   return (
     <SidePanel open onOpenChange={(next) => (next ? undefined : onClose())} title={`Repositories of ${installation.account_login}`} description={installation.repository_selection === "all" ? "All repositories of the account." : "Repositories chosen on GitHub."}>
@@ -580,7 +585,12 @@ function RepositoriesPanel({ installation, canManage, onClose }: { installation:
             </Button>
           </div>
         ) : null}
-        {repos.error ? (
+        {policy.error && !policy.data ? <LoadError error={policy.error} onRetry={() => policy.reload()} what="the vulnerability report settings" /> : null}
+        {policy.data ? (
+          <VulnerabilityReports installation={installation} policy={policy.data} repos={repos} />
+        ) : canManage && !policy.error ? (
+          <SkeletonLines lines={6} label="Loading repositories…" />
+        ) : repos.error ? (
           <LoadError error={repos.error} onRetry={() => repos.reload()} what="repositories" />
         ) : (
           <DataTable<GithubRepositoryView>

@@ -699,6 +699,10 @@ fn github_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(github::sync_installations))
         .routes(routes!(github::list_repositories))
         .routes(routes!(github::sync_repositories))
+        .routes(routes!(
+            github::get_remediation_policy,
+            github::set_remediation_policy
+        ))
         .routes(routes!(github::list_deliveries))
         .routes(routes!(github::get_delivery))
         .routes(routes!(github::redeliver))
@@ -1153,6 +1157,7 @@ mod tests {
             "/api/v1/orgs/{org_id}/github/installations",
             "/api/v1/github/installations/{installation_id}/repositories",
             "/api/v1/github/installations/{installation_id}/repositories/sync",
+            "/api/v1/github/installations/{installation_id}/vulnerability-remediation",
             "/api/v1/github/deliveries/{delivery_id}",
             "/api/v1/github/deliveries/{delivery_id}/redeliver",
             "/api/v1/environments/{environment_id}/github/preview-settings",

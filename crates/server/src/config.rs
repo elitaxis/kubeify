@@ -886,6 +886,12 @@ pub const KEYS: &[Key] = &[
         "Request vulnerability scans of deployed images on their own: after each successful deploy and on the image scanning policy's schedule (Settings, Security). Off: only scans asked for from the dashboard or the API run, so agents never fetch the scanner or its database by themselves (test harnesses).",
     ),
     key(
+        "deploy.vulnerability_remediation",
+        Kind::List,
+        "",
+        "Initial GitHub repositories for vulnerability pull requests and issues. Each entry pairs a Kubeify installation UUID with a numeric GitHub repository ID (`uuid:id`). Saving a remediation policy for an installation replaces its initial list. Findings in public repositories will be public.",
+    ),
+    key(
         "certs.acme_directory_url",
         Kind::Str,
         DEFAULT_ACME_DIRECTORY,
@@ -1482,6 +1488,9 @@ pub struct DeployConfig {
     /// Image scans requested after deploys and on schedule (off: only on
     /// request).
     pub auto_image_scans: bool,
+    /// GitHub repositories opted into publishing image findings, as
+    /// `<Kubeify installation UUID>:<GitHub repository ID>`.
+    pub vulnerability_remediation: Vec<(uuid::Uuid, i64)>,
 }
 
 /// Default Cloudflare API base URL.
@@ -2752,6 +2761,20 @@ fn build_deploy(r: &mut Reader<'_>) -> DeployConfig {
     let buildkit_image = image(r, "deploy.buildkit_image", DEFAULT_BUILDKIT_IMAGE);
     let registry_image = image(r, "deploy.registry_image", DEFAULT_REGISTRY_IMAGE);
     let builder_cache_gb: u64 = r.int("deploy.builder_cache_gb", 20, 1, 100_000);
+    let mut vulnerability_remediation = Vec::new();
+    let key = "deploy.vulnerability_remediation";
+    for entry in r.list(key).unwrap_or_default() {
+        if let Some((installation, repository)) = entry.split_once(':')
+            && let Ok(id) = uuid::Uuid::parse_str(installation)
+            && !id.is_nil()
+            && let Ok(repo) = repository.parse::<i64>()
+            && repo > 0
+        {
+            vulnerability_remediation.push((id, repo));
+        } else {
+            r.err(key, "expected a Kubeify installation UUID and a positive GitHub repository ID separated by ':'");
+        }
+    }
     DeployConfig {
         edge_image,
         probe_image,
@@ -2816,6 +2839,7 @@ fn build_deploy(r: &mut Reader<'_>) -> DeployConfig {
             .filter(|h| !h.is_empty())
             .collect(),
         auto_image_scans: r.bool("deploy.auto_image_scans", true),
+        vulnerability_remediation,
         rollout_timeout: r.duration(
             "deploy.rollout_timeout",
             Duration::from_secs(30 * 60),
@@ -4312,6 +4336,24 @@ mod tests {
         assert!(c.telemetry.metrics);
         assert!(c.telemetry.otlp_endpoint.is_none());
         assert!(l.warnings.is_empty());
+    }
+
+    #[test]
+    fn vulnerability_remediation_requires_explicit_repository_ids() {
+        let key = "KUBEIFY_DEPLOY_VULNERABILITY_REMEDIATION";
+        let id = uuid::Uuid::now_v7();
+        let repos = |value: &str| {
+            load_from(None, &env(&[DB, (key, value)]))
+                .map(|loaded| loaded.config.deploy.vulnerability_remediation)
+        };
+        assert!(repos("").unwrap().is_empty());
+        assert_eq!(
+            repos(&format!("{id}:42, {id}:81")).unwrap(),
+            [(id, 42), (id, 81)]
+        );
+        assert!(repos("123:456").is_err());
+        assert!(repos(&format!("{id}:0")).is_err());
+        assert!(repos(&format!("{id}:*")).is_err());
     }
 
     #[test]

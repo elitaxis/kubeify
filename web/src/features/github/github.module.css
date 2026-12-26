@@ -120,3 +120,28 @@
   font-size: var(--text-sm);
   font-weight: var(--weight-semibold);
 }
+
+.hint {
+  margin-bottom: var(--space-3);
+  color: var(--color-text-2);
+}
+
+/* Save stays in view under a long repository list, and a focused control never hides behind it. */
+.saveRow {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  background: var(--color-surface);
+}
+
+.saveRow:has([data-save-bar]) {
+  padding-block: var(--space-3);
+}
+
+.reports :is(button, input) {
+  scroll-margin-bottom: 5rem;
+}
+
+.reports th[scope="row"] {
+  overflow-wrap: anywhere;
+}

@@ -580,6 +580,7 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
     return false
   }
   const allDeployments = [...data.deployments, ...data.stagingDeployments, data.ancient]
+  let remediation = { default_enabled: false, included: [] as number[], excluded: [] as number[] }
 
   await page.route(/\/api\/v1\//, async (route) => {
     const url = new URL(route.request().url())
@@ -592,6 +593,10 @@ export async function installSampleApi(page: Page, options: SampleOptions = {}):
       const value = body.value ?? ""
       ;(data.variables[m[1]!] ??= []).push(...(value.match(/\$\{\{\s*[\w.-]+\s*\}\}/g) ?? []))
       return json(route, { items: [{ id: `v-${body.name}`, name: body.name, value, references: [], secret: false, build: false, runtime: true, owner: { kind: "resource", id: m[1] }, created_at: iso(0, now), updated_at: iso(0, now) }], warnings: [] })
+    }
+    if (path === `/github/installations/${sampleIds.installation}/vulnerability-remediation`) {
+      if (method === "PUT") remediation = route.request().postDataJSON() as typeof remediation
+      return json(route, remediation)
     }
     if (method !== "GET" && (await createRoutes(route, method, path))) return
     if (method !== "GET") return json(route, { title: "Sample data only" }, 409)

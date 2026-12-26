@@ -2539,6 +2539,19 @@ why.
   `pull_request`. Only the optional runner manifest adds `administration:
   write`, `actions: read` and `workflow_job`. Administration is a broad
   permission. Restrict the GitHub App installation to trusted repositories.
+- **Image vulnerability remediation.** The [optional GitHub publisher](install.md#automatic-pull-requests-for-image-vulnerabilities)
+  starts disabled. Organization members with `provider:manage` can enable
+  it for an installation's current and future repositories or choose an
+  allowlist. A repository exclusion overrides the default. The saved policy
+  replaces the installation's initial server configuration. Changes are
+  audited. The default manifest stays unchanged. Granting the app
+  `contents: write` allows branch creation, and `issues: write` allows
+  fallback reports. Limit the installation to trusted repositories.
+  Remediation uses repository-scoped tokens on the control plane. Publishing
+  to a public repository discloses findings publicly. Opt-in follows the
+  repository ID across visibility changes. Exclude a repository before
+  making it public and review any findings already published there.
+  Review push and pull request workflows before opting in.
 - **Self-hosted runners.** Each server must opt in to a list of repositories.
   Kubeify verifies signed events, checks the current job with GitHub and
   uses a repository-ID-scoped installation token to request a single-use

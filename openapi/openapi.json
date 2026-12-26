@@ -8633,6 +8633,130 @@
         }
       }
     },
+    "/api/v1/github/installations/{installation_id}/vulnerability-remediation": {
+      "get": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Which repositories of an installation automatically get pull requests\nand issues for image vulnerabilities (members). Until first set, the\nrepositories in the server's `deploy.vulnerability_remediation`.",
+        "operationId": "getGithubRemediationPolicy",
+        "parameters": [
+          {
+            "name": "installation_id",
+            "in": "path",
+            "description": "Kubeify installation ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Policy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubRemediationPolicy"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such installation (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Sets which repositories of an installation automatically get pull\nrequests and issues for image vulnerabilities (`provider:manage`).\nReplaces the whole policy, including the repositories in the server's\n`deploy.vulnerability_remediation`. Repositories already in the policy\nmay stay while they are missing from the installation's list.",
+        "operationId": "setGithubRemediationPolicy",
+        "parameters": [
+          {
+            "name": "installation_id",
+            "in": "path",
+            "description": "Kubeify installation ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GithubRemediationPolicy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubRemediationPolicy"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such installation (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The policy has changed since the supplied revision.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A repository is in both lists, or not one of the installation's.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/github/webhooks/{app_id}": {
       "post": {
         "tags": [
@@ -39219,6 +39343,45 @@
             "description": "Suspended on GitHub."
           }
         }
+      },
+      "GithubRemediationPolicy": {
+        "type": "object",
+        "description": "Which repositories of an installation automatically get pull requests\nand issues for image vulnerabilities (GitHub repository IDs).",
+        "required": [
+          "default_enabled",
+          "included",
+          "excluded"
+        ],
+        "properties": {
+          "default_enabled": {
+            "type": "boolean",
+            "description": "Whether repositories in neither list are enabled, including ones the\ninstallation gets access to later."
+          },
+          "excluded": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "Repositories that are never enabled."
+          },
+          "included": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "Repositories that are always enabled."
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Echo the revision from GET on PUT to reject stale changes."
+          }
+        },
+        "additionalProperties": false
       },
       "GithubRepository": {
         "type": "object",

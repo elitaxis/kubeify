@@ -13,6 +13,8 @@
 //!  builds: clone over HTTPS with an installation token scoped to the repository
 //!  reporter loop ─▶ commit statuses (pending/success/failure/error), PR comments,
 //!                   preview TTL, retention
+//!  vulnerability scans leader ─▶ pull requests or issues for the high and critical
+//!                   image findings of opted-in repositories
 //! ```
 //!
 //! Every deploy goes through the shared entry point
@@ -25,6 +27,8 @@ pub mod client;
 pub mod events;
 pub mod hook;
 pub mod preview;
+pub(crate) mod remediation;
+pub(crate) mod remediation_delivery;
 pub mod report;
 pub mod runners;
 pub mod source;

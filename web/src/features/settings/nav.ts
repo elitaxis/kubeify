@@ -41,9 +41,9 @@ export const orgSettings: SubnavGroup = {
     {
       href: r("/settings/integrations/github"),
       label: "GitHub",
-      keywords: ["github app", "connect github", "webhooks", "installations", "integrations", "pull requests"],
+      keywords: ["github app", "connect github", "webhooks", "installations", "integrations", "pull requests", "vulnerability remediation", "automatic issues"],
       tabs: [
-        { href: r("/settings/integrations/github"), label: "GitHub Apps", keywords: ["github app", "connect github", "webhooks", "installations", "integrations", "pull requests"] },
+        { href: r("/settings/integrations/github"), label: "GitHub Apps", keywords: ["github app", "connect github", "webhooks", "installations", "integrations", "pull requests", "vulnerability remediation", "automatic issues"] },
         { href: r("/settings/integrations/github/analytics"), label: "CI analytics", keywords: ["actions", "github runners", "workflows", "jobs", "queue"], permission: "org:read" },
       ],
     },
