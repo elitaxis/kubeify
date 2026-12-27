@@ -44,14 +44,22 @@
 //! name. The host name comes from the request's `Host` header and is
 //! printed only when it is a plain host name, HTML-escaped.
 //!
+//! **HTTPS** (decision n92). Names visitors ask for are reported to the
+//! control plane ([`Pages`], [`report`]), which orders a certificate for
+//! those whose DNS points here. Once the edge has a certificate browsers
+//! trust for a name, a plain HTTP visit is redirected to HTTPS (`302`, never
+//! cached: the name may get a site tomorrow); before that the page is
+//! served over HTTP, not behind a certificate warning.
+//!
 //! **Bounded.** 64 connections at once (Traefik also rate-limits the
 //! catch-all per client address), request heads up to 8 KiB read within
 //! 5 s, one request per connection.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use std::os::fd::OwnedFd;
@@ -80,6 +88,15 @@ const CP_LOOKUP: Duration = Duration::from_secs(60);
 /// Longest host name printed on the page.
 const MAX_HOST: usize = 253;
 
+/// How often seen names are reported.
+const REPORT_EVERY: Duration = Duration::from_secs(2);
+/// A name is reported once per this long.
+const REPORT_AGAIN: Duration = Duration::from_secs(3600);
+/// Names reported per [`REPORT_AGAIN`] (scanners send made-up ones).
+const MAX_REPORTED: usize = 200;
+/// Names in one report (the control plane reads no more).
+const REPORT_BATCH: usize = 32;
+
 /// Set once a socket was bound in a Traefik's namespace on this host.
 static AVAILABLE: AtomicBool = AtomicBool::new(false);
 /// Wakes [`run`] (the agent just (re)created the edge).
@@ -92,26 +109,149 @@ pub fn available() -> bool {
     AVAILABLE.load(Ordering::Relaxed)
 }
 
+/// What the responder shares with the rest of the agent: the edge's
+/// certificates and the names to report.
+#[derive(Debug, Clone)]
+pub struct Pages {
+    edge_dir: Arc<PathBuf>,
+    seen: Arc<Mutex<Seen>>,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    since: Option<Instant>,
+    /// Names seen since then (reported or waiting).
+    known: HashSet<String>,
+    waiting: BTreeSet<String>,
+}
+
+impl Seen {
+    fn add(&mut self, host: &str, now: Instant) {
+        if self
+            .since
+            .is_none_or(|t| now.duration_since(t) >= REPORT_AGAIN)
+        {
+            self.since = Some(now);
+            self.known.clear();
+        }
+        if self.known.len() < MAX_REPORTED && self.known.insert(host.to_owned()) {
+            self.waiting.insert(host.to_owned());
+        }
+    }
+
+    fn take(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while out.len() < REPORT_BATCH {
+            let Some(h) = self.waiting.pop_first() else {
+                break;
+            };
+            out.push(h);
+        }
+        out
+    }
+}
+
+impl Pages {
+    /// For the edge whose state is in `edge_dir`.
+    #[must_use]
+    pub fn new(edge_dir: PathBuf) -> Self {
+        Self {
+            edge_dir: Arc::new(edge_dir),
+            seen: Arc::default(),
+        }
+    }
+
+    /// Remembers that a visitor asked for `host`.
+    fn saw(&self, host: &str) {
+        if let Ok(mut s) = self.seen.lock() {
+            s.add(host, Instant::now());
+        }
+    }
+
+    /// Whether the edge serves `host` with a certificate browsers trust.
+    async fn trusts(&self, host: &str) -> bool {
+        let dir = self.edge_dir.clone();
+        let host = host.to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::tls_store::edge_state(&dir)
+                .trusts(&host, time::OffsetDateTime::now_utc().unix_timestamp())
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
+
+/// Reports the names visitors asked for until `stop`.
+pub async fn report(pages: Pages, send: impl Fn(Vec<String>), stop: CancellationToken) {
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(REPORT_EVERY) => {}
+        }
+        let hosts = pages.seen.lock().map(|mut s| s.take()).unwrap_or_default();
+        if !hosts.is_empty() {
+            send(hosts);
+        }
+    }
+}
+
 /// Asks [`run`] to check the namespaces now (after the edge was
 /// recreated).
 pub fn kick() {
     KICK.notify_one();
 }
 
+/// The value of a request header.
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.split("\r\n")
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .find_map(|l| {
+            let (n, value) = l.split_once(':')?;
+            n.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+}
+
+/// Where a plain HTTP request for a page goes over HTTPS: `None` when it
+/// already came over HTTPS (Traefik's `X-Forwarded-Proto`), through a CDN
+/// (which ends the visitor's HTTPS and may itself use HTTP here: a redirect
+/// would loop), or is not a page visit.
+#[must_use]
+pub fn https_location(head: &str) -> Option<String> {
+    let mut line = head.split("\r\n").next()?.split(' ');
+    let (method, path) = (line.next()?, line.next()?);
+    if !matches!(method, "GET" | "HEAD")
+        || !path.starts_with('/')
+        || !path.bytes().all(|b| b.is_ascii_graphic())
+        || header(head, "x-forwarded-proto") != Some("http")
+        || header(head, "cf-connecting-ip").is_some()
+        || header(head, "cf-ray").is_some()
+    {
+        return None;
+    }
+    Some(format!("https://{}{path}", requested_host(head)?))
+}
+
+/// The redirect to `location`.
+#[must_use]
+pub fn redirect(location: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 302 Found\r\n\
+         Location: {location}\r\n\
+         Content-Length: 0\r\n\
+         Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         X-Robots-Tag: noindex\r\n\
+         Connection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
 /// The host name a request asked for (from its `Host` header): lowercase,
 /// without port, `None` unless it is a plain DNS name or a literal address.
 #[must_use]
 pub fn requested_host(head: &str) -> Option<String> {
-    let value = head
-        .split("\r\n")
-        .skip(1)
-        .take_while(|l| !l.is_empty())
-        .find_map(|l| {
-            let (name, value) = l.split_once(':')?;
-            name.trim()
-                .eq_ignore_ascii_case("host")
-                .then(|| value.trim())
-        })?;
+    let value = header(head, "host")?;
     let host = if let Some(rest) = value.strip_prefix('[') {
         // [v6]:port
         &value[..=rest.find(']')? + 1]
@@ -231,11 +371,23 @@ async fn read_head(stream: &mut TcpStream) -> Option<String> {
     }
 }
 
-async fn handle(mut stream: TcpStream) {
+/// The answer to a request: the page, or a redirect to it over HTTPS.
+async fn answer(head: &str, pages: &Pages) -> Vec<u8> {
+    let Some(host) = requested_host(head) else {
+        return response(head);
+    };
+    pages.saw(&host);
+    match https_location(head) {
+        Some(to) if pages.trusts(&host).await => redirect(&to),
+        _ => response(head),
+    }
+}
+
+async fn handle(mut stream: TcpStream, pages: Pages) {
     let Ok(Some(head)) = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut stream)).await else {
         return;
     };
-    let answer = response(&head);
+    let answer = answer(&head, &pages).await;
     let _ = tokio::time::timeout(WRITE_TIMEOUT, async {
         stream.write_all(&answer).await?;
         stream.shutdown().await?;
@@ -256,7 +408,7 @@ async fn handle(mut stream: TcpStream) {
 }
 
 /// Serves the page on `listener` until `stop`.
-pub async fn serve(listener: TcpListener, stop: CancellationToken) {
+pub async fn serve(listener: TcpListener, pages: Pages, stop: CancellationToken) {
     static SLOTS: Semaphore = Semaphore::const_new(MAX_CONNECTIONS);
     loop {
         let permit = tokio::select! {
@@ -269,9 +421,10 @@ pub async fn serve(listener: TcpListener, stop: CancellationToken) {
         };
         match accepted {
             Ok((stream, _)) => {
+                let pages = pages.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    handle(stream).await;
+                    handle(stream, pages).await;
                 });
             }
             Err(e) => {
@@ -439,8 +592,8 @@ struct Target {
     cp_dynamic: Option<PathBuf>,
 }
 
-#[derive(Default)]
 struct Supervisor {
+    pages: Pages,
     bound: HashMap<String, Binding>,
     warned: HashMap<String, String>,
     cp: Option<Target>,
@@ -448,6 +601,16 @@ struct Supervisor {
 }
 
 impl Supervisor {
+    fn new(pages: Pages) -> Self {
+        Self {
+            pages,
+            bound: HashMap::new(),
+            warned: HashMap::new(),
+            cp: None,
+            cp_checked: None,
+        }
+    }
+
     async fn tick(&mut self, docker: &Docker, stop: &CancellationToken, kicked: bool) {
         if kicked || self.cp_checked.is_none_or(|t| t.elapsed() >= CP_LOOKUP) {
             self.cp_checked = Some(Instant::now());
@@ -552,7 +715,7 @@ impl Supervisor {
             old.stop.cancel();
         }
         let child = stop.child_token();
-        tokio::spawn(serve(listener, child.clone()));
+        tokio::spawn(serve(listener, self.pages.clone(), child.clone()));
         self.bound.insert(
             t.name.clone(),
             Binding {
@@ -629,8 +792,8 @@ fn install_control_plane(dir: &Path) -> Result<(), String> {
 
 /// Keeps a responder socket in the edge's (and the installer Traefik's)
 /// network namespace until `stop`.
-pub async fn run(rt: crate::docker::Runtime, stop: CancellationToken) {
-    let mut sup = Supervisor::default();
+pub async fn run(rt: crate::docker::Runtime, pages: Pages, stop: CancellationToken) {
+    let mut sup = Supervisor::new(pages);
     let mut kicked = true;
     loop {
         if let Ok(docker) = rt.client() {
@@ -708,6 +871,75 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_visits_have_an_https_address() {
+        let to = |line: &str, more: &str| {
+            https_location(&format!("{line}\r\nHost: App.example.com:80\r\n{more}\r\n"))
+        };
+        let http = "X-Forwarded-Proto: http\r\n";
+        assert_eq!(
+            to("GET /a?b=%0d HTTP/1.1", http).as_deref(),
+            Some("https://app.example.com/a?b=%0d")
+        );
+        assert!(to("HEAD / HTTP/1.1", http).is_some());
+        assert_eq!(to("POST / HTTP/1.1", http), None);
+        assert_eq!(to("GET http://evil.example/ HTTP/1.1", http), None);
+        assert_eq!(to("GET / HTTP/1.1", ""), None);
+        assert_eq!(to("GET / HTTP/1.1", "X-Forwarded-Proto: https\r\n"), None);
+        // A CDN in front would loop.
+        assert_eq!(to("GET / HTTP/1.1", &format!("{http}CF-Ray: 1\r\n")), None);
+    }
+
+    #[tokio::test]
+    async fn only_names_with_a_trusted_certificate_are_redirected() {
+        let dir = tempfile::tempdir().unwrap();
+        let certs = crate::tls_store::edge_host_dir(dir.path());
+        std::fs::create_dir_all(&certs).unwrap();
+        std::fs::write(
+            certs.join("state.json"),
+            r#"{"revision":1,"names":[],"trusted":[{"names":["gone.example.com"],"not_after":99999999999}]}"#,
+        )
+        .unwrap();
+        let pages = Pages::new(dir.path().to_owned());
+        let ask = async |host: &str| {
+            let head =
+                format!("GET /x HTTP/1.1\r\nHost: {host}\r\nX-Forwarded-Proto: http\r\n\r\n");
+            String::from_utf8(answer(&head, &pages).await).unwrap()
+        };
+        let r = ask("gone.example.com").await;
+        assert!(r.starts_with("HTTP/1.1 302 Found\r\n"), "{r}");
+        assert!(r.contains("\r\nLocation: https://gone.example.com/x\r\n"));
+        assert!(ask("new.example.com").await.starts_with("HTTP/1.1 404 "));
+        // Both visits are reported, once.
+        ask("new.example.com").await;
+        let mut seen = pages.seen.lock().unwrap();
+        assert_eq!(seen.take(), ["gone.example.com", "new.example.com"]);
+        assert!(seen.take().is_empty());
+    }
+
+    #[test]
+    fn reports_are_bounded_and_repeat_after_an_hour() {
+        let mut s = Seen::default();
+        let t = Instant::now();
+        for i in 0..1000 {
+            s.add(&format!("h{i}.example.com"), t);
+        }
+        let mut n = 0;
+        loop {
+            let batch = s.take().len();
+            assert!(batch <= REPORT_BATCH);
+            if batch == 0 {
+                break;
+            }
+            n += batch;
+        }
+        assert_eq!(n, MAX_REPORTED);
+        s.add("h1.example.com", t);
+        assert!(s.take().is_empty());
+        s.add("h1.example.com", t + REPORT_AGAIN);
+        assert_eq!(s.take(), ["h1.example.com"]);
+    }
+
+    #[test]
     fn only_the_containers_own_process_is_used() {
         let id = "4f1c0e2d9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e";
         assert!(pid_is_container(
@@ -724,7 +956,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
-        tokio::spawn(serve(listener, stop.clone()));
+        tokio::spawn(serve(
+            listener,
+            Pages::new(PathBuf::from("/nonexistent")),
+            stop.clone(),
+        ));
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(
             b"POST /api HTTP/1.1\r\nHost: gone.example.com\r\nContent-Length: 5\r\n\r\nhello",
@@ -822,7 +1058,7 @@ mod tests {
             name: name.clone(),
             cp_dynamic: None,
         };
-        let mut sup = Supervisor::default();
+        let mut sup = Supervisor::new(Pages::new(PathBuf::from("/nonexistent")));
         assert_eq!(sup.ensure(&docker, &target, &stop).await, Ok(true));
         let out = fetch().await;
         assert!(out.contains("HTTP/1.1 404 Not Found"), "{out}");

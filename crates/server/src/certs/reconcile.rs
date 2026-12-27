@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::hosts::EdgeTarget;
-use super::{acme, alerts, issue, select};
+use super::{acme, alerts, issue, select, unlinked};
 use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
 use crate::state::AppState;
 
@@ -171,6 +171,12 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
                 wanted.insert((org, hostname.clone()));
             }
         }
+    }
+    // The page of names nothing is linked to (n92) uses the same wildcard.
+    unlinked::verify_in_background(state);
+    let pages = unlinked::Unlinked::load(state).await?;
+    if let Some(w) = base_wildcard.as_ref().filter(|w| pages.needs(w)) {
+        wanted.insert((None, w.clone()));
     }
     // Let's Encrypt is needed where nothing usable serves the name as it
     // will be served: a name leaving the proxy needs a publicly trusted
@@ -375,6 +381,17 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             entry.push(c);
         }
     }
+    pages.add_to(&mut desired, &certs, base_wildcard.as_deref(), now);
+    pages
+        .issue(
+            state,
+            &desired,
+            base_wildcard.as_deref(),
+            auto_issue,
+            &key_type,
+            now,
+        )
+        .await?;
     let existing = db::list_distributions(&state.pool).await?;
     for d in &existing {
         desired.entry((d.server_id, d.target.clone())).or_default();
@@ -629,6 +646,7 @@ pub async fn build_command(
                 .as_deref()
                 .and_then(|f| hex::decode(f).ok())
                 .unwrap_or_default(),
+            browser_trusted: c.source == "acme",
         });
     }
     Ok(pb::ApplyCertificates {

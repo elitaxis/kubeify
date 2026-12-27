@@ -588,6 +588,162 @@ async fn routed_names_get_certificates_status_and_desired_sets() {
     s.shutdown().await;
 }
 
+/// The certificates in the desired set of `server`'s edge.
+async fn edge_set(db: &TestDatabase, server: ServerId) -> Vec<uuid::Uuid> {
+    sqlx::query_scalar(
+        "SELECT unnest(certificate_ids) FROM cert_distributions WHERE server_id = $1 AND target = 'edge'",
+    )
+    .bind(server.as_uuid())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap()
+}
+
+/// The ID of the only certificate for `host`, given material as if issued.
+async fn issued(db: &TestDatabase, host: &str) -> uuid::Uuid {
+    sqlx::query_scalar(
+        "UPDATE certificates SET chain_pem = 'x', key_ciphertext = 'x', sans = domains,
+                fingerprint_sha256 = md5(id::text), issue_state = 'idle', last_error = NULL,
+                not_before = now(), not_after = now() + interval '80 days',
+                renew_after = now() + interval '50 days'
+         WHERE domains = ARRAY[$1] RETURNING id",
+    )
+    .bind(host)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+/// The page of names nothing is linked to has certificates too (n92).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_nothing_is_linked_to_keep_or_get_a_certificate() {
+    use kubeify_db::certs as cdb;
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "300ms"),
+            (
+                "KUBEIFY_CERTS_ACME_DIRECTORY_URL",
+                "https://127.0.0.1:9/dir",
+            ),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let (a, b) = (
+        add_server(&db, "web-1").await,
+        add_server(&db, "web-2").await,
+    );
+    let route = async |server: ServerId, hosts: &[&str]| {
+        let hosts: Vec<RoutedHost> = hosts
+            .iter()
+            .map(|h| RoutedHost {
+                hostname: (*h).to_owned(),
+                org_id: Some(OrgId::from_uuid(org)),
+                domain_id: None,
+            })
+            .collect();
+        let mut tx = db.pool.begin().await.unwrap();
+        set_routed_hosts(&mut tx, server, EdgeTarget::Edge, &hosts)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let count = async |host: &str| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM certificates WHERE domains = ARRAY[$1] AND issue_state = 'failed'",
+        )
+        .bind(host)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+
+    // A name with a certificate stops being routed: the server keeps it.
+    route(a, &["old.example.com"]).await;
+    wait_for("the order", Duration::from_secs(30), || async {
+        count("old.example.com").await == 1
+    })
+    .await;
+    let old = issued(&db, "old.example.com").await;
+    route(a, &[]).await;
+    wait_for("the kept certificate", Duration::from_secs(10), || async {
+        edge_set(&db, a).await == [old]
+    })
+    .await;
+
+    // Reported names wait for their DNS check; one that fails it is
+    // forgotten and never ordered.
+    let mut conn = db.pool.acquire().await.unwrap();
+    let edge = ["edge".to_owned()];
+    let names = ["typo.example.org".to_owned()];
+    cdb::report_unlinked_hosts(&mut conn, b, &edge, &names, 50)
+        .await
+        .unwrap();
+    cdb::record_unlinked_check(&mut conn, b, &names[0], false)
+        .await
+        .unwrap();
+    assert!(
+        cdb::list_unlinked_hosts(&db.pool)
+            .await
+            .unwrap()
+            .iter()
+            .all(|h| h.server_id == a)
+    );
+    // The number waiting is bounded.
+    let many: Vec<String> = (0..9).map(|i| format!("h{i}.example.net")).collect();
+    cdb::report_unlinked_hosts(&mut conn, b, &edge, &many, 0)
+        .await
+        .unwrap();
+    assert!(
+        cdb::unverified_hosts(&db.pool, 99)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // One that points here is ordered, quietly: not in the instance's list,
+    // no activity entry for the failure.
+    sqlx::query(
+        "INSERT INTO tls_unlinked_hosts (server_id, target, hostname, reported_at, verified_at)
+         VALUES ($1, 'edge', 'typo.example.org', now(), now())",
+    )
+    .bind(b.as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    wait_for("the page's order", Duration::from_secs(30), || async {
+        count("typo.example.org").await == 1
+    })
+    .await;
+    let list = expect(&api.get("/api/v1/instance/certificates").await, 200);
+    assert!(!contains_str(&list, "typo.example.org"), "{list}");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'certificate.issue_failed' AND target_label = 'typo.example.org'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 0);
+    let page = issued(&db, "typo.example.org").await;
+    wait_for(
+        "the page's certificate",
+        Duration::from_secs(10),
+        || async { edge_set(&db, b).await == [page] },
+    )
+    .await;
+
+    // Linked again, on another server: the first one lets go of it.
+    route(b, &["old.example.com"]).await;
+    wait_for("the handover", Duration::from_secs(10), || async {
+        edge_set(&db, a).await.is_empty() && edge_set(&db, b).await.contains(&old)
+    })
+    .await;
+    s.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http01_responder_answers_live_tokens_only() {
     let db = TestDatabase::migrated().await.unwrap();

@@ -186,7 +186,16 @@ pub async fn run(
             stop.clone(),
         ));
     }
-    tokio::spawn(crate::not_found::run(rt, stop.clone()));
+    {
+        let executor = executor.clone();
+        let pages = crate::not_found::Pages::new(rt.edge_dir());
+        tokio::spawn(crate::not_found::report(
+            pages.clone(),
+            move |hosts| executor.report_unlinked_hosts(hosts),
+            stop.clone(),
+        ));
+        tokio::spawn(crate::not_found::run(rt, pages, stop.clone()));
+    }
     // Container logs go to the control plane whenever a stream is up.
     executor.start_log_shipper(paths.state_dir.clone(), stop.clone());
     // Bring the mesh back first (reboot, agent upgrade): the control

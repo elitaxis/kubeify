@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tls_unlinked_hosts (server_id, target, hostname, reported_at)\n           SELECT $1, t.target, h.hostname, now()\n           FROM (SELECT hostname FROM unnest($3::text[]) AS n (hostname)\n                 WHERE NOT EXISTS (SELECT 1 FROM tls_routed_hosts r WHERE r.hostname = n.hostname)\n                 LIMIT GREATEST(0, $4 - (SELECT count(DISTINCT hostname) FROM tls_unlinked_hosts\n                                         WHERE server_id = $1 AND reported_at IS NOT NULL\n                                           AND verified_at IS NULL))) h\n           CROSS JOIN unnest($2::text[]) AS t (target)\n           ON CONFLICT (server_id, target, hostname) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a59a0b555ef3744092ab0c62fd22f2c6ed58cf70a9e70de2292c009f62422128"
+}

@@ -405,6 +405,15 @@ impl Executor {
         }
     }
 
+    /// Reports host names visitors asked for that nothing is linked to
+    /// ([`crate::not_found`]).
+    pub fn report_unlinked_hosts(&self, hostnames: Vec<String>) {
+        self.emit(envelope(
+            "",
+            Payload::UnlinkedHosts(pb::UnlinkedHosts { hostnames }),
+        ));
+    }
+
     fn emit(&self, env: pb::Envelope) {
         self.outbox.send(env);
     }

@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id AS \"server_id: ServerId\", target, hostname,\n                  org_id AS \"org_id: OrgId\", unrouted_at, verified_at\n           FROM tls_unlinked_hosts\n           WHERE verified_at IS NOT NULL OR unrouted_at IS NOT NULL\n           ORDER BY server_id, target, hostname",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tls_unlinked_hosts",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "target",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tls_unlinked_hosts",
+            "name": "target"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tls_unlinked_hosts",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tls_unlinked_hosts",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "unrouted_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tls_unlinked_hosts",
+            "name": "unrouted_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "verified_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tls_unlinked_hosts",
+            "name": "verified_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "f6148833dc16e51bc161a4d3b2d07487e27883fb9a17d824c3f450e9b74b9e68"
+}

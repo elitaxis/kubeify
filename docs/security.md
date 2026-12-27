@@ -212,6 +212,12 @@ request head within 5 s, serves 64 connections at once, and Traefik
 rate-limits the route per client. The agent binds only into a process
 whose cgroup names the container's ID.
 
+The host names it was asked for go to the control plane, which may order
+certificates for them (n92). They are untrusted: a name is ordered only after
+its DNS was seen pointing at Kubeify, at most 20 a day and 5 per domain and
+week, and a report never brings an organization's or an uploaded certificate
+to a server that did not have it.
+
 ## Private mesh (Phase 2b, D7)
 
 Spec §1: a pluggable `MeshProvider`, chosen at install (`--mesh`) and

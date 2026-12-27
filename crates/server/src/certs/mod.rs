@@ -30,6 +30,8 @@
 //! - **Ownership**: org certificates (and DNS providers) serve and are
 //!   managed by that org only; instance certificates (panel domain,
 //!   instance-wide wildcards) serve every org.
+//! - **Unlinked names**: the page a name nothing is linked to gets has a
+//!   certificate too, within limits of its own ([`unlinked`], n92).
 //! - **Rate limits**: failures back off exponentially from 10 minutes to a
 //!   day (an hour at least after `rateLimited`); "renew now" is limited to
 //!   once a minute per certificate.
@@ -44,6 +46,7 @@ pub mod pem;
 pub mod reconcile;
 pub mod select;
 pub mod status;
+pub mod unlinked;
 
 use std::sync::Arc;
 use std::time::Duration;

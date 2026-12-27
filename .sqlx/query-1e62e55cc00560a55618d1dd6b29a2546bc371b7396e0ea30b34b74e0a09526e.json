@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM tls_unlinked_hosts u\n           WHERE u.last_seen_at < now() - make_interval(days => $1)\n              OR EXISTS (SELECT 1 FROM tls_routed_hosts r WHERE r.hostname = u.hostname)\n              OR EXISTS (SELECT 1 FROM tls_cluster_routed_hosts c WHERE c.hostname = u.hostname)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1e62e55cc00560a55618d1dd6b29a2546bc371b7396e0ea30b34b74e0a09526e"
+}

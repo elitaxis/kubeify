@@ -1779,7 +1779,12 @@ gets the same router (its own namespace). The agent re-binds after a
 container restart (5 s check, immediate after it recreated the edge) and
 writes the file only once a bind succeeded on the host; the file needs no
 static change, so upgrading the agent installs it without recreating the
-edge.
+edge. Its HTTPS certificate (n92, `certs::unlinked`): the agent reports the
+names it served the page for (`UnlinkedHosts`), the certificates leader checks
+their DNS (`tls_unlinked_hosts`) and adds the instance wildcard or a
+certificate of the name's own (`certificates.unlinked`) to that server's set;
+a name a server stops routing keeps its automatic certificate there. Once the
+edge holds one, the page redirects plain HTTP to HTTPS.
 
 **Route from any server** (n60, `kubeify_core::routing::forward`). With
 the instance setting on (default) and a mesh, every app server's edge
