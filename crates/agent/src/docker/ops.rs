@@ -1,6 +1,8 @@
 //! Status, stop, remove and image housekeeping.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use bollard::Docker;
 use futures::StreamExt;
@@ -28,46 +30,115 @@ fn parse_time(s: &str) -> Option<prost_types::Timestamp> {
     })
 }
 
-/// How many containers' usage is sampled at once. One non-streaming
-/// `docker stats` waits for a second CPU sample (about a second), so asking
-/// for every container one after another took ~20 s on a server with a
-/// dozen replicas (Phase 10 load test); in parallel it takes about one
-/// sample period.
+/// How many containers' usage is read at once.
 const USAGE_CONCURRENCY: usize = 16;
 
-async fn usage(docker: &Docker, name: &str) -> (f64, u64, u64) {
+/// The shortest time CPU use is measured over: Docker's host CPU counter
+/// moves in 10 ms ticks, so a shorter one is mostly rounding.
+const CPU_WINDOW_MIN: Duration = Duration::from_millis(250);
+/// The longest: an older reading would average over the distant past. Above
+/// the control plane's `deploy.status_interval` (30 s by default), whose
+/// reports therefore keep every replica's last reading usable.
+const CPU_WINDOW_MAX: Duration = Duration::from_secs(90);
+
+/// The CPU counters of a container at one moment. CPU use is the difference
+/// of two of them, so the last one of each container is kept
+/// ([`CPU_READINGS`]): a non-streaming `docker stats` that is not `one-shot`
+/// takes both itself and waits one to two seconds in between.
+#[derive(Debug, Clone)]
+struct CpuReading {
+    /// When it was read.
+    at: Instant,
+    /// The container's start (its counter starts over with it).
+    started_at: Option<String>,
+    /// CPU time the container used, in nanoseconds.
+    total: u64,
+    /// CPU time of the whole host, in nanoseconds.
+    system: u64,
+    cpus: u32,
+    /// CPU use found with this reading (percent of one core).
+    percent: Option<f64>,
+}
+
+impl CpuReading {
+    /// CPU use since `prev`, unless that one cannot be compared with.
+    fn since(&self, prev: &Self) -> Option<f64> {
+        let window = self.at.saturating_duration_since(prev.at);
+        if window > CPU_WINDOW_MAX || self.started_at != prev.started_at {
+            return None;
+        }
+        if window < CPU_WINDOW_MIN {
+            return prev.percent;
+        }
+        let total = self.total.checked_sub(prev.total)?;
+        let system = self.system.checked_sub(prev.system).filter(|d| *d > 0)?;
+        Some(total as f64 / system as f64 * f64::from(self.cpus) * 100.0)
+    }
+}
+
+/// The last CPU reading of each container, by container ID.
+static CPU_READINGS: LazyLock<Mutex<HashMap<String, CpuReading>>> = LazyLock::new(Mutex::default);
+
+/// Reads a container's counters, memory use and memory limit once, without
+/// waiting. `None` when it does not run (any more).
+async fn read_usage(
+    docker: &Docker,
+    id: &str,
+    started_at: Option<&str>,
+) -> Option<(CpuReading, u64, u64)> {
     let mut s = docker.stats(
-        name,
+        id,
         Some(bollard::query_parameters::StatsOptions {
             stream: false,
-            one_shot: false,
+            one_shot: true,
         }),
     );
-    let Some(Ok(st)) = s.next().await else {
+    let st = s.next().await?.ok()?;
+    let cpu = st.cpu_stats.unwrap_or_default();
+    let mem = st.memory_stats.unwrap_or_default();
+    let reading = CpuReading {
+        at: Instant::now(),
+        started_at: started_at.map(str::to_owned),
+        total: cpu.cpu_usage.and_then(|u| u.total_usage)?,
+        system: cpu.system_cpu_usage.filter(|s| *s > 0)?,
+        cpus: cpu.online_cpus.unwrap_or(1).max(1),
+        percent: None,
+    };
+    Some((reading, mem.usage.unwrap_or(0), mem.limit.unwrap_or(0)))
+}
+
+/// CPU use (percent of one core), memory use and memory limit of a running
+/// container. CPU use is since the container's last reading; only without a
+/// usable one (the first time it is seen) this waits [`CPU_WINDOW_MIN`] for
+/// a second.
+async fn usage(docker: &Docker, id: &str, started_at: Option<&str>) -> (f64, u64, u64) {
+    let Some((mut now, mut mem, mut limit)) = read_usage(docker, id, started_at).await else {
         return (0.0, 0, 0);
     };
-    let cpu = st.cpu_stats.clone().unwrap_or_default();
-    let pre = st.precpu_stats.clone().unwrap_or_default();
-    let total = cpu
-        .cpu_usage
-        .as_ref()
-        .and_then(|u| u.total_usage)
-        .unwrap_or(0);
-    let pre_total = pre
-        .cpu_usage
-        .as_ref()
-        .and_then(|u| u.total_usage)
-        .unwrap_or(0);
-    let sys = cpu.system_cpu_usage.unwrap_or(0);
-    let pre_sys = pre.system_cpu_usage.unwrap_or(0);
-    let cpus = f64::from(cpu.online_cpus.unwrap_or(1).max(1));
-    let cpu_pct = if sys > pre_sys && total > pre_total {
-        (total - pre_total) as f64 / (sys - pre_sys) as f64 * cpus * 100.0
+    let prev = CPU_READINGS.lock().ok().and_then(|r| r.get(id).cloned());
+    if let Some((prev, cpu)) = prev.and_then(|p| now.since(&p).map(|cpu| (p, cpu))) {
+        if now.at.saturating_duration_since(prev.at) < CPU_WINDOW_MIN {
+            // Keep the older reading: replacing it on every call would never
+            // let the window grow under frequent calls.
+            return (cpu, mem, limit);
+        }
+        now.percent = Some(cpu);
     } else {
-        0.0
-    };
-    let mem = st.memory_stats.unwrap_or_default();
-    (cpu_pct, mem.usage.unwrap_or(0), mem.limit.unwrap_or(0))
+        tokio::time::sleep(CPU_WINDOW_MIN).await;
+        let Some((second, m, l)) = read_usage(docker, id, started_at).await else {
+            return (0.0, mem, limit);
+        };
+        let cpu = second.since(&now);
+        (now, mem, limit) = (second, m, l);
+        now.percent = cpu;
+    }
+    let cpu = now.percent.unwrap_or(0.0);
+    if let Ok(mut r) = CPU_READINGS.lock() {
+        // Readings too old to use, of removed containers among others.
+        r.retain(|_, p| p.at.elapsed() <= CPU_WINDOW_MAX);
+        r.insert(id.to_owned(), now);
+    }
+    (cpu, mem, limit)
 }
 
 /// Statuses of the replicas of `resources` (every managed replica when
@@ -95,8 +166,9 @@ pub async fn container_statuses_of(
     };
     let wanted: BTreeSet<&str> = resources.iter().map(String::as_str).collect();
     let mut out = Vec::new();
-    // (index in `out`, container name) of the running containers to sample.
-    let mut sample: Vec<(usize, String)> = Vec::new();
+    // (index in `out`, container ID, start) of the running containers to
+    // sample.
+    let mut sample: Vec<(usize, String, Option<String>)> = Vec::new();
     for c in list {
         let labels = c.labels.clone().unwrap_or_default();
         let resource = labels
@@ -125,7 +197,8 @@ pub async fn container_statuses_of(
             .and_then(|h| h.status)
             .map_or_else(|| "none".to_owned(), |h| h.to_string());
         if include_usage && st.running == Some(true) {
-            sample.push((out.len(), name.clone()));
+            let id = c.id.clone().unwrap_or_else(|| name.clone());
+            sample.push((out.len(), id, st.started_at.clone()));
         }
         out.push(pb::ContainerStatus {
             resource_id: resource,
@@ -160,7 +233,7 @@ pub async fn container_statuses_of(
         });
     }
     let usages: Vec<(usize, (f64, u64, u64))> = futures::stream::iter(sample)
-        .map(|(i, name)| async move { (i, usage(docker, &name).await) })
+        .map(|(i, id, start)| async move { (i, usage(docker, &id, start.as_deref()).await) })
         .buffer_unordered(USAGE_CONCURRENCY)
         .collect()
         .await;
@@ -366,4 +439,53 @@ pub async fn remove_images(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+
+    /// A reading `ms` after `start` on a host with 4 CPUs.
+    fn reading(start: Instant, ms: u64, total: u64, percent: Option<f64>) -> CpuReading {
+        CpuReading {
+            at: start + Duration::from_millis(ms),
+            started_at: Some("2026-12-27T10:00:00Z".into()),
+            total,
+            system: 1_000 * MS + ms * 4 * MS,
+            cpus: 4,
+            percent,
+        }
+    }
+
+    #[test]
+    fn cpu_use_is_the_difference_of_two_readings() {
+        let t = Instant::now();
+        let first = reading(t, 0, 500 * MS, None);
+        // 300 ms of CPU time in one second: 30 % of one core.
+        let cpu = reading(t, 1_000, 800 * MS, None).since(&first).unwrap();
+        assert!((cpu - 30.0).abs() < 1e-9, "{cpu}");
+        // Two cores busy.
+        let cpu = reading(t, 1_000, 2_500 * MS, None).since(&first).unwrap();
+        assert!((cpu - 200.0).abs() < 1e-9, "{cpu}");
+        // Idle is a figure too, not a missing one.
+        assert_eq!(reading(t, 1_000, 500 * MS, None).since(&first), Some(0.0));
+    }
+
+    #[test]
+    fn readings_that_cannot_be_compared_are_not() {
+        let t = Instant::now();
+        let first = reading(t, 0, 500 * MS, Some(12.0));
+        // Too close: the figure found last time stands.
+        assert_eq!(reading(t, 100, 900 * MS, None).since(&first), Some(12.0));
+        // Too old.
+        assert_eq!(reading(t, 91_000, 900 * MS, None).since(&first), None);
+        // Restarted in between, even when the new counter is ahead.
+        let mut restarted = reading(t, 1_000, 900 * MS, None);
+        restarted.started_at = Some("2026-12-27T10:00:01Z".into());
+        assert_eq!(restarted.since(&first), None);
+        // A counter that went back.
+        assert_eq!(reading(t, 1_000, 100 * MS, None).since(&first), None);
+    }
 }

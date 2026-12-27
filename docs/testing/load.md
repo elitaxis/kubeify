@@ -189,8 +189,11 @@ connections stayed under a quarter of the limit.
   the cap is cluster-wide.
 - **Live container views cost a Docker stats sample** (~1–2 s, more on a
   busy server: the server view samples every container of the server, 3.8
-  s here). The background collector keeps the stored status fresh
-  (`deploy.status_interval`); a cached view would make these instant.
+  s here). *Changed since this run:* the agent keeps each container's last
+  CPU reading and no longer waits for a second one
+  ([architecture](../architecture.md#status-and-housekeeping)). Agent call
+  alone, 10 containers, Docker 24 and 29: 1.3 s → 0.02–0.06 s, 0.3 s the
+  first time a container is seen. This load test was not repeated.
 - **Per-client API rate limit** (20 rps, burst 50 per address) caps one
   dashboard user or script; through Traefik one client got 10 rps here.
 - **The test host is the bottleneck, not Kubeify**: 6 Docker daemons and
