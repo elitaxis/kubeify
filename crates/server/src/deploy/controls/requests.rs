@@ -492,7 +492,32 @@ pub async fn decide(
         .ok_or_else(|| not_found(id))
 }
 
-/// Cancels an open request: its requester, or anyone holding
+/// Whether `caller` made the request and may take it back without
+/// `deploy:cancel`. A token of theirs must be one that could have made it:
+/// one that may only read must not change anything.
+#[must_use]
+pub fn is_own(caller: &Caller, r: &DeploymentRequest, res: &Resource) -> bool {
+    r.requested_by.is_some()
+        && r.requested_by == caller.user_id()
+        && (caller.actor.token_id().is_none()
+            || caller
+                .authorize(
+                    requesting_permission(&r.trigger),
+                    &crate::api::resources::resource_target(res),
+                )
+                .is_ok())
+}
+
+/// The permission it takes to make a request with this trigger.
+fn requesting_permission(trigger: &str) -> Permission {
+    if trigger == Trigger::Rollback.as_str() {
+        Permission::DeployRollback
+    } else {
+        Permission::DeployCreate
+    }
+}
+
+/// Cancels an open request: its requester ([`is_own`]), or anyone holding
 /// `deploy:cancel` on the resource.
 pub async fn cancel(
     state: &AppState,
@@ -501,8 +526,7 @@ pub async fn cancel(
     reason: &str,
 ) -> Result<DeploymentRequest, ApiError> {
     let (r, res) = load_visible(state, caller, id).await?;
-    let own = r.requested_by.is_some() && r.requested_by == caller.user_id();
-    if !own {
+    if !is_own(caller, &r, &res) {
         caller.authorize(
             Permission::DeployCancel,
             &crate::api::resources::resource_target(&res),
@@ -1047,4 +1071,21 @@ pub async fn housekeeping(state: &AppState) -> Result<(), kubeify_db::DbError> {
     // secret bundle.
     dc::prune_request_secrets(&state.pool).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_token_needs_what_the_request_took() {
+        assert_eq!(
+            requesting_permission(Trigger::Rollback.as_str()),
+            Permission::DeployRollback
+        );
+        assert_eq!(
+            requesting_permission(Trigger::Deploy.as_str()),
+            Permission::DeployCreate
+        );
+    }
 }

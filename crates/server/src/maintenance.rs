@@ -9,8 +9,9 @@
 //! the deployment housekeeping (purges, registry collection, GitHub
 //! retention, deployment history),
 //! hard-delete soft-deleted projects/environments past their recovery
-//! window, purge expired sessions, sign-in ceremonies, emailed tokens and
-//! lockout counters, and purge audit entries past retention
+//! window, purge expired sessions, sign-in ceremonies, emailed tokens,
+//! lockout counters and connected apps' tokens (ending connections an app
+//! never completed), and purge audit entries past retention
 //! ([`crate::tenancy::purge_expired`]). Every operation is idempotent, so a
 //! brief overlap after a network partition is safe.
 
@@ -123,7 +124,9 @@ impl Maintenance {
                         challenges = r.challenges,
                         user_tokens = r.user_tokens,
                         throttle = r.throttle,
-                        "purged expired sessions, sign-in ceremonies, emailed tokens and lockouts"
+                        oauth_grants = r.oauth.grants,
+                        oauth_tokens = r.oauth.tokens,
+                        "purged expired sessions, sign-in ceremonies, emailed tokens, lockouts and app tokens"
                     );
                 }
             }

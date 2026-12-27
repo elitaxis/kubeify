@@ -1,7 +1,7 @@
 // Unit tests for the sign-in return path (`pnpm test:unit`; Node runs the TypeScript module directly).
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { DEFAULT_ROUTE, safeReturnTo } from "../../src/lib/return-to.ts"
+import { DEFAULT_ROUTE, providerReturnTo, safeReturnTo } from "../../src/lib/return-to.ts"
 
 const origin = "https://kubeify.example"
 const check = (value) => safeReturnTo(value, origin)
@@ -34,4 +34,32 @@ test("control characters are refused (browsers strip tab and newline)", () => {
 
 test("sign-in pages are not return targets", () => {
   for (const value of ["/login", "/login?return_to=/x", "/setup", "/signup/abc", "/./login"]) assert.equal(check(value), DEFAULT_ROUTE, value)
+})
+
+test("an app's whole request survives the trip through sign-in", () => {
+  const request = new URLSearchParams({
+    client_id: "https://app.example/client.json?v=1&x=2",
+    redirect_uri: "http://localhost:4312/callback?from=a b",
+    response_type: "code",
+    code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    code_challenge_method: "S256",
+    scope: "org:read deploy:create",
+    state: "a+b/c==&d#e'f\"g%2F",
+    resource: "https://kubeify.example/api/mcp",
+  })
+  const path = `/oauth/authorize?${request}`
+  // /login?return_to=…, then /login/mfa?return_to=… with what the first page read, then back.
+  const once = (value) => new URLSearchParams(`return_to=${encodeURIComponent(value)}`).get("return_to")
+  const back = check(once(check(once(path))))
+  const url = new URL(back, origin)
+  assert.equal(url.pathname, "/oauth/authorize")
+  assert.deepEqual([...url.searchParams], [...request])
+})
+
+test("a path too long for a provider sign-in keeps its page", () => {
+  assert.equal(providerReturnTo("/projects/abc?tab=logs"), "/projects/abc?tab=logs")
+  const usual = `/oauth/authorize?client_id=${"x".repeat(900)}`
+  assert.equal(providerReturnTo(usual), usual)
+  assert.equal(providerReturnTo(`/oauth/authorize?client_id=${"x".repeat(4096)}`), "/oauth/authorize")
+  assert.equal(providerReturnTo(`/${"x".repeat(4096)}`), DEFAULT_ROUTE)
 })

@@ -1722,7 +1722,7 @@ pub async fn server_ports(
     caller: Caller,
     ApiPath(server_id): ApiPath<Uuid>,
 ) -> Result<Json<ServerPorts>, ApiError> {
-    authorize_pool_read(&caller.actor).map_err(|d| ApiError::from(CoreError::from(d)))?;
+    authorize_pool_read(&caller.actor).map_err(crate::actor::refusal)?;
     let id = ServerId::from_uuid(server_id);
     let (start, end) = db::port_range(&state.pool, id)
         .await?

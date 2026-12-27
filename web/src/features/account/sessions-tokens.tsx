@@ -25,6 +25,7 @@ import { describeUserAgent, formatDate, formatRelative, plural } from "@/lib/for
 import { useSession, useSignedInUser } from "@/lib/session"
 import screen from "@/features/shared/screens.module.css"
 import { ReauthCancelled, useReauth } from "./reauth"
+import { expiries } from "./token-expiry"
 
 const accountTrail = [{ label: "Account", href: "/account" as const }]
 
@@ -112,7 +113,7 @@ export function SessionsScreen() {
         ) : (
           <DataTable label="Sessions" columns={columns} rows={list} rowKey={(row) => row.id} loading={!sessions.data} defaultSort={{ key: "device", direction: "ascending" }} />
         )}
-        <Section id="everywhere" title="Sign out everywhere" description="Ends every session, including this one, and can revoke your API tokens too." layout="aside">
+        <Section id="everywhere" title="Sign out everywhere" description="Ends every session, including this one, and can also revoke your API tokens and disconnect your apps." layout="aside">
           <div>
             <Button
               variant="danger-secondary"
@@ -134,7 +135,7 @@ export function SessionsScreen() {
         description={
           confirm === "all"
             ? "Every browser, including this one, has to sign in again."
-            : `${plural(others, "other session")} will have to sign in again. This browser stays signed in. API tokens keep working.`
+            : `${plural(others, "other session")} will have to sign in again. This browser stays signed in. API tokens and connected apps keep working.`
         }
         confirmLabel={confirm === "all" ? "Sign out everywhere" : "Sign out others"}
         onConfirm={async () => {
@@ -153,8 +154,8 @@ export function SessionsScreen() {
       >
         {confirm === "all" ? (
           <CheckboxField
-            label="Also revoke all API tokens"
-            description="Scripts and the command line using them stop working. Recommended if you think someone else had access."
+            label="Also revoke all API tokens and disconnect all apps"
+            description="Scripts, the command line and connected apps like AI assistants stop working. Recommended if you think someone else had access."
             checked={revokeTokens}
             onCheckedChange={setRevokeTokens}
           />
@@ -164,42 +165,50 @@ export function SessionsScreen() {
   )
 }
 
+// What an API token and a connected app have in common.
+const sharedColumns: Column<ApiTokenView>[] = [
+  {
+    key: "scopes",
+    header: "Permissions",
+    cell: (row) =>
+      [
+        plural(row.permissions.length, "permission"),
+        row.instance_permissions.length ? `${row.instance_permissions.length} for all of Kubeify` : null,
+        // A token limited to one resource (an app's own token for its customer domains).
+        row.resource_id ? "one resource only" : null,
+      ]
+        .filter(Boolean)
+        .join(", "),
+    muted: true,
+    hideOnNarrow: true,
+  },
+  {
+    key: "status",
+    header: "Status",
+    cell: (row) =>
+      row.status === "active" ? (
+        <Status tone="success" label={`Expires ${formatDate(row.expires_at)}`} />
+      ) : (
+        <Status tone="idle" label={row.status === "expired" ? "Expired" : row.status === "revoked" ? (row.connected_app ? "Disconnected" : "Revoked") : row.status} />
+      ),
+    sortValue: (row) => row.expires_at,
+  },
+  { key: "used", header: "Last used", cell: (row) => (row.last_used_at ? formatRelative(row.last_used_at) : "Never"), muted: true, hideOnNarrow: true },
+]
+
 export function TokensScreen() {
   const tokens = useApi<ApiTokenView[]>("/me/tokens")
   const [creating, setCreating] = useState(false)
   const [revoking, setRevoking] = useState<ApiTokenView | null>(null)
-  const list = tokens.data ?? []
+  const all = tokens.data ?? []
+  // Apps connected through the browser are API tokens to the server; people know them as apps.
+  const list = all.filter((item) => !item.connected_app)
+  const apps = all.filter((item) => item.connected_app)
   const active = list.filter((item) => item.status === "active")
 
   const columns: Column<ApiTokenView>[] = [
     { key: "name", header: "Name", cell: (row) => <StackedCell primary={row.name} secondary={`${row.prefix}…`} mono />, sortValue: (row) => row.name },
-    {
-      key: "scopes",
-      header: "Permissions",
-      cell: (row) =>
-        [
-          plural(row.permissions.length, "permission"),
-          row.instance_permissions.length ? `${row.instance_permissions.length} for all of Kubeify` : null,
-          // A token limited to one resource (an app's own token for its customer domains).
-          row.resource_id ? "one resource only" : null,
-        ]
-          .filter(Boolean)
-          .join(", "),
-      muted: true,
-      hideOnNarrow: true,
-    },
-    {
-      key: "status",
-      header: "Status",
-      cell: (row) =>
-        row.status === "active" ? (
-          <Status tone="success" label={`Expires ${formatDate(row.expires_at)}`} />
-        ) : (
-          <Status tone="idle" label={row.status === "expired" ? "Expired" : row.status === "revoked" ? "Revoked" : row.status} />
-        ),
-      sortValue: (row) => row.expires_at,
-    },
-    { key: "used", header: "Last used", cell: (row) => (row.last_used_at ? formatRelative(row.last_used_at) : "Never"), muted: true, hideOnNarrow: true },
+    ...sharedColumns,
     {
       key: "revoke",
       header: "",
@@ -237,6 +246,8 @@ export function TokensScreen() {
         ) : (
           <DataTable label="API tokens" columns={columns} rows={list} rowKey={(row) => row.id} loading={!tokens.data} />
         )}
+        {apps.length > 0 ? <ConnectedApps apps={apps} onChanged={() => tokens.reload()} /> : null}
+        <ConnectAssistant />
       </AccountBody>
       <CreateTokenDialog open={creating} onOpenChange={setCreating} onCreated={() => tokens.reload()} />
       {revoking ? (
@@ -259,12 +270,64 @@ export function TokensScreen() {
   )
 }
 
-const expiries = [
-  { value: "7", label: "7 days" },
-  { value: "30", label: "30 days" },
-  { value: "90", label: "90 days" },
-  { value: "365", label: "1 year" },
-]
+// Apps the person let in on the consent page (`/oauth/authorize`), like an AI assistant.
+function ConnectedApps({ apps, onChanged }: { apps: readonly ApiTokenView[]; onChanged: () => Promise<void> }) {
+  const [leaving, setLeaving] = useState<ApiTokenView | null>(null)
+  const columns: Column<ApiTokenView>[] = [
+    { key: "name", header: "App", cell: (row) => <StackedCell primary={row.name} secondary={row.connected_app?.redirect_host} mono />, sortValue: (row) => row.name },
+    ...sharedColumns,
+    {
+      key: "disconnect",
+      header: "",
+      align: "end",
+      cell: (row) =>
+        row.status === "active" ? (
+          <Button size="sm" variant="ghost" onClick={() => setLeaving(row)} aria-label={`Disconnect ${row.name}`}>
+            Disconnect
+          </Button>
+        ) : null,
+    },
+  ]
+  return (
+    <Section id="connected-apps" title="Connected apps" description="They act as you, with the permissions you gave them.">
+      <DataTable label="Connected apps" columns={columns} rows={apps} rowKey={(row) => row.id} />
+      <ConfirmDialog
+        open={leaving !== null}
+        onOpenChange={(open) => (open ? undefined : setLeaving(null))}
+        tone="danger"
+        title={`Disconnect ${leaving?.name ?? "this app"}?`}
+        description="It loses access right away. To use it again, connect it from the app."
+        confirmLabel="Disconnect"
+        onConfirm={async () => {
+          if (!leaving) return
+          await api.delete(`/me/tokens/${leaving.id}`)
+          announce(`Disconnected ${leaving.name}`)
+          await onChanged()
+        }}
+      />
+    </Section>
+  )
+}
+
+function ConnectAssistant() {
+  const origin = typeof window === "undefined" ? "" : window.location.origin
+  const address = `${origin}/api/mcp`
+  return (
+    <Section id="connect-assistant" title="Connect an AI assistant" description="It signs in through your browser, where you choose what it may do.">
+      <div className={screen.formWide}>
+        <FormField label="MCP address">
+          <Copyable variant="block" label="MCP address" value={address} />
+        </FormField>
+        <FormField label="Command for Claude Code">
+          <Copyable variant="block" label="command" value={`claude mcp add --transport http kubeify ${address}`} />
+        </FormField>
+        <p className={screen.note}>
+          For a tool that can’t sign in through the browser, create an API token and send it in this header: <span className="mono">Authorization: Bearer …</span>
+        </p>
+      </div>
+    </Section>
+  )
+}
 
 function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; onOpenChange: (open: boolean) => void; onCreated: () => void }) {
   const user = useSignedInUser()

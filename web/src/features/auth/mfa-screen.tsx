@@ -10,7 +10,7 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { MfaMethod, PasskeyOptions, SignInResponse } from "@/lib/api/types"
-import { clearFragment, useLocationParams } from "@/lib/location"
+import { clearFragment, pendingReturn, useLocationParams } from "@/lib/location"
 import { loginRoute, safeReturnTo, useSession } from "@/lib/session"
 import { getPasskey, PasskeyCancelled } from "@/lib/webauthn"
 import { BarTrail } from "./auth-controls"
@@ -23,7 +23,8 @@ export function MfaScreen() {
   const router = useRouter()
   const { refresh } = useSession()
   const { query, fragment, ready } = useLocationParams()
-  const returnTo = safeReturnTo(query.get("return_to"))
+  // After a provider sign-in the server sends people here without the return path.
+  const returnTo = safeReturnTo(query.get("return_to") ?? pendingReturn())
   const token = fragment.get("mfa_token")
   const methods = useMemo(
     () =>

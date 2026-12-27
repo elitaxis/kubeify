@@ -57,6 +57,29 @@ to run it with your current permissions.
 resources and server data used in a conversation see its history. Only the
 author can reply or act on a proposal.
 
+## Connect an AI assistant (MCP)
+
+Kubeify is an MCP server: an assistant such as Claude Code can look after
+your apps with the permissions you give it. Its URL is
+`https://<your dashboard>/api/mcp`.
+
+```sh
+claude mcp add --transport http kubeify https://<your dashboard>/api/mcp
+```
+
+Then sign in: run `/mcp` in Claude Code and choose **kubeify** →
+**Authenticate**. Your browser opens, and you choose what the assistant may
+do and for how long. For clients that cannot open a browser, create an API token
+under **Account** and send it as a Bearer header:
+
+```sh
+claude mcp add --transport http kubeify https://<your dashboard>/api/mcp \
+  --header "Authorization: Bearer kbt_..."
+```
+
+Everything it changes is in the audit log. Disconnect it by revoking its
+token in your account. Details: [API reference](docs/api.md#mcp-endpoint).
+
 ## Documentation
 
 | Document | What it covers |

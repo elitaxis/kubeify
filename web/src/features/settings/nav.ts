@@ -119,7 +119,7 @@ export const accountNav: SubnavGroup = {
     { href: r("/account/preferences"), label: "Preferences", keywords: ["appearance", "theme", "dark mode", "light mode", "keyboard shortcuts", "single-key shortcuts"] },
     { href: r("/account/security"), label: "Security", keywords: ["password", "two-factor", "totp", "passkeys", "recovery codes"] },
     { href: r("/account/sessions"), label: "Sessions", keywords: ["devices", "sign out everywhere"] },
-    { href: r("/account/tokens"), label: "API tokens", keywords: ["token", "cli", "automation"] },
+    { href: r("/account/tokens"), label: "API tokens", keywords: ["token", "cli", "automation", "mcp", "oauth", "connected apps", "ai assistant", "claude"] },
     { href: r("/account/notifications"), label: "Notifications", keywords: ["email", "alerts", "mute"] },
   ],
 }

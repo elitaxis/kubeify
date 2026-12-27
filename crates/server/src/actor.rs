@@ -31,7 +31,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use axum::extract::{ConnectInfo, FromRequestParts};
 use http::header;
 use http::request::Parts;
-use kubeify_core::authz::{self, Actor, Denied, Identity, InstancePermission, Permission, Target};
+use kubeify_core::authz::{
+    self, Actor, Denied, DenyReason, Identity, InstancePermission, Permission, Target,
+};
 use kubeify_core::{Error as CoreError, UserId};
 use kubeify_db::tenancy::{self, UserStatus};
 
@@ -133,8 +135,7 @@ impl Caller {
 
     /// [`authz::authorize_instance`], as an API error.
     pub fn authorize_instance(&self, permission: InstancePermission) -> Result<(), ApiError> {
-        authz::authorize_instance(&self.actor, permission)
-            .map_err(|d| ApiError::from(CoreError::from(d)))
+        authz::authorize_instance(&self.actor, permission).map_err(refusal)
     }
 
     /// The caller may know `target` exists (holds `read` on it); otherwise
@@ -169,11 +170,24 @@ impl Caller {
     }
 }
 
+/// `403` naming the missing permission. When the user has it and only their
+/// token does not, the problem says so (`reason: token_scope`,
+/// `permission`): a token with more permissions would do.
+pub(crate) fn refusal(d: Denied) -> ApiError {
+    let err = ApiError::from(CoreError::from(d));
+    if d.reason == DenyReason::TokenScope {
+        crate::auth::with_reason(err, "token_scope")
+            .with_extension("permission", serde_json::Value::from(d.permission))
+    } else {
+        err
+    }
+}
+
 /// A denial: `404` if the caller has no access to the target's org at all
 /// (don't reveal it exists), else `403` naming the missing permission.
 fn denied(actor: &Actor, d: Denied, target: &Target) -> ApiError {
     if actor.is_member_of(target.org_id()) {
-        CoreError::from(d).into()
+        refusal(d)
     } else {
         CoreError::NotFound {
             kind: "organization",

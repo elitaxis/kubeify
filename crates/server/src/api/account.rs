@@ -11,6 +11,8 @@
 //! minutes). Credential changes rotate the session token (new cookies in
 //! the response).
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -44,7 +46,8 @@ fn user_target(user: &User) -> AuditTarget {
     AuditTarget::instance("user", Some(user.id.to_string()), &user.email)
 }
 
-async fn me(state: &AppState, caller: &Caller) -> Result<User, ApiError> {
+/// The caller's user.
+pub(super) async fn me(state: &AppState, caller: &Caller) -> Result<User, ApiError> {
     let id = caller.user_id().ok_or(CoreError::Unauthenticated)?;
     tenancy::get_user(&state.pool, id)
         .await?
@@ -1334,6 +1337,34 @@ pub struct ApiTokenView {
     /// The only resource the token may act on (None: every target its
     /// permissions allow).
     pub resource_id: Option<Uuid>,
+    /// The app this token stands for, connected through OAuth: revoking the
+    /// token disconnects it. `null` for a token made by hand.
+    pub connected_app: Option<ConnectedApp>,
+}
+
+/// An app connected to the account through OAuth (an MCP client).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ConnectedApp {
+    /// The app's client ID.
+    pub client_id: String,
+    /// Where the app received its authorization: a host, or `scheme:` for an
+    /// app opened by its own link type.
+    pub redirect_host: String,
+}
+
+impl ApiTokenView {
+    /// Adds the app a connected app's token stands for.
+    fn connected(mut self, app: kubeify_db::oauth_server::ConnectedApp) -> Self {
+        if app.abandoned && self.status == "active" {
+            // Never completed, and no longer possible to.
+            "expired".clone_into(&mut self.status);
+        }
+        self.connected_app = Some(ConnectedApp {
+            redirect_host: auth::oauth_server::redirect_host(&app.redirect_uri),
+            client_id: app.client_id,
+        });
+        self
+    }
 }
 
 impl From<db::ApiTokenRow> for ApiTokenView {
@@ -1357,11 +1388,12 @@ impl From<db::ApiTokenRow> for ApiTokenView {
             last_used_at: t.last_used_at,
             last_used_ip: t.last_used_ip,
             resource_id: t.resource_id.map(|r| r.as_uuid()),
+            connected_app: None,
         }
     }
 }
 
-/// The caller's API tokens.
+/// The caller's API tokens, including those of apps connected through OAuth.
 #[utoipa::path(
     get, path = "/api/v1/me/tokens", tag = "account", operation_id = "listApiTokens",
     responses((status = 200, description = "Tokens, newest first.", body = [ApiTokenView])),
@@ -1371,11 +1403,24 @@ pub async fn list_tokens(
     SessionCaller { caller, .. }: SessionCaller,
 ) -> Result<Json<Vec<ApiTokenView>>, ApiError> {
     let user = me(&state, &caller).await?;
+    let mut apps: HashMap<ApiTokenId, _> =
+        kubeify_db::oauth_server::list_connected_apps(&state.pool, user.id)
+            .await?
+            .into_iter()
+            .map(|app| (app.api_token_id, app))
+            .collect();
     Ok(Json(
         db::list_api_tokens(&state.pool, user.id)
             .await?
             .into_iter()
-            .map(ApiTokenView::from)
+            .map(|t| {
+                let app = apps.remove(&t.id);
+                let view = ApiTokenView::from(t);
+                match app {
+                    Some(app) => view.connected(app),
+                    None => view,
+                }
+            })
             .collect(),
     ))
 }
@@ -1424,6 +1469,144 @@ pub struct CreatedToken {
     pub details: ApiTokenView,
 }
 
+/// The org and instance permissions a new token of `user` may carry, each
+/// once; what it may not carry is recorded in `fields`. Shared by API tokens
+/// and apps connected through OAuth.
+///
+/// No escalation: a token may only carry org permissions the user holds in
+/// at least one grant (it is further intersected with the user's grants at
+/// every check), and instance permissions only for instance admins.
+pub(super) fn check_token_permissions(
+    caller: &Caller,
+    user: &User,
+    permissions: &[String],
+    instance_permissions: &[String],
+    fields: &mut Fields,
+) -> (Vec<String>, Vec<String>) {
+    let held = caller
+        .actor
+        .grants()
+        .iter()
+        .fold(PermissionSet::EMPTY, |s, g| s.union(g.permissions));
+    let mut perms: Vec<String> = Vec::new();
+    for (i, p) in permissions.iter().enumerate() {
+        match p.parse::<Permission>() {
+            Ok(p) if !held.contains(p) => fields.push(
+                &format!("permissions/{i}"),
+                "permission_not_held",
+                format!(
+                    "You don’t have “{}” in any organization, project or environment.",
+                    p.as_str()
+                ),
+            ),
+            Ok(p) if !perms.iter().any(|x| x == p.as_str()) => perms.push(p.as_str().to_owned()),
+            Ok(_) => {}
+            Err(_) => fields.push(
+                &format!("permissions/{i}"),
+                "unknown_permission",
+                format!("Kubeify doesn’t recognize the permission “{p}”."),
+            ),
+        }
+    }
+    let mut instance: Vec<String> = Vec::new();
+    for (i, p) in instance_permissions.iter().enumerate() {
+        match p.parse::<InstancePermission>() {
+            Ok(p) if !instance.iter().any(|x| x == p.as_str()) => {
+                instance.push(p.as_str().to_owned());
+            }
+            Ok(_) => {}
+            Err(_) => fields.push(
+                &format!("instance_permissions/{i}"),
+                "unknown_permission",
+                format!("Kubeify doesn’t recognize the admin permission “{p}”."),
+            ),
+        }
+    }
+    if !instance.is_empty() && !user.instance_admin {
+        fields.push(
+            "instance_permissions",
+            "not_instance_admin",
+            "Only Kubeify admins can create tokens with Kubeify-wide permissions.",
+        );
+    }
+    if perms.is_empty() && instance.is_empty() {
+        fields.push("permissions", "required", "Choose at least one permission.");
+    }
+    (perms, instance)
+}
+
+/// When a new token of `days` days expires (1 to 365, else recorded in
+/// `fields`).
+pub(super) fn check_token_lifetime(days: u32, fields: &mut Fields) -> OffsetDateTime {
+    if !(1..=365).contains(&days) {
+        fields.push(
+            "expires_in_days",
+            "out_of_range",
+            "Choose a duration of 1 to 365 days.",
+        );
+    }
+    OffsetDateTime::now_utc() + time::Duration::days(i64::from(days.min(365)))
+}
+
+/// Stores a checked token in the caller's transaction and tells the user
+/// (notification event and email). Returns the audit entry to commit it
+/// with. `app`: the app the token stands for (see
+/// [`super::oauth_server`]), described for the audit log.
+pub(super) async fn store_token(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    user: &User,
+    token: &NewApiToken<'_>,
+    app: Option<serde_json::Value>,
+) -> Result<(db::ApiTokenRow, AuditEntry), ApiError> {
+    let name = token.name;
+    let row = db::insert_api_token(&mut *conn, token).await?;
+    let title = if app.is_some() {
+        "App connected"
+    } else {
+        "API token created"
+    };
+    crate::notify::emit(
+        &mut *conn,
+        crate::notify::sources::security(
+            "security.token_created",
+            user.id.as_uuid(),
+            &user.email,
+            title,
+            &format!("Token “{name}” expires {}.", token.expires_at.date()),
+            json!({"token_id": row.id, "token_name": name}),
+        ),
+    )
+    .await?;
+    auth::notify(
+        state,
+        &mut *conn,
+        &user.email,
+        &Template::ApiTokenCreated {
+            name: user.display_name.clone(),
+            token_name: name.to_owned(),
+            when: auth::when_now(),
+            tokens_url: auth::link(state, paths::TOKENS),
+        },
+    )
+    .await?;
+    let mut metadata = json!({
+        "permissions": token.permissions,
+        "instance_permissions": token.instance_permissions,
+        "expires_at": token.expires_at.unix_timestamp(),
+        "resource_id": token.resource_id,
+    });
+    if let Some(app) = app {
+        metadata["connected_app"] = app;
+    }
+    let entry = AuditEntry::new(
+        "api_token.create",
+        AuditTarget::instance("api_token", Some(row.id.to_string()), name),
+    )
+    .metadata(metadata);
+    Ok((row, entry))
+}
+
 /// Creates a scoped, expiring API token (shown once). Needs
 /// re-authentication (current password or TOTP code, or a sign-in within
 /// the last 10 minutes), and only permissions the caller holds somewhere
@@ -1457,14 +1640,6 @@ pub async fn create_token(
         &caller.meta,
     )
     .await?;
-    // No escalation: a token may only carry org permissions the user holds
-    // in at least one grant (it is further intersected with the user's
-    // grants at every check).
-    let held = caller
-        .actor
-        .grants()
-        .iter()
-        .fold(PermissionSet::EMPTY, |s, g| s.union(g.permissions));
     let mut fields = Fields::default();
     let name = req.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
@@ -1474,50 +1649,13 @@ pub async fn create_token(
             "Use 1 to 100 characters without control characters.",
         );
     }
-    let mut perms: Vec<String> = Vec::new();
-    for (i, p) in req.permissions.iter().enumerate() {
-        match p.parse::<Permission>() {
-            Ok(p) if !held.contains(p) => fields.push(
-                &format!("permissions/{i}"),
-                "permission_not_held",
-                format!(
-                    "You don’t have “{}” in any organization, project or environment.",
-                    p.as_str()
-                ),
-            ),
-            Ok(p) if !perms.iter().any(|x| x == p.as_str()) => perms.push(p.as_str().to_owned()),
-            Ok(_) => {}
-            Err(_) => fields.push(
-                &format!("permissions/{i}"),
-                "unknown_permission",
-                format!("Kubeify doesn’t recognize the permission “{p}”."),
-            ),
-        }
-    }
-    let mut instance: Vec<String> = Vec::new();
-    for (i, p) in req.instance_permissions.iter().enumerate() {
-        match p.parse::<InstancePermission>() {
-            Ok(p) if !instance.iter().any(|x| x == p.as_str()) => {
-                instance.push(p.as_str().to_owned());
-            }
-            Ok(_) => {}
-            Err(_) => fields.push(
-                &format!("instance_permissions/{i}"),
-                "unknown_permission",
-                format!("Kubeify doesn’t recognize the admin permission “{p}”."),
-            ),
-        }
-    }
-    if !instance.is_empty() && !user.instance_admin {
-        fields.push(
-            "instance_permissions",
-            "not_instance_admin",
-            "Only Kubeify admins can create tokens with Kubeify-wide permissions.",
-        );
-    }
-    if perms.is_empty() && instance.is_empty() {
-        fields.push("permissions", "required", "Choose at least one permission.");
-    }
+    let (perms, instance) = check_token_permissions(
+        &caller,
+        &user,
+        &req.permissions,
+        &req.instance_permissions,
+        &mut fields,
+    );
     let resource = match req.resource_id {
         None => None,
         Some(id) => {
@@ -1564,20 +1702,14 @@ pub async fn create_token(
             }
         }
     };
-    if !(1..=365).contains(&req.expires_in_days) {
-        fields.push(
-            "expires_in_days",
-            "out_of_range",
-            "Choose a duration of 1 to 365 days.",
-        );
-    }
+    let expires_at = check_token_lifetime(req.expires_in_days, &mut fields);
     fields.finish()?;
     let (token, hash) = tokens::generate(tokens::API_TOKEN)?;
-    let expires_at =
-        OffsetDateTime::now_utc() + time::Duration::days(i64::from(req.expires_in_days));
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    let row = db::insert_api_token(
+    let (row, entry) = store_token(
+        &state,
         m.conn(),
+        &user,
         &NewApiToken {
             user_id: user.id,
             name: &name,
@@ -1588,45 +1720,10 @@ pub async fn create_token(
             expires_at,
             resource_id: resource,
         },
+        None,
     )
     .await?;
-    crate::notify::emit(
-        m.conn(),
-        crate::notify::sources::security(
-            "security.token_created",
-            user.id.as_uuid(),
-            &user.email,
-            "API token created",
-            &format!("Token “{name}” expires {}.", expires_at.date()),
-            json!({"token_id": row.id, "token_name": name}),
-        ),
-    )
-    .await?;
-    auth::notify(
-        &state,
-        m.conn(),
-        &user.email,
-        &Template::ApiTokenCreated {
-            name: user.display_name.clone(),
-            token_name: name.clone(),
-            when: auth::when_now(),
-            tokens_url: auth::link(&state, paths::TOKENS),
-        },
-    )
-    .await?;
-    m.commit(
-        AuditEntry::new(
-            "api_token.create",
-            AuditTarget::instance("api_token", Some(row.id.to_string()), &name),
-        )
-        .metadata(json!({
-            "permissions": perms,
-            "instance_permissions": instance,
-            "expires_at": expires_at.unix_timestamp(),
-            "resource_id": resource,
-        })),
-    )
-    .await?;
+    m.commit(entry).await?;
     Ok((
         StatusCode::CREATED,
         Json(CreatedToken {

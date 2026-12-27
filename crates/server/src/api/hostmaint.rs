@@ -37,7 +37,7 @@ use crate::hostmaint::{self, effective_windows, membership, scan, weekly, window
 use crate::state::AppState;
 
 fn pool_read(caller: &Caller) -> Result<(), ApiError> {
-    authorize_pool_read(&caller.actor).map_err(|d| CoreError::from(d).into())
+    authorize_pool_read(&caller.actor).map_err(crate::actor::refusal)
 }
 
 fn not_found(kind: &'static str, id: impl ToString) -> ApiError {

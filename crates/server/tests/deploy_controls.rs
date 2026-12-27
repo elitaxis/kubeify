@@ -470,6 +470,39 @@ async fn deploy_controls_end_to_end() {
     assert_eq!(a["state"], "superseded");
     assert_eq!(a["superseded_by"], b["id"]);
     let b_id = b["id"].as_str().unwrap();
+    // A token of the requester that may only read, or only roll back, cannot
+    // take a deploy request back.
+    for permission in ["org:read", "deploy:rollback"] {
+        let (secret, hash) =
+            kubeify_server::auth::tokens::generate(kubeify_server::auth::tokens::API_TOKEN)
+                .unwrap();
+        kubeify_db::auth::insert_api_token(
+            &db.pool,
+            &kubeify_db::auth::NewApiToken {
+                user_id: deployer_u.id,
+                name: "reader",
+                prefix: "kbt_test",
+                token_hash: &hash,
+                permissions: &["project:read", "resource:read", permission].map(str::to_owned),
+                instance_permissions: &[],
+                expires_at: time::OffsetDateTime::now_utc() + time::Duration::DAY,
+                resource_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let refused = reqwest::Client::new()
+            .post(format!(
+                "http://{}/api/v1/deployment-requests/{b_id}/cancel",
+                s.local_addr()
+            ))
+            .bearer_auth(secret.expose())
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status().as_u16(), 403, "{permission}");
+    }
     // Another deployer-role user could not cancel; the requester can.
     let cancelled = expect(
         &deployer

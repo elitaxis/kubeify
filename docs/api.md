@@ -58,7 +58,10 @@ The dashboard's step-by-step contract is in
 
 Every 4xx/5xx response is an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)
 problem document, including framework rejections (unknown route `404`, wrong
-method `405`, oversized body `413`):
+method `405`, oversized body `413`). The exceptions are errors defined by
+another protocol: OAuth errors of the endpoints for connected apps, and
+JSON-RPC errors of the MCP endpoint (below). Their `401`, `405`, `413` and
+`429` are problem documents too.
 
 ```json
 {
@@ -111,7 +114,9 @@ method `405`, oversized body `413`):
     are `404`. Seeing an object never permits acting on it: every action is
     still checked (`403` naming the permission);
   - member without the permission: `403 permission_denied`, `detail`
-    names it (e.g. `requires 'project:create'`);
+    names it (e.g. `requires 'project:create'`); when only the token lacks it
+    and its user has it, `reason` is `token_scope` and `permission` names it
+    (not for role changes and approvals, which have their own rules);
   - granting more than you hold, or touching owners without
     `owner:manage`: `403` (also for revoking an invite: you must hold every
     permission of the invited role);
@@ -122,6 +127,9 @@ method `405`, oversized body `413`):
   token scopes applied), the instance permissions, and whether secrets are
   `masked` or `revealed`. UIs use it to hide what the API would reject;
   the API enforces regardless. `GET /api/v1/permissions` is the catalogue.
+
+- AI assistants use the same API through [`POST /api/mcp`](#mcp-endpoint),
+  with an API token or an OAuth access token issued for it.
 
 ## Destructive requests
 
@@ -2385,6 +2393,67 @@ client disconnects (the PTY is closed), when the server's agent
 disconnects, or when the caller's access ends (`closed` with
 `exit_code: -1` and the reason, then close code `1008`; see above). Output is throttled (1 MiB/s; 256 KiB/s when the agent is
 connected to another control-plane instance and traffic is relayed).
+
+## MCP endpoint
+
+`POST /api/mcp` speaks the [Model Context
+Protocol](https://modelcontextprotocol.io) (Streamable HTTP), so an AI
+assistant can do what its user can do. It is not part of the OpenAPI
+document.
+
+**Credential.** `Authorization: Bearer` with an API token (`kbt_...`) or an
+OAuth access token (`kba_...`, valid only here). The session cookie is
+ignored. Without a valid token: `401` with a `WWW-Authenticate` header that
+points at `/.well-known/oauth-protected-resource/api/mcp`, from which MCP
+clients start the OAuth sign-in by themselves:
+
+| Route | Purpose |
+|---|---|
+| `GET /.well-known/oauth-protected-resource[/api/mcp]`, `GET /.well-known/oauth-authorization-server` | Discovery (RFC 9728, RFC 8414) |
+| `POST /api/oauth/register` | Dynamic client registration (RFC 7591); `https` metadata-document client IDs need none |
+| `POST /api/oauth/token`, `POST /api/oauth/revoke` | Form encoded; errors are OAuth's `{error, error_description}` |
+| `POST /api/v1/oauth/authorize/check`, `POST /api/v1/oauth/authorize`, `POST /api/v1/oauth/authorize/deny` | What the consent page (`/oauth/authorize`) calls; browser session only |
+
+An approved app is an API token with `connected_app` set: it is listed and
+revoked under `/me/tokens`. Rules: [security model](security.md#connected-apps-oauth-for-the-mcp-endpoint).
+
+**Protocol.** Stateless, one JSON-RPC message per `POST`, one JSON object
+per answer (no event streams, sessions or batches; `GET` and `DELETE` are
+`405`). A request with a protocol version in `_meta` is served as
+2026-07-28 (`server/discover`, `tools/list`, `tools/call`; the
+`MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers must match the
+body). Otherwise 2025-11-25, 2025-06-18 and 2025-03-26 are served
+(`initialize`, `ping`, `tools/list`, `tools/call`). An `Origin` other than
+the dashboard's is `403`.
+
+**Tools.** About thirty for common work (`list_resources`,
+`deploy_resource`, `search_logs`, `create_backup`, ...), and five that reach
+the rest of the API:
+
+| Tool | Does |
+|---|---|
+| `search_operations` | finds operations by keywords or tag |
+| `describe_operation` | parameters and body as JSON Schema, result, errors |
+| `read_operation` | calls a `GET` operation; changes nothing, so a client may approve it once |
+| `write_operation` | calls a `POST`, `PUT` or `PATCH` operation |
+| `delete_operation` | calls a `DELETE` operation |
+
+The last three take `operation_id`, `path`, `query` and (not for reads)
+`body`, and refuse operations of another kind. A call runs the REST
+operation as the token: same permissions, validation, limits and audit
+entry (actor `api_token`). A failed call is a tool result with `isError`
+and the problem document's `status`, `code`, `detail`, `errors` and
+`reason`. When a connected app lacks a permission its user has, the answer
+is `403` with `error="insufficient_scope"` in `WWW-Authenticate` instead,
+from which clients ask the user for more access. Results are cut at 100 kB
+with a hint on how to ask for less; `listResources` returns a summary of
+each resource, without its configuration and files (`getResource` has them).
+
+**Not available:** WebSocket streams and terminals, file uploads and
+downloads, audit and variable exports, account security (password,
+two-factor, sessions, tokens, invitations), personal notification settings
+and the AI chat. The list with
+reasons is `EXCLUDED` in `crates/server/src/mcp/catalog.rs`.
 
 ## Health, readiness and metrics
 

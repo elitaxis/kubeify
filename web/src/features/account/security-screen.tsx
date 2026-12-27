@@ -1,8 +1,9 @@
 "use client"
 
+import Link from "next/link"
 import { useEffect, useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
-import { Button } from "@/components/ui/button"
+import { Button, buttonClass } from "@/components/ui/button"
 import { DataTable, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { FormField, TextInput } from "@/components/ui/forms"
@@ -22,7 +23,7 @@ import type { AccountView, IdentityView, PasskeyView, RecoveryCodes, SignInOptio
 import { invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative } from "@/lib/format"
 import { useLocationParams } from "@/lib/location"
-import { useSession } from "@/lib/session"
+import { DEFAULT_ROUTE, safeReturnTo, useSession } from "@/lib/session"
 import { PasskeyCancelled, passkeysSupported } from "@/lib/webauthn"
 import styles from "./account.module.css"
 import screen from "@/features/shared/screens.module.css"
@@ -56,6 +57,9 @@ export function SecurityScreen() {
 
   const mustEnroll = (state.status === "signed-in" && state.twoFactorSetupRequired) || query.get("required") === "1"
 
+  // Where the person was going when they were sent here to enroll.
+  const returnTo = safeReturnTo(query.get("return_to"))
+
   const onFactorChange = async () => {
     await refreshAccount()
     if (state.status === "signed-in" && state.twoFactorSetupRequired) await refresh()
@@ -68,6 +72,20 @@ export function SecurityScreen() {
         {mustEnroll && account.data && !account.data.two_factor.enabled ? (
           <Notice tone="warning" title="Set up two-factor sign-in to continue" live>
             This Kubeify requires two-factor sign-in. Set up an authenticator app or add a passkey.
+          </Notice>
+        ) : null}
+        {returnTo !== DEFAULT_ROUTE && account.data?.two_factor.enabled ? (
+          <Notice
+            tone="success"
+            title="Two-factor sign-in is on"
+            live
+            action={
+              <Link href={returnTo} className={buttonClass({ variant: "primary", size: "sm" })}>
+                Continue
+              </Link>
+            }
+          >
+            Save any recovery codes shown below, then continue where you left off.
           </Notice>
         ) : null}
         {account.error ? (

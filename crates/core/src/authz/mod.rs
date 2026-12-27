@@ -719,10 +719,24 @@ pub fn authorize_pool_read(actor: &Actor) -> Result<(), Denied> {
     if has_org_read {
         return Ok(());
     }
-    Err(Denied {
-        permission: Permission::ServerRead.as_str(),
-        reason: DenyReason::NotGranted,
-    })
+    // What a token with other scopes could do for the same user.
+    let (permission, reason) = match &actor.principal {
+        Principal::Identity(Identity::ApiToken { scopes, .. }) if scopes.resource.is_none() => {
+            let user_may_read = actor.grants.iter().any(|g| {
+                matches!(g.scope, Scope::Org { .. })
+                    && g.permissions.contains(Permission::ServerRead)
+            });
+            if user_may_read {
+                (Permission::ServerRead.as_str(), DenyReason::TokenScope)
+            } else if actor.instance_admin {
+                (InstancePermission::Servers.as_str(), DenyReason::TokenScope)
+            } else {
+                (Permission::ServerRead.as_str(), DenyReason::NotGranted)
+            }
+        }
+        _ => (Permission::ServerRead.as_str(), DenyReason::NotGranted),
+    };
+    Err(Denied { permission, reason })
 }
 
 /// Why a role change was refused by the escalation / ownership rules.

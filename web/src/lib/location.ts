@@ -75,3 +75,35 @@ export function clearPendingInvite(): void {
     // nothing stored
   }
 }
+
+const PENDING_RETURN = "kubeify-pending-return"
+// A little longer than the 10 minutes a sign-in through a provider may take.
+const PENDING_RETURN_MS = 15 * 60_000
+
+// Where this tab was going when it left to sign in with a provider. The server keeps no path for a
+// second factor or a failed attempt, nor one over 4096 characters, which an app asking for access can exceed.
+export function storePendingReturn(path: string): void {
+  try {
+    sessionStorage.setItem(PENDING_RETURN, JSON.stringify({ path, at: Date.now() }))
+  } catch {
+    // Storage can be blocked; the sign-in then ends on the page the server kept.
+  }
+}
+
+export function pendingReturn(): string | null {
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(PENDING_RETURN) ?? "null") as { path?: unknown; at?: unknown } | null
+    if (!stored || typeof stored.path !== "string" || typeof stored.at !== "number") return null
+    return Math.abs(Date.now() - stored.at) < PENDING_RETURN_MS ? stored.path : null
+  } catch {
+    return null
+  }
+}
+
+export function clearPendingReturn(): void {
+  try {
+    sessionStorage.removeItem(PENDING_RETURN)
+  } catch {
+    // nothing stored
+  }
+}

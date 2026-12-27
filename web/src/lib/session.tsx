@@ -6,7 +6,7 @@ import { createContext, use, useCallback, useEffect, useMemo, useRef, useState, 
 import { api, onApiProblem, rememberCsrfToken } from "./api"
 import type { SessionUser, SessionView, SetupStatusView } from "./api/types"
 import { clearCache } from "./data"
-import { DEFAULT_ROUTE, safeReturnTo } from "./return-to"
+import { DEFAULT_ROUTE, providerReturnTo, safeReturnTo } from "./return-to"
 
 export type SessionState =
   | { status: "loading" }
@@ -21,12 +21,16 @@ interface SessionContextValue {
 
 const SessionContext = createContext<SessionContextValue | null>(null)
 
-export { DEFAULT_ROUTE, safeReturnTo }
+export { DEFAULT_ROUTE, providerReturnTo, safeReturnTo }
 export const TWO_FACTOR_ROUTE = "/account/security" as Route
 
 export function loginRoute(returnTo?: string): Route {
   if (!returnTo || returnTo === DEFAULT_ROUTE || returnTo === "/") return "/login" as Route
   return `/login?return_to=${encodeURIComponent(returnTo)}` as Route
+}
+
+function enrollRoute(returnTo?: string): Route {
+  return `${TWO_FACTOR_ROUTE}?required=1${returnTo ? `&return_to=${encodeURIComponent(returnTo)}` : ""}` as Route
 }
 
 function toState(view: SessionView): SessionState {
@@ -102,8 +106,9 @@ function currentLocation(): string {
 }
 
 // Inside the app: signed-out people go to sign-in (or setup on a fresh install), and an
-// instance that requires 2FA keeps people on the enrollment screen until they add one.
-export function RequireSession({ children, fallback }: { children: ReactNode; fallback: ReactNode }) {
+// instance that requires 2FA keeps people on the enrollment screen until they add one. With
+// `returnAfterEnrolling` that screen then offers the way back here, for a page opened from outside the app.
+export function RequireSession({ children, fallback, returnAfterEnrolling = false }: { children: ReactNode; fallback: ReactNode; returnAfterEnrolling?: boolean }) {
   const { state, refresh } = useSession()
   const router = useRouter()
   const pathname = usePathname()
@@ -125,16 +130,17 @@ export function RequireSession({ children, fallback }: { children: ReactNode; fa
       if (path.startsWith("/auth/")) return
       if (error.status === 401) {
         void refresh()
-      } else if (error.reason === "two_factor_setup_required") {
-        router.push(`${TWO_FACTOR_ROUTE}?required=1` as Route)
+      } else if (error.reason === "two_factor_setup_required" && pathname !== TWO_FACTOR_ROUTE) {
+        // Already enrolling: going there again would drop the way back from the address.
+        router.push(enrollRoute(returnAfterEnrolling ? currentLocation() : undefined))
       }
     })
-  }, [refresh, router])
+  }, [refresh, router, returnAfterEnrolling, pathname])
 
   const mustEnroll = state.status === "signed-in" && state.twoFactorSetupRequired && pathname !== TWO_FACTOR_ROUTE
   useEffect(() => {
-    if (mustEnroll) router.replace(`${TWO_FACTOR_ROUTE}?required=1` as Route)
-  }, [mustEnroll, router])
+    if (mustEnroll) router.replace(enrollRoute(returnAfterEnrolling ? currentLocation() : undefined))
+  }, [mustEnroll, router, returnAfterEnrolling])
 
   if (state.status !== "signed-in" || mustEnroll) return fallback
   return children

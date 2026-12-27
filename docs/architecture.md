@@ -107,6 +107,7 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `http` | axum router and the tower stack: request ID → tracing/metrics → compression → problem+json safety net → panic catcher → security headers → timeout → per-client rate limit (all `/api` traffic except health/ready, including 404s) → body limit |
 | `error` | `ApiError`: every `kubeify_core::Error` → RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`, `instance`, `code`, `errors`, `request_id`); 5xx causes are logged, never returned |
 | `api` | `/api/v1` handlers, registered via `utoipa-axum` so routes and the OpenAPI document come from one declaration |
+| `mcp` | the MCP endpoint (`POST /api/mcp`): JSON-RPC in both protocol eras (`protocol`), the operations read from the OpenAPI document and what is left out (`catalog`), the tools (`tools`), and running a call against the REST routes in-process. See [MCP endpoint](#mcp-endpoint) |
 | `auth` | authentication: the session/API-token middleware (`auth::session::layer`, the producer of `Identity`), first-admin setup, argon2id passwords, TOTP and recovery codes, passkeys (`webauthn-rs`), OAuth/OIDC providers and linking, lockout and brute-force alerts, `admin reset` (see `docs/security.md`) |
 | `actor` | the `Caller` extractor: turns the authenticated `Identity` into an `Actor` with its grants (the authentication hand-off point, below) plus request metadata for auditing |
 | `audit` | `Mutation` (a transaction that can only commit together with an audit entry), redacted diffs, secret-read and system audit helpers, and the `enforce` middleware that flags unaudited mutations |
@@ -361,6 +362,34 @@ through `kubeify-server`'s own dev-dependency), which accepts an
 `x-kubeify-test-user: <user id>` header; `src/lib.rs` refuses to compile
 that feature into an optimized build. `tests/auth.rs` exercises the real
 credentials end to end.
+
+### MCP endpoint
+
+`POST /api/mcp` (`kubeify_server::mcp`) offers the authenticated REST API as
+MCP tools. It has no business logic, permission check or list of endpoints
+of its own:
+
+- **Catalogue.** `api::authenticated_openapi` and
+  `api::authenticated_router` come from the same `OpenApiRouter`, so an
+  operation is offered exactly when its route is served. A new endpoint
+  shows up by itself; one that cannot work over MCP (stream, file, browser
+  session) goes into `catalog::EXCLUDED` with a reason, and unit tests fail
+  until it does. Tools for common work are rows in `tools::COMMON`.
+- **Authentication** is `auth::oauth_server::authenticate_mcp`, before the
+  body is read. The route is outside `auth::session::layer`, which never
+  accepts OAuth access tokens.
+- **A tool call is one in-process request** to the REST router with its
+  audit check (`audit::enforce`). It is built from the catalogue's method
+  and path; each path value is encoded as one segment, so it cannot name
+  another route. It carries the `Identity`, the peer address, the request
+  ID and the headers client addresses and audit entries are read from,
+  never `Authorization`, `Cookie` or an extension of the outer request.
+  Without a `SessionContext`, session-only endpoints refuse.
+- **Time.** The call gets its route's own timeout
+  (`http::request_limit`); the outer request gets the longest of those plus
+  a margin. A client that disconnects cancels the call, as with REST.
+- **Logs.** One line per call: tool, operation ID, status, duration; never
+  arguments. HTTP metrics count the outer request.
 
 ### Authentication data (`20261202130000_authentication.sql`)
 
