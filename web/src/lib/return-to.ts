@@ -35,6 +35,17 @@ export function safeReturnTo(value: string | null | undefined, origin: string = 
   return path as Route
 }
 
+// The longest return path the server keeps while someone signs in with a provider (`safe_return_to` in
+// crates/server/src/auth/oauth.rs); a longer one is dropped whole.
+const PROVIDER_RETURN_MAX = 4096
+
+/** The return path to give a sign-in provider's round trip: the page without its query when the whole is too long. */
+export function providerReturnTo(path: Route): Route {
+  if (path.length <= PROVIDER_RETURN_MAX) return path
+  const page = path.split(/[?#]/)[0] ?? ""
+  return page && page.length <= PROVIDER_RETURN_MAX ? (page as Route) : DEFAULT_ROUTE
+}
+
 function currentOrigin(): string {
   return typeof location === "undefined" ? "http://localhost" : location.origin
 }

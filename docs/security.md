@@ -1425,9 +1425,84 @@ decides. Everything below produces that identity.
   its customers' domains (`custom_hostname:manage`): leaked, it can add or
   remove that app's customer domains (within the caps) and nothing else.
 
+### Connected apps: OAuth for the MCP endpoint
+
+Kubeify is the OAuth 2.1 authorization server of its own MCP endpoint
+(`POST /api/mcp`), so an MCP client gets access through a consent page
+instead of a copied API token. Code: `auth::oauth_server`.
+
+- **A grant is an API token.** Approving creates an `api_tokens` row with
+  the permissions the user chose (1–365 days) whose secret nobody receives;
+  everything above applies to it: the same re-authentication, no
+  permission the user does not hold, the same mail, notification and audit
+  event, intersection with the user's grants at each request, listed and
+  revoked under `/me/tokens` (as `connected_app`), ended by a password
+  reset, `admin reset` and "sign out everywhere" with tokens. What the app
+  asks for (`scope`) only preselects permissions on the page, and never
+  those that show secrets or cover the whole instance: anyone can write a
+  link that asks for them. Permissions inside projects bring
+  `project:read` (and `resource:read`) with them, ticked and named as
+  added, because projects do not exist for a token without it.
+- **The MCP endpoint takes bearer tokens only**: an API token (`kbt_...`)
+  or an OAuth access token (`kba_...`), never the session cookie (it has
+  no CSRF protection). Access tokens work nowhere else: the REST API
+  answers them with `401` (`reason: invalid_token`), and each carries the
+  MCP URL it was issued for, which must still be one of this instance's
+  (`server.public_base_url` or the panel domain). Mandatory 2FA applies as
+  for API tokens (`403`). Endpoints that need a browser session stay out
+  of reach.
+- **Codes and tokens** are 256 random bits, stored as SHA-256. The
+  authorization code (`kbo_...`) lives 2 minutes and works once; an access
+  token 1 hour; the refresh token (`kbf_...`) until the grant ends, and is
+  replaced at every use. **Reuse ends the grant**: a code redeemed a second
+  time, or a refresh token used again more than 30 seconds after its first
+  use (parallel refreshes of one app are fine), means there is a copy.
+  Redemption, rotation and revocation lock the grant first, so concurrent
+  requests cannot both succeed, and the revocation is committed although
+  the request fails (`api_token.revoke` by `system`, with the reason).
+  A code presented without the right PKCE verifier changes nothing, so
+  somebody who only saw a code cannot disconnect the app.
+- **Clients are public**: there are no client secrets. A code is bound to
+  the client ID, the exact redirect URI and a PKCE challenge (S256 only,
+  mandatory; compared in constant time). Every authorization response
+  carries `iss` (RFC 9207).
+- **Redirect URIs** are `https`, `http` to `localhost`, `127.0.0.1` or
+  `[::1]` (any port, RFC 8252), or an app's own scheme (`cursor`,
+  `vscode`, `vscode-insiders`, `windsurf`, or a reverse-domain name), with
+  no fragment or sign-in details, and must match a registered one exactly.
+  An invalid request is answered with an error and **never a redirect**, so
+  the consent page is no open redirector. Approving and denying validate
+  the whole request again and trust nothing from the check.
+- **Who the app is** is its own claim. A client ID is either the `https`
+  URL of a metadata document (the page shows its host), or comes from open
+  registration (`POST /api/oauth/register`), which stores nothing: the ID
+  *is* the registered name and redirect URIs (`kbd_` + base64url, at most
+  2 KiB), checked again at every use. It is not signed, because registration
+  is open and grants nothing: a hand-made ID is worth the same. Names lose
+  control, invisible and text-direction characters. What a user should
+  look at is where the authorization goes, which the page shows.
+- **Metadata documents** are fetched only for a signed-in user's request,
+  over `https` on port 443, through the SSRF guard of the other
+  user-supplied addresses (no private, metadata or own address, connection
+  to the checked addresses only, no proxy, no redirects, 5 seconds,
+  64 KiB); the reason of a failure is logged, not shown.
+- The token, revocation and registration endpoints read parameters from the
+  body only, refuse repeated ones, and have the sign-in routes' rate limit.
+  Revoking either token (RFC 7009) disconnects the app.
+- Housekeeping deletes expired access tokens and the tokens of ended
+  grants, and ends grants whose code was never redeemed. Used refresh
+  tokens stay (hashed) until the grant ends, to notice reuse.
+
+Residual: any app on the user's computer can claim a `localhost` redirect
+or register an app scheme, and a name proves nothing; the consent page
+warns about both, and the grant can do no more than was ticked. The page
+also names the site a remote app sends the access to, since a link to it can
+come from anyone.
+
 ### Abuse protection
 
-- **Rate limits**: sign-in, sign-up, setup, recovery and OAuth routes have
+- **Rate limits**: sign-in, sign-up, setup, recovery and OAuth routes
+  (sign-in providers' and connected apps') have
   an extra per-client limit (`auth.rate_limit.per_minute` 20, burst 10) on
   top of the general one.
 - **Lockout with backoff** (counters in Postgres, shared by all

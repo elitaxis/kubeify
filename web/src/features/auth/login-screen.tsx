@@ -13,8 +13,8 @@ import { api, ApiError } from "@/lib/api"
 import { errorMessage, reasonMessage } from "@/lib/api/messages"
 import type { PasskeyOptions, SignInOptions, SignInResponse } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
-import { useLocationParams } from "@/lib/location"
-import { DEFAULT_ROUTE, safeReturnTo, useSession } from "@/lib/session"
+import { clearPendingReturn, pendingReturn, storePendingReturn, useLocationParams } from "@/lib/location"
+import { DEFAULT_ROUTE, providerReturnTo, safeReturnTo, useSession } from "@/lib/session"
 import { conditionalMediationAvailable, getPasskey, PasskeyCancelled, passkeysSupported } from "@/lib/webauthn"
 import { BarTrail, PasswordInput } from "./auth-controls"
 import { AuthHeading, FormError, authStyles as styles, useInstanceHost } from "./auth-frame"
@@ -39,8 +39,9 @@ export function LoginScreen() {
   const router = useRouter()
   const { refresh } = useSession()
   const { query, ready } = useLocationParams()
-  const returnTo = safeReturnTo(query.get("return_to"))
   const oauthError = query.get("error")
+  // A failed provider sign-in comes back without the return path.
+  const returnTo = safeReturnTo(query.get("return_to") ?? (oauthError ? pendingReturn() : null))
   const options = useApi<SignInOptions>("/auth/providers")
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
@@ -59,6 +60,8 @@ export function LoginScreen() {
 
   const finish = async (response: SignInResponse) => {
     if ("mfa_token" in response) {
+      // The second step falls back to a provider sign-in's return path; this one isn't that.
+      if (returnTo === DEFAULT_ROUTE) clearPendingReturn()
       router.push(mfaRoute(response, returnTo))
       return
     }
@@ -221,7 +224,11 @@ export function LoginScreen() {
               <ProviderButton
                 key={provider.slug}
                 provider={provider}
-                onStart={() => startOAuth(provider.slug, { mode: "login", return_to: returnTo }).catch((caught) => setError(errorMessage(caught)))}
+                onStart={() => {
+                  if (returnTo === DEFAULT_ROUTE) clearPendingReturn()
+                  else storePendingReturn(returnTo)
+                  return startOAuth(provider.slug, { mode: "login", return_to: providerReturnTo(returnTo) }).catch((caught) => setError(errorMessage(caught)))
+                }}
               />
             ))}
           </div>

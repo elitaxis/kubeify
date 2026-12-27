@@ -637,6 +637,11 @@ pub struct Started {
     pub binding_cookie: HeaderValue,
 }
 
+/// Longest return path kept. The consent page's (an OAuth authorization
+/// request with a client ID of up to 2 KiB) is the long one; it is stored
+/// in the flow's JSON state, which has no limit of its own.
+const MAX_RETURN_TO: usize = 4096;
+
 /// A safe in-app return path (`/...`, not `//...`), else `/`.
 #[must_use]
 pub fn safe_return_to(s: Option<&str>) -> String {
@@ -645,7 +650,7 @@ pub fn safe_return_to(s: Option<&str>) -> String {
             if p.starts_with('/')
                 && !p.starts_with("//")
                 && !p.starts_with("/\\")
-                && p.len() <= 512
+                && p.len() <= MAX_RETURN_TO
                 && !p.chars().any(|c| c.is_control() || c == '\\') =>
         {
             p.to_owned()
@@ -1838,6 +1843,11 @@ mod tests {
             assert_eq!(safe_return_to(Some(bad)), "/", "{bad}");
         }
         assert_eq!(safe_return_to(None), "/");
+        // The consent page's long query survives a provider sign-in.
+        let consent = format!("/oauth/authorize?client_id={}", "a".repeat(3000));
+        assert_eq!(safe_return_to(Some(&consent)), consent);
+        let long = format!("/{}", "a".repeat(MAX_RETURN_TO));
+        assert_eq!(safe_return_to(Some(&long)), "/");
     }
 
     #[test]

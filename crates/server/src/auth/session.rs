@@ -11,7 +11,9 @@
 //!    non-browser clients send no `Origin`.
 //! 2. **`Authorization: Bearer kbt_...`**: an API token. Valid →
 //!    [`Identity::ApiToken`] with the token's scopes; present but invalid,
-//!    expired or revoked → `401` (reason `invalid_token`).
+//!    expired or revoked → `401` (reason `invalid_token`). OAuth access
+//!    tokens (`kba_...`) are refused the same way: they are for the MCP
+//!    endpoint only (`super::oauth_server::authenticate_mcp`).
 //! 3. **Session cookie**: valid → [`Identity::User`] plus a
 //!    [`SessionContext`]. Unsafe requests must carry the session's CSRF
 //!    token in `X-CSRF-Token` (`403`, reason `csrf`). Activity slides the
@@ -95,7 +97,8 @@ fn reject(code: ErrorCode, detail: &str, reason: &str) -> Response {
     super::with_reason(ApiError::new(code, detail), reason).into_response()
 }
 
-fn peer_ip(req: &Request, state: &AppState) -> Option<IpAddr> {
+/// The client's address (through trusted proxies).
+pub(crate) fn peer_ip(req: &Request, state: &AppState) -> Option<IpAddr> {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -109,7 +112,9 @@ fn peer_ip(req: &Request, state: &AppState) -> Option<IpAddr> {
     (ip != IpAddr::V4(Ipv4Addr::UNSPECIFIED)).then_some(ip)
 }
 
-fn bearer(headers: &HeaderMap) -> Option<Result<String, ()>> {
+/// The `Authorization: Bearer` credential; `Some(Err)` for a header that is
+/// not one.
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<Result<String, ()>> {
     let v = headers.get(header::AUTHORIZATION)?;
     let parsed = v
         .to_str()
@@ -140,6 +145,86 @@ pub fn token_scopes(permissions: &[String], instance: &[String]) -> TokenScopes 
     }
 }
 
+/// Why a token does not authenticate a request.
+#[derive(Debug)]
+pub(crate) enum TokenRefusal {
+    /// Unknown, expired or revoked, or the user is not active.
+    Invalid,
+    /// Two-factor authentication is mandatory and the user has none
+    /// (applies to tokens too: they work again once the user enrolls).
+    TwoFactor,
+    /// The check itself failed.
+    Failed(ApiError),
+}
+
+impl From<kubeify_db::DbError> for TokenRefusal {
+    fn from(e: kubeify_db::DbError) -> Self {
+        Self::Failed(e.into())
+    }
+}
+
+impl TokenRefusal {
+    /// The refusal as a problem response.
+    pub(crate) fn into_response(self) -> Response {
+        match self {
+            Self::Invalid => reject(
+                ErrorCode::Unauthenticated,
+                "The API token is invalid, expired or revoked.",
+                "invalid_token",
+            ),
+            Self::TwoFactor => reject(
+                ErrorCode::PermissionDenied,
+                "This Kubeify requires two-factor authentication. The token owner must add an authenticator app or passkey before using the token.",
+                "two_factor_setup_required",
+            ),
+            Self::Failed(e) => e.into_response(),
+        }
+    }
+}
+
+/// Authenticates an API token (`kbt_...`): the caller it stands for.
+pub(crate) async fn authenticate_api_token(
+    state: &AppState,
+    token: &str,
+    ip: Option<IpAddr>,
+) -> Result<Identity, TokenRefusal> {
+    if !tokens::has_shape(token, tokens::API_TOKEN) {
+        return Err(TokenRefusal::Invalid);
+    }
+    let row = db::lookup_api_token(&state.pool, &tokens::hash(token))
+        .await?
+        .ok_or(TokenRefusal::Invalid)?;
+    admit_token(state, &row, ip).await
+}
+
+/// The rules every looked-up (live) token row passes, an API token's own
+/// and the one behind an OAuth access token: mandatory two-factor, then the
+/// use is recorded.
+pub(crate) async fn admit_token(
+    state: &AppState,
+    row: &db::ApiTokenRow,
+    ip: Option<IpAddr>,
+) -> Result<Identity, TokenRefusal> {
+    if db::two_factor_setup_required(&state.pool, row.user_id).await? {
+        return Err(TokenRefusal::TwoFactor);
+    }
+    // At most one write a minute (the statement checks again).
+    let recent = row
+        .last_used_at
+        .is_some_and(|t| OffsetDateTime::now_utc() - t < time::Duration::MINUTE);
+    if !recent && let Err(e) = db::api_token_used(&state.pool, row.id, ip).await {
+        tracing::warn!(error = %e, "cannot record API token use");
+    }
+    Ok(Identity::ApiToken {
+        token_id: row.id,
+        user_id: row.user_id,
+        scopes: TokenScopes {
+            resource: row.resource_id,
+            ..token_scopes(&row.permissions, &row.instance_permissions)
+        },
+    })
+}
+
 /// The authentication middleware (see module docs).
 pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
@@ -159,49 +244,17 @@ pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) 
     let ip = peer_ip(&req, &state);
 
     if let Some(parsed) = bearer(req.headers()) {
-        let invalid = || {
-            reject(
-                ErrorCode::Unauthenticated,
-                "The API token is invalid, expired or revoked.",
-                "invalid_token",
-            )
+        let authenticated = match parsed {
+            Ok(token) => authenticate_api_token(&state, &token, ip).await,
+            Err(()) => Err(TokenRefusal::Invalid),
         };
-        let Ok(token) = parsed else {
-            return invalid();
-        };
-        if !tokens::has_shape(&token, tokens::API_TOKEN) {
-            return invalid();
-        }
-        let row = match db::lookup_api_token(&state.pool, &tokens::hash(&token)).await {
-            Ok(Some(row)) => row,
-            Ok(None) => return invalid(),
-            Err(e) => return ApiError::from(e).into_response(),
-        };
-        // Mandatory 2FA applies to API tokens too: a user who has not
-        // enrolled cannot use the API by token until they do.
-        match db::two_factor_setup_required(&state.pool, row.user_id).await {
-            Ok(false) => {}
-            Ok(true) => {
-                return reject(
-                    ErrorCode::PermissionDenied,
-                    "This Kubeify requires two-factor authentication. The token owner must add an authenticator app or passkey before using the token.",
-                    "two_factor_setup_required",
-                );
+        return match authenticated {
+            Ok(identity) => {
+                req.extensions_mut().insert(identity);
+                next.run(req).await
             }
-            Err(e) => return ApiError::from(e).into_response(),
-        }
-        if let Err(e) = db::api_token_used(&state.pool, row.id, ip).await {
-            tracing::warn!(error = %e, "cannot record API token use");
-        }
-        req.extensions_mut().insert(Identity::ApiToken {
-            token_id: row.id,
-            user_id: row.user_id,
-            scopes: TokenScopes {
-                resource: row.resource_id,
-                ..token_scopes(&row.permissions, &row.instance_permissions)
-            },
-        });
-        return next.run(req).await;
+            Err(refusal) => refusal.into_response(),
+        };
     }
 
     if let Some(token) = cookies::read(req.headers(), state.auth.cookies.session)

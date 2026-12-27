@@ -18,7 +18,8 @@
 //!    Docker prune routes wait on an agent listing or changing the whole
 //!    daemon and get [`DOCKER_PRUNE_REQUEST_TIMEOUT`] instead; source
 //!    detection fetches a repository and runs Railpack on a builder and
-//!    gets [`DETECT_REQUEST_TIMEOUT`].
+//!    gets [`DETECT_REQUEST_TIMEOUT`]. An MCP request runs one API call
+//!    with that call's own limit, so it gets a little more than the longest.
 //! 8. **rate limit** — every request under `/api` (including unmatched
 //!    paths answered by the 404 fallback) except health/readiness.
 //! 9. **body limit** — `server.body_limit`, then 413 (the GitHub webhook
@@ -57,6 +58,12 @@ use crate::state::AppState;
 /// The request ID header.
 pub const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
+/// Marks an error response (response extension) whose body is already in the
+/// format its protocol prescribes, e.g. OAuth's `{error, error_description}`:
+/// [`problem_safety_net`] leaves it alone.
+#[derive(Debug, Clone, Copy)]
+pub struct RawError;
+
 /// The request ID of the current request (request extension).
 #[derive(Debug, Clone)]
 pub struct RequestId(pub String);
@@ -78,9 +85,11 @@ pub fn router(state: AppState) -> Router {
     if let Some(limiter) = state.auth.limiter.clone() {
         auth_routes = auth_routes.layer(middleware::from_fn_with_state(limiter, rate_limit::layer));
     }
-    let mut api_routes = api::public_router()
-        .merge(auth_routes)
-        .merge(api::authenticated_router().layer(middleware::from_fn(crate::audit::enforce)));
+    let authenticated =
+        api::authenticated_router().layer(middleware::from_fn(crate::audit::enforce));
+    // The same routes, called in-process by MCP tools.
+    let mcp = crate::mcp::Mcp::new(&state, authenticated.clone());
+    let mut api_routes = api::public_router().merge(auth_routes).merge(authenticated);
     if cfg.dev_endpoints {
         api_routes = api_routes.merge(api::dev_router());
     }
@@ -133,6 +142,25 @@ pub fn router(state: AppState) -> Router {
     if state.config.telemetry.metrics {
         root = root.route("/metrics", get(api::system::metrics));
     }
+    // OAuth for the MCP endpoint: discovery documents, and the endpoints
+    // apps call without a session (behind the stricter auth limit).
+    let mut oauth_routes = api::oauth_server::client_router();
+    if let Some(limiter) = state.auth.limiter.clone() {
+        oauth_routes =
+            oauth_routes.layer(middleware::from_fn_with_state(limiter, rate_limit::layer));
+    }
+    root = root
+        .merge(api::oauth_server::discovery_router())
+        .merge(oauth_routes)
+        // The MCP endpoint. Not behind `auth::session::layer`: it takes
+        // OAuth access tokens too, and never the session cookie.
+        .route(
+            crate::mcp::PATH,
+            axum::routing::post(move |req: Request| {
+                let mcp = mcp.clone();
+                async move { mcp.handle(req).await }
+            }),
+        );
 
     let stack = ServiceBuilder::new()
         .layer(middleware::from_fn(request_id))
@@ -341,8 +369,11 @@ pub async fn problem_safety_net(req: Request, next: Next) -> Response {
     if !(status.is_client_error() || status.is_server_error()) {
         return response;
     }
-    // The dashboard's own 404 page (HTML) and missing-file answers.
-    if response.extensions().get::<ui::UiResponse>().is_some() {
+    // The dashboard's own 404 page (HTML) and missing-file answers, and
+    // errors in another protocol's format.
+    if response.extensions().get::<ui::UiResponse>().is_some()
+        || response.extensions().get::<RawError>().is_some()
+    {
         return response;
     }
     let is_problem = response
@@ -403,10 +434,21 @@ pub const DETECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
 /// tool call of the reply (`api::chat::REPLY_DEADLINE`) plus saving it.
 pub const CHAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// What an MCP request gets on top of the longest API call it can make, so
+/// that the call's own timeout is what the client hears about.
+const MCP_MARGIN: Duration = Duration::from_secs(10);
+
 /// The timeout of one request: `server.request_timeout`, or longer for
-/// Docker prune, AI tool calls and source detection (never shorter).
-fn request_limit(method: &http::Method, path: &str, default: Duration) -> Duration {
+/// Docker prune, AI tool calls, source detection and MCP (never shorter).
+pub(crate) fn request_limit(method: &http::Method, path: &str, default: Duration) -> Duration {
     let post = *method == http::Method::POST;
+    if post && path == crate::mcp::PATH {
+        return default
+            .max(CHAT_REQUEST_TIMEOUT)
+            .max(DOCKER_PRUNE_REQUEST_TIMEOUT)
+            .max(DETECT_REQUEST_TIMEOUT)
+            + MCP_MARGIN;
+    }
     let prune = post
         && path.starts_with("/api/v1/servers/")
         && (path.ends_with("/docker/prune/plan") || path.ends_with("/docker/prune"))
@@ -430,7 +472,8 @@ fn request_limit(method: &http::Method, path: &str, default: Duration) -> Durati
     }
 }
 
-fn panic_response(payload: Box<dyn Any + Send + 'static>) -> Response {
+/// The generic `500` for a panicking handler.
+pub(crate) fn panic_response(payload: Box<dyn Any + Send + 'static>) -> Response {
     let message = payload
         .downcast_ref::<&str>()
         .map(|s| (*s).to_owned())
@@ -482,6 +525,19 @@ mod tests {
             crate::api::detect::detect_time(Duration::from_secs(3600)),
             crate::api::detect::MAX_DETECT_TIME
         );
+    }
+
+    #[test]
+    fn mcp_outlasts_every_call_it_makes() {
+        use super::{DETECT_REQUEST_TIMEOUT, request_limit};
+        use http::Method;
+        use std::time::Duration;
+        for default in [Duration::from_secs(30), Duration::from_secs(900)] {
+            let outer = request_limit(&Method::POST, crate::mcp::PATH, default);
+            assert!(outer > default.max(DETECT_REQUEST_TIMEOUT));
+        }
+        let d = Duration::from_secs(30);
+        assert_eq!(request_limit(&Method::GET, crate::mcp::PATH, d), d);
     }
 
     #[test]

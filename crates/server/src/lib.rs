@@ -16,6 +16,8 @@
 //! - [`auth`]: authentication: sessions, API tokens, passwords, TOTP,
 //!   passkeys, OAuth/OIDC, first-admin setup, lockout, admin reset.
 //! - [`secrets`]: envelope encryption (master key → data keys → secrets).
+//! - [`mcp`]: the Model Context Protocol endpoint (`POST /api/mcp`): the
+//!   authenticated REST API as tools for AI assistants.
 //! - [`mail`]: mail providers (SMTP, Resend), templates and the send job.
 //! - [`tenancy`]: first-owner bootstrap, invite acceptance, purges.
 //! - [`ca`]: the internal Kubeify CA (root, intermediate, node and listener
@@ -69,6 +71,7 @@ pub mod kms;
 pub mod kube_access;
 pub mod mail;
 pub mod maintenance;
+pub mod mcp;
 pub mod metrics;
 pub mod notify;
 pub mod ops;

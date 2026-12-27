@@ -161,7 +161,7 @@ pub async fn list_server_containers(
     caller: Caller,
     ApiPath(server_id): ApiPath<Uuid>,
 ) -> Result<Json<ServerContainers>, ApiError> {
-    authorize_pool_read(&caller.actor).map_err(|d| ApiError::from(CoreError::from(d)))?;
+    authorize_pool_read(&caller.actor).map_err(crate::actor::refusal)?;
     let pool_admin = caller
         .authorize_instance(kubeify_core::authz::InstancePermission::Servers)
         .is_ok();

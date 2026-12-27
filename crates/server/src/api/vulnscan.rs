@@ -12,7 +12,7 @@ use axum::extract::State;
 use http::StatusCode;
 use kubeify_core::authz::{InstancePermission, Permission, authorize_pool_read};
 use kubeify_core::vulnscan::{Counts, Finding, Summary};
-use kubeify_core::{EnvironmentId, Error as CoreError, ResourceId};
+use kubeify_core::{EnvironmentId, ResourceId};
 use kubeify_db::vulnscan as db;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,7 +54,7 @@ pub async fn get_policy(
     State(state): State<AppState>,
     caller: Caller,
 ) -> Result<Json<PolicyView>, ApiError> {
-    authorize_pool_read(&caller.actor).map_err(|d| ApiError::from(CoreError::from(d)))?;
+    authorize_pool_read(&caller.actor).map_err(crate::actor::refusal)?;
     let p = db::policy(&state.pool).await?;
     Ok(Json(PolicyView {
         enabled: p.enabled,

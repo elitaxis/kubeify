@@ -11805,14 +11805,11 @@
         "parameters": [
           {
             "name": "version",
-            "in": "path",
+            "in": "query",
             "description": "Target version (default: the newest offered release).",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -13855,7 +13852,7 @@
         "tags": [
           "account"
         ],
-        "summary": "The caller's API tokens.",
+        "summary": "The caller's API tokens, including those of apps connected through OAuth.",
         "operationId": "listApiTokens",
         "responses": {
           "200": {
@@ -14818,6 +14815,139 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NotificationCatalog"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/oauth/authorize": {
+      "post": {
+        "tags": [
+          "account"
+        ],
+        "summary": "Connects an app: gives it the chosen permissions until the chosen date\nand returns where to send the browser. The connection is an API token of\nthe caller (listed and revoked under `/me/tokens`) and needs what\ncreating one does: re-authentication (current password or TOTP code, or\na sign-in within the last 10 minutes) and only permissions the caller\nholds. The user is notified by email.",
+        "operationId": "approveOauthRequest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveOauthRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Connected.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OauthRedirect"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Re-authentication failed or required.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request or input (including `permission_not_held`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/oauth/authorize/check": {
+      "post": {
+        "tags": [
+          "account"
+        ],
+        "summary": "Checks an app's authorization request (OAuth, for the MCP endpoint) and\ndescribes it for the consent page. Never redirect on an error: an\ninvalid request may name any address.",
+        "operationId": "checkOauthRequest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OauthRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The request is valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OauthRequestView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is invalid (`detail` says why).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/oauth/authorize/deny": {
+      "post": {
+        "tags": [
+          "account"
+        ],
+        "summary": "Declines an app's request: returns where to send the browser so the app\nlearns of it.",
+        "operationId": "denyOauthRequest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OauthRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Declined.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OauthRedirect"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is invalid (`detail` says why).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -28526,6 +28656,17 @@
           "created_at"
         ],
         "properties": {
+          "connected_app": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConnectedApp",
+                "description": "The app this token stands for, connected through OAuth: revoking the\ntoken disconnects it. `null` for a token made by hand."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -28626,6 +28767,67 @@
             "description": "User (email at the time)."
           }
         }
+      },
+      "ApproveOauthRequest": {
+        "type": "object",
+        "description": "Approve an app's authorization request.",
+        "required": [
+          "request",
+          "expires_in_days"
+        ],
+        "properties": {
+          "current_password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Re-authentication: the current password (not needed within 10\nminutes of signing in)."
+          },
+          "expires_in_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How long the app stays connected, in days (1–365).",
+            "minimum": 0
+          },
+          "instance_permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Instance permission strings the app gets (instance admins only)."
+          },
+          "passkey": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasskeyProof",
+                "description": "Re-authentication: a passkey assertion (start with\n`POST /me/reauth/passkey`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Org permission strings the app gets (see `GET /permissions`)."
+          },
+          "request": {
+            "$ref": "#/components/schemas/OauthRequest",
+            "description": "The app's request."
+          },
+          "totp_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Re-authentication: a current TOTP code."
+          }
+        },
+        "additionalProperties": false
       },
       "ArtifactView": {
         "type": "object",
@@ -33258,6 +33460,24 @@
           }
         },
         "additionalProperties": false
+      },
+      "ConnectedApp": {
+        "type": "object",
+        "description": "An app connected to the account through OAuth (an MCP client).",
+        "required": [
+          "client_id",
+          "redirect_host"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string",
+            "description": "The app's client ID."
+          },
+          "redirect_host": {
+            "type": "string",
+            "description": "Where the app received its authorization: a host, or `scheme:` for an\napp opened by its own link type."
+          }
+        }
       },
       "ConnectionInfo": {
         "type": "object",
@@ -44981,6 +45201,120 @@
           "authorize_url": {
             "type": "string",
             "description": "Set `window.location` to this URL."
+          }
+        }
+      },
+      "OauthRedirect": {
+        "type": "object",
+        "description": "Where to send the browser.",
+        "required": [
+          "redirect_url"
+        ],
+        "properties": {
+          "redirect_url": {
+            "type": "string",
+            "description": "Set `window.location` to this URL (it carries the answer for the\napp)."
+          }
+        }
+      },
+      "OauthRequest": {
+        "type": "object",
+        "description": "An app's authorization request: the query parameters the consent page\nwas opened with.",
+        "required": [
+          "client_id",
+          "redirect_uri",
+          "response_type",
+          "code_challenge",
+          "code_challenge_method"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string",
+            "description": "Client ID."
+          },
+          "code_challenge": {
+            "type": "string",
+            "description": "PKCE challenge."
+          },
+          "code_challenge_method": {
+            "type": "string",
+            "description": "Must be `S256`."
+          },
+          "redirect_uri": {
+            "type": "string",
+            "description": "Where to send the browser afterwards."
+          },
+          "resource": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The MCP URL the app wants to use (default: this Kubeify's)."
+          },
+          "response_type": {
+            "type": "string",
+            "description": "Must be `code`."
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Permissions the app asks for, separated by spaces (unknown ones are\nignored). They only preselect: the user decides."
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Passed back to the app unchanged."
+          }
+        },
+        "additionalProperties": false
+      },
+      "OauthRequestView": {
+        "type": "object",
+        "description": "What the consent page shows about an app's request. Name, permissions\nand addresses are the app's own claims.",
+        "required": [
+          "client_name",
+          "redirect_host",
+          "redirect_loopback",
+          "requested_permissions",
+          "requested_instance_permissions"
+        ],
+        "properties": {
+          "client_host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host that published the app's details (`null`: the app only\nregistered itself, so nothing vouches for its name)."
+          },
+          "client_name": {
+            "type": "string",
+            "description": "What the app calls itself."
+          },
+          "redirect_host": {
+            "type": "string",
+            "description": "Where the authorization goes: a host, or `scheme:` for an app opened\nby its own link type."
+          },
+          "redirect_loopback": {
+            "type": "boolean",
+            "description": "The authorization goes to an app on the user's own computer."
+          },
+          "requested_instance_permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Instance permissions the app asks for."
+          },
+          "requested_permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Org permissions the app asks for."
           }
         }
       },

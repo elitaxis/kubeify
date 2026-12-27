@@ -804,11 +804,17 @@ fn server_pool_reads() {
     assert!(
         authorize_pool_read(&token(PermissionSet::from_slice(&[Permission::ServerRead]))).is_ok()
     );
-    assert!(
+    assert_eq!(
         authorize_pool_read(&token(PermissionSet::from_slice(&[
             Permission::ProjectRead
         ])))
-        .is_err()
+        .unwrap_err()
+        .reason,
+        DenyReason::TokenScope
+    );
+    assert_eq!(
+        authorize_pool_read(&project_only).unwrap_err().reason,
+        DenyReason::NotGranted
     );
     assert!(authorize_pool_read(&Actor::system()).is_ok());
 }

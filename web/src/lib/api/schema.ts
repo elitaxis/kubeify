@@ -4141,7 +4141,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The caller's API tokens. */
+        /** The caller's API tokens, including those of apps connected through OAuth. */
         get: operations["listApiTokens"];
         put?: never;
         /**
@@ -4352,6 +4352,71 @@ export interface paths {
         get: operations["notificationCatalog"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/oauth/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Connects an app: gives it the chosen permissions until the chosen date
+         *     and returns where to send the browser. The connection is an API token of
+         *     the caller (listed and revoked under `/me/tokens`) and needs what
+         *     creating one does: re-authentication (current password or TOTP code, or
+         *     a sign-in within the last 10 minutes) and only permissions the caller
+         *     holds. The user is notified by email.
+         */
+        post: operations["approveOauthRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/oauth/authorize/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Checks an app's authorization request (OAuth, for the MCP endpoint) and
+         *     describes it for the consent page. Never redirect on an error: an
+         *     invalid request may name any address.
+         */
+        post: operations["checkOauthRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/oauth/authorize/deny": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Declines an app's request: returns where to send the browser so the app
+         *     learns of it.
+         */
+        post: operations["denyOauthRequest"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7883,6 +7948,7 @@ export interface components {
         };
         /** @description An API token (the secret is never returned after creation). */
         ApiTokenView: {
+            connected_app?: components["schemas"]["ConnectedApp"] | null;
             /**
              * Format: date-time
              * @description Created.
@@ -7940,6 +8006,29 @@ export interface components {
             user_id: string;
             /** @description User (email at the time). */
             user_label: string;
+        };
+        /** @description Approve an app's authorization request. */
+        ApproveOauthRequest: {
+            /**
+             * Format: password
+             * @description Re-authentication: the current password (not needed within 10
+             *     minutes of signing in).
+             */
+            current_password?: string | null;
+            /**
+             * Format: int32
+             * @description How long the app stays connected, in days (1–365).
+             */
+            expires_in_days: number;
+            /** @description Instance permission strings the app gets (instance admins only). */
+            instance_permissions?: string[];
+            passkey?: components["schemas"]["PasskeyProof"] | null;
+            /** @description Org permission strings the app gets (see `GET /permissions`). */
+            permissions?: string[];
+            /** @description The app's request. */
+            request: components["schemas"]["OauthRequest"];
+            /** @description Re-authentication: a current TOTP code. */
+            totp_code?: string | null;
         };
         /** @description One artifact of a backup. */
         ArtifactView: {
@@ -10095,6 +10184,16 @@ export interface components {
         ConfirmRequest: {
             /** @description Must equal the slug of the resource being deleted. */
             confirm: string;
+        };
+        /** @description An app connected to the account through OAuth (an MCP client). */
+        ConnectedApp: {
+            /** @description The app's client ID. */
+            client_id: string;
+            /**
+             * @description Where the app received its authorization: a host, or `scheme:` for an
+             *     app opened by its own link type.
+             */
+            redirect_host: string;
         };
         /** @description Connection information. */
         ConnectionInfo: {
@@ -15812,6 +15911,63 @@ export interface components {
             /** @description Set `window.location` to this URL. */
             authorize_url: string;
         };
+        /** @description Where to send the browser. */
+        OauthRedirect: {
+            /**
+             * @description Set `window.location` to this URL (it carries the answer for the
+             *     app).
+             */
+            redirect_url: string;
+        };
+        /**
+         * @description An app's authorization request: the query parameters the consent page
+         *     was opened with.
+         */
+        OauthRequest: {
+            /** @description Client ID. */
+            client_id: string;
+            /** @description PKCE challenge. */
+            code_challenge: string;
+            /** @description Must be `S256`. */
+            code_challenge_method: string;
+            /** @description Where to send the browser afterwards. */
+            redirect_uri: string;
+            /** @description The MCP URL the app wants to use (default: this Kubeify's). */
+            resource?: string | null;
+            /** @description Must be `code`. */
+            response_type: string;
+            /**
+             * @description Permissions the app asks for, separated by spaces (unknown ones are
+             *     ignored). They only preselect: the user decides.
+             */
+            scope?: string | null;
+            /** @description Passed back to the app unchanged. */
+            state?: string | null;
+        };
+        /**
+         * @description What the consent page shows about an app's request. Name, permissions
+         *     and addresses are the app's own claims.
+         */
+        OauthRequestView: {
+            /**
+             * @description The host that published the app's details (`null`: the app only
+             *     registered itself, so nothing vouches for its name).
+             */
+            client_host?: string | null;
+            /** @description What the app calls itself. */
+            client_name: string;
+            /**
+             * @description Where the authorization goes: a host, or `scheme:` for an app opened
+             *     by its own link type.
+             */
+            redirect_host: string;
+            /** @description The authorization goes to an app on the user's own computer. */
+            redirect_loopback: boolean;
+            /** @description Instance permissions the app asks for. */
+            requested_instance_permissions: string[];
+            /** @description Org permissions the app asks for. */
+            requested_permissions: string[];
+        };
         /** @description A queued operation. */
         OperationAccepted: {
             /**
@@ -20699,6 +20855,7 @@ export type SchemaAgentVersionView = components['schemas']['AgentVersionView'];
 export type SchemaAllowedSources = components['schemas']['AllowedSources'];
 export type SchemaApiTokenView = components['schemas']['ApiTokenView'];
 export type SchemaApprovalView = components['schemas']['ApprovalView'];
+export type SchemaApproveOauthRequest = components['schemas']['ApproveOauthRequest'];
 export type SchemaArtifactView = components['schemas']['ArtifactView'];
 export type SchemaAttachGroupsRequest = components['schemas']['AttachGroupsRequest'];
 export type SchemaAttachRequest = components['schemas']['AttachRequest'];
@@ -20824,6 +20981,7 @@ export type SchemaComposeValidateRequest = components['schemas']['ComposeValidat
 export type SchemaComposeValidation = components['schemas']['ComposeValidation'];
 export type SchemaConcurrency = components['schemas']['Concurrency'];
 export type SchemaConfirmRequest = components['schemas']['ConfirmRequest'];
+export type SchemaConnectedApp = components['schemas']['ConnectedApp'];
 export type SchemaConnectionInfo = components['schemas']['ConnectionInfo'];
 export type SchemaContainerActionRequest = components['schemas']['ContainerActionRequest'];
 export type SchemaContainerActionResult = components['schemas']['ContainerActionResult'];
@@ -21117,6 +21275,9 @@ export type SchemaNotificationSeverity = components['schemas']['NotificationSeve
 export type SchemaNotificationTestResult = components['schemas']['NotificationTestResult'];
 export type SchemaOAuthStartRequest = components['schemas']['OAuthStartRequest'];
 export type SchemaOAuthStartResponse = components['schemas']['OAuthStartResponse'];
+export type SchemaOauthRedirect = components['schemas']['OauthRedirect'];
+export type SchemaOauthRequest = components['schemas']['OauthRequest'];
+export type SchemaOauthRequestView = components['schemas']['OauthRequestView'];
 export type SchemaOperationAccepted = components['schemas']['OperationAccepted'];
 export type SchemaOperationsSettings = components['schemas']['OperationsSettings'];
 export type SchemaOrg = components['schemas']['Org'];
@@ -30390,12 +30551,12 @@ export interface operations {
     };
     getUpdatePlan: {
         parameters: {
-            query?: never;
-            header?: never;
-            path: {
+            query?: {
                 /** @description Target version (default: the newest offered release). */
-                version: string | null;
+                version?: string;
             };
+            header?: never;
+            path?: never;
             cookie?: never;
         };
         requestBody?: never;
@@ -32844,6 +33005,114 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NotificationCatalog"];
+                };
+            };
+        };
+    };
+    approveOauthRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApproveOauthRequest"];
+            };
+        };
+        responses: {
+            /** @description Connected. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OauthRedirect"];
+                };
+            };
+            /** @description Re-authentication failed or required. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid request or input (including `permission_not_held`). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    checkOauthRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OauthRequest"];
+            };
+        };
+        responses: {
+            /** @description The request is valid. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OauthRequestView"];
+                };
+            };
+            /** @description The request is invalid (`detail` says why). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    denyOauthRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OauthRequest"];
+            };
+        };
+        responses: {
+            /** @description Declined. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OauthRedirect"];
+                };
+            };
+            /** @description The request is invalid (`detail` says why). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
         };

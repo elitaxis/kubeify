@@ -1372,15 +1372,15 @@ fn build_view(
             .map(|e| e.reason().to_owned())
     };
     let can_cancel = r.is_open()
-        && ((r.requested_by.is_some() && r.requested_by == caller.user_id())
-            || res.is_some_and(|x| {
-                authz::authorize(
+        && res.is_some_and(|x| {
+            requests::is_own(caller, r, x)
+                || authz::authorize(
                     &caller.actor,
                     Permission::DeployCancel,
                     &super::resources::resource_target(x),
                 )
                 .is_ok()
-            }));
+        });
     DeploymentRequestView {
         id: r.id,
         org_id: r.org_id.as_uuid(),

@@ -44,6 +44,7 @@ pub mod members;
 pub mod mesh;
 pub mod middlewares;
 pub mod notifications;
+pub mod oauth_server;
 pub mod orgs;
 pub mod origin;
 pub mod projects;
@@ -177,7 +178,7 @@ fn session_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(auth::sign_in_options))
 }
 
-/// Authenticated routes outside the areas [`authenticated_router`] adds.
+/// Authenticated routes outside the areas [`all_authenticated_routes`] adds.
 /// Built from one function per area: a single chain of two hundred
 /// `.routes(...)` calls had a 1.5 MB stack frame in debug builds (every
 /// intermediate router gets its own slot), enough to overflow a 2 MiB
@@ -219,6 +220,9 @@ fn account_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(account::revoke_all_sessions))
         .routes(routes!(account::list_tokens, account::create_token))
         .routes(routes!(account::revoke_token))
+        .routes(routes!(oauth_server::check_request))
+        .routes(routes!(oauth_server::approve_request))
+        .routes(routes!(oauth_server::deny_request))
         .routes(routes!(account::accept_invite))
         .routes(routes!(account::list_my_invites))
         .routes(routes!(account::accept_my_invite))
@@ -910,9 +914,9 @@ pub fn auth_router() -> Router<AppState> {
     auth_routes().split_for_parts().0
 }
 
-/// Routes that need an authenticated [`crate::actor::Caller`] (they extract
-/// it themselves and answer `401` without one).
-pub fn authenticated_router() -> Router<AppState> {
+/// Every authenticated route, with its OpenAPI paths: the one source of
+/// [`authenticated_router`], [`authenticated_openapi`] and [`openapi`].
+fn all_authenticated_routes() -> OpenApiRouter<AppState> {
     authenticated_routes()
         .merge(operations_routes())
         .merge(certs_routes())
@@ -920,8 +924,21 @@ pub fn authenticated_router() -> Router<AppState> {
         .merge(routing_routes())
         .merge(backups_routes())
         .merge(notifications_routes())
-        .split_for_parts()
-        .0
+}
+
+/// Routes that need an authenticated [`crate::actor::Caller`] (they extract
+/// it themselves and answer `401` without one).
+pub fn authenticated_router() -> Router<AppState> {
+    all_authenticated_routes().split_for_parts().0
+}
+
+/// The OpenAPI document of exactly the routes [`authenticated_router`]
+/// serves (the MCP endpoint's catalogue is built from it).
+#[must_use]
+pub fn authenticated_openapi() -> utoipa::openapi::OpenApi {
+    OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .merge(all_authenticated_routes())
+        .into_openapi()
 }
 
 /// Routes served only with `server.dev_endpoints` (instance admins only).
@@ -937,13 +954,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge(public_routes())
         .merge(session_routes())
         .merge(auth_routes())
-        .merge(authenticated_routes())
-        .merge(operations_routes())
-        .merge(certs_routes())
-        .merge(github_routes())
-        .merge(routing_routes())
-        .merge(backups_routes())
-        .merge(notifications_routes())
+        .merge(all_authenticated_routes())
         .merge(github_webhook_routes())
         .merge(dev_routes())
         .into_openapi()
@@ -1067,6 +1078,9 @@ mod tests {
             "/api/v1/me/sessions/revoke-all",
             "/api/v1/me/tokens",
             "/api/v1/me/tokens/{token_id}",
+            "/api/v1/oauth/authorize",
+            "/api/v1/oauth/authorize/check",
+            "/api/v1/oauth/authorize/deny",
             "/api/v1/me/invites/accept",
             "/api/v1/instance/auth",
             "/api/v1/instance/auth/providers",

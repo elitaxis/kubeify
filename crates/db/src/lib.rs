@@ -13,6 +13,7 @@
 //!   invites and instance settings.
 //! - [`auth`]: authentication: sessions, passwords, second factors,
 //!   sign-in providers, API tokens, throttling.
+//! - [`oauth_server`]: apps connected through OAuth and their tokens.
 //! - [`audit`]: the append-only audit log; [`activity`]: the project
 //!   activity feed read from it, release summaries, the control route.
 //! - [`keys`]: wrapped data encryption keys; [`mail`]: mail provider row.
@@ -75,6 +76,7 @@ pub mod mesh;
 pub mod middlewares;
 pub mod migrate;
 pub mod notify;
+pub mod oauth_server;
 pub mod ops;
 pub mod pool;
 pub mod queue;

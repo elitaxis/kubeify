@@ -16,6 +16,7 @@
 //! - [`session`]: the authentication middleware and issuing sessions.
 //! - [`passkey`]: WebAuthn relying-party configuration.
 //! - [`oauth`]: OAuth 2.0 / OpenID Connect sign-in providers.
+//! - [`oauth_server`]: Kubeify as the OAuth 2.1 server of its MCP endpoint.
 //! - [`setup`]: first-admin setup with the installer's one-time token.
 //! - [`recovery`]: `kubeify-server admin reset`.
 
@@ -24,6 +25,7 @@ pub mod cookies;
 pub mod live;
 pub mod login;
 pub mod oauth;
+pub mod oauth_server;
 pub mod passkey;
 pub mod password;
 pub mod recovery;

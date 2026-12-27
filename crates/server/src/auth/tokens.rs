@@ -19,6 +19,12 @@ pub const CHALLENGE: &str = "kbc_";
 pub const EMAIL_VERIFICATION: &str = "kbv_";
 /// Password reset links (emailed or issued by `admin reset`).
 pub const PASSWORD_RESET: &str = "kbr_";
+/// OAuth access tokens of connected apps (accepted at the MCP endpoint only).
+pub const OAUTH_ACCESS: &str = "kba_";
+/// OAuth refresh tokens.
+pub const OAUTH_REFRESH: &str = "kbf_";
+/// OAuth authorization codes.
+pub const OAUTH_CODE: &str = "kbo_";
 
 /// Random bytes from the OS RNG.
 pub fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, CoreError> {

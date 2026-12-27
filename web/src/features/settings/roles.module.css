@@ -85,3 +85,11 @@
     row-gap: var(--space-3);
   }
 }
+
+/* The page where an app asks for access is as narrow as a sign-in form, whatever the window. */
+@container consent (max-width: 40rem) {
+  .group {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: var(--space-3);
+  }
+}

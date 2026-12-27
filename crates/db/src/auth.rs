@@ -1494,7 +1494,7 @@ pub async fn providers_with_managed_memberships<'e>(
 // -------------------------------------------------------------- API tokens
 
 /// An API token (without its secret).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ApiTokenRow {
     /// ID.
     pub id: ApiTokenId,
@@ -1899,10 +1899,13 @@ pub struct AuthPurge {
     pub user_tokens: u64,
     /// Throttle rows.
     pub throttle: u64,
+    /// OAuth grants never completed, and tokens of connected apps.
+    pub oauth: crate::oauth_server::Purged,
 }
 
 /// Deletes expired/revoked sessions (after a week), finished or expired
-/// ceremonies, used or expired emailed tokens and stale throttle counters.
+/// ceremonies, used or expired emailed tokens, stale throttle counters and
+/// OAuth tokens nothing accepts any more ([`crate::oauth_server::purge`]).
 pub async fn purge_expired<'e>(e: impl PgExecutor<'e> + Copy) -> Result<AuthPurge, DbError> {
     let sessions = sqlx::query!(
         r#"DELETE FROM sessions
@@ -1937,5 +1940,6 @@ pub async fn purge_expired<'e>(e: impl PgExecutor<'e> + Copy) -> Result<AuthPurg
         challenges,
         user_tokens,
         throttle,
+        oauth: crate::oauth_server::purge(e).await?,
     })
 }
