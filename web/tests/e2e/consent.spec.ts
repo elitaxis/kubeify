@@ -80,7 +80,15 @@ test("what the app asked for is preselected; permissions for all of Kubeify are 
   await expect(page.getByText("“See secret values and credentials”")).toBeVisible()
   await expect(page.getByText("They aren’t ticked")).toBeVisible()
   await expect(page.getByRole("checkbox", { name: "Deploy and redeploy" })).toBeChecked()
-  await expect(page.getByRole("checkbox", { name: "See projects and their environments" })).not.toBeChecked()
+  // Deploying is of no use to an app that can't see projects and apps, so those are ticked with it.
+  const projects = page.getByRole("checkbox", { name: "See projects and their environments" })
+  await expect(projects).toBeChecked()
+  await expect(page.getByRole("checkbox", { name: "See apps, databases and their deploys" })).toBeChecked()
+  await expect(page.getByText("so they start ticked too")).toBeVisible()
+  await projects.click()
+  await expect(page.getByText("the app can’t find or change anything in your projects")).toBeVisible()
+  await projects.click()
+  await expect(page.getByText("so they start ticked too")).toBeVisible()
   // Owner-only permissions aren't offered, and it says something was left out.
   await expect(page.getByRole("checkbox", { name: "Delete the organization and everything in it" })).toHaveCount(0)
   await expect(page.getByText("They are left out.")).toBeVisible()

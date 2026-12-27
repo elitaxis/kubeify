@@ -499,18 +499,16 @@ async fn an_app_can_ask_for_a_permission_it_lacks() {
     let app = env.connect().await;
     let orgs = env.owner.get("/api/v1/orgs").await.expect(200);
     let org = orgs["items"][0]["id"].as_str().unwrap();
+    let create = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+        "name": "write_operation",
+        "arguments": {"operation_id": "createProject", "path": {"org_id": org},
+                      "body": {"name": "x"}},
+    }});
     // The owner may create projects; the app was given `project:read`.
     let r = env
         .owner
         .with_bearer(&app.access)
-        .post(
-            "/api/mcp",
-            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
-                "name": "write_operation",
-                "arguments": {"operation_id": "createProject", "path": {"org_id": org},
-                              "body": {"name": "x"}},
-            }}),
-        )
+        .post("/api/mcp", create.clone())
         .await;
     let body = r.expect(403);
     assert_eq!(body["id"], 7);
@@ -523,6 +521,28 @@ async fn an_app_can_ask_for_a_permission_it_lacks() {
     let challenge = r.headers[http::header::WWW_AUTHENTICATE].to_str().unwrap();
     assert!(challenge.contains("error=\"insufficient_scope\""));
     assert!(challenge.contains("scope=\"org:read project:read project:create\""));
+
+    // Many clients only refresh their token and try again. That changes
+    // nothing, and a second challenge would end their connection: the model
+    // is told what the user can do instead.
+    let tokens = env.refresh(&app.client_id, &app.refresh).await.expect(200);
+    let r = env
+        .owner
+        .with_bearer(tokens["access_token"].as_str().unwrap())
+        .post("/api/mcp", create.clone())
+        .await;
+    let result = &r.expect(200)["result"];
+    assert_eq!(result["isError"], true);
+    let advice = result["content"][1]["text"].as_str().unwrap();
+    assert!(advice.contains("project:create") && advice.contains("connect it again"));
+
+    // Another connection is asked as before.
+    let other = env.connect().await;
+    env.owner
+        .with_bearer(&other.access)
+        .post("/api/mcp", create)
+        .await
+        .expect(403);
     env.server.shutdown().await;
 }
 

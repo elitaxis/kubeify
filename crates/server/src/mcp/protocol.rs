@@ -45,8 +45,9 @@ const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
-/// Implementation-defined; the HTTP status and header carry the meaning.
-const INSUFFICIENT_SCOPE: i32 = -32003;
+/// Kubeify's own, outside the range JSON-RPC and MCP reserve; the HTTP
+/// status and header carry the meaning.
+const INSUFFICIENT_SCOPE: i32 = 403;
 const HEADER_MISMATCH: i32 = -32020;
 const UNSUPPORTED_VERSION: i32 = -32022;
 

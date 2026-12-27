@@ -69,11 +69,23 @@ export interface Start {
   offered: number
   // The app asked for some that show secrets or cover all of Kubeify; they start unticked.
   heldBack: PermissionInfo[]
+  // Ticked although the app didn't ask: without them it can't find what the others are for.
+  added: PermissionInfo[]
+}
+
+// Without it the API answers as if no project existed, whatever else an app may do there.
+const SEES_PROJECTS = "project:read"
+const SEES_RESOURCES = "resource:read"
+
+// The permission to see projects, when the chosen ones are of no use without it and the person could give it.
+export function missingProjects(offer: Offer, selected: ReadonlySet<string>): PermissionInfo | undefined {
+  if (selected.has(SEES_PROJECTS) || !offer.permissions.some((item) => item.level !== "org" && selected.has(item.name))) return undefined
+  return offer.permissions.find((item) => item.name === SEES_PROJECTS)
 }
 
 // An app that asked for permissions starts at "Choose permissions" with those the person can give, except the ones
-// that show secrets or cover all of Kubeify; any other starts
-// at "View only" (and "Choose permissions" then starts from the same set), if there is anything to view.
+// that show secrets or cover all of Kubeify, and with those it needs to find anything; any other starts at
+// "View only" (and "Choose permissions" then starts from the same set), if there is anything to view.
 export function startingAccess(offer: Offer, asked: Pick<OauthRequestView, "requested_permissions" | "requested_instance_permissions">): Start {
   const wanted = new Set(asked.requested_permissions)
   const wantedInstance = new Set(asked.requested_instance_permissions)
@@ -81,9 +93,13 @@ export function startingAccess(offer: Offer, asked: Pick<OauthRequestView, "requ
   const heldBack = [...asks.filter((item) => SHOWS_SECRETS.has(item.name)), ...offer.instance.filter((item) => wantedInstance.has(item.name))]
   const selected = asks.map((item) => item.name).filter((name) => !SHOWS_SECRETS.has(name))
   const offered = selected.length + heldBack.length
-  if (offered > 0) return { access: "choose", selected: new Set(selected), offered, heldBack }
+  const needed = new Set<string>()
+  if (asks.some((item) => item.level !== "org")) needed.add(SEES_PROJECTS)
+  if (asks.some((item) => item.level === "resource")) needed.add(SEES_RESOURCES)
+  const added = offer.permissions.filter((item) => needed.has(item.name) && !wanted.has(item.name))
+  if (offered > 0) return { access: "choose", selected: new Set([...selected, ...added.map((item) => item.name)]), offered, heldBack, added }
   const reads = viewOnly(offer)
-  return { access: reads.length > 0 ? "view" : "choose", selected: new Set(reads), offered, heldBack: [] }
+  return { access: reads.length > 0 ? "view" : "choose", selected: new Set(reads), offered, heldBack: [], added: [] }
 }
 
 // What allowing gives the app, as the API takes it. "View only" never carries permissions for all of Kubeify.

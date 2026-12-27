@@ -22,7 +22,7 @@ import { useApi } from "@/lib/data"
 import { clearPendingReturn, pendingReturn } from "@/lib/location"
 import { RequireSession, safeReturnTo, useSession, useSignedInUser } from "@/lib/session"
 import { AuthHeading, FormError } from "./auth-frame"
-import { CONSENT_PATH, granted, isLocalApp, oauthRequest, offerFor, safeRedirect, startingAccess, viewOnly, type Access, type Offer } from "./consent-model"
+import { CONSENT_PATH, granted, isLocalApp, missingProjects, oauthRequest, offerFor, safeRedirect, startingAccess, viewOnly, type Access, type Offer } from "./consent-model"
 import styles from "./consent.module.css"
 
 // An app (an AI assistant) sends people here to ask for access to Kubeify as them (OAuth authorization request).
@@ -248,6 +248,7 @@ function Choices({ request, view, offer, onLeave }: { request: OauthRequest; vie
   const working = useRef(false)
 
   const asked = view.requested_permissions.length + view.requested_instance_permissions.length
+  const unseen = access === "choose" ? missingProjects(offer, selected) : undefined
   const nothingToGive = offer.permissions.length === 0 && offer.instance.length === 0
 
   const answer = async (kind: "allow" | "deny", send: () => Promise<OauthRedirect>) => {
@@ -311,6 +312,13 @@ function Choices({ request, view, offer, onLeave }: { request: OauthRequest; vie
               </p>
               <PermissionChecklist permissions={offer.permissions} selected={selected} onChange={setSelected} disabled={busy !== null} />
             </div>
+          ) : null}
+          {unseen ? (
+            <p className={screen.note}>Without “{permissionLabel(unseen)}”, the app can’t find or change anything in your projects.</p>
+          ) : access === "choose" && start.added.length > 0 ? (
+            <p className={screen.note}>
+              The app needs these to find what it works on, so they start ticked too: {start.added.map((item) => `“${permissionLabel(item)}”`).join(", ")}.
+            </p>
           ) : null}
           {access === "choose" && start.heldBack.length > 0 ? (
             <p className={screen.note}>

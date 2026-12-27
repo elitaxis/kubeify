@@ -2423,7 +2423,8 @@ per answer (no event streams, sessions or batches; `GET` and `DELETE` are
 2026-07-28 (`server/discover`, `tools/list`, `tools/call`; the
 `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers must match the
 body). Otherwise 2025-11-25, 2025-06-18 and 2025-03-26 are served
-(`initialize`, `ping`, `tools/list`, `tools/call`). An `Origin` other than
+(`initialize`, `ping`, `tools/list`, `tools/call`); batches, which
+2025-03-26 allows, are refused in that version too. An `Origin` other than
 the dashboard's is `403`.
 
 **Tools.** About thirty for common work (`list_resources`,
@@ -2445,14 +2446,18 @@ entry (actor `api_token`). A failed call is a tool result with `isError`
 and the problem document's `status`, `code`, `detail`, `errors` and
 `reason`. When a connected app lacks a permission its user has, the answer
 is `403` with `error="insufficient_scope"` in `WWW-Authenticate` instead,
-from which clients ask the user for more access. Results are cut at 100 kB
-with a hint on how to ask for less; `listResources` returns a summary of
-each resource, without its configuration and files (`getResource` has them).
+from which clients ask the user for more access. The same connection gets
+that once in 5 minutes for a permission; in between, the refusal is a tool
+result that says how to reconnect, because many clients only refresh their
+token and give up at a second `403`. Results are cut at 100 kB with a hint
+on how to ask for less; `listResources` returns a summary of each resource,
+without its configuration and files (`getResource` has them), and only IDs,
+slugs, names and kinds when the summaries are too long for one answer.
 
 **Not available:** WebSocket streams and terminals, file uploads and
 downloads, audit and variable exports, account security (password,
-two-factor, sessions, tokens, invitations), personal notification settings
-and the AI chat. The list with
+two-factor, sessions, tokens), answering invitations, changing personal
+notification settings and the AI chat. The list with
 reasons is `EXCLUDED` in `crates/server/src/mcp/catalog.rs`.
 
 ## Health, readiness and metrics

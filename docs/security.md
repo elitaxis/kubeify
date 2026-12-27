@@ -1440,7 +1440,9 @@ instead of a copied API token. Code: `auth::oauth_server`.
   reset, `admin reset` and "sign out everywhere" with tokens. What the app
   asks for (`scope`) only preselects permissions on the page, and never
   those that show secrets or cover the whole instance: anyone can write a
-  link that asks for them.
+  link that asks for them. Permissions inside projects bring
+  `project:read` (and `resource:read`) with them, ticked and named as
+  added, because projects do not exist for a token without it.
 - **The MCP endpoint takes bearer tokens only**: an API token (`kbt_...`)
   or an OAuth access token (`kba_...`), never the session cookie (it has
   no CSRF protection). Access tokens work nowhere else: the REST API

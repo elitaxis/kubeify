@@ -1,9 +1,10 @@
 // Unit tests for the consent page's pure helpers (`pnpm test:unit`; Node runs the TypeScript module directly).
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { granted, isLocalApp, oauthRequest, offerFor, safeRedirect, startingAccess, viewOnly } from "../../src/features/auth/consent-model.ts"
+import { granted, isLocalApp, missingProjects, oauthRequest, offerFor, safeRedirect, startingAccess, viewOnly } from "../../src/features/auth/consent-model.ts"
 
-const permission = (name, owner_only = false) => ({ name, description: name, level: "org", owner_only })
+const levels = { project: "project", env: "resource", deploy: "resource", volume: "resource", resource: "resource" }
+const permission = (name, owner_only = false) => ({ name, description: name, level: levels[name.split(":")[0]] ?? "org", owner_only })
 const catalog = {
   permissions: [
     permission("org:read"),
@@ -55,9 +56,28 @@ test("without a known request it starts at view only", () => {
 test("requested permissions are preselected, limited to what the person holds", () => {
   const start = startingAccess(offerFor(catalog, mine, false), { requested_permissions: ["deploy:create", "server:manage", "org:delete"], requested_instance_permissions: ["instance:keys"] })
   assert.equal(start.access, "choose")
-  assert.deepEqual([...start.selected], ["deploy:create"])
+  assert.deepEqual([...start.selected], ["deploy:create", "project:read"])
   assert.equal(start.offered, 1)
   assert.deepEqual(start.heldBack, [])
+})
+
+test("what an app needs to find its projects is ticked too, and missed when it's gone", () => {
+  const withResources = { ...catalog, permissions: [...catalog.permissions, permission("resource:read")] }
+  const offer = offerFor(withResources, { ...mine, held_anywhere: [...mine.held_anywhere, "resource:read"] }, false)
+  const asking = (...requested_permissions) => startingAccess(offer, { requested_permissions, requested_instance_permissions: [] })
+  assert.deepEqual(names(asking("deploy:create").added), ["project:read", "resource:read"])
+  assert.deepEqual([...asking("deploy:create").selected], ["deploy:create", "project:read", "resource:read"])
+  assert.deepEqual(names(asking("deploy:create", "project:read").added), ["resource:read"])
+  assert.deepEqual(asking("project:read").added, [])
+  assert.deepEqual(asking("org:read").added, [])
+
+  assert.equal(missingProjects(offer, new Set(["deploy:create"]))?.name, "project:read")
+  assert.equal(missingProjects(offer, new Set(["deploy:create", "project:read"])), undefined)
+  assert.equal(missingProjects(offer, new Set(["org:read"])), undefined)
+  // Nobody can add what the person doesn't hold.
+  const without = offerFor(catalog, { held_anywhere: ["deploy:create"], instance_permissions: [] }, false)
+  assert.equal(missingProjects(without, new Set(["deploy:create"])), undefined)
+  assert.deepEqual(startingAccess(without, { requested_permissions: ["deploy:create"], requested_instance_permissions: [] }).added, [])
 })
 
 test("a link can't preselect secrets or permissions for all of Kubeify", () => {
@@ -66,7 +86,7 @@ test("a link can't preselect secrets or permissions for all of Kubeify", () => {
     requested_instance_permissions: ["instance:keys"],
   })
   assert.equal(start.access, "choose")
-  assert.deepEqual([...start.selected], ["deploy:create"])
+  assert.deepEqual([...start.selected], ["deploy:create", "project:read"])
   assert.equal(start.offered, 5)
   assert.deepEqual(names(start.heldBack), ["audit:read", "env:read_secret", "volume:read", "instance:keys"])
   const admin = startingAccess(offerFor(catalog, mine, true), { requested_permissions: [], requested_instance_permissions: ["instance:keys"] })

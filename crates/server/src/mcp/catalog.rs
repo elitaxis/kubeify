@@ -564,6 +564,26 @@ fn shorten(list: &mut Value) {
     item.remove("required");
     if let Some(fields) = item.get_mut("properties").and_then(Value::as_object_mut) {
         fields.retain(|name, _| super::RESOURCE_SUMMARY.contains(&name.as_str()));
+        if let Some(status) = fields.get_mut("status") {
+            forget(status, "containers");
+        }
+    }
+}
+
+/// Removes the property `name` from every object schema within `schema`.
+fn forget(schema: &mut Value, name: &str) {
+    match schema {
+        Value::Object(map) => {
+            if let Some(fields) = map.get_mut("properties").and_then(Value::as_object_mut) {
+                fields.remove(name);
+            }
+            if let Some(required) = map.get_mut("required").and_then(Value::as_array_mut) {
+                required.retain(|field| field.as_str() != Some(name));
+            }
+            map.values_mut().for_each(|inner| forget(inner, name));
+        }
+        Value::Array(items) => items.iter_mut().for_each(|inner| forget(inner, name)),
+        _ => {}
     }
 }
 
@@ -801,6 +821,8 @@ mod tests {
         assert!(fields.contains_key("id") && fields.contains_key("release"));
         assert!(!fields.contains_key("spec") && !fields.contains_key("files"));
         assert!(item.get("required").is_none());
+        let status = fields["status"].to_string();
+        assert!(status.contains("\"healthy\"") && !status.contains("\"containers\""));
     }
 
     #[test]
