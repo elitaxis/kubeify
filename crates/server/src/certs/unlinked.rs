@@ -611,7 +611,12 @@ async fn refusal(
         let ok = points_here(state, server, host).await?;
         let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
         db::record_unlinked_check(&mut conn, server, host, ok).await?;
-        here |= ok == Some(true);
+        // Without an answer the server keeps its last check, and would get
+        // the new key although the name may have moved since.
+        let Some(ok) = ok else {
+            return Ok(Some("DNS did not answer for the name."));
+        };
+        here |= ok;
     }
     if !here {
         return Ok(Some(
