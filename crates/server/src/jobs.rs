@@ -281,6 +281,7 @@ mod tests {
             crate::backup::schedule::PruneJob::KIND,
             crate::certs::reconcile::DistributeJob::KIND,
             crate::certs::issue::IssueJob::KIND,
+            crate::certs::unlinked::IssuePageJob::KIND,
             crate::notify::dispatch::DeliverJob::KIND,
             crate::github::webhook::WebhookJob::KIND,
             crate::github::trigger::DeployLaterJob::KIND,

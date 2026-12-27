@@ -164,31 +164,33 @@ pub async fn current_credentials(
     })
 }
 
-/// The public address of a server (for public connection strings): the
-/// first public address in its facts, else its name.
+/// The address the control plane saw the server's agent connect from (mesh
+/// observations, else its enrollment). Nothing the server says about itself.
+#[must_use]
+pub fn seen_address(s: &kubeify_db::servers::Server) -> Option<String> {
+    let observed = [&s.mesh["observed_ips"], &s.mesh["node"]["observed_ips"]]
+        .into_iter()
+        .find_map(|v| {
+            v.as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+        })
+        .map(str::to_owned);
+    observed.or_else(|| {
+        let ip: std::net::IpAddr = s.enrolled_from.split(':').next()?.parse().ok()?;
+        (!ip.is_loopback() && !ip.is_unspecified()).then(|| ip.to_string())
+    })
+}
+
+/// The public address of a server (for public connection strings): the one
+/// its agent connects from, else its host name.
 pub async fn server_address(state: &AppState, server: kubeify_core::ServerId) -> String {
     let s = kubeify_db::servers::get_server(&state.pool, server)
         .await
         .ok()
         .flatten();
-    // The public address the server's agent connects from (mesh
-    // observations), else its host name.
-    let observed = s.as_ref().and_then(|s| {
-        [&s.mesh["observed_ips"], &s.mesh["node"]["observed_ips"]]
-            .into_iter()
-            .find_map(|v| {
-                v.as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-            })
-            .map(str::to_owned)
-    });
-    let enrolled = s.as_ref().and_then(|s| {
-        let ip: std::net::IpAddr = s.enrolled_from.split(':').next()?.parse().ok()?;
-        (!ip.is_loopback() && !ip.is_unspecified()).then(|| ip.to_string())
-    });
-    observed
-        .or(enrolled)
+    s.as_ref()
+        .and_then(seen_address)
         .or_else(|| {
             s.as_ref()
                 .map(|s| s.hostname.clone())

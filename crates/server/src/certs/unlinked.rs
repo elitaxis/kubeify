@@ -115,6 +115,13 @@ impl Servers {
     fn holds(&self, server: ServerId, id: Uuid) -> bool {
         self.held.get(&server).is_some_and(|h| h.contains(&id))
     }
+
+    /// Whether the server of `h` has this very key from when it routed the
+    /// name. A renewal makes a new key under the same ID: that one goes
+    /// only where the name is routed or points.
+    fn kept(&self, h: &UnlinkedHost, c: &Certificate) -> bool {
+        self.holds(h.server_id, c.id) && h.unrouted_at.is_some_and(|t| c.updated_at <= t)
+    }
 }
 
 /// A desired set per (server, Traefik).
@@ -218,11 +225,9 @@ impl Unlinked {
         let had = || {
             let mine = dedicated.is_none() || dedicated == h.org_id.as_ref();
             certs.iter().filter(automatic).find(|c| {
-                h.unrouted_at.is_some()
-                    && mine
-                    && select::same_owner(c, h.org_id)
+                mine && select::same_owner(c, h.org_id)
                     && c.domains.iter().any(|d| select::covers(d, &h.hostname))
-                    && servers.holds(h.server_id, c.id)
+                    && servers.kept(h, c)
             })
         };
         let base = || {
@@ -236,8 +241,7 @@ impl Unlinked {
         };
         let own = || {
             self.certs.iter().filter(automatic).find(|c| {
-                c.domains.contains(&h.hostname)
-                    && (h.verified_at.is_some() || servers.holds(h.server_id, c.id))
+                c.domains.contains(&h.hostname) && (h.verified_at.is_some() || servers.kept(h, c))
             })
         };
         had().or_else(base).or_else(own)
@@ -500,7 +504,7 @@ async fn points_here(
     server: ServerId,
     host: &str,
 ) -> Result<Option<bool>, kubeify_core::Error> {
-    let dedicated = {
+    let (dedicated, seen) = {
         let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
         if crate::routing::http01_blocked(&mut conn, server)
             .await?
@@ -509,15 +513,24 @@ async fn points_here(
             return Ok(Some(false));
         }
         match kubeify_db::servers::get_server(&mut *conn, server).await? {
-            Some(s) => s.dedicated_org_id.is_some(),
+            Some(s) => (
+                s.dedicated_org_id.is_some(),
+                crate::ops::databases::seen_address(&s),
+            ),
             None => return Ok(Some(false)),
         }
     };
     let Some(resolved) = dns::resolve_checked(host).await else {
         return Ok(None);
     };
-    let own: Vec<IpAddr> = crate::routing::public_address(state, server)
-        .await
+    // An address the instance's administrators set or the control plane saw.
+    // Never the server's host name, which its agent reports and which may
+    // look like another server's address.
+    let own: Vec<IpAddr> = kubeify_db::routing::server_routing(&state.pool, server)
+        .await?
+        .and_then(|r| r.public_address)
+        .or(seen)
+        .and_then(|a| a.parse().ok())
         .into_iter()
         .collect();
     let ingress = kubeify_db::routing::settings(&state.pool)
@@ -774,6 +787,18 @@ mod tests {
             pick(&host("x.apps.example.com", true, false), &servers),
             Some(base)
         );
+
+        // Renewed since for others: the new key does not follow.
+        let mut before = old.clone();
+        before.unrouted_at = Some(certs[2].updated_at - time::Duration::HOUR);
+        assert_eq!(pick(&before, &servers), None);
+        let mut gone = host("gone.example.org", true, false);
+        servers.held.entry(server(1)).or_default().insert(own);
+        assert_eq!(pick(&gone, &servers), Some(own));
+        gone.unrouted_at = Some(pages.certs[0].updated_at - time::Duration::HOUR);
+        assert_eq!(pick(&gone, &servers), None);
+        gone.verified_at = Some(now);
+        assert_eq!(pick(&gone, &servers), Some(own));
 
         // Dedicated since: to the owner it stays, to another org it goes,
         // and a report never brings the wildcard.

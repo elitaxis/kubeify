@@ -5334,7 +5334,9 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   - **A name that was linked.** The server that stops routing it keeps the
     automatic certificate it had for it until its renewal would be due (or
     nobody asked for the name in 30 days, or the server is dedicated to another
-    organization). Nothing is ordered for it and no key moves. Uploaded and
+    organization). Nothing is ordered for it and no key moves: once the
+    certificate is renewed for another server or name, the new key does not go
+    there. Uploaded and
     Cloudflare Origin CA certificates still leave at once.
   - **Any other name.** The agent reports the names visitors ask the page for
     (`UnlinkedHosts`; each once an hour, 200 an hour at most, none while
@@ -5345,7 +5347,9 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   - **Keys.** A report is only a claim: anyone can send a `Host` header, and an
     organization's administrators may control a server dedicated to it. So the
     DNS must point at that very server (or, for servers of the shared pool, at
-    the ingress host name), not at any Kubeify server; names linked anywhere
+    the ingress host name), not at any Kubeify server. Its address is the one
+    instance administrators set or the control plane saw it connect from, never
+    one it reports; names linked anywhere
     are refused, wildcards included; a dedicated server never gets the
     instance's wildcard this way; uploaded and other organizations'
     certificates are never used.
