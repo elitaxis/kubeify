@@ -142,10 +142,12 @@ impl Unlinked {
             .into_iter()
             .collect();
         db::purge_unlinked_hosts(&state.pool, FORGET_AFTER_DAYS, &reserved).await?;
-        Ok(Self {
-            hosts: db::list_unlinked_hosts(&state.pool).await?,
-            certs: db::list_unlinked_certificates(&state.pool).await?,
-        })
+        // Certificates first: a renewal clears the servers its name left
+        // before it stores the new key, so a key read here never meets an
+        // older list of servers.
+        let certs = db::list_unlinked_certificates(&state.pool).await?;
+        let hosts = db::list_unlinked_hosts(&state.pool).await?;
+        Ok(Self { hosts, certs })
     }
 
     /// Whether the wildcard `name` covers one of the names.
@@ -467,25 +469,42 @@ pub fn verify_in_background(state: &AppState) {
     });
 }
 
+/// Makes the DNS checks of `hosts` wait for each other until the
+/// transaction ends. Held from the lookup until its result is recorded: a
+/// slow check could otherwise bring back a server that a renewal just
+/// cleared, and that server would get the new key.
+async fn lock_checks(conn: &mut sqlx::PgConnection, hosts: &BTreeSet<&str>) -> Result<(), DbError> {
+    for host in hosts {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('kubeify.page_dns:' || $1::text))")
+            .bind(*host)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Checks a batch of reported names and wakes the reconciler.
 pub async fn verify(state: &AppState) -> Result<(), kubeify_core::Error> {
     let pending = db::unverified_hosts(&state.pool, CHECKS).await?;
     if pending.is_empty() {
         return Ok(());
     }
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    let names: BTreeSet<&str> = pending.iter().map(|(_, h)| h.as_str()).collect();
+    lock_checks(&mut tx, &names).await?;
     let checks = futures::future::join_all(
         pending
             .iter()
             .map(|(server, host)| points_here(state, *server, host)),
     )
     .await;
-    let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
     for ((server, host), ok) in pending.iter().zip(checks) {
         let ok = ok?;
         tracing::debug!(hostname = %host, ?ok, "checked the DNS of an unlinked name");
-        db::record_unlinked_check(&mut conn, *server, host, ok).await?;
+        db::record_unlinked_check(&mut tx, *server, host, ok).await?;
     }
-    db::notify_changed(&mut conn).await?;
+    db::notify_changed(&mut tx).await?;
+    tx.commit().await.map_err(DbError::from)?;
     Ok(())
 }
 
@@ -610,7 +629,9 @@ async fn refusal(
     {
         return Ok(Some("The name is linked now."));
     }
-    let servers: BTreeSet<ServerId> = db::list_unlinked_hosts(&state.pool)
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    lock_checks(&mut tx, &BTreeSet::from([host.as_str()])).await?;
+    let servers: BTreeSet<ServerId> = db::list_unlinked_hosts(&mut *tx)
         .await?
         .into_iter()
         .filter(|h| h.verified_at.is_some() && &h.hostname == host)
@@ -621,14 +642,15 @@ async fn refusal(
     let Some(resolved) = dns::resolve_checked(host).await else {
         return Ok(Some("DNS did not answer for the name."));
     };
-    let mut here = false;
+    let mut checks = Vec::with_capacity(servers.len());
     for server in servers {
-        let ok = arrives(state, server, host, &resolved).await?;
-        let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
-        db::record_unlinked_check(&mut conn, server, host, Some(ok)).await?;
-        here |= ok;
+        checks.push((server, arrives(state, server, host, &resolved).await?));
     }
-    if !here {
+    for (server, ok) in &checks {
+        db::record_unlinked_check(&mut tx, *server, host, Some(*ok)).await?;
+    }
+    tx.commit().await.map_err(DbError::from)?;
+    if !checks.iter().any(|(_, ok)| *ok) {
         return Ok(Some(
             "The name does not point at a server that reported it.",
         ));
