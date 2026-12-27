@@ -1020,6 +1020,47 @@ async fn on_edge_status(hub: &AgentHub, server: ServerId, s: &pb::EdgeRoutingSta
     }
 }
 
+/// Visitors asked the server for names nothing is linked to: the
+/// certificates leader checks them and orders certificates for the page
+/// they got (decision n92).
+async fn on_unlinked_hosts(hub: &AgentHub, server: ServerId, hostnames: &[String]) {
+    use crate::certs::{EdgeTarget, unlinked};
+    let names = unlinked::reportable(hostnames);
+    if names.is_empty() {
+        return;
+    }
+    let r = async {
+        let Some(srv) = db::get_server(hub.pool(), server).await? else {
+            return Ok(());
+        };
+        // On a control-plane host HTTPS may end at the installer's Traefik
+        // while port 80 is always the edge's.
+        let mut targets = vec![EdgeTarget::Edge.as_str().to_owned()];
+        if srv.is_control_plane {
+            targets.push(EdgeTarget::ControlPlane.as_str().to_owned());
+        }
+        let mut conn = hub.pool().acquire().await?;
+        let linked = kubeify_db::certs::linked_names(&mut *conn, &names).await?;
+        let names: Vec<String> = names.into_iter().filter(|n| !linked.contains(n)).collect();
+        if kubeify_db::certs::report_unlinked_hosts(
+            &mut conn,
+            server,
+            &targets,
+            &names,
+            unlinked::LIMITS,
+        )
+        .await?
+        {
+            kubeify_db::certs::notify_changed(&mut conn).await?;
+        }
+        Ok::<(), kubeify_db::DbError>(())
+    }
+    .await;
+    if let Err(e) = r {
+        tracing::warn!(server = %server, error = %e, "cannot record unlinked host names");
+    }
+}
+
 /// The agent says it stored the certificate with SHA-256 `fp` (after a
 /// renewal on this stream).
 async fn on_certificate_ack(hub: &AgentHub, server: ServerId, fp: &[u8]) {
@@ -1309,6 +1350,9 @@ async fn run(
                         }
                         Some(Payload::EdgeStatus(s)) => {
                             on_edge_status(&hub, handle.server_id, &s).await;
+                        }
+                        Some(Payload::UnlinkedHosts(u)) => {
+                            on_unlinked_hosts(&hub, handle.server_id, &u.hostnames).await;
                         }
                         Some(Payload::Hello(_)) => tracing::debug!("ignoring a repeated hello"),
                         _ => tracing::debug!("ignoring an unexpected frame from the agent"),

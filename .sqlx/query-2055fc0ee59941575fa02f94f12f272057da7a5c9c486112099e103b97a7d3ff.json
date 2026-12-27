@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT unlinked FROM certificates WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "unlinked",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "unlinked"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2055fc0ee59941575fa02f94f12f272057da7a5c9c486112099e103b97a7d3ff"
+}

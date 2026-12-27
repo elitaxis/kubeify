@@ -204,10 +204,11 @@ pub const CLASSES: &[BuiltinClass] = &[
     // ACME orders: an order can wait minutes on DNS propagation (an org's
     // own slow DNS provider), so they never share the control slots, and
     // one runs per fairness key at once (`acme:<owner>` for new orders,
-    // `acme-renew:<owner>` for scheduled renewals, which come first).
+    // `acme-renew:<owner>` for scheduled renewals, which come first;
+    // `acme:unlinked` for the page of unknown names, which come last).
     BuiltinClass {
         name: "acme",
-        kinds: &["cert.issue"],
+        kinds: &["cert.issue", "cert.issue_page"],
         concurrency: 3,
         per_key: Some(1),
     },
@@ -280,6 +281,7 @@ mod tests {
             crate::backup::schedule::PruneJob::KIND,
             crate::certs::reconcile::DistributeJob::KIND,
             crate::certs::issue::IssueJob::KIND,
+            crate::certs::unlinked::IssuePageJob::KIND,
             crate::notify::dispatch::DeliverJob::KIND,
             crate::github::webhook::WebhookJob::KIND,
             crate::github::trigger::DeployLaterJob::KIND,

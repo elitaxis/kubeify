@@ -203,7 +203,16 @@ message Envelope {
     // --join-port`), so the edge moved its own `websecure` and now serves
     // `applied_revision` with this front door and these published ports.
     EdgeRoutingStatus edge_status = 43;
+    // agent -> control plane: visitors asked this server for host names
+    // nothing is linked to (unsolicited; `request_id` empty). The control
+    // plane may order certificates for the page they got (n92).
+    UnlinkedHosts unlinked_hosts = 44;
   }
+}
+
+message UnlinkedHosts {
+  // Host names from `Host` headers: untrusted until their DNS is checked.
+  repeated string hostnames = 1;
 }
 
 message CertificateAck {
@@ -1677,6 +1686,9 @@ message TlsCertificate {
   google.protobuf.Timestamp not_after = 5;
   // SHA-256 of the leaf (DER).
   bytes fingerprint_sha256 = 6;
+  // Browsers are expected to trust it (issued over ACME): the page for
+  // unknown host names redirects names it covers to HTTPS (n92).
+  bool browser_trusted = 7;
 }
 
 // The complete desired set of one Traefik. Revisions only grow; an agent

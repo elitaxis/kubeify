@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id AS \"server_id: ServerId\", hostname FROM tls_unlinked_hosts\n           WHERE reported_at IS NOT NULL\n             AND (verified_at IS NULL\n                  OR (verified_at < now() - interval '1 day' AND reported_at > verified_at))\n           GROUP BY server_id, hostname\n           ORDER BY bool_or(verified_at IS NULL) DESC, min(reported_at), hostname LIMIT $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tls_unlinked_hosts",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tls_unlinked_hosts",
+            "name": "hostname"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "f362a4ed96882ffb53c24e7cd7abe9993ee6aca6215305bcf57e57b5500379b1"
+}

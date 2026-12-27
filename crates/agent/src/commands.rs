@@ -405,6 +405,21 @@ impl Executor {
         }
     }
 
+    /// Whether a control stream is up.
+    #[must_use]
+    pub fn connected(&self) -> bool {
+        self.sink.borrow().is_some()
+    }
+
+    /// Reports host names visitors asked for that nothing is linked to
+    /// ([`crate::not_found`]). Not while disconnected: nothing piles up.
+    pub fn report_unlinked_hosts(&self, hostnames: Vec<String>) {
+        self.emit(envelope(
+            "",
+            Payload::UnlinkedHosts(pb::UnlinkedHosts { hostnames }),
+        ));
+    }
+
     fn emit(&self, env: pb::Envelope) {
         self.outbox.send(env);
     }

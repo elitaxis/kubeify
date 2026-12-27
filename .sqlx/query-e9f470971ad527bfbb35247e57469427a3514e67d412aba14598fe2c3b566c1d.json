@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM tls_unlinked_hosts u\n           WHERE u.last_seen_at < now() - make_interval(days => $1)\n              OR u.hostname = ANY($2)\n              OR EXISTS (SELECT 1 FROM tls_routed_hosts r\n                         WHERE r.hostname IN (u.hostname, regexp_replace(u.hostname, '^[^.]+', '*')))\n              OR EXISTS (SELECT 1 FROM tls_cluster_routed_hosts c\n                         WHERE c.hostname IN (u.hostname, regexp_replace(u.hostname, '^[^.]+', '*')))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e9f470971ad527bfbb35247e57469427a3514e67d412aba14598fe2c3b566c1d"
+}

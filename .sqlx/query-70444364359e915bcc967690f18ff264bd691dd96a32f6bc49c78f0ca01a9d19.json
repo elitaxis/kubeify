@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tls_unlinked_hosts SET last_seen_at = now(), reported_at = now()\n           WHERE server_id = $1 AND hostname = ANY($2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "70444364359e915bcc967690f18ff264bd691dd96a32f6bc49c78f0ca01a9d19"
+}

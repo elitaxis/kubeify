@@ -212,7 +212,19 @@ async fn unknown_host_names_get_the_page_and_nothing_else_changes() {
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let responder_port = listener.local_addr().unwrap().port();
     let stop = CancellationToken::new();
-    tokio::spawn(kubeify_agent::not_found::serve(listener, stop.clone()));
+    let state = tempfile::tempdir().unwrap();
+    let certs = kubeify_agent::tls_store::edge_host_dir(state.path());
+    std::fs::create_dir_all(&certs).unwrap();
+    std::fs::write(
+        certs.join("state.json"),
+        r#"{"revision":1,"installed":1,"names":[],"trusted":[{"names":["secure.example.com"],"not_after":99999999999}]}"#,
+    )
+    .unwrap();
+    tokio::spawn(kubeify_agent::not_found::serve(
+        listener,
+        kubeify_agent::not_found::Pages::new(state.path().to_owned()),
+        stop.clone(),
+    ));
     let _stop = stop.drop_guard();
     let reach = container_reachable_host(&net, responder_port);
 
@@ -370,6 +382,15 @@ async fn unknown_host_names_get_the_page_and_nothing_else_changes() {
     // A name one label too deep for the wildcard is unknown too.
     let (st, h, body) = get("http", "a.b.apps.example.com", web, "/").await;
     assert_page(st, &h, &body, "a.b.apps.example.com");
+
+    // Once the edge has a trusted certificate for a name (n92), plain HTTP
+    // moves to HTTPS, where the page is; there it never redirects.
+    let (st, h, _) = get("http", "secure.example.com", web, "/some/path?q=1").await;
+    assert_eq!(st, 302);
+    assert_eq!(h["location"], "https://secure.example.com/some/path?q=1");
+    assert_eq!(h["cache-control"], "no-store");
+    let (st, h, body) = get("https", "secure.example.com", websecure, "/").await;
+    assert_page(st, &h, &body, "secure.example.com");
 
     // 2. Known routes are untouched.
     for (scheme, port) in [("http", web), ("https", websecure)] {

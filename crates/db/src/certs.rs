@@ -499,7 +499,8 @@ pub async fn get_certificate<'e>(
     .await?)
 }
 
-/// Certificates of an org (`Some`) or the instance (`None`).
+/// Certificates of an org (`Some`) or the instance (`None`), without those
+/// of unlinked names ([`list_unlinked_certificates`]).
 pub async fn list_certificates<'e>(
     exec: impl PgExecutor<'e>,
     org_id: Option<OrgId>,
@@ -512,7 +513,7 @@ pub async fn list_certificates<'e>(
                   last_error, last_error_at, failures, next_attempt_at, renew_after,
                   acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS "created_by: UserId",
                   created_at, updated_at
-           FROM certificates WHERE org_id IS NOT DISTINCT FROM $1
+           FROM certificates WHERE org_id IS NOT DISTINCT FROM $1 AND NOT unlinked
            ORDER BY lower(name), id"#,
         org_id as Option<OrgId>
     )
@@ -520,7 +521,8 @@ pub async fn list_certificates<'e>(
     .await?)
 }
 
-/// Every certificate (the reconciler).
+/// Every certificate (the reconciler), without those of unlinked names
+/// ([`list_unlinked_certificates`]).
 pub async fn list_all_certificates<'e>(
     exec: impl PgExecutor<'e>,
 ) -> Result<Vec<Certificate>, DbError> {
@@ -532,7 +534,7 @@ pub async fn list_all_certificates<'e>(
                   last_error, last_error_at, failures, next_attempt_at, renew_after,
                   acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS "created_by: UserId",
                   created_at, updated_at
-           FROM certificates ORDER BY created_at, id"#
+           FROM certificates WHERE NOT unlinked ORDER BY created_at, id"#
     )
     .fetch_all(exec)
     .await?)
@@ -552,7 +554,8 @@ pub async fn certificates_for_org<'e>(
                   last_error, last_error_at, failures, next_attempt_at, renew_after,
                   acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS "created_by: UserId",
                   created_at, updated_at
-           FROM certificates WHERE org_id IS NULL OR org_id IS NOT DISTINCT FROM $1
+           FROM certificates
+           WHERE (org_id IS NULL OR org_id IS NOT DISTINCT FROM $1) AND NOT unlinked
            ORDER BY created_at, id"#,
         org_id as Option<OrgId>
     )
@@ -925,7 +928,9 @@ pub struct RoutedHostRow {
 }
 
 /// Replaces the names `target` on `server_id` routes over TLS. Returns
-/// whether anything changed.
+/// whether anything changed. Names it stops routing are remembered as
+/// unlinked ([`UnlinkedHost`]), so the page visitors get there keeps their
+/// certificate.
 pub async fn replace_routed_hosts(
     conn: &mut PgConnection,
     server_id: ServerId,
@@ -933,16 +938,30 @@ pub async fn replace_routed_hosts(
     hosts: &[(String, Option<OrgId>, Option<Uuid>)],
 ) -> Result<bool, DbError> {
     let names: Vec<String> = hosts.iter().map(|h| h.0.clone()).collect();
-    let removed = sqlx::query!(
-        r#"DELETE FROM tls_routed_hosts
-           WHERE server_id = $1 AND target = $2 AND NOT (hostname = ANY($3))"#,
+    let removed = sqlx::query_scalar!(
+        r#"WITH gone AS (
+               DELETE FROM tls_routed_hosts
+               WHERE server_id = $1 AND target = $2 AND NOT (hostname = ANY($3))
+               RETURNING server_id, target, hostname, org_id
+           ), kept AS (
+               -- On a control-plane host the name may now arrive at the
+               -- other Traefik.
+               INSERT INTO tls_unlinked_hosts (server_id, target, hostname, org_id, unrouted_at)
+               SELECT g.server_id, t.target, g.hostname, g.org_id, now()
+               FROM gone g JOIN servers s ON s.id = g.server_id
+               CROSS JOIN unnest(CASE WHEN s.is_control_plane THEN ARRAY['edge', 'control_plane']
+                                      ELSE ARRAY[g.target] END) AS t (target)
+               WHERE g.hostname NOT LIKE '*.%'
+               ON CONFLICT (server_id, target, hostname) DO UPDATE
+                   SET org_id = EXCLUDED.org_id, unrouted_at = now(), last_seen_at = now()
+           )
+           SELECT count(*) AS "n!" FROM gone"#,
         server_id as ServerId,
         target,
         &names
     )
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
+    .fetch_one(&mut *conn)
+    .await?;
     let mut changed = removed > 0;
     for (hostname, org, domain) in hosts {
         let r = sqlx::query!(
@@ -1119,6 +1138,293 @@ pub async fn list_cluster_routed_hosts<'e>(
     )
     .fetch_all(exec)
     .await?)
+}
+
+// -------------------------------------------------------- unlinked hosts
+
+/// A name nothing is linked to that still reaches a Traefik (decision n92).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlinkedHost {
+    /// Server.
+    pub server_id: ServerId,
+    /// `edge` / `control_plane`.
+    pub target: String,
+    /// Host name.
+    pub hostname: String,
+    /// The org that had it routed there (None: the instance, or nobody).
+    pub org_id: Option<OrgId>,
+    /// When the server stopped routing it.
+    pub unrouted_at: Option<OffsetDateTime>,
+    /// When its DNS was last seen pointing at this server.
+    pub verified_at: Option<OffsetDateTime>,
+}
+
+/// How many unlinked names are remembered.
+#[derive(Debug, Clone, Copy)]
+pub struct UnlinkedLimits {
+    /// Reported names per server.
+    pub per_server: i64,
+    /// Reported names per server under one domain (last two labels).
+    pub per_domain: i64,
+    /// Reported names per server waiting for their first DNS check.
+    pub unverified: i64,
+}
+
+/// Those of `hostnames` something is linked to: a domain of any org, or a
+/// route on any server or cluster, wildcards included.
+pub async fn linked_names<'e>(
+    exec: impl PgExecutor<'e>,
+    hostnames: &[String],
+) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT n.hostname AS "hostname!" FROM unnest($1::text[]) AS n (hostname)
+           CROSS JOIN LATERAL (SELECT ARRAY[n.hostname, regexp_replace(n.hostname, '^[^.]+', '*')] AS names) k
+           WHERE EXISTS (SELECT 1 FROM tls_routed_hosts r WHERE r.hostname = ANY (k.names))
+              OR EXISTS (SELECT 1 FROM tls_cluster_routed_hosts c WHERE c.hostname = ANY (k.names))
+              OR EXISTS (SELECT 1 FROM domains d WHERE d.hostname = ANY (k.names))"#,
+        hostnames
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Records that visitors asked `server_id` for `hostnames` (which nothing
+/// is linked to), within `limits`: more are dropped, a later visit reports
+/// them again. Returns whether a name waits for its DNS check.
+pub async fn report_unlinked_hosts(
+    conn: &mut PgConnection,
+    server_id: ServerId,
+    targets: &[String],
+    hostnames: &[String],
+    limits: UnlinkedLimits,
+) -> Result<bool, DbError> {
+    sqlx::query!(
+        r#"UPDATE tls_unlinked_hosts SET last_seen_at = now(), reported_at = now()
+           WHERE server_id = $1 AND hostname = ANY($2)"#,
+        server_id as ServerId,
+        hostnames
+    )
+    .execute(&mut *conn)
+    .await?;
+    for hostname in hostnames {
+        sqlx::query!(
+            r#"WITH known AS (
+                   SELECT DISTINCT hostname, verified_at IS NULL AS waiting FROM tls_unlinked_hosts
+                   WHERE server_id = $1 AND reported_at IS NOT NULL
+               )
+               INSERT INTO tls_unlinked_hosts (server_id, target, hostname, reported_at)
+               SELECT $1, t.target, $3, now() FROM unnest($2::text[]) AS t (target)
+               WHERE (SELECT count(*) FROM known) < $4
+                 AND (SELECT count(*) FROM known
+                      WHERE substring(hostname FROM '[^.]+\.[^.]+$')
+                          = substring($3 FROM '[^.]+\.[^.]+$')) < $5
+                 AND (SELECT count(*) FROM known WHERE waiting) < $6
+               ON CONFLICT (server_id, target, hostname) DO NOTHING"#,
+            server_id as ServerId,
+            targets,
+            hostname,
+            limits.per_server,
+            limits.per_domain,
+            limits.unverified,
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(!unverified_hosts(conn, 1).await?.is_empty())
+}
+
+/// Reported names whose DNS was not checked yet, or not since a day ago
+/// although visitors still ask for them; first checks first.
+pub async fn unverified_hosts<'e>(
+    exec: impl PgExecutor<'e>,
+    limit: i64,
+) -> Result<Vec<(ServerId, String)>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT server_id AS "server_id: ServerId", hostname FROM tls_unlinked_hosts
+           WHERE reported_at IS NOT NULL
+             AND (verified_at IS NULL
+                  OR (verified_at < now() - interval '1 day' AND reported_at > verified_at))
+           GROUP BY server_id, hostname
+           ORDER BY bool_or(verified_at IS NULL) DESC, min(reported_at), hostname LIMIT $1"#,
+        limit
+    )
+    .fetch_all(exec)
+    .await?
+    .into_iter()
+    .map(|r| (r.server_id, r.hostname))
+    .collect())
+}
+
+/// Records the DNS check of a reported name. `None`: DNS did not answer; a
+/// name verified before stays so until the next check. A name that does
+/// not point at the server is forgotten (until it is reported again), one
+/// the server used to route stays without the report.
+pub async fn record_unlinked_check(
+    conn: &mut PgConnection,
+    server_id: ServerId,
+    hostname: &str,
+    ok: Option<bool>,
+) -> Result<(), DbError> {
+    if ok != Some(false) {
+        sqlx::query!(
+            r#"UPDATE tls_unlinked_hosts SET verified_at = now()
+               WHERE server_id = $1 AND hostname = $2 AND ($3 OR verified_at IS NOT NULL)"#,
+            server_id as ServerId,
+            hostname,
+            ok.is_some()
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    if ok == Some(true) {
+        return Ok(());
+    }
+    let answered = ok.is_some();
+    sqlx::query!(
+        r#"DELETE FROM tls_unlinked_hosts
+           WHERE server_id = $1 AND hostname = $2 AND unrouted_at IS NULL
+             AND ($3 OR verified_at IS NULL)"#,
+        server_id as ServerId,
+        hostname,
+        answered
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        r#"UPDATE tls_unlinked_hosts SET reported_at = NULL, verified_at = NULL
+           WHERE server_id = $1 AND hostname = $2 AND ($3 OR verified_at IS NULL)"#,
+        server_id as ServerId,
+        hostname,
+        answered
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Forgets names not seen for `days` days, those routed again (on any
+/// server or cluster, wildcards included) and `reserved` ones.
+pub async fn purge_unlinked_hosts<'e>(
+    exec: impl PgExecutor<'e>,
+    days: i32,
+    reserved: &[String],
+) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        r#"DELETE FROM tls_unlinked_hosts u
+           WHERE u.last_seen_at < now() - make_interval(days => $1)
+              OR u.hostname = ANY($2)
+              OR EXISTS (SELECT 1 FROM tls_routed_hosts r
+                         WHERE r.hostname IN (u.hostname, regexp_replace(u.hostname, '^[^.]+', '*')))
+              OR EXISTS (SELECT 1 FROM tls_cluster_routed_hosts c
+                         WHERE c.hostname IN (u.hostname, regexp_replace(u.hostname, '^[^.]+', '*')))"#,
+        days,
+        reserved
+    )
+    .execute(exec)
+    .await?
+    .rows_affected())
+}
+
+/// The unlinked names whose page may have a certificate: verified ones, and
+/// those the server used to route (first), oldest first.
+pub async fn list_unlinked_hosts<'e>(
+    exec: impl PgExecutor<'e>,
+) -> Result<Vec<UnlinkedHost>, DbError> {
+    Ok(sqlx::query_as!(
+        UnlinkedHost,
+        r#"SELECT server_id AS "server_id: ServerId", target, hostname,
+                  org_id AS "org_id: OrgId", unrouted_at, verified_at
+           FROM tls_unlinked_hosts
+           WHERE verified_at IS NOT NULL OR unrouted_at IS NOT NULL
+           ORDER BY unrouted_at IS NULL, first_seen_at, hostname, server_id, target"#
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Counts a first order for `hostname` (under `domain`) against the limits:
+/// `per_day` for the instance, `per_domain` in 7 days. False: over a limit,
+/// nothing counted.
+pub async fn take_unlinked_order(
+    conn: &mut PgConnection,
+    hostname: &str,
+    domain: &str,
+    per_day: i64,
+    per_domain: i64,
+) -> Result<bool, DbError> {
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('kubeify.certs.unlinked_orders'))")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!("DELETE FROM tls_unlinked_orders WHERE ordered_at < now() - interval '8 days'")
+        .execute(&mut *tx)
+        .await?;
+    let taken = sqlx::query!(
+        r#"INSERT INTO tls_unlinked_orders (hostname, domain)
+           SELECT $1, $2
+           WHERE (SELECT count(*) FROM tls_unlinked_orders
+                  WHERE ordered_at > now() - interval '1 day') < $3
+             AND (SELECT count(*) FROM tls_unlinked_orders
+                  WHERE domain = $2 AND ordered_at > now() - interval '7 days') < $4"#,
+        hostname,
+        domain,
+        per_day,
+        per_domain
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    tx.commit().await?;
+    Ok(taken)
+}
+
+/// ACME accounts and their directory URLs.
+pub async fn acme_account_directories<'e>(
+    exec: impl PgExecutor<'e>,
+) -> Result<Vec<(Uuid, String)>, DbError> {
+    Ok(sqlx::query!("SELECT id, directory_url FROM acme_accounts")
+        .fetch_all(exec)
+        .await?
+        .into_iter()
+        .map(|r| (r.id, r.directory_url))
+        .collect())
+}
+
+/// Certificates ordered for unlinked names.
+pub async fn list_unlinked_certificates<'e>(
+    exec: impl PgExecutor<'e>,
+) -> Result<Vec<Certificate>, DbError> {
+    Ok(sqlx::query_as!(
+        Certificate,
+        r#"SELECT id, org_id AS "org_id: OrgId", source, name, domains, auto, challenge,
+                  dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,
+                  fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,
+                  last_error, last_error_at, failures, next_attempt_at, renew_after,
+                  acme_account_id, acme_order_url, cloudflare_cert_id, created_by AS "created_by: UserId",
+                  created_at, updated_at
+           FROM certificates WHERE unlinked ORDER BY created_at, id"#
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Marks a new certificate as one for an unlinked name.
+pub async fn mark_unlinked<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!("UPDATE certificates SET unlinked = TRUE WHERE id = $1", id)
+        .execute(exec)
+        .await?;
+    Ok(())
+}
+
+/// Whether a certificate is for an unlinked name.
+pub async fn is_unlinked<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
+    Ok(
+        sqlx::query_scalar!("SELECT unlinked FROM certificates WHERE id = $1", id)
+            .fetch_optional(exec)
+            .await?
+            .unwrap_or(false),
+    )
 }
 
 // ---------------------------------------------------------- distribution

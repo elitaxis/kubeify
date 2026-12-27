@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tls_unlinked_hosts SET verified_at = now()\n               WHERE server_id = $1 AND hostname = $2 AND ($3 OR verified_at IS NOT NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f2b6003a4ec4fe7c01af2eb0095278798e63d729a352e109e9b7ab7e208e6f10"
+}

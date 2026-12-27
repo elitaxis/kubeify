@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT n.hostname AS \"hostname!\" FROM unnest($1::text[]) AS n (hostname)\n           CROSS JOIN LATERAL (SELECT ARRAY[n.hostname, regexp_replace(n.hostname, '^[^.]+', '*')] AS names) k\n           WHERE EXISTS (SELECT 1 FROM tls_routed_hosts r WHERE r.hostname = ANY (k.names))\n              OR EXISTS (SELECT 1 FROM tls_cluster_routed_hosts c WHERE c.hostname = ANY (k.names))\n              OR EXISTS (SELECT 1 FROM domains d WHERE d.hostname = ANY (k.names))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hostname!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a69c485698490b5632343df15007f4bcfac88e5b1a95cefebf8cdc049b9c91fa"
+}

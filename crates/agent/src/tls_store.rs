@@ -75,6 +75,55 @@ pub struct StoreState {
     pub revision: u64,
     /// Installed names.
     pub names: Vec<String>,
+    /// What the certificates browsers trust serve (absent in a state
+    /// written by an older agent).
+    #[serde(default)]
+    pub trusted: Vec<TrustedNames>,
+    /// The revision last installed in the edge container. The page for
+    /// unknown names trusts `trusted` only once it is there.
+    #[serde(default)]
+    pub installed: u64,
+}
+
+/// The host names of one certificate browsers trust, until it expires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedNames {
+    /// Host names (possibly `*.base`).
+    pub names: Vec<String>,
+    /// Expiry (Unix seconds).
+    pub not_after: i64,
+}
+
+impl StoreState {
+    /// Whether HTTPS for `host` is served with a certificate browsers trust
+    /// at `now` (Unix seconds).
+    #[must_use]
+    pub fn trusts(&self, host: &str, now: i64) -> bool {
+        self.trusted
+            .iter()
+            .filter(|_| self.installed == self.revision)
+            .filter(|t| t.not_after > now)
+            .flat_map(|t| &t.names)
+            .any(|n| match n.strip_prefix("*.") {
+                Some(base) => host
+                    .split_once('.')
+                    .is_some_and(|(label, rest)| !label.is_empty() && rest == base),
+                None => n == host,
+            })
+    }
+}
+
+fn trusted_names(cmd: &pb::ApplyCertificates) -> Vec<TrustedNames> {
+    cmd.certificates
+        .iter()
+        .filter(|c| c.browser_trusted)
+        .filter_map(|c| {
+            Some(TrustedNames {
+                names: c.domains.iter().map(|d| d.to_ascii_lowercase()).collect(),
+                not_after: c.not_after.as_ref()?.seconds,
+            })
+        })
+        .collect()
 }
 
 /// Host directory of the edge's certificates.
@@ -275,6 +324,8 @@ pub async fn apply_edge(
     let state = StoreState {
         revision: cmd.revision,
         names: names.clone(),
+        trusted: trusted_names(cmd),
+        installed: 0,
     };
     save_state(&dir, &state, None)?;
     let installed = match docker {
@@ -363,6 +414,7 @@ pub async fn install_into_container(
         .await
         .map_err(|e| RuntimeError::docker("edge_failed", "installing certificates", &e))?;
     if !running {
+        mark_installed(host_dir, state);
         return Ok(true);
     }
     // Swap the dynamic file in, then drop files no longer listed.
@@ -390,7 +442,19 @@ pub async fn install_into_container(
             format!("installing certificates: {}", out.output.trim()),
         ));
     }
+    mark_installed(host_dir, state);
     Ok(true)
+}
+
+/// Records that `state`'s set is in the edge container.
+fn mark_installed(host_dir: &Path, mut state: StoreState) {
+    if state.installed == state.revision || read_state(host_dir) != state {
+        return;
+    }
+    state.installed = state.revision;
+    if let Err(e) = save_state(host_dir, &state, None) {
+        tracing::warn!(error = %e.message, "cannot record the installed certificates");
+    }
 }
 
 /// Forgets the applied revisions (keeps the installed files) of the
@@ -490,6 +554,8 @@ pub fn apply_control_plane(
         &StoreState {
             revision: cmd.revision,
             names: names.clone(),
+            trusted: trusted_names(cmd),
+            installed: 0,
         },
         owner,
     )?;
@@ -538,6 +604,7 @@ mod tests {
             domains: vec!["a.example.com".into()],
             not_after: None,
             fingerprint_sha256: vec![],
+            browser_trusted: false,
         }
     }
 
@@ -551,6 +618,45 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn trusted_names_follow_the_applied_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut good = cert("c1", "one");
+        good.domains = vec!["Gone.example.com".into(), "*.apps.example.com".into()];
+        good.not_after = Some(prost_types::Timestamp {
+            seconds: 1000,
+            nanos: 0,
+        });
+        good.browser_trusted = true;
+        // An Origin CA or uploaded certificate: not marked.
+        let mut other = good.clone();
+        other.name = "c2".into();
+        other.domains = vec!["private.example.com".into()];
+        other.browser_trusted = false;
+        let st = StoreState {
+            revision: 1,
+            trusted: trusted_names(&cmd(1, vec![good, other])),
+            ..StoreState::default()
+        };
+        save_state(dir.path(), &st, None).unwrap();
+        assert!(!st.trusts("gone.example.com", 999), "not installed yet");
+        mark_installed(dir.path(), st);
+        let st = read_state(dir.path());
+        assert!(st.trusts("gone.example.com", 999));
+        assert!(st.trusts("x.apps.example.com", 999));
+        for no in [
+            "a.b.apps.example.com",
+            "apps.example.com",
+            "private.example.com",
+        ] {
+            assert!(!st.trusts(no, 999), "{no}");
+        }
+        assert!(!st.trusts("gone.example.com", 1000), "expired");
+        // The state of an older agent.
+        let old: StoreState = serde_json::from_str(r#"{"revision":3,"names":["a"]}"#).unwrap();
+        assert!(old.trusted.is_empty());
     }
 
     #[test]

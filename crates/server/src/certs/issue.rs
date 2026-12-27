@@ -390,6 +390,9 @@ impl JobHandler for IssueHandler {
             return Ok(());
         }
         let renewal = cert.chain_pem.is_some();
+        let unlinked = db::is_unlinked(&state.pool, cert.id)
+            .await
+            .map_err(db_err)?;
         // Cloudflare Origin CA certificates (decision n78) need no
         // challenge and no ACME order budget.
         let outcome = if origin {
@@ -482,6 +485,7 @@ impl JobHandler for IssueHandler {
                         "issuer": c.issuer,
                         "not_after": c.not_after.unix_timestamp(),
                         "fingerprint_sha256": c.fingerprint_sha256,
+                        "unlinked": unlinked,
                     })),
                 )
                 .await
@@ -518,6 +522,14 @@ impl JobHandler for IssueHandler {
                 db::record_issue_failure(&mut *tx, cert.id, &message, next)
                     .await
                     .map_err(db_err)?;
+                // Nobody set the name up here (n92): not worth an activity
+                // entry or a notification.
+                if unlinked {
+                    return tx
+                        .commit()
+                        .await
+                        .map_err(|e| JobError::retryable(e.to_string()));
+                }
                 record_system(
                     &mut tx,
                     AuditEntry::new("certificate.issue_failed", target(&cert)).metadata(json!({

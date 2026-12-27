@@ -31,7 +31,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode; `container_name` is a host name on the stack's network, not the containers' name. | [n17](#n17), [n23](#n23), [n67](#n67) |
 | Rolling deploys (§5) | One-click databases and host-network apps are replaced stop-first (a short interruption); every other replacement is health-gated. | [n67](#n67) |
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
-| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. Every app server's edge (and the control plane's) forwards every routed domain to the server running it over the mesh (TLS passed through, no certificates copied), so DNS may point at any server or one ingress name; this needs the mesh and agents of this release. Named middlewares are typed (no raw Traefik options); forward-auth endpoints must be public `https://` URLs. Skipping an HTTPS backend's certificate check is Docker-mode only. Host names nothing is linked to get a small "This site doesn't exist" page (404) from every edge and the installer's Traefik (Docker mode; Kubernetes keeps Traefik's 404). | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58), [n60](#n60), [n61](#n61), [n62](#n62), [n63](#n63), [n65](#n65) |
+| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. Every app is private by default: only resources in its environment reach it until someone generates a name (one click) or adds a domain; an environment's switch that names every app is an explicit opt-in, off for every environment. A public database may have one domain naming its public port, with a Let's Encrypt certificate installed in the database. Every app server's edge (and the control plane's) forwards every routed domain to the server running it over the mesh (TLS passed through, no certificates copied), so DNS may point at any server or one ingress name; this needs the mesh and agents of this release. Named middlewares are typed (no raw Traefik options); forward-auth endpoints must be public `https://` URLs. Skipping an HTTPS backend's certificate check is Docker-mode only. Host names nothing is linked to get a small "This site doesn't exist" page (404) from every edge and the installer's Traefik (Docker mode; Kubernetes keeps Traefik's 404), with a trusted certificate where one can be had. | [n13](#n13), [n14](#n14), [n15](#n15), [n55](#n55), [n56](#n56), [n58](#n58), [n60](#n60), [n61](#n61), [n62](#n62), [n63](#n63), [n65](#n65), [n92](#n92) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 goes through a Cloudflare connection, Route 53 or RFC 2136. Names Cloudflare proxies through a managed record get a Cloudflare Origin CA certificate (trusted by Cloudflare only) instead of Let's Encrypt. | D12, [n18](#n18), [n40](#n40), [n76](#n76), [n78](#n78) |
 | Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
@@ -2285,7 +2285,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   exist" and "No site is set up at `<host>`." (the `Host` header, printed
   only when it is a plain host name, HTML-escaped). Self-contained HTML
   (inline CSS, Swiss monochrome, light and dark via
-  `prefers-color-scheme`, system fonts after Geist), no links, no redirect,
+  `prefers-color-scheme`, system fonts after Geist), no links, no redirect
+  (since [n92](#n92), one to HTTPS),
   `Cache-Control: no-store`, a CSP allowing nothing but the inline style,
   `X-Robots-Tag: noindex`, and nothing about Kubeify (no version, instance,
   panel name or `Server` header), so it does not tell a visitor which panel
@@ -5324,3 +5325,71 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   Enter in the type-the-name confirm. Gone with n90: `SettingsColumn`,
   `FormField`'s `optional` and `width`, `NumberField`'s `stepper`, `arrowStep`
   and `placeholder`, `Section`'s `hideTitle` and `Disclosure`'s `ruled`.
+
+- <a id="n92"></a>**2026-12-26, spec §6 (routing): the page for unknown names
+  over HTTPS.** The page of [n65](#n65) answered on 443 with Traefik's own
+  self-signed certificate unless the server happened to hold one covering the
+  name, so browsers showed a warning instead of the page. Now it gets a trusted
+  certificate wherever the name lands.
+  - **A name that was linked.** The server that stops routing it keeps the
+    automatic certificate it had for it until its renewal would be due (or
+    nobody asked for the name in 30 days, or the server is dedicated to another
+    organization). Nothing is ordered for it and no key moves: once the
+    certificate is renewed for another server or name, the new key does not go
+    there. Uploaded and
+    Cloudflare Origin CA certificates still leave at once.
+  - **Any other name.** The agent reports the names visitors ask the page for
+    (`UnlinkedHosts`; each once an hour, 200 an hour at most, none while
+    disconnected). The certificates leader checks that the name's DNS points at
+    the reporting server, then uses the instance's `*.base` wildcard when it
+    covers the name, else orders one over HTTP-01 (`certs::unlinked`). The
+    check is repeated daily and right before every order and renewal, with one
+    lookup for every server that would get the key; without an answer from DNS
+    nothing is ordered. Checks of one name wait for each other.
+  - **Keys.** A report is only a claim: anyone can send a `Host` header, and an
+    organization's administrators may control a server dedicated to it. So the
+    DNS must point at that very server (or, for servers of the shared pool, at
+    the ingress host name), not at any Kubeify server. Its address is the one
+    instance administrators set or the control plane saw it connect from, never
+    one it reports; names linked anywhere
+    are refused, wildcards included; a dedicated server never gets the
+    instance's wildcard this way; uploaded and other organizations'
+    certificates are never used.
+  - **Limits.** 20 first orders a day for the instance and 5 per domain (last
+    two labels) in 7 days, retries included and counted apart from the
+    certificates (`tls_unlinked_orders`); 200 such certificates on the instance;
+    given up after 5 failures (renewals 15); queued after every other order; no
+    orders or renewals with automatic certificates off. Let's Encrypt allows a
+    domain 50 a week, which real sites need. 1000 names are remembered per
+    server, 20 per domain. A failed order is only logged.
+  - **Routed names come first.** An agent refuses a set above 2000 certificates
+    as a whole, so the page adds at most 100 per Traefik and nothing to a set of
+    1000 certificates or 4 MiB. When a name with a page certificate is linked,
+    that certificate serves until the name's own exists.
+  - **HTTP moves to HTTPS** (`302`, not cached; the page of n65 never did) only
+    once a certificate from a public CA (not a staging or private directory) is
+    installed in the edge for the name. Before that the page stays on HTTP:
+    redirecting into a warning would be worse. Never for requests that came
+    through Cloudflare or say they came through a proxy (`Via`, `CDN-Loop`),
+    which may itself use HTTP here and would loop. A proxy that ends HTTPS,
+    uses port 80 here and says nothing still loops, as with the HTTPS redirect
+    of a linked domain.
+  - **Upgrade.** Orders are a job kind of their own (`cert.issue_page`), which
+    servers of the previous release never run. Their leader does see the
+    certificates as ordinary automatic ones: while it leads during an update, or
+    after a rollback, it takes them out of the sets, may delete those not issued
+    yet (the limits count orders apart, so nothing is ordered beyond them), and
+    may use one for a name that gets linked, which works.
+  - **Not covered.** The first visit: a certificate takes some seconds, and a
+    browser that stops at the warning sends no request, so a name only ever
+    opened as `https://` is noticed once someone visits it over HTTP or
+    continues past the warning. A server whose last domain went and that no
+    longer listens on 80/443. Addresses instead of names, names whose DNS
+    goes to a load balancer Kubeify does not know, names over the limits, and
+    Kubernetes mode, where the cluster's Traefik answers with its own 404
+    ([n65](#n65)): these keep the self-signed certificate.
+  - Rejected: a certificate during the handshake (Traefik cannot ask for one),
+    and copying every wildcard to every server (more hosts holding the key).
+  - Council review (2026-12-27, Opus 5.6 and Astra 6.3): before it, a name
+    pointing at any Kubeify server was accepted from every server, which let a
+    dedicated server's administrators obtain keys for names served elsewhere.

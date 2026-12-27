@@ -224,7 +224,7 @@ certificate renewals, mail and notifications behind them.
 |---|---|---|---|
 | `control` | `mail.send`, `auth.account_mail`, `notify.deliver`, `github.webhook`, `github.deploy_later`, `dev.demo` | 4 | — |
 | `retention` | `backup.prune` (waits on an agent for each copy it deletes, so never in `control`) | 2 | — |
-| `acme` | `cert.issue` | 3 | 1 per key: `acme:<owner>` (new orders, forced renewals), `acme-renew:<owner>` (scheduled renewals, priority 10) |
+| `acme` | `cert.issue`, `cert.issue_page` | 3 | 1 per key: `acme:<owner>` (new orders, forced renewals), `acme-renew:<owner>` (scheduled renewals, priority 10), `acme:unlinked` (the page of unknown names, priority -10) |
 | `workload` | `deploy.run` (builds run inside it), `deploy.image_update`, `deploy.upload`, `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
 | `backup` | `backup.run`, `backup.restore`, `backup.restore_test`, `self_backup.run` | 2 | 2 per organization |
 | `delivery` | `cert.distribute` | 2 | 1 per server |
@@ -1779,7 +1779,12 @@ gets the same router (its own namespace). The agent re-binds after a
 container restart (5 s check, immediate after it recreated the edge) and
 writes the file only once a bind succeeded on the host; the file needs no
 static change, so upgrading the agent installs it without recreating the
-edge.
+edge. Its HTTPS certificate (n92, `certs::unlinked`): the agent reports the
+names it served the page for (`UnlinkedHosts`), the certificates leader checks
+their DNS (`tls_unlinked_hosts`) and adds the instance wildcard or a
+certificate of the name's own (`certificates.unlinked`) to that server's set;
+a name a server stops routing keeps its automatic certificate there. Once the
+edge holds one from a public CA, the page redirects plain HTTP to HTTPS.
 
 **Route from any server** (n60, `kubeify_core::routing::forward`). With
 the instance setting on (default) and a mesh, every app server's edge

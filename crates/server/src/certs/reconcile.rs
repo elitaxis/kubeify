@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::hosts::EdgeTarget;
-use super::{acme, alerts, issue, select};
+use super::{acme, alerts, issue, select, unlinked};
 use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
 use crate::state::AppState;
 
@@ -171,6 +171,12 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
                 wanted.insert((org, hostname.clone()));
             }
         }
+    }
+    // The page of names nothing is linked to (n92) uses the same wildcard.
+    unlinked::verify_in_background(state);
+    let pages = unlinked::Unlinked::load(state).await?;
+    if let Some(w) = base_wildcard.as_ref().filter(|w| pages.needs(w)) {
+        wanted.insert((None, w.clone()));
     }
     // Let's Encrypt is needed where nothing usable serves the name as it
     // will be served: a name leaving the proxy needs a publicly trusted
@@ -361,6 +367,18 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
     let certs = db::list_all_certificates(&state.pool).await?;
 
     // 3. Desired set per (server, Traefik).
+    let existing = db::list_distributions(&state.pool).await?;
+    let servers = sdb::list_servers(&state.pool, false).await?;
+    let mut hosts = unlinked::Servers::default();
+    for s in &servers {
+        if let Some(org) = s.dedicated_org_id {
+            hosts.dedicated.insert(s.id, org);
+        }
+    }
+    for d in &existing {
+        let held = hosts.held.entry(d.server_id).or_default();
+        held.extend(d.certificate_ids.iter().copied());
+    }
     let mut desired: BTreeMap<(ServerId, String), Vec<&Certificate>> = BTreeMap::new();
     for r in &routed {
         let entry = desired.entry((r.server_id, r.target.clone())).or_default();
@@ -370,16 +388,20 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             &certs,
             now,
             proxied.cert_proxy(&r.hostname),
-        ) && !entry.iter().any(|x| x.id == c.id)
+        )
+        .or_else(|| pages.stand_in(&r.hostname, r.server_id, &hosts, now))
+            && !entry.iter().any(|x| x.id == c.id)
         {
             entry.push(c);
         }
     }
-    let existing = db::list_distributions(&state.pool).await?;
+    let missing = pages.add_to(&mut desired, &certs, base_wildcard.as_deref(), &hosts, now);
+    pages
+        .issue(state, missing, &desired, auto_issue, &key_type, now)
+        .await?;
     for d in &existing {
         desired.entry((d.server_id, d.target.clone())).or_default();
     }
-    let servers = sdb::list_servers(&state.pool, false).await?;
     let online: HashSet<ServerId> = servers
         .iter()
         .filter(|s| s.status == ServerStatus::Online)
@@ -595,6 +617,23 @@ pub struct DistributeHandler {
     pub state: AppState,
 }
 
+/// Hosts of the ACME directories whose certificates browsers trust.
+/// Staging and private directories are not among them.
+const PUBLIC_CAS: [&str; 4] = [
+    "acme-v02.api.letsencrypt.org",
+    "acme.zerossl.com",
+    "dv.acme-v02.api.pki.goog",
+    "acme.ssl.com",
+];
+
+/// Whether browsers trust what the CA at `directory` issues.
+#[must_use]
+pub fn public_ca(directory: &str) -> bool {
+    url::Url::parse(directory).is_ok_and(|u| {
+        u.scheme() == "https" && u.host_str().is_some_and(|h| PUBLIC_CAS.contains(&h))
+    })
+}
+
 /// Builds the sealed command for a set (decrypts every key).
 pub async fn build_command(
     state: &AppState,
@@ -602,6 +641,13 @@ pub async fn build_command(
     revision: i64,
     ids: &[Uuid],
 ) -> Result<pb::ApplyCertificates, String> {
+    let public: HashSet<Uuid> = db::acme_account_directories(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|(_, url)| public_ca(url))
+        .map(|(id, _)| id)
+        .collect();
     let mut certificates = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(c) = db::get_certificate(&state.pool, *id)
@@ -629,6 +675,8 @@ pub async fn build_command(
                 .as_deref()
                 .and_then(|f| hex::decode(f).ok())
                 .unwrap_or_default(),
+            browser_trusted: c.source == "acme"
+                && c.acme_account_id.is_some_and(|a| public.contains(&a)),
         });
     }
     Ok(pb::ApplyCertificates {
@@ -742,6 +790,19 @@ mod tests {
         c.fingerprint_sha256 = Some("ab0123456789".into());
         cmd.certificates[0].name = file_name(&c);
         assert!(!matches_revision(&cmd, &expected));
+    }
+
+    #[test]
+    fn staging_and_private_cas_are_not_public() {
+        assert!(public_ca(crate::config::DEFAULT_ACME_DIRECTORY));
+        assert!(public_ca("https://acme.zerossl.com/v2/DV90"));
+        for no in [
+            "https://acme-staging-v02.api.letsencrypt.org/directory",
+            "https://pebble:14000/dir",
+            "http://acme-v02.api.letsencrypt.org/directory",
+        ] {
+            assert!(!public_ca(no), "{no}");
+        }
     }
 
     #[test]
