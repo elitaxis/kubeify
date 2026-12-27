@@ -5343,9 +5343,9 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     disconnected). The certificates leader checks that the name's DNS points at
     the reporting server, then uses the instance's `*.base` wildcard when it
     covers the name, else orders one over HTTP-01 (`certs::unlinked`). The
-    check is repeated daily and right before every order and renewal, for every
-    server that would get the key; without an answer from DNS nothing is
-    ordered.
+    check is repeated daily and right before every order and renewal, with one
+    lookup for every server that would get the key; without an answer from DNS
+    nothing is ordered.
   - **Keys.** A report is only a claim: anyone can send a `Host` header, and an
     organization's administrators may control a server dedicated to it. So the
     DNS must point at that very server (or, for servers of the shared pool, at

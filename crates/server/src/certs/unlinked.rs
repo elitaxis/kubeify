@@ -513,24 +513,34 @@ async fn points_here(
     server: ServerId,
     host: &str,
 ) -> Result<Option<bool>, kubeify_core::Error> {
+    match dns::resolve_checked(host).await {
+        Some(resolved) => Ok(Some(arrives(state, server, host, &resolved).await?)),
+        None => Ok(None),
+    }
+}
+
+/// Whether a name that resolves to `resolved` arrives at `server`.
+async fn arrives(
+    state: &AppState,
+    server: ServerId,
+    host: &str,
+    resolved: &[IpAddr],
+) -> Result<bool, kubeify_core::Error> {
     let (dedicated, seen) = {
         let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
         if crate::routing::http01_blocked(&mut conn, server)
             .await?
             .is_some()
         {
-            return Ok(Some(false));
+            return Ok(false);
         }
         match kubeify_db::servers::get_server(&mut *conn, server).await? {
             Some(s) => (
                 s.dedicated_org_id.is_some(),
                 crate::ops::databases::seen_address(&s),
             ),
-            None => return Ok(Some(false)),
+            None => return Ok(false),
         }
-    };
-    let Some(resolved) = dns::resolve_checked(host).await else {
-        return Ok(None);
     };
     // An address the instance's administrators set or the control plane saw.
     // Never the server's host name, which its agent reports and which may
@@ -551,13 +561,13 @@ async fn points_here(
         None => Vec::new(),
     };
     let cf = crate::cloudflare::ranges::current(&state.pool).await;
-    Ok(Some(accepts(
+    Ok(accepts(
         &cf,
         host,
-        &resolved,
+        resolved,
         &own,
         ingress.as_deref().map(|i| (i, addresses.as_slice())),
-    )))
+    ))
 }
 
 /// Order (or renew) the certificate of an unlinked name. A kind of its own:
@@ -606,16 +616,16 @@ async fn refusal(
         .filter(|h| h.verified_at.is_some() && &h.hostname == host)
         .map(|h| h.server_id)
         .collect();
+    // One answer for all of them: while a name moves, separate lookups could
+    // each approve another server, and all of those get the new key.
+    let Some(resolved) = dns::resolve_checked(host).await else {
+        return Ok(Some("DNS did not answer for the name."));
+    };
     let mut here = false;
     for server in servers {
-        let ok = points_here(state, server, host).await?;
+        let ok = arrives(state, server, host, &resolved).await?;
         let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
-        db::record_unlinked_check(&mut conn, server, host, ok).await?;
-        // Without an answer the server keeps its last check, and would get
-        // the new key although the name may have moved since.
-        let Some(ok) = ok else {
-            return Ok(Some("DNS did not answer for the name."));
-        };
+        db::record_unlinked_check(&mut conn, server, host, Some(ok)).await?;
         here |= ok;
     }
     if !here {
