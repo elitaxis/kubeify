@@ -610,6 +610,7 @@ pub async fn upload_release(
 
 /// `?version=`.
 #[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct PlanQuery {
     /// Target version (default: the newest offered release).
     pub version: Option<String>,

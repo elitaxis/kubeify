@@ -11805,14 +11805,11 @@
         "parameters": [
           {
             "name": "version",
-            "in": "path",
+            "in": "query",
             "description": "Target version (default: the newest offered release).",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],

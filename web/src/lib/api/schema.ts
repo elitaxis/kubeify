@@ -30551,12 +30551,12 @@ export interface operations {
     };
     getUpdatePlan: {
         parameters: {
-            query?: never;
-            header?: never;
-            path: {
+            query?: {
                 /** @description Target version (default: the newest offered release). */
-                version: string | null;
+                version?: string;
             };
+            header?: never;
+            path?: never;
             cookie?: never;
         };
         requestBody?: never;
