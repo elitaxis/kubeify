@@ -247,6 +247,13 @@ impl Unlinked {
         had().or_else(base).or_else(own)
     }
 
+    /// Whether a name of `c` points at a server that reported it.
+    fn wants(&self, c: &Certificate) -> bool {
+        self.hosts
+            .iter()
+            .any(|h| h.verified_at.is_some() && c.domains.contains(&h.hostname))
+    }
+
     /// Orders certificates for `missing` names, queues due orders and
     /// renewals, and removes certificates no name needs.
     pub async fn issue(
@@ -267,7 +274,12 @@ impl Unlinked {
             ordered = db::list_unlinked_certificates(&mut *tx).await?;
             let linked = db::linked_names(&mut *tx, &missing).await?;
             // The job counts attempts; no more rows than it may serve soon.
-            let mut waiting = ordered.iter().filter(|c| c.chain_pem.is_none()).count();
+            // Those given up, or whose name points elsewhere now, wait for
+            // nothing.
+            let mut waiting = ordered
+                .iter()
+                .filter(|c| c.chain_pem.is_none() && c.failures < MAX_FAILURES && self.wants(c))
+                .count();
             for host in missing {
                 if waiting >= usize::try_from(MAX_PER_DAY).unwrap_or(0)
                     || ordered.len() >= MAX_CERTIFICATES
@@ -313,10 +325,7 @@ impl Unlinked {
             tx.commit().await?;
         }
         for c in &ordered {
-            let needed = self
-                .hosts
-                .iter()
-                .any(|h| h.verified_at.is_some() && c.domains.contains(&h.hostname));
+            let needed = self.wants(c);
             let delivered = desired.values().flatten().any(|d| d.id == c.id);
             match next_step(c, needed, delivered, auto_issue, now) {
                 Step::Nothing => {}
