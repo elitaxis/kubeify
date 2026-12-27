@@ -135,20 +135,8 @@ pub async fn enqueue(
     cert: &Certificate,
     force: bool,
 ) -> Result<(), kubeify_db::DbError> {
-    let (fairness_key, priority) = fairness(cert, force);
-    enqueue_as(queue, conn, cert, force, &fairness_key, priority).await
-}
-
-/// [`enqueue`] under a given fairness key and priority.
-pub async fn enqueue_as(
-    queue: &JobQueue,
-    conn: &mut sqlx::PgConnection,
-    cert: &Certificate,
-    force: bool,
-    fairness_key: &str,
-    priority: i16,
-) -> Result<(), kubeify_db::DbError> {
     let (id, generation) = (cert.id, cert.updated_at);
+    let (fairness_key, priority) = fairness(cert, force);
     let key = if force {
         format!(
             "cert.issue:{id}:force:{}",

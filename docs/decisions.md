@@ -2285,7 +2285,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   exist" and "No site is set up at `<host>`." (the `Host` header, printed
   only when it is a plain host name, HTML-escaped). Self-contained HTML
   (inline CSS, Swiss monochrome, light and dark via
-  `prefers-color-scheme`, system fonts after Geist), no links, no redirect,
+  `prefers-color-scheme`, system fonts after Geist), no links, no redirect
+  (since [n92](#n92), one to HTTPS),
   `Cache-Control: no-store`, a CSP allowing nothing but the inline style,
   `X-Robots-Tag: noindex`, and nothing about Kubeify (no version, instance,
   panel name or `Server` header), so it does not tell a visitor which panel
@@ -5331,33 +5332,58 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   name, so browsers showed a warning instead of the page. Now it gets a trusted
   certificate wherever the name lands.
   - **A name that was linked.** The server that stops routing it keeps the
-    name's own automatic certificate until its renewal would be due (or nobody
-    asked for the name in 30 days). Nothing is ordered and no key moves.
-    Uploaded and Cloudflare Origin CA certificates still leave at once.
+    automatic certificate it had for it until its renewal would be due (or
+    nobody asked for the name in 30 days, or the server is dedicated to another
+    organization). Nothing is ordered for it and no key moves. Uploaded and
+    Cloudflare Origin CA certificates still leave at once.
   - **Any other name.** The agent reports the names visitors ask the page for
-    (`UnlinkedHosts`; each once an hour, 200 an hour at most). The certificates
-    leader checks that the name's DNS points at Kubeify, then uses the
-    instance's `*.base` wildcard when it covers the name, else orders one over
-    HTTP-01 for that name (`certs::unlinked`).
-  - **Limits.** A `Host` header proves nothing and anyone can point DNS here,
-    so: no order before the DNS check, 20 new certificates a day for the
-    instance, 5 per domain (last two labels) and week, given up after 5
-    failures, queued after every other order, and none with automatic
-    certificates off. Let's Encrypt allows a domain 50 a week, which real sites
-    need. A failed order is only logged: nobody set the name up.
-  - **Keys.** A report never brings another organization's or an uploaded
-    certificate to a server: a forged `Host` header would otherwise move private
-    keys between servers.
-  - **HTTP moves to HTTPS** (`302`, not cached) only once the edge holds a
-    certificate from ACME for the name. Before that the page stays on HTTP:
+    (`UnlinkedHosts`; each once an hour, 200 an hour at most, none while
+    disconnected). The certificates leader checks that the name's DNS points at
+    the reporting server, then uses the instance's `*.base` wildcard when it
+    covers the name, else orders one over HTTP-01 (`certs::unlinked`). The
+    check is repeated daily and right before every order and renewal.
+  - **Keys.** A report is only a claim: anyone can send a `Host` header, and an
+    organization's administrators may control a server dedicated to it. So the
+    DNS must point at that very server (or, for servers of the shared pool, at
+    the ingress host name), not at any Kubeify server; names linked anywhere
+    are refused, wildcards included; a dedicated server never gets the
+    instance's wildcard this way; uploaded and other organizations'
+    certificates are never used.
+  - **Limits.** 20 first orders a day for the instance and 5 per domain (last
+    two labels) in 7 days, retries included and counted apart from the
+    certificates (`tls_unlinked_orders`); 200 such certificates on the instance;
+    given up after 5 failures (renewals 15); queued after every other order; no
+    orders or renewals with automatic certificates off. Let's Encrypt allows a
+    domain 50 a week, which real sites need. 1000 names are remembered per
+    server, 20 per domain. A failed order is only logged.
+  - **Routed names come first.** An agent refuses a set above 2000 certificates
+    as a whole, so the page adds at most 100 per Traefik and nothing to a set of
+    1000 certificates or 4 MiB. When a name with a page certificate is linked,
+    that certificate serves until the name's own exists.
+  - **HTTP moves to HTTPS** (`302`, not cached; the page of n65 never did) only
+    once a certificate from a public CA (not a staging or private directory) is
+    installed in the edge for the name. Before that the page stays on HTTP:
     redirecting into a warning would be worse. Never for requests that came
-    through Cloudflare, which may itself use HTTP here and would loop.
+    through Cloudflare or say they came through a proxy (`Via`, `CDN-Loop`),
+    which may itself use HTTP here and would loop. A proxy that ends HTTPS,
+    uses port 80 here and says nothing still loops, as with the HTTPS redirect
+    of a linked domain.
+  - **Upgrade.** Orders are a job kind of their own (`cert.issue_page`), which
+    servers of the previous release never run. Their leader does see the
+    certificates as ordinary automatic ones: while it leads during an update, or
+    after a rollback, it takes them out of the sets, may delete those not issued
+    yet (the limits count orders apart, so nothing is ordered beyond them), and
+    may use one for a name that gets linked, which works.
   - **Not covered.** The first visit: a certificate takes some seconds, and a
     browser that stops at the warning sends no request, so a name only ever
     opened as `https://` is noticed once someone visits it over HTTP or
-    continues past the warning. Addresses instead of names, names whose DNS
+    continues past the warning. A server whose last domain went and that no
+    longer listens on 80/443. Addresses instead of names, names whose DNS
     goes to a load balancer Kubeify does not know, names over the limits, and
     Kubernetes mode, where the cluster's Traefik answers with its own 404
     ([n65](#n65)): these keep the self-signed certificate.
   - Rejected: a certificate during the handshake (Traefik cannot ask for one),
     and copying every wildcard to every server (more hosts holding the key).
+  - Council review (2026-12-27, Opus 5.6 and Astra 6.3): before it, a name
+    pointing at any Kubeify server was accepted from every server, which let a
+    dedicated server's administrators obtain keys for names served elsewhere.

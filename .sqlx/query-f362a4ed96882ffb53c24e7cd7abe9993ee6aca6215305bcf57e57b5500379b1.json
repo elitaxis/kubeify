@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT server_id AS \"server_id: ServerId\", hostname FROM tls_unlinked_hosts\n           WHERE reported_at IS NOT NULL AND verified_at IS NULL\n           GROUP BY server_id, hostname ORDER BY min(reported_at), hostname LIMIT $1",
+  "query": "SELECT server_id AS \"server_id: ServerId\", hostname FROM tls_unlinked_hosts\n           WHERE reported_at IS NOT NULL\n             AND (verified_at IS NULL\n                  OR (verified_at < now() - interval '1 day' AND reported_at > verified_at))\n           GROUP BY server_id, hostname\n           ORDER BY bool_or(verified_at IS NULL) DESC, min(reported_at), hostname LIMIT $1",
   "describe": {
     "columns": [
       {
@@ -36,5 +36,5 @@
       false
     ]
   },
-  "hash": "48e1a7e2021048b610854c6aab574583ead23c68dd232e58c3a830efd1d9659e"
+  "hash": "f362a4ed96882ffb53c24e7cd7abe9993ee6aca6215305bcf57e57b5500379b1"
 }

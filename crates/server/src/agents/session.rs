@@ -1040,12 +1040,14 @@ async fn on_unlinked_hosts(hub: &AgentHub, server: ServerId, hostnames: &[String
             targets.push(EdgeTarget::ControlPlane.as_str().to_owned());
         }
         let mut conn = hub.pool().acquire().await?;
+        let linked = kubeify_db::certs::linked_names(&mut *conn, &names).await?;
+        let names: Vec<String> = names.into_iter().filter(|n| !linked.contains(n)).collect();
         if kubeify_db::certs::report_unlinked_hosts(
             &mut conn,
             server,
             &targets,
             &names,
-            unlinked::MAX_UNVERIFIED,
+            unlinked::LIMITS,
         )
         .await?
         {

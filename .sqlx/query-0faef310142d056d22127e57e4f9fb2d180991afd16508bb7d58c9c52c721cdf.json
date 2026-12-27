@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM tls_unlinked_hosts\n           WHERE server_id = $1 AND hostname = $2 AND unrouted_at IS NULL\n             AND ($3 OR verified_at IS NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0faef310142d056d22127e57e4f9fb2d180991afd16508bb7d58c9c52c721cdf"
+}

@@ -1060,7 +1060,7 @@ validates against an edge that is still starting (no failed validation, no
 10-minute wait). If the server does not confirm within 5 minutes (it is
 offline, or applying its routing keeps failing), the order goes out anyway.
 
-**Names nothing is linked to.** A name whose DNS points at a Kubeify server
+**Names nothing is linked to.** A name whose DNS points straight at a server
 but that no app uses shows "This site doesn't exist". Kubeify gets a
 certificate for that page too, shortly after the first visit: the instance's
 generated-names wildcard when it covers the name, else one of its own (at most

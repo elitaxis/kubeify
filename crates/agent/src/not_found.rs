@@ -132,7 +132,8 @@ impl Seen {
             .is_none_or(|t| now.duration_since(t) >= REPORT_AGAIN)
         {
             self.since = Some(now);
-            self.known.clear();
+            // What still waits counts against the new hour.
+            self.known = self.waiting.iter().cloned().collect();
         }
         if self.known.len() < MAX_REPORTED && self.known.insert(host.to_owned()) {
             self.waiting.insert(host.to_owned());
@@ -181,12 +182,21 @@ impl Pages {
     }
 }
 
-/// Reports the names visitors asked for until `stop`.
-pub async fn report(pages: Pages, send: impl Fn(Vec<String>), stop: CancellationToken) {
+/// Reports the names visitors asked for until `stop`, while `connected`
+/// (they wait here meanwhile, [`MAX_REPORTED`] at most).
+pub async fn report(
+    pages: Pages,
+    connected: impl Fn() -> bool,
+    send: impl Fn(Vec<String>),
+    stop: CancellationToken,
+) {
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
             () = tokio::time::sleep(REPORT_EVERY) => {}
+        }
+        if !connected() {
+            continue;
         }
         let hosts = pages.seen.lock().map(|mut s| s.take()).unwrap_or_default();
         if !hosts.is_empty() {
@@ -214,7 +224,7 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 
 /// Where a plain HTTP request for a page goes over HTTPS: `None` when it
 /// already came over HTTPS (Traefik's `X-Forwarded-Proto`), through a CDN
-/// (which ends the visitor's HTTPS and may itself use HTTP here: a redirect
+/// or a proxy that says so (which ends the visitor's HTTPS and may itself use HTTP here: a redirect
 /// would loop), or is not a page visit.
 #[must_use]
 pub fn https_location(head: &str) -> Option<String> {
@@ -226,6 +236,8 @@ pub fn https_location(head: &str) -> Option<String> {
         || header(head, "x-forwarded-proto") != Some("http")
         || header(head, "cf-connecting-ip").is_some()
         || header(head, "cf-ray").is_some()
+        || header(head, "cdn-loop").is_some()
+        || header(head, "via").is_some()
     {
         return None;
     }
@@ -885,7 +897,11 @@ mod tests {
         assert_eq!(to("GET http://evil.example/ HTTP/1.1", http), None);
         assert_eq!(to("GET / HTTP/1.1", ""), None);
         assert_eq!(to("GET / HTTP/1.1", "X-Forwarded-Proto: https\r\n"), None);
-        // A CDN in front would loop.
+        // A CDN or proxy in front would loop.
+        assert_eq!(
+            to("GET / HTTP/1.1", &format!("{http}Via: 1.1 lb\r\n")),
+            None
+        );
         assert_eq!(to("GET / HTTP/1.1", &format!("{http}CF-Ray: 1\r\n")), None);
     }
 
@@ -896,7 +912,7 @@ mod tests {
         std::fs::create_dir_all(&certs).unwrap();
         std::fs::write(
             certs.join("state.json"),
-            r#"{"revision":1,"names":[],"trusted":[{"names":["gone.example.com"],"not_after":99999999999}]}"#,
+            r#"{"revision":1,"installed":1,"names":[],"trusted":[{"names":["gone.example.com"],"not_after":99999999999}]}"#,
         )
         .unwrap();
         let pages = Pages::new(dir.path().to_owned());
@@ -937,6 +953,14 @@ mod tests {
         assert!(s.take().is_empty());
         s.add("h1.example.com", t + REPORT_AGAIN);
         assert_eq!(s.take(), ["h1.example.com"]);
+        // Nothing is sent while disconnected: still bounded, for days.
+        let mut s = Seen::default();
+        for day in 0..50u32 {
+            for i in 0..100 {
+                s.add(&format!("d{day}-{i}.example.com"), t + REPORT_AGAIN * day);
+            }
+        }
+        assert_eq!(s.waiting.len(), MAX_REPORTED);
     }
 
     #[test]

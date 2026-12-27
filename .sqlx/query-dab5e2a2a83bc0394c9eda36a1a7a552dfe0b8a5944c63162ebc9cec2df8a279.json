@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT server_id AS \"server_id: ServerId\", target, hostname,\n                  org_id AS \"org_id: OrgId\", unrouted_at, verified_at\n           FROM tls_unlinked_hosts\n           WHERE verified_at IS NOT NULL OR unrouted_at IS NOT NULL\n           ORDER BY server_id, target, hostname",
+  "query": "SELECT server_id AS \"server_id: ServerId\", target, hostname,\n                  org_id AS \"org_id: OrgId\", unrouted_at, verified_at\n           FROM tls_unlinked_hosts\n           WHERE verified_at IS NOT NULL OR unrouted_at IS NOT NULL\n           ORDER BY unrouted_at IS NULL, first_seen_at, hostname, server_id, target",
   "describe": {
     "columns": [
       {
@@ -82,5 +82,5 @@
       true
     ]
   },
-  "hash": "f6148833dc16e51bc161a4d3b2d07487e27883fb9a17d824c3f450e9b74b9e68"
+  "hash": "dab5e2a2a83bc0394c9eda36a1a7a552dfe0b8a5944c63162ebc9cec2df8a279"
 }

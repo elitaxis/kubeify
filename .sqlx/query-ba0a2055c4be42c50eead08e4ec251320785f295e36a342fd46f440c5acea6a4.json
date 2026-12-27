@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH gone AS (\n               DELETE FROM tls_routed_hosts\n               WHERE server_id = $1 AND target = $2 AND NOT (hostname = ANY($3))\n               RETURNING server_id, target, hostname, org_id\n           ), kept AS (\n               -- On a control-plane host the name may now arrive at the\n               -- other Traefik.\n               INSERT INTO tls_unlinked_hosts (server_id, target, hostname, org_id, unrouted_at)\n               SELECT g.server_id, t.target, g.hostname, g.org_id, now()\n               FROM gone g JOIN servers s ON s.id = g.server_id\n               CROSS JOIN unnest(CASE WHEN s.is_control_plane THEN ARRAY['edge', 'control_plane']\n                                      ELSE ARRAY[g.target] END) AS t (target)\n               WHERE g.hostname NOT LIKE '*.%'\n               ON CONFLICT (server_id, target, hostname) DO UPDATE\n                   SET org_id = EXCLUDED.org_id, unrouted_at = now(), last_seen_at = now()\n           )\n           SELECT count(*) AS \"n!\" FROM gone",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ba0a2055c4be42c50eead08e4ec251320785f295e36a342fd46f440c5acea6a4"
+}

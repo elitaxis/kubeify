@@ -668,79 +668,172 @@ async fn names_nothing_is_linked_to_keep_or_get_a_certificate() {
     })
     .await;
     let old = issued(&db, "old.example.com").await;
-    route(a, &[]).await;
-    wait_for("the kept certificate", Duration::from_secs(10), || async {
+    wait_for("the certificate", Duration::from_secs(10), || async {
         edge_set(&db, a).await == [old]
     })
     .await;
+    route(a, &[]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(edge_set(&db, a).await, [old]);
+    // Dedicated to another organization: its key goes.
+    let dedicate = async |org: Option<uuid::Uuid>| {
+        sqlx::query("UPDATE servers SET dedicated_org_id = $2 WHERE id = $1")
+            .bind(a.as_uuid())
+            .bind(org)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+    let other = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO orgs (id, name, slug) VALUES ($1, 'Other', 'other')")
+        .bind(other)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    dedicate(Some(other)).await;
+    wait_for("the key to go", Duration::from_secs(10), || async {
+        edge_set(&db, a).await.is_empty()
+    })
+    .await;
+    dedicate(None).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(edge_set(&db, a).await.is_empty(), "it does not come back");
 
-    // Reported names wait for their DNS check; one that fails it is
-    // forgotten and never ordered.
     let mut conn = db.pool.acquire().await.unwrap();
     let edge = ["edge".to_owned()];
-    let names = ["typo.example.org".to_owned()];
-    cdb::report_unlinked_hosts(&mut conn, b, &edge, &names, 50)
+    let own = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    let limits = cdb::UnlinkedLimits {
+        per_server: 4,
+        per_domain: 2,
+        unverified: 3,
+    };
+    let known = async || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT hostname FROM tls_unlinked_hosts WHERE server_id = $1 ORDER BY hostname",
+        )
+        .bind(b.as_uuid())
+        .fetch_all(&db.pool)
         .await
-        .unwrap();
-    cdb::record_unlinked_check(&mut conn, b, &names[0], false)
-        .await
-        .unwrap();
-    assert!(
-        cdb::list_unlinked_hosts(&db.pool)
-            .await
-            .unwrap()
-            .iter()
-            .all(|h| h.server_id == a)
-    );
-    // The number waiting is bounded.
-    let many: Vec<String> = (0..9).map(|i| format!("h{i}.example.net")).collect();
-    cdb::report_unlinked_hosts(&mut conn, b, &edge, &many, 0)
-        .await
-        .unwrap();
-    assert!(
-        cdb::unverified_hosts(&db.pool, 99)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+        .unwrap()
+    };
+    // Names something is linked to on any server, wildcards included.
+    route(a, &["*.shop.example.com", "app.example.com"]).await;
+    let asked = own(&[
+        "login.shop.example.com",
+        "app.example.com",
+        "a.b.shop.example.com",
+    ]);
+    let mut linked = cdb::linked_names(&mut *conn, &asked).await.unwrap();
+    linked.sort();
+    assert_eq!(linked, ["app.example.com", "login.shop.example.com"]);
 
-    // One that points here is ordered, quietly: not in the instance's list,
-    // no activity entry for the failure.
+    // The database keeps what a report may add bounded. The leader's own
+    // checks would race with the rows, so this is one transaction.
+    let mut tx = db.pool.begin().await.unwrap();
+    let many = own(&["a.x.org", "b.x.org", "c.x.org", "a.y.org", "a.z.org"]);
+    cdb::report_unlinked_hosts(&mut tx, b, &edge, &many, limits)
+        .await
+        .unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT hostname FROM tls_unlinked_hosts WHERE server_id = $1 ORDER BY hostname",
+    )
+    .bind(b.as_uuid())
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(rows, ["a.x.org", "a.y.org", "b.x.org"]);
+    // A failed check forgets the name; no answer does too, unless the name
+    // was verified before.
+    cdb::record_unlinked_check(&mut tx, b, "a.x.org", Some(false))
+        .await
+        .unwrap();
+    cdb::record_unlinked_check(&mut tx, b, "a.y.org", None)
+        .await
+        .unwrap();
+    cdb::record_unlinked_check(&mut tx, b, "b.x.org", Some(true))
+        .await
+        .unwrap();
+    cdb::record_unlinked_check(&mut tx, b, "b.x.org", None)
+        .await
+        .unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT hostname FROM tls_unlinked_hosts WHERE server_id = $1 AND verified_at IS NOT NULL",
+    )
+    .bind(b.as_uuid())
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(rows, ["b.x.org"]);
+    cdb::record_unlinked_check(&mut tx, b, "b.x.org", Some(false))
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(known().await.is_empty());
+
+    // Attempts are counted, not certificates.
+    for (host, domain, ok) in [
+        ("a.x.org", "x.org", true),
+        ("a.x.org", "x.org", true),
+        ("b.x.org", "x.org", false),
+        ("a.y.org", "y.org", true),
+        ("a.z.org", "z.org", false),
+    ] {
+        let taken = cdb::take_unlinked_order(&mut conn, host, domain, 3, 2)
+            .await
+            .unwrap();
+        assert_eq!(taken, ok, "{host}");
+    }
+
+    // A verified name whose DNS (checked again before the order) points
+    // elsewhere is never ordered; one that points at the server is, quietly:
+    // not in the instance's list, no activity entry for the failure.
     sqlx::query(
-        "INSERT INTO tls_unlinked_hosts (server_id, target, hostname, reported_at, verified_at)
-         VALUES ($1, 'edge', 'typo.example.org', now(), now())",
+        "INSERT INTO server_routing (server_id, public_address) VALUES ($1, '127.0.0.1')
+         ON CONFLICT (server_id) DO UPDATE SET public_address = '127.0.0.1'",
     )
     .bind(b.as_uuid())
     .execute(&db.pool)
     .await
     .unwrap();
+    for host in ["moved.invalid", "localhost"] {
+        sqlx::query(
+            "INSERT INTO tls_unlinked_hosts (server_id, target, hostname, reported_at, verified_at)
+             VALUES ($1, 'edge', $2, now(), now())",
+        )
+        .bind(b.as_uuid())
+        .bind(host)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
     wait_for("the page's order", Duration::from_secs(30), || async {
-        count("typo.example.org").await == 1
+        count("localhost").await == 1
     })
     .await;
+    assert_eq!(count("moved.invalid").await, 0);
     let list = expect(&api.get("/api/v1/instance/certificates").await, 200);
-    assert!(!contains_str(&list, "typo.example.org"), "{list}");
+    assert!(!contains_str(&list, "localhost"), "{list}");
     let audited: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE action = 'certificate.issue_failed' AND target_label = 'typo.example.org'",
+        "SELECT count(*) FROM audit_log WHERE action = 'certificate.issue_failed' AND target_label = 'localhost'",
     )
     .fetch_one(&db.pool)
     .await
     .unwrap();
     assert_eq!(audited, 0);
-    let page = issued(&db, "typo.example.org").await;
+    let page = issued(&db, "localhost").await;
     wait_for(
         "the page's certificate",
         Duration::from_secs(10),
         || async { edge_set(&db, b).await == [page] },
     )
     .await;
-
-    // Linked again, on another server: the first one lets go of it.
-    route(b, &["old.example.com"]).await;
-    wait_for("the handover", Duration::from_secs(10), || async {
-        edge_set(&db, a).await.is_empty() && edge_set(&db, b).await.contains(&old)
+    // Linked there: the page's certificate serves until the name has its own.
+    route(b, &["localhost"]).await;
+    wait_for("the name's own order", Duration::from_secs(30), || async {
+        count("localhost").await == 1
     })
     .await;
+    assert_eq!(edge_set(&db, b).await, [page]);
     s.shutdown().await;
 }
 

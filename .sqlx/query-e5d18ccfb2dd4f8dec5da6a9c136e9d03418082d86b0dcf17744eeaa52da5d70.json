@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH known AS (\n                   SELECT DISTINCT hostname, verified_at IS NULL AS waiting FROM tls_unlinked_hosts\n                   WHERE server_id = $1 AND reported_at IS NOT NULL\n               )\n               INSERT INTO tls_unlinked_hosts (server_id, target, hostname, reported_at)\n               SELECT $1, t.target, $3, now() FROM unnest($2::text[]) AS t (target)\n               WHERE (SELECT count(*) FROM known) < $4\n                 AND (SELECT count(*) FROM known\n                      WHERE substring(hostname FROM '[^.]+\\.[^.]+$')\n                          = substring($3 FROM '[^.]+\\.[^.]+$')) < $5\n                 AND (SELECT count(*) FROM known WHERE waiting) < $6\n               ON CONFLICT (server_id, target, hostname) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e5d18ccfb2dd4f8dec5da6a9c136e9d03418082d86b0dcf17744eeaa52da5d70"
+}

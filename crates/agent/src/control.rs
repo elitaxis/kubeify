@@ -191,6 +191,10 @@ pub async fn run(
         let pages = crate::not_found::Pages::new(rt.edge_dir());
         tokio::spawn(crate::not_found::report(
             pages.clone(),
+            {
+                let executor = executor.clone();
+                move || executor.connected()
+            },
             move |hosts| executor.report_unlinked_hosts(hosts),
             stop.clone(),
         ));

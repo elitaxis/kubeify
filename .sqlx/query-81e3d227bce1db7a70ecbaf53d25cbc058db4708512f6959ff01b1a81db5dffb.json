@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM tls_unlinked_orders WHERE ordered_at < now() - interval '8 days'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "81e3d227bce1db7a70ecbaf53d25cbc058db4708512f6959ff01b1a81db5dffb"
+}

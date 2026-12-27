@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tls_unlinked_orders (hostname, domain)\n           SELECT $1, $2\n           WHERE (SELECT count(*) FROM tls_unlinked_orders\n                  WHERE ordered_at > now() - interval '1 day') < $3\n             AND (SELECT count(*) FROM tls_unlinked_orders\n                  WHERE domain = $2 AND ordered_at > now() - interval '7 days') < $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "03d016fc8d4f30fe2dd33f7a1dc3faa01218f92744494d8f3e7a3c543c94f6fb"
+}

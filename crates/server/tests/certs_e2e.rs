@@ -926,9 +926,29 @@ async fn acme_http01_dns01_distribution_and_https_end_to_end() {
             .unwrap();
     assert_eq!(renewals, 1);
 
-    // ---- Unrouting removes the certificates from that Traefik's set.
+    // ---- Unrouting keeps the name's certificate for the "This site doesn't
+    // exist" page (n92), delivered or not again.
     let rev = route(vec![]).await;
     confirm(rev).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let kept: bool = sqlx::query_scalar("SELECT $2::uuid = ANY (certificate_ids) FROM cert_distributions WHERE server_id = $1 AND target = 'edge'")
+        .bind(server.as_uuid())
+        .bind(&app_cert)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(kept, "the certificate stays while the name is remembered");
+    assert_eq!(
+        leaf_fingerprint(tls_port, "app.kp5c.example", &root)
+            .await
+            .unwrap(),
+        fp2
+    );
+    // Once the names are forgotten, the certificates leave that Traefik's set.
+    sqlx::query("UPDATE tls_unlinked_hosts SET last_seen_at = now() - interval '31 days'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
     wait_for("empty set delivered", Duration::from_secs(60), || async {
         let (n, d, a): (i64, i64, i64) = sqlx::query_as("SELECT cardinality(certificate_ids)::bigint, desired_revision, applied_revision FROM cert_distributions WHERE server_id = $1 AND target = 'edge'")
             .bind(server.as_uuid())

@@ -213,10 +213,12 @@ rate-limits the route per client. The agent binds only into a process
 whose cgroup names the container's ID.
 
 The host names it was asked for go to the control plane, which may order
-certificates for them (n92). They are untrusted: a name is ordered only after
-its DNS was seen pointing at Kubeify, at most 20 a day and 5 per domain and
-week, and a report never brings an organization's or an uploaded certificate
-to a server that did not have it.
+certificates for them (n92). They are untrusted, also because a dedicated
+server's administrators can forge the report: a server gets a certificate it
+did not have only when the name's DNS points at that server and nothing is
+linked to the name anywhere (wildcards included), a dedicated server never
+gets the instance's wildcard this way, and orders are limited (20 a day, 5 per
+domain in 7 days, retries included).
 
 ## Private mesh (Phase 2b, D7)
 
@@ -3093,7 +3095,10 @@ DNS credentials.
   leave the control plane only inside a **sealed** `ApplyCertificates`
   command (encrypted at rest in `agent_commands` with the instance data key,
   carried over the agent's mTLS stream) to the servers whose Traefik routes
-  the names, and only the certificates for those names.
+  the names, and only the certificates for those names. The exception is the
+  page of names nothing is linked to (n92): a server keeps the automatic
+  certificate of a name it stopped routing, and may get one for a name whose
+  DNS points at it.
 - **On servers.** Host state `/var/lib/kubeify-agent/edge/certs/` (0700,
   key files 0400, root) and in the edge container
   `/etc/kubeify-edge/certs/` (0400); on control-plane hosts

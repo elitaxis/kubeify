@@ -217,7 +217,7 @@ async fn unknown_host_names_get_the_page_and_nothing_else_changes() {
     std::fs::create_dir_all(&certs).unwrap();
     std::fs::write(
         certs.join("state.json"),
-        r#"{"revision":1,"names":[],"trusted":[{"names":["secure.example.com"],"not_after":99999999999}]}"#,
+        r#"{"revision":1,"installed":1,"names":[],"trusted":[{"names":["secure.example.com"],"not_after":99999999999}]}"#,
     )
     .unwrap();
     tokio::spawn(kubeify_agent::not_found::serve(

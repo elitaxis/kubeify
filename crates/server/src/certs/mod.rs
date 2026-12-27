@@ -78,6 +78,12 @@ pub fn register(
         metrics.clone(),
     ))?;
     registry.register(Instrumented::new(
+        unlinked::IssuePageHandler {
+            state: state.clone(),
+        },
+        metrics.clone(),
+    ))?;
+    registry.register(Instrumented::new(
         reconcile::DistributeHandler {
             state: state.clone(),
         },
