@@ -458,18 +458,21 @@ pub fn instance_findings(settings: &db::RoutingSettings, proxied: &Proxied) -> V
 }
 
 /// Reads whether the instance is behind Cloudflare and sets this
-/// instance's [`crate::http::rate_limit::CloudflareTrust`].
+/// instance's [`crate::http::rate_limit::CloudflareTrust`]. After a change,
+/// call it once the change is committed.
 pub async fn refresh_trust(state: &AppState) -> Result<(), CoreError> {
-    let settings = db::settings(&state.pool).await?;
-    let proxied = Proxied::load(&state.pool).await?;
     state
         .cloudflare_trust
-        .set(if behind_cloudflare(&settings, &proxied) {
-            cloudflare_ranges(state)
-        } else {
-            Vec::new()
-        });
-    Ok(())
+        .refresh(async {
+            let settings = db::settings(&state.pool).await?;
+            let proxied = Proxied::load(&state.pool).await?;
+            Ok::<_, CoreError>(if behind_cloudflare(&settings, &proxied) {
+                cloudflare_ranges(state)
+            } else {
+                Vec::new()
+            })
+        })
+        .await
 }
 
 /// Keeps this instance's panel trust current (every instance runs it).

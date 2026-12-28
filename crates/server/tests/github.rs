@@ -1449,12 +1449,13 @@ async fn webhook_url_follows_the_public_url() {
         Duration::from_secs(30),
         || {
             let api = api.clone();
-            async move { view(api).await["webhook_sync"]["outcome"] == "foreign" }
+            // "foreign" alone may still be the last server's check.
+            async move { view(api).await["webhook_sync"]["github_url"] == relay }
         },
     )
     .await;
     let v = view(api.clone()).await;
-    assert_eq!(v["webhook_sync"]["github_url"], relay);
+    assert_eq!(v["webhook_sync"]["outcome"], "foreign");
     assert!(
         v["webhook_sync"]["message"]
             .as_str()
