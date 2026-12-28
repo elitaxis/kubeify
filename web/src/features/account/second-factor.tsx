@@ -1,7 +1,7 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { encode } from "uqr"
+import { sendForm, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { Copyable, useCopy } from "@/components/ui/copyable"
 import { CheckboxField, CodeField, FormField, TextInput } from "@/components/ui/forms"
@@ -108,10 +108,17 @@ export function TotpSetup({
 }) {
   const [enrollment, setEnrollment] = useState<TotpEnrollment | null>(null)
   const started = useRef(false)
-  const [code, setCode] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [codes, setCodes] = useState<string[] | null>(null)
-  const [pending, setPending] = useState(false)
+  const form = useAppForm({
+    defaultValues: { code: "" },
+    onSubmit: async ({ value }) => {
+      const result = await api.post<RecoveryCodes>("/me/totp/confirm", { code: value.code })
+      setCodes(result.recovery_codes)
+      onConfirmed?.()
+    },
+  })
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
 
   const begin = async () => {
     setError(null)
@@ -130,19 +137,14 @@ export function TotpSetup({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const confirm = async (value: string) => {
-    if (pending || value.length < 6) return
-    setPending(true)
+  const confirm = async () => {
+    if (pending || form.state.values.code.length < 6) return
     setError(null)
     try {
-      const result = await api.post<RecoveryCodes>("/me/totp/confirm", { code: value })
-      setCodes(result.recovery_codes)
-      onConfirmed?.()
+      await sendForm(form)
     } catch (caught) {
       setError(errorMessage(caught))
-      setCode("")
-    } finally {
-      setPending(false)
+      form.setFieldValue("code", "")
     }
   }
 
@@ -176,7 +178,7 @@ export function TotpSetup({
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
-    void confirm(code)
+    void confirm()
   }
 
   return (
@@ -188,15 +190,22 @@ export function TotpSetup({
           <Copyable variant="block" label="setup key" value={enrollment.secret} />
         </div>
       </div>
-      <CodeField
-        label="Code from the app"
-        value={code}
-        onValueChange={setCode}
-        onComplete={(value) => void confirm(value)}
-        error={error ?? undefined}
-        disabled={pending}
-        autoFocus
-      />
+      <form.AppField name="code">
+        {(field) => (
+          <CodeField
+            label="Code from the app"
+            value={field.state.value}
+            onValueChange={(value) => field.handleChange(value)}
+            onComplete={(value) => {
+              field.handleChange(value)
+              void confirm()
+            }}
+            error={error ?? undefined}
+            disabled={pending}
+            autoFocus
+          />
+        )}
+      </form.AppField>
       <div className={styles.row}>
         <Button variant="primary" type="submit" pending={pending}>
           Turn on

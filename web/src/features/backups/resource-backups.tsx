@@ -1,13 +1,12 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
-import { useSearchParams } from "next/navigation"
+import { useSelector } from "@tanstack/react-form"
+import { useSearch } from "@tanstack/react-router"
 import { useMemo, useState } from "react"
+import { showFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { TaskDialog } from "@/components/ui/dialog"
-import { CheckboxField, FormField, SelectInput, Segmented, SwitchField } from "@/components/ui/forms"
+import { CheckboxField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -18,11 +17,13 @@ import formStyles from "@/components/ui/forms.module.css"
 import { isNotFound, LoadError, NotFoundNotice } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import type { Resource } from "@/lib/api/types"
-import { apiKey, invalidate, useApi, useNow, usePolling } from "@/lib/data"
+import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions } from "@/lib/workspace"
-import { kindLabel, resourceHref } from "@/features/resources/model"
+import { kindLabel } from "@/features/resources/model"
+import { resourceLink } from "@/features/resources/pages"
 import { useKubernetes } from "@/features/resources/kubernetes"
-import { pathErrors, type FieldErrors } from "@/features/resources/spec-fields"
+import { pathErrors } from "@/features/resources/spec-fields"
+import { useNow } from "@/lib/clock"
 import { RestoresTable } from "./backup-detail"
 import { NoDestinationNotice, useDestinations } from "./destinations"
 import { BackupsTable } from "./history"
@@ -53,7 +54,7 @@ const statusFilters = [
 ]
 
 export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
-  const search = useSearchParams()
+  const search = useSearch({ from: "/_app/backups/resources/$resourceId" })
   const resource = useApi<Resource>(`/resources/${resourceId}`)
   const r = resource.data
   const perms = usePermissions({ orgId: r?.org_id, projectId: r?.project_id, environmentId: r?.environment_id })
@@ -67,7 +68,7 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
   const restores = useApi<RestoreList>(r ? `/resources/${resourceId}/restores` : null)
   const k8s = useKubernetes(resourceId)
   const now = useNow(30_000)
-  const [creating, setCreating] = useState(search.get("new") === "1")
+  const [creating, setCreating] = useState(search.new === "1")
   const [backingUp, setBackingUp] = useState(false)
   const busy = history.data?.items.some((item) => running(item.status)) ?? false
   usePolling(historyKey, busy ? 3000 : 30_000)
@@ -84,8 +85,8 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
     const missing = isNotFound(resource.error)
     return (
       <>
-        <PageHeader title={missing ? "Resource not found" : "Backups"} trail={missing ? [{ label: "Backups", href: backupRoutes.overview }] : undefined} />
-        {resource.error ? missing ? <NotFoundNotice href={backupRoutes.overview} label="Go to Backups" /> : <LoadError error={resource.error} onRetry={() => resource.reload()} what="this resource" /> : <SkeletonLines lines={6} label="Loading…" />}
+        <PageHeader title={missing ? "Resource not found" : "Backups"} trail={missing ? [{ label: "Backups", link: backupRoutes.overview }] : undefined} />
+        {resource.error ? missing ? <NotFoundNotice link={backupRoutes.overview} label="Go to Backups" /> : <LoadError error={resource.error} onRetry={() => resource.reload()} what="this resource" /> : <SkeletonLines lines={6} label="Loading…" />}
       </>
     )
   }
@@ -105,12 +106,12 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
     <>
       <PageHeader
         title={r.name}
-        trail={[{ label: "Backups", href: backupRoutes.overview }]}
+        trail={[{ label: "Backups", link: backupRoutes.overview }]}
         status={<Status tone={line.tone} label={line.label} />}
         meta={
           <>
             <span>{kindLabel[r.kind]}</span>
-            <Link className="link" href={resourceHref(r.id)}>
+            <Link className="link" {...resourceLink(r.id)}>
               Open {r.name}
             </Link>
             {k8s.kubernetes ? <span className="hide-narrow">Kubernetes</span> : null}
@@ -133,7 +134,7 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
             title="Add a destination first"
             action={
               perms.can("provider:manage")
-                ? { label: "Add destination", href: `${backupRoutes.destinations}?new=1` as Route }
+                ? { label: "Add destination", link: backupRoutes.addDestination }
                 : { label: "Add destination", unavailableReason: "Ask an organization admin to add one." }
             }
           >
@@ -212,12 +213,29 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
 export function BackUpNowDialog({ resource, destinations, policies, kubernetes, onClose }: { resource: Resource; destinations: readonly Destination[]; policies: readonly Policy[]; kubernetes: boolean; onClose: () => void }) {
   const volumes = volumesOf(resource)
   const fromPolicy = policies.find((policy) => policy.method === "archive")
-  const [source, setSource] = useState<SourceKind>(resource.kind === "database" ? "database" : "volume")
-  const [volume, setVolume] = useState<string | null>(resource.kind === "database" ? "data" : (volumes[0] ?? null))
-  const [method, setMethod] = useState<BackupMethod>("archive")
-  const [chosen, setChosen] = useState<string[]>(() => fromPolicy?.destination_ids.filter((id) => destinations.some((item) => item.id === id)) ?? (destinations.length === 1 ? [destinations[0]!.id] : []))
-  const [restoreTest, setRestoreTest] = useState(false)
-  const [errors, setErrors] = useState<FieldErrors>({})
+  // Kept from when it opened: schedules and destinations behind the dialog are polled.
+  const [defaultValues] = useState(() => ({
+    source: (resource.kind === "database" ? "database" : "volume") as SourceKind,
+    volume: (resource.kind === "database" ? "data" : (volumes[0] ?? null)) as string | null,
+    method: "archive" as BackupMethod,
+    destination_ids: fromPolicy?.destination_ids.filter((id) => destinations.some((item) => item.id === id)) ?? (destinations.length === 1 ? [destinations[0]!.id] : []),
+    restore_test: false,
+  }))
+  const form = useAppForm({
+    defaultValues,
+    onSubmit: async ({ value }) => {
+      await api.post(`/resources/${resource.id}/backups`, {
+        source: value.source,
+        volume: value.source === "volume" && resource.kind !== "volume" ? value.volume : null,
+        method: value.source === "volume" ? value.method : "archive",
+        destination_ids: snapshot ? undefined : value.destination_ids,
+        restore_test: snapshot ? false : value.restore_test,
+      })
+      announce(`Backing up ${resource.name}`)
+      await invalidate(`/resources/${resource.id}/backups`, `/resources/${resource.id}/backup-policies`)
+    },
+  })
+  const { source, method, destination_ids: chosen } = useSelector(form.store, (state) => state.values)
   const snapshot = source === "volume" && method === "snapshot"
   return (
     <TaskDialog
@@ -226,58 +244,42 @@ export function BackUpNowDialog({ resource, destinations, policies, kubernetes, 
       title={`Back up ${resource.name} now`}
       description="Not part of a schedule, so nothing deletes it automatically. Delete it when you no longer need it."
       submitLabel="Back up now"
-      onSubmit={async () => {
+      onSubmit={() => {
         if (!snapshot && chosen.length === 0) {
-          setErrors({ destination_ids: "Choose at least one destination." })
+          showFieldErrors(form, { destination_ids: "Choose at least one destination." })
           return false
         }
-        try {
-          await api.post(`/resources/${resource.id}/backups`, {
-            source,
-            volume: source === "volume" && resource.kind !== "volume" ? volume : null,
-            method: source === "volume" ? method : "archive",
-            destination_ids: snapshot ? undefined : chosen,
-            restore_test: snapshot ? false : restoreTest,
-          })
-          announce(`Backing up ${resource.name}`)
-          await invalidate(`/resources/${resource.id}/backups`, `/resources/${resource.id}/backup-policies`)
-        } catch (caught) {
-          const byPath = pathErrors(caught)
-          setErrors(byPath)
-          if (Object.keys(byPath).length) return { refused: caught }
-          throw caught
-        }
+        return submitDialog(form, { errorsFor: pathErrors })
       }}
     >
       {resource.kind === "database" ? (
-        <FormField label="What to back up">
-          <Segmented
-            aria-label="What to back up"
-            value={source}
-            onValueChange={(value) => setSource(value as SourceKind)}
-            options={[
-              { value: "database", label: "Database export" },
-              { value: "volume", label: "Copy of the files" },
-            ]}
-          />
-        </FormField>
+        <form.AppField name="source">
+          {(field) => (
+            <field.Segments
+              label="What to back up"
+              options={[
+                { value: "database", label: "Database export" },
+                { value: "volume", label: "Copy of the files" },
+              ]}
+            />
+          )}
+        </form.AppField>
       ) : resource.kind !== "volume" ? (
-        <FormField label="Storage volume" error={errors.volume}>
-          <SelectInput options={volumes.map((name) => ({ value: name, label: name }))} value={volume} onValueChange={setVolume} />
-        </FormField>
+        <form.AppField name="volume">{(field) => <field.Select label="Storage volume" options={volumes.map((name) => ({ value: name, label: name }))} />}</form.AppField>
       ) : null}
       {source === "volume" && kubernetes ? (
-        <FormField label="Method" error={errors.method} description={snapshot ? SNAPSHOT_NOTE : "Compressed, encrypted and written to your destinations."}>
-          <Segmented
-            aria-label="Method"
-            value={method}
-            onValueChange={(value) => setMethod(value as BackupMethod)}
-            options={[
-              { value: "archive", label: "Copy of the files" },
-              { value: "snapshot", label: "Cluster snapshot" },
-            ]}
-          />
-        </FormField>
+        <form.AppField name="method">
+          {(field) => (
+            <field.Segments
+              label="Method"
+              description={snapshot ? SNAPSHOT_NOTE : "Compressed, encrypted and written to your destinations."}
+              options={[
+                { value: "archive", label: "Copy of the files" },
+                { value: "snapshot", label: "Cluster snapshot" },
+              ]}
+            />
+          )}
+        </form.AppField>
       ) : null}
       {snapshot ? null : (
         <fieldset className={styles.fieldset}>
@@ -291,19 +293,23 @@ export function BackUpNowDialog({ resource, destinations, policies, kubernetes, 
                   label={destination.name}
                   description={test.label}
                   checked={chosen.includes(destination.id)}
-                  onCheckedChange={(checked) => setChosen((current) => (checked ? [...current, destination.id] : current.filter((id) => id !== destination.id)))}
+                  onCheckedChange={(checked) => form.setFieldValue("destination_ids", (current) => (checked ? [...current, destination.id] : current.filter((id) => id !== destination.id)))}
                 />
               )
             })}
           </div>
-          {errors.destination_ids ? (
-            <p className={formStyles.error} role="alert">
-              {errors.destination_ids}
-            </p>
-          ) : null}
+          <form.AppField name="destination_ids">
+            {(field) =>
+              field.state.meta.errors[0] ? (
+                <p className={formStyles.error} role="alert">
+                  {field.state.meta.errors[0]}
+                </p>
+              ) : null
+            }
+          </form.AppField>
         </fieldset>
       )}
-      {snapshot ? null : <SwitchField label="Test it afterwards" description="Restores it into a temporary copy to check that it opens." checked={restoreTest} onCheckedChange={(checked: boolean) => setRestoreTest(checked)} />}
+      {snapshot ? null : <form.AppField name="restore_test">{(field) => <field.Switch label="Test it afterwards" description="Restores it into a temporary copy to check that it opens." />}</form.AppField>}
     </TaskDialog>
   )
 }

@@ -1,13 +1,12 @@
-"use client"
-
 import { useMemo, useState } from "react"
+import { showFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { ConfirmDialog, DestructiveConfirm, DialogDone, TaskDialog } from "@/components/ui/dialog"
 import { Tag } from "@/components/ui/tag"
 import { EmptyState } from "@/components/ui/empty-state"
-import { CheckboxField, FormField, SelectInput, TextInput } from "@/components/ui/forms"
+import { CheckboxField, FormField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -18,16 +17,17 @@ import { PermissionChecklist } from "@/features/settings/permissions"
 import { AccountBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { errorMessage } from "@/lib/api/messages"
 import type { ApiTokenView, CreatedToken, MyPermissions, PermissionCatalog, SessionInfo } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { describeUserAgent, formatDate, formatRelative, plural } from "@/lib/format"
 import { useSession, useSignedInUser } from "@/lib/session"
 import screen from "@/features/shared/screens.module.css"
+import { linkTo } from "@/lib/links"
 import { ReauthCancelled, useReauth } from "./reauth"
 import { expiries } from "./token-expiry"
 
-const accountTrail = [{ label: "Account", href: "/account" as const }]
+const accountTrail = [{ label: "Account", link: linkTo({ to: "/account" }) }]
 
 const methodLabels: Record<string, string> = {
   password: "Password",
@@ -329,6 +329,8 @@ function ConnectAssistant() {
   )
 }
 
+const newToken = { name: "", expires_in_days: "30", permissions: new Set<string>(), instance_permissions: new Set<string>() }
+
 function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; onOpenChange: (open: boolean) => void; onCreated: () => void }) {
   const user = useSignedInUser()
   const reauth = useReauth()
@@ -337,25 +339,29 @@ function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; o
   const mine = useApi<MyPermissions>(open ? "/me/permissions" : null)
   const held = useMemo(() => new Set(mine.data?.held_anywhere ?? []), [mine.data])
   const grantable = useMemo(() => (catalog.data?.permissions ?? []).filter((item) => !item.owner_only && held.has(item.name)), [catalog.data, held])
-  const [name, setName] = useState("")
-  const [days, setDays] = useState("30")
-  const [selected, setSelected] = useState<Set<string>>(new Set())
-  const [instance, setInstance] = useState<Set<string>>(new Set())
-  const [errors, setErrors] = useState<Record<string, string>>({})
   const [created, setCreated] = useState<CreatedToken | null>(null)
   const instancePermissions = useMemo(
     () => (catalog.data?.instance_permissions ?? []).map((item) => ({ name: item.name, description: item.description, level: "org" as const, owner_only: false })),
     [catalog.data],
   )
 
-  const reset = () => {
-    setName("")
-    setDays("30")
-    setSelected(new Set())
-    setInstance(new Set())
-    setErrors({})
-    setCreated(null)
-  }
+  const form = useAppForm({
+    defaultValues: newToken,
+    onSubmit: async ({ value }) => {
+      // Minting a token is a credential change: the server may ask to confirm it's you.
+      const result = await reauth.run((proof) =>
+        api.post<CreatedToken>("/me/tokens", {
+          name: value.name.trim(),
+          permissions: [...value.permissions].sort(),
+          instance_permissions: [...value.instance_permissions].sort(),
+          expires_in_days: Number(value.expires_in_days),
+          ...proof,
+        }),
+      )
+      setCreated(result)
+      onCreated()
+    },
+  })
 
   const token = created as (CreatedToken & { token?: string }) | null
 
@@ -365,7 +371,10 @@ function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; o
         size="lg"
         open={open}
         onOpenChange={(next) => {
-          if (!next) reset()
+          if (!next) {
+            form.reset()
+            setCreated(null)
+          }
           onOpenChange(next)
         }}
         title={token ? "Token created" : "Create API token"}
@@ -373,33 +382,15 @@ function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; o
         submitLabel="Create token"
         footer={token ? <DialogDone /> : undefined}
         onSubmit={async () => {
-          setErrors({})
-          if (selected.size === 0 && instance.size === 0) {
-            setErrors({ permissions: "Choose at least one permission." })
+          const { permissions, instance_permissions } = form.state.values
+          if (permissions.size === 0 && instance_permissions.size === 0) {
+            showFieldErrors(form, { permissions: "Choose at least one permission." })
             return false
           }
           try {
-            // Minting a token is a credential change: the server may ask to confirm it's you.
-            const result = await reauth.run((proof) =>
-              api.post<CreatedToken>("/me/tokens", {
-                name: name.trim(),
-                permissions: [...selected].sort(),
-                instance_permissions: [...instance].sort(),
-                expires_in_days: Number(days),
-                ...proof,
-              }),
-            )
-            setCreated(result)
-            onCreated()
-            return false
+            return await submitDialog(form, { keepOpen: true })
           } catch (caught) {
             if (caught instanceof ReauthCancelled) return false
-            const byField = fieldErrors(caught)
-            for (const [key, message] of Object.entries(byField)) {
-              if (key.startsWith("permissions/")) byField.permissions ??= message
-            }
-            setErrors(byField)
-            if (Object.keys(byField).length > 0) return { refused: caught }
             throw caught
           }
         }}
@@ -417,32 +408,36 @@ function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; o
         ) : (
           <>
             <div className={screen.split}>
-              <FormField label="Name" error={errors.name}>
-                <TextInput name="token-name" required placeholder="ci-deploy" value={name} onValueChange={(value: string) => setName(value)} autoFocus />
-              </FormField>
-              <FormField label="Expires after" error={errors.expires_in_days}>
-                <SelectInput options={expiries} value={days} onValueChange={(value) => setDays(value ?? "30")} name="token-expiry" />
-              </FormField>
+              <form.AppField name="name">{(field) => <field.Text label="Name" name="token-name" required placeholder="ci-deploy" autoFocus />}</form.AppField>
+              <form.AppField name="expires_in_days">{(field) => <field.Select label="Expires after" options={expiries} fallback="30" name="token-expiry" />}</form.AppField>
             </div>
             <div>
               <p className={screen.legend}>Permissions</p>
-              {errors.permissions ? (
-                <p className={screen.errorBlock} role="alert">
-                  {errors.permissions}
-                </p>
-              ) : null}
-              {catalog.error || mine.error ? (
-                <LoadError error={catalog.error ?? mine.error} onRetry={() => Promise.all([catalog.reload(), mine.reload()])} what="permissions" />
-              ) : catalog.data && mine.data && grantable.length === 0 ? (
-                <p className={screen.note}>You don’t hold any permissions in an organization yet, so there is nothing to grant.</p>
-              ) : (
-                <PermissionChecklist permissions={grantable} selected={selected} onChange={setSelected} />
-              )}
+              <form.AppField name="permissions">
+                {(field) => (
+                  <>
+                    {field.state.meta.errors[0] ? (
+                      <p className={screen.errorBlock} role="alert">
+                        {field.state.meta.errors[0]}
+                      </p>
+                    ) : null}
+                    {catalog.error || mine.error ? (
+                      <LoadError error={catalog.error ?? mine.error} onRetry={() => Promise.all([catalog.reload(), mine.reload()])} what="permissions" />
+                    ) : catalog.data && mine.data && grantable.length === 0 ? (
+                      <p className={screen.note}>You don’t hold any permissions in an organization yet, so there is nothing to grant.</p>
+                    ) : (
+                      <PermissionChecklist permissions={grantable} selected={field.state.value} onChange={(next) => field.handleChange(next)} />
+                    )}
+                  </>
+                )}
+              </form.AppField>
             </div>
             {user.instance_admin && instancePermissions.length > 0 ? (
               <div>
                 <p className={screen.legend}>Permissions for all of Kubeify</p>
-                <PermissionChecklist permissions={instancePermissions} selected={instance} onChange={setInstance} />
+                <form.AppField name="instance_permissions">
+                  {(field) => <PermissionChecklist permissions={instancePermissions} selected={field.state.value} onChange={(next) => field.handleChange(next)} />}
+                </form.AppField>
               </div>
             ) : null}
           </>

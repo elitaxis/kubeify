@@ -1,4 +1,3 @@
-import type { Route } from "next"
 import type { DeployStage } from "@/components/ui/deploy-stages"
 import type { LogLine } from "@/components/ui/log-viewer"
 import type { Tone } from "@/components/ui/status"
@@ -27,14 +26,6 @@ export const kindLabel: Record<ResourceKind, string> = {
   service: "Background service",
   cron: "Scheduled job",
   volume: "Storage",
-}
-
-export function resourceHref(id: string, tab?: string): Route {
-  return (tab ? `/resources/${id}/${tab}` : `/resources/${id}`) as Route
-}
-
-export function deploymentHref(resourceId: string, deploymentId: string): Route {
-  return `/resources/${resourceId}/deployments/${deploymentId}` as Route
 }
 
 const stateTones: Record<string, Tone> = { running: "success", degraded: "warning", failed: "danger", stopped: "idle" }

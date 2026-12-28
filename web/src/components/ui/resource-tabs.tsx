@@ -1,23 +1,21 @@
-"use client"
-
 import { Tabs, TabsIndicator, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
-import type { Route } from "next"
-import Link from "next/link"
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
+import { Link } from "@/components/ui/link"
 import { marksByHref } from "@/components/shell/attention"
 import { useAttentionEntries } from "@/components/shell/attention-context"
 import { AttentionDot } from "@/components/shell/sidebar-nav"
+import { addressOf, type AppLink } from "@/lib/links"
 import styles from "./resource-tabs.module.css"
 
 export interface ResourceTab {
   value: string
   label: string
-  href?: Route
-  // The page whose attention entries mark this tab, when `href` is somewhere else (a canvas panel's tab links
+  link?: AppLink
+  // The page whose attention entries mark this tab, when `link` is somewhere else (a canvas panel's tab links
   // into the canvas, but its entries point at the resource's own page).
-  attentionHref?: Route
+  attentionLink?: AppLink
   // Other pages reached through this tab also mark it.
-  also?: readonly Route[]
+  also?: readonly AppLink[]
   count?: number
 }
 
@@ -31,10 +29,11 @@ export function tabValue(label: string): string {
   return TAB_VALUES[label] ?? label.toLowerCase()
 }
 
-export function tabsFrom(labels: readonly string[], base?: string): ResourceTab[] {
+// With `linkFor`, each tab is a page of its own.
+export function tabsFrom(labels: readonly string[], linkFor?: (value: string) => AppLink): ResourceTab[] {
   return labels.map((label) => {
     const value = tabValue(label)
-    return base ? { value, label, href: `${base}/${value === "overview" ? "" : value}`.replace(/\/$/, "") as Route } : { value, label }
+    return linkFor ? { value, label, link: linkFor(value) } : { value, label }
   })
 }
 
@@ -44,7 +43,7 @@ export interface ResourceTabsProps {
   value?: string
   defaultValue?: string
   onValueChange?: (value: string) => void
-  // With hrefs, each tab is a link: pass the route's tab as `value` and render only its panel.
+  // With links, each tab is a link: pass the route's tab as `value` and render only its panel.
   children: (value: string) => ReactNode
   // In a panel the strip is flush with the panel's edges and the content scrolls under it.
   variant?: "page" | "panel" | "subsection"
@@ -79,16 +78,17 @@ export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, 
   useSelectedTabInView(list, value ?? chosen, tabs.map((tab) => `${tab.value}:${tab.count ?? ""}`).join("|"))
   // A tab whose page shows something that needs attention carries the sidebar's dot.
   const entries = useAttentionEntries()
-  const markHref = (tab: ResourceTab) => tab.attentionHref ?? tab.href
+  const markOf = (tab: ResourceTab) => tab.attentionLink ?? tab.link
   const hrefs = tabs.flatMap((tab) => {
-    const href = markHref(tab)
-    return href ? [href, ...(tab.also ?? [])] : []
+    const link = markOf(tab)
+    return link ? [link, ...(tab.also ?? [])].map(addressOf) : []
   })
   const hrefsKey = hrefs.join("|")
   // eslint-disable-next-line react-hooks/exhaustive-deps -- `hrefsKey` stands for `hrefs`
   const marks = useMemo(() => marksByHref(entries, hrefs), [entries, hrefsKey])
   function tabMark(tab: ResourceTab) {
-    const matches = [markHref(tab), ...(tab.also ?? [])].map((href) => marks.get(href ?? ""))
+    const link = markOf(tab)
+    const matches = (link ? [link, ...(tab.also ?? [])] : []).map((item) => marks.get(addressOf(item)))
     return matches.find((mark) => mark && mark.tone === "danger") ?? matches.find(Boolean)
   }
   return (
@@ -109,7 +109,7 @@ export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, 
             key={tab.value}
             value={tab.value}
             className={styles.tab}
-            render={tab.href ? <Link href={tab.href} /> : undefined}
+            render={tab.link ? <Link {...tab.link} /> : undefined}
           >
             {tab.label}
             {tab.count !== undefined ? <span className={styles.count}>{tab.count}</span> : null}

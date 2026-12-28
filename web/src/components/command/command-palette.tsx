@@ -1,5 +1,3 @@
-"use client"
-
 import {
   Command,
   CommandEmpty,
@@ -23,11 +21,10 @@ import {
 } from "@ui-sdk/react/dialog"
 import { usePreference } from "@ui-sdk/react/preferences"
 import { Check, ChevronRight, Search } from "lucide-react"
-import { useRouter } from "next/navigation"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { colorScheme } from "@/components/theme/color-scheme"
 import { rankScore } from "@/lib/rank"
-import { navigate } from "@/lib/navigation"
+import { useGo } from "@/lib/navigation"
 import { useCommandGroups, usePaletteController, usePaletteOpenState, type PaletteCommand, type PaletteContext, type PaletteGroup } from "./registry"
 import styles from "./command-palette.module.css"
 
@@ -158,7 +155,7 @@ export function CommandPaletteTrigger({ variant = "topbar" }: { variant?: "topba
 
 // The dialog root renders no element: it wraps the shell so both search triggers live inside it.
 export function CommandPalette({ children }: { children: ReactNode }) {
-  const router = useRouter()
+  const go = useGo()
   const palette = usePaletteController()
   const groups = useCommandGroups()
   const { value: theme } = usePreference(colorScheme)
@@ -250,14 +247,14 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   const highlighted = browsing || chosen ? highlight : lost ? null : (best ?? null)
 
   // Through the page's navigation policy: in the canvas, "api settings" with api open replaces, not pushes.
-  const context: PaletteContext = { navigate: (href) => navigate(router, href) }
+  const context: PaletteContext = { navigate: go }
 
   const runCommand = async (value: string) => {
     const command = lookup(value)
     if (!command || command.kind === "page") return
     setOpen(false)
     if (command.id !== "account:sign-out") setRecent(remember(command.id))
-    if (command.kind === "link") context.navigate(command.href)
+    if (command.kind === "link") context.navigate(command.link)
     else await command.run(context)
   }
 

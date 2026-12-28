@@ -1,5 +1,3 @@
-"use client"
-
 import type { Environment, Project, Resource } from "@/lib/api/types"
 import type { AwayResult, Bound, Outcome, useCreateFlow } from "./flow"
 import type { GhostDraft, MoreOptions } from "./parts"
@@ -20,8 +18,8 @@ export interface StepContext {
   // Opens the created resource in the panel (its Deployments tab with the deploy, or Overview).
   finish: (bound: Bound, outcome: Outcome, options?: { tab?: string; hash?: string }) => void
   finishAway: (bound: Bound, result: AwayResult) => void
-  // The full form with what's been entered so far: short values in its URL, `stash` (a pasted compose file) in
-  // session storage on the click, `note` for what won't carry over.
+  // The full form with what's been entered so far, handed over in session storage on the click; `note` for what won't
+  // carry over.
   more: (prefill: Record<string, string | null | undefined>, options?: { stash?: Record<string, string | null | undefined>; note?: string | null }) => MoreOptions
   // Goes to another step of the add panel (replacing the history entry).
   goto: (step: "list" | "github" | "git" | "image" | "compose" | "database" | "volume", extra?: { repo?: string; engine?: string }) => void

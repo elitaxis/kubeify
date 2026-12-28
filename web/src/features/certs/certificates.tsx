@@ -1,9 +1,8 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter } from "next/navigation"
-import { useState } from "react"
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
+import { useState, type ReactNode } from "react"
+import { saveForm, submitDialog, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { certStateLabel, certStateTone } from "@/components/certs/cert-status"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { ActionMenu } from "@/components/ui/action-menu"
@@ -12,24 +11,24 @@ import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { SaveBar } from "@/components/ui/save-bar"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, NumberField, Segmented, SelectInput, SwitchField, TextInput, CodeEditor, FilePicker } from "@/components/ui/forms"
+import { FormField, Segmented, SelectInput, TextInput, FilePicker } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
-import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { WriteOnly } from "@/features/instance/write-only"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { errorMessage } from "@/lib/api/messages"
 import { invalidate, useApi, usePolling } from "@/lib/data"
 import { formatDate, formatRelative } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
+import { linkTo, type AppLink } from "@/lib/links"
 import styles from "./certs.module.css"
 import { OrgMiddlewares } from "./middlewares"
 import { OrgGeneratedBase } from "./org-generated-base"
@@ -46,10 +45,10 @@ import {
   type ProviderTestResult,
 } from "./types"
 
-const trail = [{ label: "Settings", href: "/settings" as Route }]
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
 
-export function certificateHref(id: string): Route {
-  return `/settings/certificates/${id}` as Route
+export function certificateLink(id: string): AppLink {
+  return linkTo({ to: "/settings/certificates/$certificateId", params: { certificateId: id } })
 }
 
 function lines(value: string): string[] {
@@ -67,7 +66,7 @@ export function CertificateTable({ items, label = "Certificates" }: { items: rea
       label={label}
       rows={items}
       rowKey={(row) => row.id}
-      rowHref={(row) => certificateHref(row.id)}
+      rowLink={(row) => certificateLink(row.id)}
       defaultSort={{ key: "name", direction: "ascending" }}
       columns={[
         {
@@ -106,74 +105,83 @@ export function CertificateTable({ items, label = "Certificates" }: { items: rea
   )
 }
 
+// Only a DNS record proves every subdomain.
+const hasWildcard = (domains: string) => lines(domains).some((name) => name.startsWith("*."))
+const challengeFor = ({ domains, challenge }: { domains: string; challenge: string }) => (hasWildcard(domains) ? "dns-01" : challenge)
+
 function OrderDialog({ scope, open, onOpenChange, providers }: { scope: CertScope; open: boolean; onOpenChange: (open: boolean) => void; providers: readonly DnsProvider[] }) {
-  const [names, setNames] = useState("")
-  const [challenge, setChallenge] = useState("http-01")
-  const [provider, setProvider] = useState<string | null>(null)
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const wildcard = lines(names).some((name) => name.startsWith("*."))
-  const effective = wildcard ? "dns-01" : challenge
+  const form = useAppForm({
+    defaultValues: { domains: "", challenge: "http-01", dns_provider_id: "" },
+    onSubmit: async ({ value }) => {
+      const challenge = challengeFor(value)
+      await api.post<CertificateResult>(certificatesPath(scope), {
+        domains: lines(value.domains),
+        challenge,
+        dns_provider_id: challenge === "dns-01" ? value.dns_provider_id || null : null,
+      })
+      await invalidate(certificatesPath(scope))
+      announce("Certificate ordered")
+    },
+  })
+  const values = useSelector(form.store, (state) => state.values)
+  const effective = challengeFor(values)
   return (
     <TaskDialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) {
-          setNames("")
-          setErrors({})
-        }
+        if (!next) form.reset({ ...form.state.values, domains: "" }, { keepDefaultValues: true })
         onOpenChange(next)
       }}
       title="Order a certificate"
       description="Kubeify gets it from the certificate provider chosen in Kubeify settings and renews it before it expires."
       submitLabel="Order certificate"
-      submitDisabled={lines(names).length === 0}
-      onSubmit={async () => {
-        setErrors({})
-        try {
-          await api.post<CertificateResult>(certificatesPath(scope), {
-            domains: lines(names),
-            challenge: effective,
-            dns_provider_id: effective === "dns-01" ? provider : null,
-          })
-          await invalidate(certificatesPath(scope))
-          announce("Certificate ordered")
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          if (Object.keys(byField).length === 0) throw caught
-          setErrors(byField)
-          return { refused: caught }
-        }
-      }}
+      submitDisabled={lines(values.domains).length === 0}
+      onSubmit={() => submitDialog(form)}
     >
-      <FormField label="Domain names" description="One per line or separated by commas. A name like *.example.com (every subdomain) is always checked by DNS record." error={errors.domains}>
-        <CodeEditor rows={3} value={names} onChange={(event) => setNames(event.target.value)} spellCheck={false} placeholder="shop.example.com" aria-label="Domain names" />
-      </FormField>
-      <FormField label="How to prove you own them" error={errors.challenge}>
-        <Segmented
-          aria-label="How to prove you own them"
-          value={effective}
-          onValueChange={(value) => value && setChallenge(value)}
-          options={[
-            { value: "http-01", label: "By web request", disabled: wildcard },
-            { value: "dns-01", label: "By DNS record" },
-          ]}
-        />
-      </FormField>
+      <form.AppField name="domains">
+        {(field) => (
+          <field.Code
+            label="Domain names"
+            description="One per line or separated by commas. A name like *.example.com (every subdomain) is always checked by DNS record."
+            rows={3}
+            spellCheck={false}
+            placeholder="shop.example.com"
+            aria-label="Domain names"
+          />
+        )}
+      </form.AppField>
+      <form.AppField name="challenge">
+        {(field) => (
+          <field.Box label="How to prove you own them">
+            <Segmented
+              aria-label="How to prove you own them"
+              value={effective}
+              onValueChange={(value) => value && field.handleChange(String(value))}
+              options={[
+                { value: "http-01", label: "By web request", disabled: hasWildcard(values.domains) },
+                { value: "dns-01", label: "By DNS record" },
+              ]}
+            />
+          </field.Box>
+        )}
+      </form.AppField>
       {effective === "dns-01" ? (
         providers.length === 0 ? (
           <Notice tone="warning" title="No DNS provider yet">
             Checking by DNS record needs a DNS provider for the domain. Add one under DNS providers first.
           </Notice>
         ) : (
-          <FormField label="DNS provider" description="Leave empty to choose by each name’s domain." error={errors.dns_provider_id}>
-            <SelectInput
-              aria-label="DNS provider"
-              value={provider}
-              onValueChange={setProvider}
-              placeholder="By domain"
-              options={providers.map((p) => ({ value: p.id, label: p.zones.length ? `${p.name} (${p.zones.join(", ")})` : p.name }))}
-            />
-          </FormField>
+          <form.AppField name="dns_provider_id">
+            {(field) => (
+              <field.Select
+                label="DNS provider"
+                description="Leave empty to choose by each name’s domain."
+                aria-label="DNS provider"
+                placeholder="By domain"
+                options={providers.map((p) => ({ value: p.id, label: p.zones.length ? `${p.name} (${p.zones.join(", ")})` : p.name }))}
+              />
+            )}
+          </form.AppField>
         )
       ) : (
         <p className={styles.note}>The names must already be routed to one of your servers and reachable on port 80.</p>
@@ -182,69 +190,64 @@ function OrderDialog({ scope, open, onOpenChange, providers }: { scope: CertScop
   )
 }
 
-function PemArea({ label, value, onChange, error, placeholder, autoComplete }: { label: string; value: string; onChange: (value: string) => void; error?: string; placeholder: string; autoComplete?: string }) {
+function PemArea({ onText, children }: { onText: (text: string) => void; children: ReactNode }) {
   return (
     <div className={styles.pem}>
-      <FormField label={label} error={error}>
-        <CodeEditor rows={5} value={value} onChange={(event) => onChange(event.target.value)} spellCheck={false} placeholder={placeholder} autoComplete={autoComplete} />
-      </FormField>
+      {children}
       <div>
-        <FilePicker label="Or choose a file" accept=".pem,.crt,.key,.cer,application/x-pem-file,text/plain" onText={onChange} />
+        <FilePicker label="Or choose a file" accept=".pem,.crt,.key,.cer,application/x-pem-file,text/plain" onText={onText} />
       </div>
     </div>
   )
 }
 
 function UploadDialog({ scope, open, onOpenChange }: { scope: CertScope; open: boolean; onOpenChange: (open: boolean) => void }) {
-  const [name, setName] = useState("")
-  const [chain, setChain] = useState("")
-  const [key, setKey] = useState("")
-  const [names, setNames] = useState("")
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const reset = () => {
-    setName("")
-    setChain("")
-    setKey("")
-    setNames("")
-    setErrors({})
-  }
+  const form = useAppForm({
+    defaultValues: { name: "", chain_pem: "", key_pem: "", domains: "" },
+    onSubmit: async ({ value }) => {
+      const result = await api.post<CertificateResult>(`${certificatesPath(scope)}/upload`, { name: value.name.trim(), chain_pem: value.chain_pem, key_pem: value.key_pem, domains: lines(value.domains) })
+      form.setFieldValue("key_pem", "")
+      await invalidate(certificatesPath(scope))
+      if (result.warnings[0]) notify.warning("Certificate uploaded", { description: result.warnings[0] })
+      else announce("Certificate uploaded")
+      form.reset()
+    },
+  })
+  const complete = useSelector(form.store, ({ values }) => [values.name, values.chain_pem, values.key_pem].every((value) => value.trim() !== ""))
   return (
     <TaskDialog
       open={open}
       size="lg"
       onOpenChange={(next) => {
-        if (!next) reset()
+        if (!next) form.reset()
         onOpenChange(next)
       }}
       title="Upload a certificate"
       description="The key is encrypted and never shown again. Kubeify checks that it matches, the chain of certificates is complete and the certificate is valid now."
       submitLabel="Upload certificate"
-      submitDisabled={!name.trim() || !chain.trim() || !key.trim()}
-      onSubmit={async () => {
-        setErrors({})
-        try {
-          const result = await api.post<CertificateResult>(`${certificatesPath(scope)}/upload`, { name: name.trim(), chain_pem: chain, key_pem: key, domains: lines(names) })
-          setKey("")
-          await invalidate(certificatesPath(scope))
-          if (result.warnings[0]) notify.warning("Certificate uploaded", { description: result.warnings[0] })
-          else announce("Certificate uploaded")
-          reset()
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          if (Object.keys(byField).length === 0) throw caught
-          setErrors(byField)
-          return { refused: caught }
-        }
-      }}
+      submitDisabled={!complete}
+      onSubmit={() => submitDialog(form)}
     >
-      <FormField label="Name" error={errors.name}>
-        <TextInput value={name} onValueChange={(value: string) => setName(value)} placeholder="Shop certificate" />
-      </FormField>
-      <PemArea label="Certificate chain" value={chain} onChange={setChain} error={errors.chain_pem} placeholder="-----BEGIN CERTIFICATE-----" />
-      <PemArea label="Private key" value={key} onChange={setKey} error={errors.key_pem} placeholder="-----BEGIN PRIVATE KEY-----" autoComplete="off" />
-      <FormField label="Serve for" description="The names it should serve. Leave empty to use every name it covers." error={errors.domains}>
-        <TextInput mono value={names} onValueChange={(value: string) => setNames(value)} placeholder="shop.example.com, www.shop.example.com" spellCheck={false} />
-      </FormField>
+      <form.AppField name="name">{(field) => <field.Text label="Name" placeholder="Shop certificate" />}</form.AppField>
+      <form.AppField name="chain_pem">
+        {(field) => (
+          <PemArea onText={(text) => field.handleChange(text)}>
+            <field.Code label="Certificate chain" rows={5} spellCheck={false} placeholder="-----BEGIN CERTIFICATE-----" />
+          </PemArea>
+        )}
+      </form.AppField>
+      <form.AppField name="key_pem">
+        {(field) => (
+          <PemArea onText={(text) => field.handleChange(text)}>
+            <field.Code label="Private key" rows={5} spellCheck={false} placeholder="-----BEGIN PRIVATE KEY-----" autoComplete="off" />
+          </PemArea>
+        )}
+      </form.AppField>
+      <form.AppField name="domains">
+        {(field) => (
+          <field.Text label="Serve for" description="The names it should serve. Leave empty to use every name it covers." mono placeholder="shop.example.com, www.shop.example.com" spellCheck={false} />
+        )}
+      </form.AppField>
     </TaskDialog>
   )
 }
@@ -314,8 +317,8 @@ function providerTestLabel(p: DnsProvider): { tone: "success" | "danger" | "idle
   return { tone: "idle", label: "Not tested" }
 }
 
-function cloudflareSettingsHref(scope: CertScope): Route {
-  return (scope.kind === "org" ? "/settings/cloudflare" : "/settings/instance/cloudflare") as Route
+function cloudflareSettingsLink(scope: CertScope): AppLink {
+  return scope.kind === "org" ? { to: "/settings/cloudflare" } : { to: "/settings/instance/cloudflare" }
 }
 
 function ProviderDialog({
@@ -334,18 +337,31 @@ function ProviderDialog({
   const editing = provider !== null
   // Cloudflare is a Cloudflare connection now (Settings → Cloudflare); the kind stays in the API for old clients.
   const offered = kinds.filter((k) => k.kind !== "cloudflare")
-  const [kind, setKind] = useState<string>(provider?.kind ?? offered[0]?.kind ?? "route53")
-  const [name, setName] = useState(provider?.name ?? "")
-  const [zones, setZones] = useState(provider?.zones.join(", ") ?? "")
-  const [values, setValues] = useState<Record<string, string>>(() => {
-    const out: Record<string, string> = {}
-    for (const [k, v] of Object.entries((provider?.config ?? {}) as Record<string, unknown>)) out[k] = String(v)
-    return out
-  })
   const [replacing, setReplacing] = useState(!editing)
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const spec = kinds.find((k) => k.kind === kind)
-  const fields = spec?.fields ?? []
+  const [defaultValues] = useState(() => ({
+    kind: (provider?.kind ?? offered[0]?.kind ?? "route53") as string,
+    name: provider?.name ?? "",
+    zones: provider?.zones.join(", ") ?? "",
+    config: Object.fromEntries(Object.entries((provider?.config ?? {}) as Record<string, unknown>).map(([key, value]) => [key, String(value)])) as Record<string, string>,
+    credentials: {} as Record<string, string>,
+  }))
+  const fieldsOf = (kind: string, section: string) => (kinds.find((k) => k.kind === kind)?.fields ?? []).filter((f) => (f.section === "config" ? "config" : "credentials") === section)
+  const form = useAppForm({
+    defaultValues,
+    onSubmit: async ({ value }) => {
+      // What the provider's type asks for, without the fields left empty.
+      const filled = (section: "config" | "credentials") =>
+        Object.fromEntries(fieldsOf(value.kind, section).flatMap((f) => ((value[section][f.key] ?? "").trim() ? [[f.key, value[section][f.key]!.trim()]] : [])))
+      const common = { name: value.name.trim(), zones: lines(value.zones), config: filled("config") }
+      if (editing) await api.patch(`/dns-providers/${provider.id}`, { ...common, credentials: replacing ? filled("credentials") : undefined })
+      else await api.post(providersPath(scope), { ...common, kind: value.kind, credentials: filled("credentials") })
+      await invalidate(providersPath(scope))
+      if (editing) await invalidate(`/dns-providers/${provider.id}`)
+      announce(editing ? "DNS provider saved" : "DNS provider added")
+    },
+  })
+  const { kind, name } = useSelector(form.store, (state) => state.values)
+  const refused = useSelector(form.store, ({ fieldMeta }) => Boolean(fieldMeta.config?.errors.length || fieldMeta.credentials?.errors.length))
   return (
     <TaskDialog
       open={open}
@@ -354,70 +370,47 @@ function ProviderDialog({
       description="Kubeify adds a TXT record to prove you own a domain, waits until it is visible everywhere, then removes it."
       submitLabel={editing ? "Save" : "Add provider"}
       submitDisabled={!name.trim()}
-      onSubmit={async () => {
-        setErrors({})
-        const config: Record<string, string> = {}
-        const credentials: Record<string, string> = {}
-        for (const f of fields) {
-          const v = (values[f.key] ?? "").trim()
-          if (!v) continue
-          if (f.section === "config") config[f.key] = v
-          else credentials[f.key] = v
-        }
-        try {
-          if (editing) {
-            await api.patch(`/dns-providers/${provider.id}`, { name: name.trim(), zones: lines(zones), config, credentials: replacing ? credentials : undefined })
-          } else {
-            await api.post(providersPath(scope), { name: name.trim(), kind, zones: lines(zones), config, credentials })
-          }
-          await invalidate(providersPath(scope))
-          if (editing) await invalidate(`/dns-providers/${provider.id}`)
-          announce(editing ? "DNS provider saved" : "DNS provider added")
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          if (Object.keys(byField).length === 0) throw caught
-          setErrors(byField)
-          return { refused: caught }
-        }
-      }}
+      onSubmit={() => submitDialog(form)}
     >
       {!editing ? (
-        <FormField label="Provider" error={errors.kind}>
-          <SelectInput aria-label="Provider" value={kind} onValueChange={(value) => setKind(value ?? "route53")} options={offered.map((k) => ({ value: k.kind, label: k.label }))} />
-        </FormField>
+        <form.AppField name="kind">
+          {(field) => <field.Select label="Provider" aria-label="Provider" fallback="route53" options={offered.map((k) => ({ value: k.kind, label: k.label }))} />}
+        </form.AppField>
       ) : null}
       {!editing ? (
         <p className={styles.note}>
           Using Cloudflare?{" "}
-          <Link className="link" href={cloudflareSettingsHref(scope)}>
+          <Link className="link" {...cloudflareSettingsLink(scope)}>
             Connect it in Cloudflare settings
           </Link>{" "}
           instead: one token, checked right away, with its zones found for you.
         </p>
       ) : null}
-      <FormField label="Name" error={errors.name}>
-        <TextInput value={name} onValueChange={(value: string) => setName(value)} placeholder="Cloudflare (example.com)" />
-      </FormField>
-      <FormField label="Zones" description="The domains this provider manages, like example.com. Kubeify picks the provider by domain." error={errors.zones}>
-        <TextInput mono value={zones} onValueChange={(value: string) => setZones(value)} placeholder="example.com" spellCheck={false} />
-      </FormField>
-      {fields
-        .filter((f) => f.section === "config")
-        .map((f) => (
-          <FormField key={f.key} label={f.required ? f.label : `${f.label} (optional)`} description={f.help || undefined} error={errors.config}>
-            <TextInput mono value={values[f.key] ?? ""} onValueChange={(value: string) => setValues((v) => ({ ...v, [f.key]: value }))} spellCheck={false} />
-          </FormField>
-        ))}
+      <form.AppField name="name">{(field) => <field.Text label="Name" placeholder="Cloudflare (example.com)" />}</form.AppField>
+      <form.AppField name="zones">
+        {(field) => <field.Text label="Zones" description="The domains this provider manages, like example.com. Kubeify picks the provider by domain." mono placeholder="example.com" spellCheck={false} />}
+      </form.AppField>
+      <form.AppField name="config">
+        {(field) =>
+          fieldsOf(kind, "config").map((f) => (
+            <field.Box key={f.key} label={f.required ? f.label : `${f.label} (optional)`} description={f.help || undefined}>
+              <TextInput mono value={field.state.value[f.key] ?? ""} onValueChange={(value: string) => field.handleChange((current) => ({ ...current, [f.key]: value }))} spellCheck={false} />
+            </field.Box>
+          ))
+        }
+      </form.AppField>
       <WriteOnly label="Credentials" isSet={editing} editing={replacing} onEdit={() => setReplacing(true)}>
-        {fields
-          .filter((f) => f.section === "credentials")
-          .map((f) => (
-            <FormField key={f.key} label={f.required ? f.label : `${f.label} (optional)`} description={f.help || undefined} error={errors.credentials}>
-              <TextInput type="password" autoComplete="new-password" value={values[f.key] ?? ""} onValueChange={(value: string) => setValues((v) => ({ ...v, [f.key]: value }))} />
-            </FormField>
-          ))}
+        <form.AppField name="credentials">
+          {(field) =>
+            fieldsOf(kind, "credentials").map((f) => (
+              <field.Box key={f.key} label={f.required ? f.label : `${f.label} (optional)`} description={f.help || undefined}>
+                <TextInput type="password" autoComplete="new-password" value={field.state.value[f.key] ?? ""} onValueChange={(value: string) => field.handleChange((current) => ({ ...current, [f.key]: value }))} />
+              </field.Box>
+            ))
+          }
+        </form.AppField>
       </WriteOnly>
-      {errors.config || errors.credentials ? null : <p className={styles.note}>Credentials are encrypted and never shown again.</p>}
+      {refused ? null : <p className={styles.note}>Credentials are encrypted and never shown again.</p>}
     </TaskDialog>
   )
 }
@@ -427,7 +420,7 @@ function ProvidersBlock({ scope, canManage, list, onAdd }: { scope: CertScope; c
   const [editing, setEditing] = useState<DnsProvider | null>(null)
   const [deleting, setDeleting] = useState<DnsProvider | null>(null)
   const [testing, setTesting] = useState<string | null>(null)
-  const router = useRouter()
+  const navigate = useNavigate()
   const items = list.data?.items ?? []
   const test = async (p: DnsProvider) => {
     setTesting(p.id)
@@ -488,7 +481,7 @@ function ProvidersBlock({ scope, canManage, list, onAdd }: { scope: CertScope; c
                     label={`Actions for ${row.name}`}
                     items={[
                       { id: "test", label: "Test connection", onSelect: () => void test(row) },
-                      { id: "open", label: "Manage in Cloudflare settings", onSelect: () => router.push(cloudflareSettingsHref(scope)) },
+                      { id: "open", label: "Manage in Cloudflare settings", onSelect: () => navigate(cloudflareSettingsLink(scope)) },
                     ]}
                   />
                 ) : canManage ? (
@@ -605,91 +598,69 @@ const KEY_TYPES = [
 ]
 
 function AcmeSettingsForm({ settings }: { settings: AcmeSettings }) {
-  const [directory, setDirectory] = useState(settings.directory_url)
-  const [contact, setContact] = useState(settings.contact_email ?? "")
-  const [kid, setKid] = useState(settings.eab_kid ?? "")
-  const [hmac, setHmac] = useState("")
+  const saved = {
+    directory_url: settings.directory_url,
+    contact_email: settings.contact_email ?? "",
+    eab_kid: settings.eab_kid ?? "",
+    eab_hmac_key: "",
+    key_type: settings.key_type as string,
+    renew_before_days: settings.renew_before_days as number | null,
+    auto_issue: settings.auto_issue,
+  }
   const [replacingHmac, setReplacingHmac] = useState(!settings.eab_hmac_key_set)
-  const [keyType, setKeyType] = useState(settings.key_type)
-  const [renew, setRenew] = useState(String(settings.renew_before_days))
-  const [auto, setAuto] = useState(settings.auto_issue)
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const [saving, setSaving] = useState(false)
-  const preset = settings.presets.find((p) => p.url === directory)
-  const dirty =
-    directory !== settings.directory_url ||
-    contact !== (settings.contact_email ?? "") ||
-    kid !== (settings.eab_kid ?? "") ||
-    replacingHmac !== !settings.eab_hmac_key_set ||
-    hmac !== "" ||
-    keyType !== settings.key_type ||
-    renew !== String(settings.renew_before_days) ||
-    auto !== settings.auto_issue
+  const form = useAppForm({
+    defaultValues: saved,
+    onSubmit: async ({ value }) => {
+      await api.put<AcmeSettings>("/instance/acme", {
+        directory_url: value.directory_url.trim(),
+        contact_email: value.contact_email.trim() || null,
+        eab_kid: value.eab_kid.trim() || null,
+        eab_hmac_key: replacingHmac ? value.eab_hmac_key.trim() : undefined,
+        key_type: value.key_type,
+        renew_before_days: value.renew_before_days ?? 0,
+        auto_issue: value.auto_issue,
+      })
+      if (replacingHmac && value.eab_hmac_key.trim()) setReplacingHmac(false)
+      form.setFieldValue("eab_hmac_key", "")
+      await invalidate("/instance/acme")
+    },
+  })
+  const values = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
+  const preset = settings.presets.find((p) => p.url === values.directory_url)
+  const dirty = replacingHmac !== !settings.eab_hmac_key_set || JSON.stringify(values) !== JSON.stringify(saved)
   return (
-    <form
-      className={styles.form}
-      onSubmit={async (event) => {
-        event.preventDefault()
-        setErrors({})
-        const attempt = startSave(event)
-        setSaving(true)
-        try {
-          await api.put<AcmeSettings>("/instance/acme", {
-            directory_url: directory.trim(),
-            contact_email: contact.trim() || null,
-            eab_kid: kid.trim() || null,
-            eab_hmac_key: replacingHmac ? hmac.trim() : undefined,
-            key_type: keyType,
-            renew_before_days: Number(renew),
-            auto_issue: auto,
-          })
-          if (replacingHmac && hmac.trim()) setReplacingHmac(false)
-          setHmac("")
-          await invalidate("/instance/acme")
-          attempt.saved()
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          attempt.failed(errorMessage(caught), byField)
-          setErrors(byField)
-        } finally {
-          setSaving(false)
-        }
-      }}
-    >
+    <form className={styles.form} onSubmit={saveForm(form)}>
       <FormField label="Provider" description={preset ? undefined : "A custom provider: enter its ACME directory address below."}>
         <SelectInput
           aria-label="Provider"
           value={preset?.url ?? null}
           placeholder="Custom"
-          onValueChange={(value) => value && setDirectory(value)}
+          onValueChange={(value) => value && form.setFieldValue("directory_url", value)}
           options={settings.presets.map((p) => ({ value: p.url, label: p.name }))}
         />
       </FormField>
-      <FormField label="ACME directory URL" error={errors.directory_url}>
-        <TextInput mono value={directory} onValueChange={(value: string) => setDirectory(value)} spellCheck={false} />
-      </FormField>
-      <FormField label="Contact email" description="The certificate provider writes here about problems with your certificates." error={errors.contact_email}>
-        <TextInput type="email" value={contact} onValueChange={(value: string) => setContact(value)} />
-      </FormField>
+      <form.AppField name="directory_url">{(field) => <field.Text label="ACME directory URL" mono spellCheck={false} />}</form.AppField>
+      <form.AppField name="contact_email">
+        {(field) => <field.Text label="Contact email" description="The certificate provider writes here about problems with your certificates." type="email" />}
+      </form.AppField>
       {preset?.eab || settings.eab_kid ? (
         <>
-          <FormField label="Provider account ID (EAB key ID)" description="From your certificate provider’s dashboard." error={errors.eab_kid}>
-            <TextInput mono value={kid} onValueChange={(value: string) => setKid(value)} spellCheck={false} />
-          </FormField>
+          <form.AppField name="eab_kid">
+            {(field) => <field.Text label="Provider account ID (EAB key ID)" description="From your certificate provider’s dashboard." mono spellCheck={false} />}
+          </form.AppField>
           <WriteOnly label="Provider account key (EAB HMAC key)" isSet={settings.eab_hmac_key_set} editing={replacingHmac} onEdit={() => setReplacingHmac(true)}>
-            <FormField label="Provider account key (EAB HMAC key)" error={errors.eab_hmac_key}>
-              <TextInput type="password" autoComplete="new-password" value={hmac} onValueChange={(value: string) => setHmac(value)} />
-            </FormField>
+            <form.AppField name="eab_hmac_key">{(field) => <field.Text label="Provider account key (EAB HMAC key)" type="password" autoComplete="new-password" />}</form.AppField>
           </WriteOnly>
         </>
       ) : null}
-      <FormField label="Key type" description="Used for new certificates. Every certificate gets a fresh key." error={errors.key_type}>
-        <SelectInput aria-label="Key type" value={keyType} onValueChange={(value) => value && setKeyType(value)} options={KEY_TYPES} />
-      </FormField>
-      <FormField label="Renew before expiry" description="Short-lived certificates renew at half their lifetime." error={errors.renew_before_days}>
-        <NumberField unit="days" value={renew === "" ? null : Number(renew)} onValueChange={(value: number | null) => setRenew(value === null ? "" : String(value))} min={1} format={{ useGrouping: false }} />
-      </FormField>
-      <SwitchField label="Get certificates automatically" description="Each domain routed to a server gets one." checked={auto} onCheckedChange={(checked: boolean) => setAuto(checked)} />
+      <form.AppField name="key_type">
+        {(field) => <field.Select label="Key type" description="Used for new certificates. Every certificate gets a fresh key." aria-label="Key type" options={KEY_TYPES} fallback={settings.key_type} />}
+      </form.AppField>
+      <form.AppField name="renew_before_days">
+        {(field) => <field.Number label="Renew before expiry" description="Short-lived certificates renew at half their lifetime." unit="days" min={1} format={{ useGrouping: false }} />}
+      </form.AppField>
+      <form.AppField name="auto_issue">{(field) => <field.Switch label="Get certificates automatically" description="Each domain routed to a server gets one." />}</form.AppField>
       <SaveBar dirty={dirty} pending={saving} primary />
       {settings.account_url ? (
         <div className={styles.account}>

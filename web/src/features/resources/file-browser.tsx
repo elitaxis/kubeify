@@ -1,10 +1,10 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
 import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/ui/data-table"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
-import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
+import { FormField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { announce } from "@/components/ui/announce"
@@ -66,7 +66,6 @@ function Browser({ volume, writable }: { volume: string; writable: boolean }) {
   const [path, setPath] = useState("/")
   const [selected, setSelected] = useState<FileEntry | null>(null)
   const [dialog, setDialog] = useState<"folder" | "delete" | null>(null)
-  const [folder, setFolder] = useState("")
   const upload = useRef<HTMLInputElement>(null)
   const listingKey = apiKey(`${base}/files`, { path })
   const listing = useApi<FileListing>(listingKey)
@@ -82,6 +81,16 @@ function Browser({ volume, writable }: { volume: string; writable: boolean }) {
   }
 
   const refresh = () => invalidate(listingKey)
+  const form = useAppForm({
+    defaultValues: { folder: "" },
+    onSubmit: async ({ value }) => {
+      const name = value.folder.trim()
+      await api.post(`${base}/directories`, undefined, { query: { path: join(path, name) } })
+      announce(`Created ${name}`)
+      await refresh()
+    },
+  })
+  const folder = useSelector(form.store, (state) => state.values.folder)
 
   return (
     <div className={styles.browser}>
@@ -117,7 +126,7 @@ function Browser({ volume, writable }: { volume: string; writable: boolean }) {
               Upload
             </Button>
             <Button size="sm" onClick={() => {
-                setFolder("")
+                form.reset()
                 setDialog("folder")
               }}>
               New folder
@@ -202,15 +211,9 @@ function Browser({ volume, writable }: { volume: string; writable: boolean }) {
         description={`Inside ${path}`}
         submitLabel="Create folder"
         submitDisabled={!folder.trim() || folder.includes("/") || folder.trim() === ".."}
-        onSubmit={async () => {
-          await api.post(`${base}/directories`, undefined, { query: { path: join(path, folder.trim()) } })
-          announce(`Created ${folder.trim()}`)
-          await refresh()
-        }}
+        onSubmit={() => submitDialog(form)}
       >
-        <FormField label="Name">
-          <TextInput mono value={folder} onValueChange={(value: string) => setFolder(value)} autoFocus spellCheck={false} />
-        </FormField>
+        <form.AppField name="folder">{(field) => <field.Text label="Name" mono autoFocus spellCheck={false} />}</form.AppField>
       </TaskDialog>
       {dialog === "delete" && selected ? (
         <DestructiveConfirm

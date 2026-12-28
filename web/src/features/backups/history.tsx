@@ -1,5 +1,3 @@
-"use client"
-
 import type { ReactNode } from "react"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { Status } from "@/components/ui/status"
@@ -71,7 +69,7 @@ export function BackupsTable({ label, rows, loading = false, now, showResource =
       rowKey={(row) => row.id}
       loading={loading}
       empty={empty ?? "No backups yet."}
-      rowHref={(row) => backupRoutes.backup(row.id)}
+      rowLink={(row) => backupRoutes.backup(row.id)}
       columns={columns}
       footer={footer}
     />

@@ -1,7 +1,7 @@
 ---
 version: 2
 slug: "src-app"
-primary_target: "src/app"
+primary_target: "src/routes"
 related_targets: ["src/components", "src/features"]
 ---
 

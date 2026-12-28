@@ -943,6 +943,8 @@ pub fn write_bootstrap_routes(
 
 /// A missing build file: kubeify-server answers it with a 404 whose body
 /// names it ([`SERVER_DASHBOARD_MARK`]); the old Node.js dashboard did not.
+/// Under the folder of earlier (Next.js) builds on purpose: every server since
+/// 1.2 answers it, whichever framework its dashboard was built with.
 const SERVER_DASHBOARD_PROBE: &str = "/_next/static/kubeify-dashboard-probe";
 /// `kubeify_server::http::ui::MISSING_FILE` (contains).
 const SERVER_DASHBOARD_MARK: &str = "kubeify-server dashboard";

@@ -1,12 +1,10 @@
-"use client"
-
 import { createDialogController } from "@ui-sdk/react/dialog"
-import type { Route } from "next"
 import type { LucideIcon } from "lucide-react"
 import { createContext, use, useCallback, useEffect, useMemo, useState, type ReactNode } from "react"
+import type { AppLink } from "@/lib/links"
 
 export interface PaletteContext {
-  navigate: (href: Route) => void
+  navigate: (link: AppLink) => void
 }
 
 interface PaletteCommandBase {
@@ -26,7 +24,7 @@ interface PaletteCommandBase {
 }
 
 export type PaletteCommand =
-  | (PaletteCommandBase & { kind: "link"; href: Route })
+  | (PaletteCommandBase & { kind: "link"; link: AppLink })
   | (PaletteCommandBase & { kind: "action"; run: (context: PaletteContext) => void | Promise<void> })
   | (PaletteCommandBase & { kind: "page"; commands: PaletteCommand[] })
 

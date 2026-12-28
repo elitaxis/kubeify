@@ -108,7 +108,7 @@ token in your account. Details: [API reference](docs/api.md#mcp-endpoint).
 | `crates/cli` | `kubeify` CLI: install, preflight, join, update, restore, admin |
 | `crates/backup` | Backup destinations and the encrypted artifact format |
 | `crates/release` | Release manifests and signature verification |
-| `web/` | Next.js dashboard |
+| `web/` | TanStack Start dashboard |
 | `deploy/` | Install script, Dockerfiles, CI and test scripts |
 | `docs/` | Documentation |
 

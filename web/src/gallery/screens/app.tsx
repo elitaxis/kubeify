@@ -1,5 +1,3 @@
-"use client"
-
 import { CanvasMock } from "./canvas"
 
 // api open beside the canvas on Overview: the running version, copies, usage and networking.

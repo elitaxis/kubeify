@@ -1,21 +1,18 @@
-"use client"
-
-import { SaveBar } from "@/components/ui/save-bar"
+import { useSelector } from "@tanstack/react-form"
 import { useState } from "react"
+import { saveForm, useAppForm } from "@/components/ui/app-form"
+import { SaveBar } from "@/components/ui/save-bar"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { ConfirmDialog } from "@/components/ui/dialog"
-import { FormField, NumberField, SelectInput } from "@/components/ui/forms"
 import { UsageMeter } from "@/components/ui/meter"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { useResource } from "@/features/resources/resource-screen"
 import { updateResource } from "@/features/resources/update-resource"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
-import { errorMessage } from "@/lib/api/messages"
 import type { BuildCacheCleared, BuildCacheList, BuildSettings } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { formatDateTime, formatRelative, plural } from "@/lib/format"
@@ -46,28 +43,22 @@ export function BuildCacheSection({ canEdit }: { canEdit: boolean }) {
   const build: BuildSettings = resource.spec.build ?? {}
   const key = `/resources/${resource.id}/build-cache`
   const list = useApi<BuildCacheList>(key)
-  const [setting, setSetting] = useState<string>(build.cache_backend ?? "auto")
-  const [size, setSize] = useState<number | null>(build.cache_mb ?? 4096)
-  const [pending, setPending] = useState(false)
-  const [clearing, setClearing] = useState<{ branch: string | null } | null>(null)
-  const dirty = setting !== (build.cache_backend ?? "auto") || (size ?? 0) !== (build.cache_mb ?? 4096)
-  const save = async (form: HTMLFormElement) => {
-    const attempt = startSave(form)
-    setPending(true)
-    try {
+  const saved = { cache_backend: build.cache_backend ?? "auto", cache_mb: (build.cache_mb ?? 4096) as number | null }
+  const form = useAppForm({
+    defaultValues: saved,
+    onSubmit: async ({ value }) => {
       await updateResource(resource.id, ({ spec }) => {
-        const next: BuildSettings = { ...spec.build, cache_mb: size ?? 0, cache_backend: setting as BuildSettings["cache_backend"] }
-        if (setting === "auto") delete next.cache_backend
+        const next: BuildSettings = { ...spec.build, cache_mb: value.cache_mb ?? 0, cache_backend: value.cache_backend as BuildSettings["cache_backend"] }
+        if (value.cache_backend === "auto") delete next.cache_backend
         return { spec: { ...spec, build: next } }
       })
-      attempt.saved("The next build uses it.")
-      await Promise.all([reload(), invalidate(key)])
-    } catch (caught) {
-      attempt.failed(errorMessage(caught))
-    } finally {
-      setPending(false)
-    }
-  }
+      void Promise.all([reload(), invalidate(key)])
+    },
+  })
+  const values = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
+  const [clearing, setClearing] = useState<{ branch: string | null } | null>(null)
+  const dirty = values.cache_backend !== saved.cache_backend || (values.cache_mb ?? 0) !== saved.cache_mb
   const data = list.data
   const groups = branches(data?.items ?? [])
   const description = !data
@@ -85,22 +76,14 @@ export function BuildCacheSection({ canEdit }: { canEdit: boolean }) {
         <SkeletonLines lines={3} label="Loading the build cache…" />
       ) : (
         <div className={styles.cacheHead}>
-          <form
-            className={resourceStyles.form}
-            onSubmit={(event) => {
-              event.preventDefault()
-              void save(event.currentTarget)
-            }}
-          >
+          <form className={resourceStyles.form} onSubmit={saveForm(form, { note: "The next build uses it.", errorsFor: () => ({}) })}>
             <div className={resourceStyles.formPair}>
-              <FormField label="Where it is kept" disabled={!canEdit}>
-                <SelectInput options={locations} value={setting} onValueChange={(value) => setSetting(value ?? "auto")} disabled={!canEdit} />
-              </FormField>
-              <FormField label="Size" description="Set to 0 to turn the cache off." disabled={!canEdit}>
-                <NumberField unit="MB" value={size} onValueChange={(value: number | null) => setSize(value)} min={0} step={512} format={{ useGrouping: false }} disabled={!canEdit} />
-              </FormField>
+              <form.AppField name="cache_backend">{(field) => <field.Select label="Where it is kept" fallback="auto" options={locations} disabled={!canEdit} />}</form.AppField>
+              <form.AppField name="cache_mb">
+                {(field) => <field.Number label="Size" description="Set to 0 to turn the cache off." unit="MB" min={0} step={512} format={{ useGrouping: false }} disabled={!canEdit} />}
+              </form.AppField>
             </div>
-            <SaveBar canEdit={canEdit} dirty={dirty} pending={pending} onDiscard={() => { setSetting(build.cache_backend ?? "auto"); setSize(build.cache_mb ?? 4096) }} />
+            <SaveBar canEdit={canEdit} dirty={dirty} pending={pending} onDiscard={() => form.reset()} />
           </form>
           {data.cache_mb > 0 ? (
             <UsageMeter

@@ -1,11 +1,8 @@
-"use client"
-
+import { useNavigate, useRouter, useSearch } from "@tanstack/react-router"
 import { useShortcut } from "@ui-sdk/react/shortcuts"
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Box, ChevronRight, CornerDownLeft, Database, FileText, FolderGit2, GitBranch, HardDrive, History, Layers, Maximize2, Minimize2, Plus, Rocket, RotateCw, Settings2, ShieldCheck, SquareTerminal, Table2, X } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter, useSearchParams } from "next/navigation"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { useRegisterCommands, type PaletteCommand, type PaletteGroup } from "@/components/command/registry"
 import { usePageApprovals, usePageView } from "@/components/shell/shell-actions"
 import { useSingleKeyShortcuts } from "@/components/theme/shortcut-keys-switch"
@@ -19,31 +16,34 @@ import { PageHeader } from "@/components/ui/page-header"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { StatusDot } from "@/components/ui/status"
 import { Hint } from "@/components/ui/tooltip"
-import { activityHref } from "@/features/activity/model"
+import { activityLink } from "@/features/activity/model"
 import { ActivityPreview } from "@/features/activity/project-activity"
 import { useFreezeStatus } from "@/features/deploy-controls/freeze"
-import { environmentSettingsHref, formatWhen, projectPolicyHref } from "@/features/deploy-controls/model"
+import { environmentSettingsLink, formatWhen, projectPolicyLink } from "@/features/deploy-controls/model"
 import { ProjectRequests, projectRequestsKey } from "@/features/deploy-controls/requests"
 import { notify } from "@/components/ui/toast"
 import { AddPanel } from "@/features/create/add-panel"
 import type { AwayResult, Bound, Outcome } from "@/features/create/flow"
-import { readAddQuery, sourceLabels, writeAddQuery, type AddQuery } from "@/features/create/model"
+import { readAddQuery, sourceLabels, addSearch, type AddQuery } from "@/features/create/model"
 import type { GhostDraft } from "@/features/create/parts"
 import { NewEnvironmentDialog } from "@/features/projects/new-environment"
 import { summarize, useAllResources } from "@/features/projects/project-overview"
 import { ResourceLinksProvider, type ResourceLinks } from "@/features/resources/links"
-import { inFlight, resourceHref } from "@/features/resources/model"
+import { inFlight } from "@/features/resources/model"
+import { resourceLink } from "@/features/resources/pages"
 import { useServerAccess } from "@/features/servers/access"
-import { addServerHref } from "@/features/servers/add-intent"
+import { addServerLink } from "@/features/servers/add-intent"
 import { isBuildServer } from "@/features/servers/model"
 import { LoadError } from "@/features/shared/load-error"
 import { ApiError } from "@/lib/api"
 import type { Catalogue, DeploymentRequestList, DeploymentState, Environment, EnvironmentRuntime, EnvironmentVulnerabilities, ItemList, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
-import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
+import { invalidate, useApi, usePolling } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useIsPhone } from "@/lib/media"
-import { navigate, useReplaceWhen } from "@/lib/navigation"
+import { useGo, useReplaceWhen } from "@/lib/navigation"
 import { usePermissions } from "@/lib/workspace"
+import { addressOf, linkTo, type AppLink } from "@/lib/links"
+import { useNow } from "@/lib/clock"
 import { ProjectCanvas } from "./canvas"
 import { CanvasTable } from "./canvas-table"
 import { toNode, useReferenceEdges, useTileAddresses } from "./data"
@@ -72,29 +72,29 @@ export interface CanvasQuery {
   add?: AddQuery | null
 }
 
-export function canvasHref(projectId: string, query: CanvasQuery): Route {
-  const params = new URLSearchParams()
-  params.set("environment", query.environment)
-  if (query.view === "table") params.set("view", "table")
-  if (query.resource) {
-    params.set("resource", query.resource)
-    if (query.tab && query.tab !== "overview") params.set("tab", query.tab)
-    if (query.deployment) params.set("deployment", query.deployment)
-  } else if (query.add) {
-    writeAddQuery(params, query.add)
-  } else if (query.panel === "activity") {
-    params.set("panel", "activity")
-  }
-  return `/projects/${projectId}?${params.toString()}` as Route
+export function canvasLink(projectId: string, { environment, view, resource, tab, deployment, panel, add }: CanvasQuery): AppLink {
+  return linkTo({
+    to: "/projects/$projectId",
+    params: { projectId },
+    search: {
+      environment,
+      view: view === "table" ? "table" : undefined,
+      ...(resource
+        ? { resource, tab: tab && tab !== "overview" ? tab : undefined, deployment: deployment || undefined }
+        : add
+          ? addSearch(add)
+          : { panel: panel === "activity" ? "activity" : undefined }),
+    },
+  })
 }
 
 export function ProjectCanvasScreen({ projectId }: { projectId: string }) {
-  const router = useRouter()
-  const search = useSearchParams()
+  const navigate = useNavigate()
+  const search = useSearch({ from: "/_app/projects/$projectId/" })
   const detail = useApi<ProjectDetail>(`/projects/${projectId}`)
   const project = detail.data?.project
   const environments = useMemo(() => detail.data?.environments ?? [], [detail.data])
-  const wanted = search.get("environment")
+  const wanted = search.environment
 
   // An environment named in the URL that doesn't exist: say so and show the first one, with the URL to match.
   const unknown = project && wanted && environments.length > 0 && !environments.some((env) => env.slug === wanted || env.id === wanted) ? wanted : null
@@ -102,16 +102,16 @@ export function ProjectCanvasScreen({ projectId }: { projectId: string }) {
   useEffect(() => {
     if (!unknown || !project || !fallback) return
     notify.warning(`No environment named ${unknown}`, { description: `Showing ${fallback.name}.` })
-    router.replace(canvasHref(project.id, { environment: fallback.slug }), { scroll: false })
-  }, [unknown, project, fallback, router])
+    navigate({ ...canvasLink(project.id, { environment: fallback.slug }), replace: true, resetScroll: false })
+  }, [unknown, project, fallback, navigate])
 
   if (detail.error && !detail.data) {
     const missing = detail.error instanceof ApiError && detail.error.status === 404
     return (
       <>
-        <PageHeader title={missing ? "Project not found" : "Project"} trail={[{ label: "Projects", href: "/projects" as Route }]} />
+        <PageHeader title={missing ? "Project not found" : "Project"} trail={[{ label: "Projects", link: linkTo({ to: "/projects" }) }]} />
         {missing ? (
-          <Notice title="This project doesn’t exist, or you don’t have access to it." action={<Link href="/projects" className="link">Go to Projects</Link>} />
+          <Notice title="This project doesn’t exist, or you don’t have access to it." action={<Link to="/projects" className="link">Go to Projects</Link>} />
         ) : (
           <LoadError error={detail.error} onRetry={() => detail.reload()} what="this project" />
         )}
@@ -135,7 +135,7 @@ export function ProjectCanvasScreen({ projectId }: { projectId: string }) {
         <ProjectCrumbs project={project} />
         <div className={styles.pageNotice}>
           <h1 className="visually-hidden">{project.name}</h1>
-          <EmptyState id="environments-empty" title="No environments yet" action={{ label: "Add an environment", onAction: () => router.push(`/projects/${project.id}/settings#environments` as Route) }}>
+          <EmptyState id="environments-empty" title="No environments yet" action={{ label: "Add an environment", onAction: () => navigate({ to: "/projects/$projectId/settings", params: { projectId: project.id }, hash: "environments" }) }}>
             Apps and databases live in an environment, like production or staging.
           </EmptyState>
         </div>
@@ -149,44 +149,46 @@ export function ProjectCanvasScreen({ projectId }: { projectId: string }) {
 function ProjectCrumbs({ project, children }: { project: Project; children?: ReactNode }) {
   const { projects } = useWorkspace()
   const choices = useMemo(() => {
-    const list = projects.map((item) => ({ id: item.id, name: item.name, href: `/projects/${item.id}` as Route }))
-    return list.some((item) => item.id === project.id) ? list : [{ id: project.id, name: project.name, href: `/projects/${project.id}` as Route }, ...list]
+    const list = projects.map((item) => ({ id: item.id, name: item.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: item.id } }) }))
+    return list.some((item) => item.id === project.id) ? list : [{ id: project.id, name: project.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }) }, ...list]
   }, [projects, project.id, project.name])
   return (
     <TopbarPortal slot="start">
-      <ProjectSwitcher projects={choices} current={{ id: project.id, name: project.name, href: `/projects/${project.id}` as Route }} settingsHref={`/projects/${project.id}/settings` as Route} />
+      <ProjectSwitcher projects={choices} current={{ id: project.id, name: project.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }) }} settingsLink={linkTo({ to: "/projects/$projectId/settings", params: { projectId: project.id } })} />
       {children}
     </TopbarPortal>
   )
 }
 
 function CanvasWorkspace({ project, environments, selected }: { project: Project; environments: Environment[]; selected: Environment }) {
+  const navigate = useNavigate()
+  const go = useGo()
   const router = useRouter()
-  const search = useSearchParams()
+  const search = useSearch({ from: "/_app/projects/$projectId/" })
   const phone = useIsPhone()
   const now = useNow(30_000)
   const perms = usePermissions({ orgId: project.org_id, projectId: project.id, environmentId: selected.id })
   const keys = useSingleKeyShortcuts()
 
   // URL state
-  const view: "canvas" | "table" = search.get("view") === "table" ? "table" : "canvas"
-  const resourceSlug = search.get("resource")
-  const rawTab = search.get("tab") ?? "overview"
+  const view: "canvas" | "table" = search.view === "table" ? "table" : "canvas"
+  const resourceSlug = search.resource || null
+  const rawTab = search.tab ?? "overview"
   const tab = (TABS as readonly string[]).includes(rawTab) ? rawTab : "overview"
   // An empty ?deployment= is the same as none.
-  const deploymentId = search.get("deployment") || null
+  const deploymentId = search.deployment || null
   const addRaw = resourceSlug ? null : readAddQuery(search)
   const addKey = addRaw ? `${addRaw.step}|${addRaw.repo ?? ""}|${addRaw.engine ?? ""}` : null
   // eslint-disable-next-line react-hooks/exhaustive-deps -- `addKey` stands for `addRaw`
   const addQuery = useMemo(() => addRaw, [addKey])
   const addOpen = addQuery !== null
-  const activityOpen = !resourceSlug && !addOpen && search.get("panel") === "activity"
+  const activityOpen = !resourceSlug && !addOpen && search.panel === "activity"
 
   const query = useMemo<CanvasQuery>(
     () => ({ environment: selected.slug, view: view === "table" ? "table" : null, resource: resourceSlug, tab, deployment: deploymentId, panel: activityOpen ? "activity" : null, add: addQuery }),
     [selected.slug, view, resourceSlug, tab, deploymentId, activityOpen, addQuery],
   )
-  const href = useCallback((patch: Partial<CanvasQuery>) => canvasHref(project.id, { ...query, ...patch }), [project.id, query])
+  const href = useCallback((patch: Partial<CanvasQuery>) => canvasLink(project.id, { ...query, ...patch }), [project.id, query])
 
   // Data
   const key = `/environments/${selected.id}/resources`
@@ -247,8 +249,8 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   // A resource slug that doesn't exist in this environment (another environment was chosen): drop the panel.
   useEffect(() => {
     // Not while the list is being fetched again: a resource just created may not be in the cached answer yet.
-    if (resourceSlug && list.data && !list.loading && !open) router.replace(href({ resource: null, tab: null, deployment: null }))
-  }, [resourceSlug, list.data, list.loading, open, router, href])
+    if (resourceSlug && list.data && !list.loading && !open) navigate({ ...href({ resource: null, tab: null, deployment: null }), replace: true })
+  }, [resourceSlug, list.data, list.loading, open, navigate, href])
 
   const summary = summarize(list.data?.items)
   const choices = environments.map<EnvironmentChoice>((env) => {
@@ -278,22 +280,22 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
       if (!resource) return
       const target = href({ resource: resource.slug, tab: options.tab ?? (resourceSlug ? tab : "overview"), deployment: null, panel: null, add: null })
       if (how === "arrow") {
-        router.replace(target, { scroll: false })
+        navigate({ ...target, replace: true, resetScroll: false })
         return
       }
       pendingFocus.current = options.focus ?? { kind: "heading" }
       // Opening pushes; another tab of the resource already open stays in its entry (the policy below).
-      navigate(router, target, { scroll: false })
+      go(target, { resetScroll: false })
     },
-    [resources, href, resourceSlug, tab, router],
+    [resources, href, resourceSlug, tab, navigate, go],
   )
 
   const closePanel = useCallback(() => {
     if (openId) pendingFocus.current = { kind: "node", id: openId }
     else if (activityOpen) pendingFocus.current = { kind: "selector", selector: "[data-approvals-indicator]" }
     // Replace, not push: Back after closing goes where you were before opening, not into the panel again.
-    router.replace(href({ resource: null, tab: null, deployment: null, panel: null, add: null }), { scroll: false })
-  }, [openId, activityOpen, router, href])
+    navigate({ ...href({ resource: null, tab: null, deployment: null, panel: null, add: null }), replace: true, resetScroll: false })
+  }, [openId, activityOpen, navigate, href])
 
   // ---- The add panel ----
   // The control that opened it gets focus back when it closes (Escape, the close button or Back).
@@ -309,15 +311,15 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
   const openAdd = useCallback(
     (target: AddQuery = { step: "list" }) => {
       if (addOpen) {
-        router.replace(href({ add: target }), { scroll: false })
+        navigate({ ...href({ add: target }), replace: true, resetScroll: false })
         return
       }
       const active = document.activeElement
       addOpener.current = active instanceof HTMLElement && active !== document.body && visible(active) && !active.closest("[role='dialog']:not([data-canvas-panel])") ? active : null
       // Opening pushes, so Back closes it; steps inside replace.
-      router.push(href({ add: target, resource: null, tab: null, deployment: null, panel: null }), { scroll: false })
+      navigate({ ...href({ add: target, resource: null, tab: null, deployment: null, panel: null }), resetScroll: false })
     },
-    [addOpen, router, href],
+    [addOpen, navigate, href],
   )
   // From the list into a step adds a history entry, so Back returns to the list; moving between steps replaces.
   // Going back to the list from a step that was pushed goes back in history instead of adding the list again.
@@ -330,20 +332,20 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
       const from = addQuery?.step
       if (from === "list" && target.step !== "list") {
         stepPushed.current = true
-        router.push(href({ add: target }), { scroll: false })
+        navigate({ ...href({ add: target }), resetScroll: false })
       } else if (target.step === "list" && from !== "list" && stepPushed.current) {
         stepPushed.current = false
-        router.back()
+        router.history.back()
       } else {
-        router.replace(href({ add: target }), { scroll: false })
+        navigate({ ...href({ add: target }), replace: true, resetScroll: false })
       }
     },
-    [addQuery, router, href],
+    [addQuery, navigate, router, href],
   )
   const closeAdd = useCallback(() => {
     restoreAddOpener()
-    router.replace(href({ add: null }), { scroll: false })
-  }, [restoreAddOpener, router, href])
+    navigate({ ...href({ add: null }), replace: true, resetScroll: false })
+  }, [restoreAddOpener, navigate, href])
   // Back (or anything else) closed it: focus goes back to the opener instead of falling to the page.
   const wasAdd = useRef(addOpen)
   useLayoutEffect(() => {
@@ -358,13 +360,13 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
     (bound: Bound, result: AwayResult) => {
       const env = environments.find((item) => item.id === bound.environmentId) ?? selected
       const outcome = "outcome" in result ? result.outcome : null
-      const href = canvasHref(project.id, {
+      const link = canvasLink(project.id, {
         environment: env.slug,
         resource: bound.slug,
         tab: outcome && outcome.kind !== "created" ? "deployments" : "overview",
         deployment: outcome?.kind === "deployment" ? outcome.deployment.id : null,
       })
-      const action = { label: `Open ${bound.name}`, href }
+      const action = { label: `Open ${bound.name}`, href: addressOf(link) }
       if (!outcome) notify.error(`${bound.name} was created, but a step failed`, { description: `${result && "error" in result ? result.error : ""} Open it to continue.`, action })
       else if (outcome.kind === "deployment") notify.success(`${bound.name} created, deploy #${outcome.deployment.number} waiting to start`, { description: `In ${env.name}.`, action })
       else if (outcome.kind === "request") notify.success(`${bound.name} created, its deploy is waiting for approval`, { description: `${env.name} is protected.`, action })
@@ -378,7 +380,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
       if (outcome.kind === "refused") return
       addOpener.current = null
       const env = environments.find((item) => item.id === bound.environmentId) ?? selected
-      const target = canvasHref(project.id, {
+      const target = canvasLink(project.id, {
         environment: env.slug,
         view: view === "table" ? "table" : null,
         resource: bound.slug,
@@ -391,9 +393,9 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
         options.hash === "repository"
           ? { kind: "selector", selector: "[data-canvas-panel] section[aria-labelledby='repository-title'] button" }
           : { kind: "heading" }
-      router.replace(target, { scroll: false })
+      navigate({ ...target, replace: true, resetScroll: false })
     },
-    [environments, selected, project.id, view, router],
+    [environments, selected, project.id, view, navigate],
   )
 
   const [, setFocusTick] = useState(0)
@@ -401,7 +403,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
     if (phone) {
       // Phones have no side panel: the approvals are at the top of the list.
       pendingFocus.current = { kind: "selector", selector: "[data-phone-approvals]" }
-      if (resourceSlug) router.replace(href({ resource: null, tab: null, deployment: null }), { scroll: false })
+      if (resourceSlug) navigate({ ...href({ resource: null, tab: null, deployment: null }), replace: true, resetScroll: false })
       else setFocusTick((value) => value + 1)
       return
     }
@@ -410,30 +412,30 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
       return
     }
     pendingFocus.current = { kind: "selector", selector: "#activity-panel-title" }
-    router.push(href({ resource: null, tab: null, deployment: null, panel: "activity", add: null }), { scroll: false })
-  }, [phone, activityOpen, closePanel, resourceSlug, router, href])
+    navigate({ ...href({ resource: null, tab: null, deployment: null, panel: "activity", add: null }), resetScroll: false })
+  }, [phone, activityOpen, closePanel, resourceSlug, navigate, href])
 
   const setView = useCallback(
     (next: "canvas" | "table") => {
       if (openId) pendingFocus.current = { kind: "node", id: openId }
-      router.replace(href({ view: next === "table" ? "table" : null }), { scroll: false })
+      navigate({ ...(href({ view: next === "table" ? "table" : null })), replace: true, resetScroll: false })
     },
-    [openId, router, href],
+    [openId, navigate, href],
   )
 
   const switchEnvironment = useCallback(
     (slug: string) => {
-      router.push(canvasHref(project.id, { ...query, environment: slug, deployment: null }), { scroll: false })
+      navigate({ ...canvasLink(project.id, { ...query, environment: slug, deployment: null }), resetScroll: false })
     },
-    [project.id, query, router],
+    [project.id, query, navigate],
   )
 
   // From inside the add panel a step's environment changes in place: Back still closes the panel.
   const replaceEnvironment = useCallback(
     (slug: string) => {
-      router.replace(canvasHref(project.id, { ...query, environment: slug, deployment: null }), { scroll: false })
+      navigate({ ...canvasLink(project.id, { ...query, environment: slug, deployment: null }), replace: true, resetScroll: false })
     },
-    [project.id, query, router],
+    [project.id, query, navigate],
   )
 
   usePageApprovals(pending.length, activityOpen, toggleActivity)
@@ -489,7 +491,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
     if (wasPhone.current === phone) return
     wasPhone.current = phone
     if (phone && activityOpen) {
-      router.replace(href({ panel: null }), { scroll: false })
+      navigate({ ...href({ panel: null }), replace: true, resetScroll: false })
       pendingFocus.current = { kind: "selector", selector: "[data-phone-approvals], [data-phone-list-heading]" }
       return
     }
@@ -509,7 +511,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
     if (!target && (openId || addOpen)) target = panelRef.current?.querySelector<HTMLElement>("[data-panel-heading]") ?? null
     if (!target) target = findVisible("[data-phone-list-heading], [data-canvas-heading]") ?? document.getElementById("main")
     target?.focus({ preventScroll: true })
-  }, [phone, activityOpen, openId, addOpen, router, href])
+  }, [phone, activityOpen, openId, addOpen, navigate, href])
 
   // Panel width, for Fit and for the table's right edge.
   const activePanelKind: PanelKind | null = open ? "resource" : addOpen && addQuery ? "add" : activityOpen && !phone ? "activity" : null
@@ -540,15 +542,15 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
     () => ({
       tab: (resourceId, next) => {
         const resource = resources.find((item) => item.id === resourceId)
-        return resource ? canvasHref(project.id, { ...query, resource: resource.slug, tab: next ?? "overview", deployment: null, panel: null }) : resourceHref(resourceId, next)
+        return resource ? canvasLink(project.id, { ...query, resource: resource.slug, tab: next ?? "overview", deployment: null, panel: null }) : resourceLink(resourceId, next)
       },
       deployment: (resourceId, id) => {
         const resource = resources.find((item) => item.id === resourceId)
         return resource
-          ? canvasHref(project.id, { ...query, resource: resource.slug, tab: "deployments", deployment: id, panel: null })
-          : (`/resources/${resourceId}/deployments/${id}` as Route)
+          ? canvasLink(project.id, { ...query, resource: resource.slug, tab: "deployments", deployment: id, panel: null })
+          : (linkTo({ to: "/resources/$resourceId/deployments/$deploymentId", params: { resourceId, deploymentId: id } }))
       },
-      fullPage: (resourceId, next) => resourceHref(resourceId, next && next !== "overview" ? next : undefined),
+      fullPage: (resourceId, next) => resourceLink(resourceId, next && next !== "overview" ? next : undefined),
     }),
     [resources, project.id, query],
   )
@@ -615,7 +617,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
         onOpenChange={setCreatingEnv}
         onCreated={async (created) => {
           await invalidate(`/projects/${project.id}`)
-          router.push(canvasHref(project.id, { environment: created.slug }), { scroll: false })
+          navigate({ ...canvasLink(project.id, { environment: created.slug }), resetScroll: false })
         }}
       />
       <div ref={rootRef} className={styles.root} data-bleed="" data-resizing={resize.resizing ? "" : undefined} style={{ "--panel-w": `${inset}px` } as CSSProperties}>
@@ -653,7 +655,7 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
                     <EmptyState
                       id="resources-empty"
                       title={hosts.length ? "Add a server for apps" : "Add a server first"}
-                      action={serverAccess.canManage ? { label: "Add server", href: addServerHref() } : { label: "Add server", unavailableReason: "Ask a Kubeify admin to add one." }}
+                      action={serverAccess.canManage ? { label: "Add server", link: addServerLink() } : { label: "Add server", unavailableReason: "Ask a Kubeify admin to add one." }}
                     >
                       {hosts.length ? "The servers here only build apps. " : ""}Connect a Linux server to run apps and databases here.
                     </EmptyState>
@@ -755,13 +757,13 @@ function CanvasWorkspace({ project, environments, selected }: { project: Project
               chrome={{
                 headingId: "resource-panel-title",
                 onClose: closePanel,
-                expandHref: resourceHref(open.id, tab === "overview" ? undefined : tab),
+                expandLink: resourceLink(open.id, tab === "overview" ? undefined : tab),
                 maximized: resize.maximized,
                 onToggleMaximize: toggleMaximize,
                 backLabel: `${project.name} / ${selected.name}`,
-                tabHref: (next) => href({ tab: next, deployment: null }),
+                tabLink: (next) => href({ tab: next, deployment: null }),
               }}
-              onSelectDeployment={(id) => router.replace(href({ tab: "deployments", deployment: id }), { scroll: false })}
+              onSelectDeployment={(id) => navigate({ ...href({ tab: "deployments", deployment: id }), replace: true, resetScroll: false })}
             />
           </PanelShell>
         ) : addOpen && addQuery ? (
@@ -977,11 +979,11 @@ function useCanvasCommands({
           .filter((env) => env.id !== selected.id)
           .map((env) => ({ kind: "action" as const, id: `env:${env.id}`, label: `Switch to ${env.name}`, hint: "Environment", icon: ChevronRight, keywords: ["environment", env.slug], run: () => switchEnvironment(env.slug) })),
         ...tabs,
-        { kind: "link", id: "deploy-controls", label: `Deploy controls for ${selected.name}`, href: environmentSettingsHref(project.id, selected.id), icon: ShieldCheck, keywords: ["protection", "approvals", "freeze", "allowed sources", "limits", "quota"] },
-        { kind: "link", id: "previews", label: `Pull request previews for ${selected.name}`, href: environmentSettingsHref(project.id, selected.id, "previews"), keywords: ["github", "preview", "pull request"] },
-        { kind: "link", id: "project-activity", label: `Activity in ${project.name}`, href: activityHref(project.id), keywords: ["history", "events", "changes", "who"] },
-        { kind: "link", id: "project-policy", label: `Safety rules and limits for ${project.name}`, href: projectPolicyHref(project.id), icon: ShieldCheck, keywords: ["policy", "runtime policy", "quota", "limits", "rules"] },
-        { kind: "link", id: "project-settings", label: `Settings for ${project.name}`, href: `/projects/${project.id}/settings` as Route, icon: Settings2, keywords: ["environments", "members", "rename", "delete"] },
+        { kind: "link", id: "deploy-controls", label: `Deploy controls for ${selected.name}`, link: environmentSettingsLink(project.id, selected.id), icon: ShieldCheck, keywords: ["protection", "approvals", "freeze", "allowed sources", "limits", "quota"] },
+        { kind: "link", id: "previews", label: `Pull request previews for ${selected.name}`, link: environmentSettingsLink(project.id, selected.id, "previews"), keywords: ["github", "preview", "pull request"] },
+        { kind: "link", id: "project-activity", label: `Activity in ${project.name}`, link: activityLink(project.id), keywords: ["history", "events", "changes", "who"] },
+        { kind: "link", id: "project-policy", label: `Safety rules and limits for ${project.name}`, link: projectPolicyLink(project.id), icon: ShieldCheck, keywords: ["policy", "runtime policy", "quota", "limits", "rules"] },
+        { kind: "link", id: "project-settings", label: `Settings for ${project.name}`, link: linkTo({ to: "/projects/$projectId/settings", params: { projectId: project.id } }), icon: Settings2, keywords: ["environments", "members", "rename", "delete"] },
       ],
     }
   }, [resources, perms, project, environments, selected, view, phone, keys, openResource, switchEnvironment, setView, toggleActivity])

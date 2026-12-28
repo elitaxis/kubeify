@@ -11,7 +11,7 @@ import { review, settledPage } from "../support/ui"
 // covered by `crates/agent/tests/vulnscan.rs` (real Trivy, real Docker).
 test.describe.configure({ mode: "serial" })
 
-const shots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-8")}/`
+const shots = `${path.resolve(import.meta.dirname, "../../../../docs/screenshots/phase-8")}/`
 mkdirSync(shots, { recursive: true })
 
 const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"

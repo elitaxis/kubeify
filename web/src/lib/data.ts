@@ -1,229 +1,97 @@
-"use client"
-
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
+import { noop, QueryCache, QueryClient, queryOptions, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query"
+import { useCallback, useMemo } from "react"
 import { apiFetch } from "./api/client"
+import { isLoading, pollDelay, refreshMatching } from "./query-rules"
 
-// A small read cache keyed by API path: screens share responses, and mutations
-// refresh what they touched with `invalidate("/orgs/…")`.
+// Reads from the API through TanStack Query, keyed by API path: screens share responses, and changes refresh what
+// they touched with `invalidate("/orgs/…")`.
 
-// A useApiMany batch: its keys load in at most `concurrency` slots, under its signal.
-interface Batch {
-  signal: AbortSignal
-  enqueue: (key: string) => Promise<void>
+// What went wrong with each key last. Query forgets it as soon as the next try starts; the page keeps saying it until the
+// answer is there, instead of blinking. It goes when Query drops the key.
+const failures = new Map<string | null, unknown>()
+
+// An answer stays good until something invalidates or polls it, and is dropped five minutes after its last reader
+// left. A failed read stays failed until someone asks again. Requests run even when the browser thinks it's
+// offline: the server is often on the same network.
+function createQueryClient(): QueryClient {
+  const queryCache = new QueryCache({
+    onError: (error, query) => void failures.set(pathOf(query), error),
+    onSuccess: (_, query) => void failures.delete(pathOf(query)),
+  })
+  queryCache.subscribe((event) => {
+    if (event.type === "removed") failures.delete(pathOf(event.query))
+  })
+  return new QueryClient({
+    queryCache,
+    defaultOptions: {
+      queries: {
+        staleTime: Infinity,
+        gcTime: 5 * 60_000,
+        retry: false,
+        retryOnMount: false,
+        refetchOnWindowFocus: false,
+        refetchOnReconnect: false,
+        networkMode: "always",
+      },
+    },
+  })
 }
 
-interface Entry {
-  // The useApiMany batches that own this key; while one is live, every request for the key goes through it.
-  owners: Set<Batch>
-  data?: unknown
-  error?: unknown
-  loading: boolean
-  stale: boolean
-  updatedAt?: number
-  promise?: Promise<void>
-  // The load in flight is a background refresh (polling): it doesn't publish `loading` over data on screen.
-  quiet?: boolean
-  listeners: Set<() => void>
-  snapshot: Snapshot<unknown>
-  // When the last reader left (ms since epoch), for eviction; undefined while someone reads it.
-  idleSince?: number
+let browserClient: QueryClient | undefined
+
+// One client per browser tab; prerendering gets a fresh one for every page, so pages never share answers.
+export function getQueryClient(): QueryClient {
+  if (typeof window === "undefined") return createQueryClient()
+  return (browserClient ??= createQueryClient())
+}
+
+const API = "api"
+
+export function apiQuery<T>(key: string) {
+  return queryOptions({ queryKey: [API, key] as const, queryFn: ({ signal }) => apiFetch<T>(key, { signal }) })
+}
+
+const pathOf = (query: Pick<Query, "queryKey">): string | null => {
+  const [scope, key] = query.queryKey
+  return scope === API && typeof key === "string" ? key : null
+}
+
+// For route loaders: starts a page's requests while its code loads. It doesn't wait for them, because every screen
+// draws its own loading and error states, and does nothing when a link is only pointed at.
+export function load({ context, preload }: { context: { queryClient: QueryClient }; preload: boolean }, ...keys: string[]): void {
+  if (preload) return
+  for (const key of keys) void context.queryClient.query(apiQuery(key)).catch(noop)
 }
 
 export interface Snapshot<T> {
   data: T | undefined
   error: unknown
+  // There is nothing to show yet, or someone asked for fresh data (a reload, an invalidate). A background poll over
+  // data on screen stays quiet.
   loading: boolean
-  // When the last request succeeded (ms since epoch), for "updated 10 s ago".
-  updatedAt?: number
+  // When the last request succeeded (ms since epoch), for "updated 10 s ago". Reading it doesn't re-render on a
+  // poll that got the same answer; screens showing it re-render on their clock.
+  readonly updatedAt?: number
 }
 
-const cache = new Map<string, Entry>()
 const idle: Snapshot<never> = { data: undefined, error: undefined, loading: false }
 
-// Entries nobody reads are dropped this long after the last reader left, and beyond this many the oldest go
-// first: keys that change per visit (a time range, a pod's log) would otherwise pile up for the whole session.
-const EVICT_AFTER_MS = 5 * 60_000
-const MAX_IDLE_ENTRIES = 200
-let sweepTimer: number | undefined
+const READ = { notifyOnChangeProps: ["data", "error", "isStale", "status"] as const }
 
-const unread = (entry: Entry) => entry.listeners.size === 0 && entry.owners.size === 0 && !entry.promise
-
-function sweep() {
-  sweepTimer = undefined
-  const cutoff = Date.now() - EVICT_AFTER_MS
-  const idleEntries: [string, Entry][] = []
-  for (const [key, entry] of cache) {
-    if (!unread(entry)) continue
-    if ((entry.idleSince ?? 0) <= cutoff) cache.delete(key)
-    else idleEntries.push([key, entry])
-  }
-  if (idleEntries.length > MAX_IDLE_ENTRIES) {
-    idleEntries.sort((a, b) => (a[1].idleSince ?? 0) - (b[1].idleSince ?? 0))
-    for (const [key] of idleEntries.slice(0, idleEntries.length - MAX_IDLE_ENTRIES)) cache.delete(key)
-  }
-  if (idleEntries.length > 0) scheduleSweep()
+interface ReadResult<T> {
+  data: T | undefined
+  error: unknown
+  isStale: boolean
+  dataUpdatedAt: number
 }
 
-function scheduleSweep() {
-  if (sweepTimer === undefined && typeof window !== "undefined") sweepTimer = window.setTimeout(sweep, EVICT_AFTER_MS / 5)
-}
-
-// A reader left: once nobody reads the entry, start its eviction clock.
-function released(entry: Entry) {
-  if (entry.listeners.size === 0 && entry.owners.size === 0) {
-    entry.idleSince = Date.now()
-    scheduleSweep()
-  }
-}
-
-// Structural equality for JSON values, to keep the cached object when a refetch returns the same answer.
-function sameJson(a: unknown, b: unknown): boolean {
-  if (a === b) return true
-  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false
-    for (let index = 0; index < a.length; index += 1) if (!sameJson(a[index], b[index])) return false
-    return true
-  }
-  if (Array.isArray(b)) return false
-  const left = a as Record<string, unknown>
-  const right = b as Record<string, unknown>
-  const keys = Object.keys(left)
-  if (keys.length !== Object.keys(right).length) return false
-  for (const key of keys) if (!Object.hasOwn(right, key) || !sameJson(left[key], right[key])) return false
-  return true
-}
-
-function entryFor(key: string): Entry {
-  let entry = cache.get(key)
-  if (!entry) {
-    // Idle until someone subscribes (a key only invalidated or set has no reader yet).
-    entry = { owners: new Set(), loading: false, stale: true, listeners: new Set(), snapshot: { data: undefined, error: undefined, loading: true }, idleSince: Date.now() }
-    cache.set(key, entry)
-    scheduleSweep()
-  }
-  return entry
-}
-
-function publish(entry: Entry) {
-  // `loading` shows only while there's nothing to show yet or someone asked for fresh data (a reload, an
-  // invalidate); a background poll over data on screen stays quiet.
-  const loading = entry.loading && !(entry.quiet && entry.data !== undefined)
-  const previous = entry.snapshot
-  if (previous.data === entry.data && previous.error === entry.error && previous.loading === loading) {
-    // Nothing a reader renders from changed (a poll got the same answer): keep the snapshot, so nothing
-    // re-renders. Its "updated … ago" time is refreshed in place; screens showing it re-render on their clock.
-    previous.updatedAt = entry.updatedAt
-    return
-  }
-  entry.snapshot = { data: entry.data, error: entry.error, loading, updatedAt: entry.updatedAt }
-  for (const listener of entry.listeners) listener()
-}
-
-function load(key: string, signal?: AbortSignal, quiet = false): Promise<void> {
-  const entry = entryFor(key)
-  if (entry.promise) {
-    // A reload asked for while a background poll runs: that poll is the fetch, but say it's loading.
-    if (!quiet && entry.quiet) {
-      entry.quiet = false
-      publish(entry)
-    }
-    return entry.promise
-  }
-  entry.loading = true
-  entry.quiet = quiet
-  entry.stale = false
-  publish(entry)
-  entry.promise = apiFetch<unknown>(key, signal ? { signal } : undefined)
-    .then(
-      (data) => {
-        // The same answer as before keeps the same object, so memos over it don't rebuild.
-        if (!sameJson(entry.data, data)) entry.data = data
-        entry.error = undefined
-        entry.updatedAt = Date.now()
-      },
-      (error: unknown) => {
-        if (error instanceof DOMException && error.name === "AbortError") {
-          // Cancelled by whoever asked: still needed by the next one who looks.
-          entry.stale = true
-          return
-        }
-        entry.error = error
-      },
-    )
-    .finally(() => {
-      entry.loading = false
-      entry.quiet = false
-      entry.promise = undefined
-      publish(entry)
-      if (unread(entry)) released(entry)
-      // Still stale (changed while loading, or cancelled): ask again, through the owning batch if there is one.
-      if (entry.stale && entry.listeners.size > 0) void request(key)
-    })
-  return entry.promise
-}
-
-function liveOwner(entry: Entry): Batch | undefined {
-  for (const batch of entry.owners) if (!batch.signal.aborted) return batch
-  return undefined
-}
-
-// Every request for a key goes through here: a key a live useApiMany batch owns loads in that batch's slots
-// and under its signal (an invalidate, a useApi reader, polling, a reload after a change); any other directly.
-// A request means "fetch now": the entry is marked stale first, so a key whose last load failed (which
-// leaves it fresh, with its error) is fetched again, directly or in its batch's slot. A request already in
-// flight is the fetch, so the key isn't marked again (and isn't fetched twice).
-function request(key: string, quiet = false): Promise<void> {
-  const entry = entryFor(key)
-  if (!entry.promise) entry.stale = true
-  const owner = liveOwner(entry)
-  return owner ? owner.enqueue(key) : load(key, undefined, quiet)
-}
-
-function createBatch(signal: AbortSignal, concurrency: number): Batch {
-  const queue: string[] = []
-  const waiting = new Map<string, { promise: Promise<void>; resolve: () => void }>()
-  let running = 0
-  const run = async (key: string) => {
-    const entry = entryFor(key)
-    // A request already in flight for the key (an earlier batch's, being cancelled, or a plain reader's)
-    // takes this slot until it settles.
-    while (entry.promise && !signal.aborted) await entry.promise
-    if (!signal.aborted && entry.stale) await load(key, signal)
-  }
-  const pump = () => {
-    while (running < concurrency && queue.length > 0 && !signal.aborted) {
-      const key = queue.shift()!
-      const done = waiting.get(key)
-      waiting.delete(key)
-      running += 1
-      void run(key).finally(() => {
-        running -= 1
-        done?.resolve()
-        pump()
-      })
-    }
-  }
-  signal.addEventListener("abort", () => {
-    queue.length = 0
-    for (const { resolve } of waiting.values()) resolve()
-    waiting.clear()
-  })
+function snapshotOf<T>(key: string, result: ReadResult<T>): Snapshot<T> {
+  const loading = isLoading(result)
   return {
-    signal,
-    enqueue: (key) => {
-      if (signal.aborted) return load(key)
-      let wait = waiting.get(key)
-      if (!wait) {
-        let resolve: () => void = () => {}
-        const promise = new Promise<void>((done) => (resolve = done))
-        wait = { promise, resolve }
-        waiting.set(key, wait)
-        queue.push(key)
-      }
-      pump()
-      return wait.promise
-    },
+    data: result.data,
+    error: result.error ?? (loading ? failures.get(key) : undefined),
+    loading,
+    updatedAt: result.dataUpdatedAt || undefined,
   }
 }
 
@@ -238,229 +106,97 @@ export function apiKey(path: string, query?: Record<string, string | number | bo
 }
 
 export function useApi<T>(key: string | null): Snapshot<T> & { reload: () => Promise<void> } {
-  const subscribe = useCallback(
-    (listener: () => void) => {
-      if (!key) return () => {}
-      const entry = entryFor(key)
-      entry.listeners.add(listener)
-      entry.idleSince = undefined
-      return () => {
-        entry.listeners.delete(listener)
-        released(entry)
-      }
-    },
-    [key],
-  )
-  const snapshot = useSyncExternalStore(
-    subscribe,
-    () => (key ? (entryFor(key).snapshot as Snapshot<T>) : idle),
-    () => (key ? { data: undefined, error: undefined, loading: true } : idle),
-  )
-  useEffect(() => {
-    if (!key) return
-    const entry = entryFor(key)
-    if (entry.stale && !entry.promise) void request(key)
-  }, [key])
-  const reload = useCallback(() => (key ? request(key) : Promise.resolve()), [key])
-  return { ...snapshot, reload }
+  const client = useQueryClient()
+  const result = useQuery({ ...apiQuery<T>(key ?? ""), ...READ, notifyOnChangeProps: [...READ.notifyOnChangeProps], enabled: key !== null })
+  const reload = useCallback(() => (key ? refreshMatching(client, (query) => pathOf(query) === key) : Promise.resolve()), [client, key])
+  return { ...(key ? snapshotOf(key, result) : idle), reload }
 }
 
-// Many keys at once (one request per resource, say), through the same cache: at most `concurrency` requests
-// run together, keys already cached aren't fetched again, an `invalidate()` of one key refetches it, and
-// leaving (or changing the keys) aborts what's still in flight. Pass no keys to fetch nothing.
-export function useApiMany<T>(keys: readonly string[], { concurrency = 4 }: { concurrency?: number } = {}): ReadonlyMap<string, Snapshot<T>> {
-  const joined = keys.join("\n")
-  const [, setVersion] = useState(0)
-  useEffect(() => {
-    const list = joined ? joined.split("\n") : []
-    const bump = () => setVersion((value) => value + 1)
-    const entries = list.map(entryFor)
-    const controller = new AbortController()
-    const batch = createBatch(controller.signal, concurrency)
-    for (const entry of entries) {
-      entry.listeners.add(bump)
-      entry.owners.add(batch)
-      entry.idleSince = undefined
-    }
-    // Stale keys queue for the batch's slots; later requests for them (invalidations) queue the same way.
-    list.forEach((key, index) => {
-      if (entries[index]!.stale) void batch.enqueue(key)
+// Browsers open only a few connections to one server, so a page reading many keys takes at most this many of them.
+const SLOTS = 4
+let taken = 0
+const waiting: (() => void)[] = []
+
+async function inSlot<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  if (taken >= SLOTS) {
+    await new Promise<void>((resolve, reject) => {
+      const start = () => {
+        signal.removeEventListener("abort", stop)
+        resolve()
+      }
+      const stop = () => {
+        waiting.splice(waiting.indexOf(start), 1)
+        reject(signal.reason as Error)
+      }
+      waiting.push(start)
+      signal.addEventListener("abort", stop, { once: true })
     })
-    return () => {
-      for (const entry of entries) {
-        entry.listeners.delete(bump)
-        entry.owners.delete(batch)
-        released(entry)
-      }
-      controller.abort()
-      // Keys this batch had queued but not started are dropped with it. Anyone still reading one (the open
-      // Environment tab's variables) would wait forever, so ask again for them: after this commit's effects,
-      // so a next batch that keeps the key owns the request and its slot; otherwise it loads directly.
-      queueMicrotask(() => {
-        for (const [index, entry] of entries.entries()) {
-          if (entry.stale && !entry.promise && entry.listeners.size > 0) void request(list[index]!)
-        }
-      })
-    }
-  }, [joined, concurrency])
-  const out = new Map<string, Snapshot<T>>()
-  for (const key of keys) out.set(key, (cache.get(key)?.snapshot ?? idle) as Snapshot<T>)
-  return out
+  } else taken += 1
+  try {
+    return await run()
+  } finally {
+    const next = waiting.shift()
+    // The slot passes straight to the next one waiting.
+    if (next) next()
+    else taken -= 1
+  }
 }
 
-// Marks matching entries stale and refetches the ones on screen. A string matches its path and everything under it.
+// Many keys at once (one request per resource, say), through the same cache: a few requests at a time, and leaving
+// (or changing the keys) cancels what nobody else reads. Pass no keys to fetch nothing.
+export function useApiMany<T>(keys: readonly string[]): ReadonlyMap<string, Snapshot<T>> {
+  const joined = [...new Set(keys)].join("\n")
+  const list = useMemo(() => (joined ? joined.split("\n") : []), [joined])
+  return useQueries({
+    queries: list.map((key) => ({
+      ...apiQuery<T>(key),
+      notifyOnChangeProps: [...READ.notifyOnChangeProps],
+      queryFn: ({ signal }: { signal: AbortSignal }) => inSlot(signal, () => apiFetch<T>(key, { signal })),
+    })),
+    combine: useCallback((results: ReadResult<T>[]) => new Map(results.map((result, index) => [list[index]!, snapshotOf(list[index]!, result)])), [list]),
+  })
+}
+
+// Marks matching answers stale and fetches the ones on screen again. A string matches its path and everything under it.
 export function invalidate(...matches: (string | ((key: string) => boolean))[]): Promise<void> {
-  const pending: Promise<void>[] = []
-  for (const [key, entry] of cache) {
-    const hit = matches.some((match) =>
-      typeof match === "string" ? key === match || key.startsWith(`${match}/`) || key.startsWith(`${match}?`) : match(key),
-    )
-    if (!hit) continue
-    entry.stale = true
-    if (entry.listeners.size > 0) pending.push(request(key))
-  }
-  return Promise.all(pending).then(() => undefined)
+  return refreshMatching(getQueryClient(), (query) => {
+    const key = pathOf(query)
+    if (key === null) return false
+    return matches.some((match) => (typeof match === "string" ? key === match || key.startsWith(`${match}/`) || key.startsWith(`${match}?`) : match(key)))
+  })
 }
 
-// The value cached now for `key`, if any (for writes that must merge into the latest state).
+// Whether a read has failed in a way `test` recognizes, for whoever starts listening after it was made.
+export function hasFailedRead(client: QueryClient, test: (error: unknown) => boolean): boolean {
+  return client.getQueryCache().findAll({ queryKey: [API] }).some((query) => query.state.status === "error" && test(query.state.error))
+}
+
+// The answer cached now for `key`, if any (for writes that must merge into the latest state).
 export function getCached<T>(key: string): T | undefined {
-  return cache.get(key)?.data as T | undefined
+  return getQueryClient().getQueryData<T>(apiQuery<T>(key).queryKey)
 }
 
-// Replaces a cached value without a request, for responses that already carry the new state.
+// Replaces a cached answer without a request, for responses that already carry the new state.
 export function setCached<T>(key: string, data: T): void {
-  const entry = entryFor(key)
-  entry.data = data
-  entry.error = undefined
-  entry.stale = false
-  entry.updatedAt = Date.now()
-  publish(entry)
+  failures.delete(key)
+  getQueryClient().setQueryData([API, key], data)
 }
 
-// Polling, one timer per key however many screens poll it: the shortest interval asked for wins, a tick is
-// skipped when the key was fetched recently anyway (a reload, another reader), and failures back off.
-const POLL_BACKOFF_MAX_MS = 60_000
-
-interface Poller {
-  intervals: Map<symbol, number>
-  timer?: number
-  failures: number
-  // When the last poll was started (ms since epoch).
-  lastPoll: number
-  onVisible: () => void
-}
-
-const pollers = new Map<string, Poller>()
-
-function pollDelay(poller: Poller): number {
-  const base = Math.min(...poller.intervals.values())
-  return poller.failures ? Math.max(base, Math.min(POLL_BACKOFF_MAX_MS, base * 2 ** poller.failures)) : base
-}
-
-function lastFetched(key: string, poller: Poller): number {
-  return Math.max(poller.lastPoll, cache.get(key)?.updatedAt ?? 0)
-}
-
-async function poll(key: string, poller: Poller) {
-  poller.timer = undefined
-  if (pollers.get(key) !== poller) return
-  const base = Math.min(...poller.intervals.values())
-  const recent = Date.now() - lastFetched(key, poller) < base * 0.9
-  if (document.visibilityState === "visible" && !(recent && !cache.get(key)?.error)) {
-    poller.lastPoll = Date.now()
-    await request(key, true)
-    poller.failures = cache.get(key)?.error ? poller.failures + 1 : 0
-  }
-  schedulePoll(key, poller)
-}
-
-function schedulePoll(key: string, poller: Poller) {
-  if (pollers.get(key) !== poller) return
-  window.clearTimeout(poller.timer)
-  const wait = Math.max(0, pollDelay(poller) - (Date.now() - lastFetched(key, poller)))
-  poller.timer = window.setTimeout(() => void poll(key, poller), wait)
-}
-
-// Refetches `key` every `intervalMs` while the page is visible, and right away when it becomes visible again.
-// For state the API doesn't push (server heartbeats); the cached data stays on screen between requests.
-export function usePolling(key: string | null, intervalMs: number): void {
-  useEffect(() => {
-    if (!key) return
-    let poller = pollers.get(key)
-    if (!poller) {
-      const created: Poller = {
-        intervals: new Map(),
-        failures: 0,
-        lastPoll: Date.now(),
-        onVisible: () => {
-          if (document.visibilityState !== "visible") return
-          created.lastPoll = Date.now()
-          void request(key, true)
-        },
-      }
-      poller = created
-      pollers.set(key, created)
-      document.addEventListener("visibilitychange", created.onVisible)
-    }
-    const id = Symbol(key)
-    const current = poller
-    current.intervals.set(id, intervalMs)
-    schedulePoll(key, current)
-    return () => {
-      current.intervals.delete(id)
-      if (current.intervals.size > 0) {
-        schedulePoll(key, current)
-        return
-      }
-      window.clearTimeout(current.timer)
-      document.removeEventListener("visibilitychange", current.onVisible)
-      pollers.delete(key)
-    }
-  }, [key, intervalMs])
-}
-
-const clocks = new Map<number, { now: number; listeners: Set<() => void>; timer?: number }>()
-
-function clockFor(intervalMs: number) {
-  let clock = clocks.get(intervalMs)
-  if (!clock) {
-    clock = { now: Date.now(), listeners: new Set() }
-    clocks.set(intervalMs, clock)
-  }
-  return clock
-}
-
-// The current time, refreshed every `intervalMs`, for relative times that should age on screen.
-// 0 while server rendering and hydrating, so server and client markup agree; callers can wait for it.
-export function useNow(intervalMs = 1000): number {
-  const subscribe = useCallback(
-    (listener: () => void) => {
-      const clock = clockFor(intervalMs)
-      clock.listeners.add(listener)
-      if (clock.timer === undefined) {
-        clock.now = Date.now()
-        clock.timer = window.setInterval(() => {
-          clock.now = Date.now()
-          for (const notify of clock.listeners) notify()
-        }, intervalMs)
-      }
-      return () => {
-        clock.listeners.delete(listener)
-        if (clock.listeners.size === 0) {
-          window.clearInterval(clock.timer)
-          clock.timer = undefined
-        }
-      }
-    },
-    [intervalMs],
-  )
-  return useSyncExternalStore(
-    subscribe,
-    () => clockFor(intervalMs).now,
-    () => 0,
-  )
-}
-
+// Drops everything read so far: it belongs to whoever just signed out.
 export function clearCache(): void {
-  cache.clear()
+  getQueryClient().removeQueries({ queryKey: [API] })
+}
+
+// Refetches `key` every `intervalMs` while the page is visible, and right away when it becomes visible again. For
+// state the API doesn't push (server heartbeats); the cached data stays on screen between requests. Every answer
+// restarts the wait, so however many screens poll a key, the shortest interval sets the pace.
+export function usePolling(key: string | null, intervalMs: number): void {
+  useQuery({
+    ...apiQuery(key ?? ""),
+    enabled: key !== null,
+    refetchInterval: (query) => pollDelay(query.state, intervalMs),
+    refetchOnWindowFocus: "always",
+    // The screens reading the key draw it; this only keeps it fresh.
+    notifyOnChangeProps: [],
+  })
 }

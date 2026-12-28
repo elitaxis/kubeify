@@ -1,5 +1,3 @@
-"use client"
-
 import type { ProjectDetail, ScopeView } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { useWorkspace } from "@/lib/workspace"

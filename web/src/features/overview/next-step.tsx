@@ -1,9 +1,7 @@
-"use client"
-
-import type { Route } from "next"
 import { EmptyState } from "@/components/ui/empty-state"
-import { newHref } from "@/features/create/model"
+import { newLink } from "@/features/create/model"
 import type { Project, Server } from "@/lib/api/types"
+import type { AppLink } from "@/lib/links"
 
 export interface NextStepProps {
   projects: readonly Project[] | undefined
@@ -12,7 +10,7 @@ export interface NextStepProps {
   needsServer?: boolean
   // What the person may do; left out without the permission.
   onNewProject?: () => void
-  addServerHref?: Route
+  addServerLink?: AppLink
   canAddApps?: boolean
 }
 
@@ -23,14 +21,14 @@ export function hasApps(projects: readonly Project[]): boolean {
 
 // The one thing to do next until something can run: a server, then a project, then an app. Nothing while the answers
 // are loading or unknown, and nothing once there's an app.
-export function NextStep({ projects, servers, needsServer, onNewProject, addServerHref, canAddApps = false }: NextStepProps) {
+export function NextStep({ projects, servers, needsServer, onNewProject, addServerLink, canAddApps = false }: NextStepProps) {
   if (!projects || hasApps(projects) || servers === undefined) return null
 
   if (servers && (needsServer ?? servers.length === 0)) {
     const buildsOnly = servers.length > 0
-    if (addServerHref) {
+    if (addServerLink) {
       return (
-        <EmptyState id="overview-next" title={buildsOnly ? "Add a server for apps" : "Add a server first"} action={{ label: "Add server", href: addServerHref }}>
+        <EmptyState id="overview-next" title={buildsOnly ? "Add a server for apps" : "Add a server first"} action={{ label: "Add server", link: addServerLink }}>
           {buildsOnly ? "The servers here only build apps. Connect a Linux server to run apps and databases." : "Connect a Linux server you own or rent to run apps and databases."}
         </EmptyState>
       )
@@ -59,7 +57,7 @@ export function NextStep({ projects, servers, needsServer, onNewProject, addServ
   // The project made last is the one being set up.
   const project = projects.reduce((latest, item) => (item.created_at > latest.created_at ? item : latest))
   return (
-    <EmptyState id="overview-next" title="Add your first app" action={{ label: "Choose what to add", href: newHref(`/projects/${project.id}`, { step: "list" }) }}>
+    <EmptyState id="overview-next" title="Add your first app" action={{ label: "Choose what to add", link: newLink(project.id, { step: "list" }) }}>
       Put an app or a database in <span translate="no">{project.name}</span> to get it running.
     </EmptyState>
   )

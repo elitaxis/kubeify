@@ -1,8 +1,5 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
 import { useState } from "react"
+import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
@@ -20,10 +17,11 @@ import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
+import { invalidate, useApi, usePolling } from "@/lib/data"
 import { formatDateTime, formatRelative, timeAttrs } from "@/lib/format"
 import { usePermissions } from "@/lib/workspace"
-import { resourceHref } from "@/features/resources/model"
+import { resourceLink } from "@/features/resources/pages"
+import { useNow } from "@/lib/clock"
 import {
   backupRoutes,
   backupStatus,
@@ -63,9 +61,9 @@ export function BackupScreen({ id }: { id: string }) {
     const missing = backup.error instanceof ApiError && backup.error.status === 404
     return (
       <>
-        <PageHeader title={missing ? "Backup not found" : "Backup"} trail={[{ label: "Backups", href: backupRoutes.overview }]} />
+        <PageHeader title={missing ? "Backup not found" : "Backup"} trail={[{ label: "Backups", link: backupRoutes.overview }]} />
         {missing ? (
-          <Notice title="This backup doesn’t exist, or you don’t have access to it." action={<Link href={backupRoutes.overview} className="link">Go to Backups</Link>} />
+          <Notice title="This backup doesn’t exist, or you don’t have access to it." action={<Link {...backupRoutes.overview} className="link">Go to Backups</Link>} />
         ) : backup.error ? (
           <LoadError error={backup.error} onRetry={() => backup.reload()} what="this backup" />
         ) : (
@@ -127,7 +125,7 @@ export function BackupDetailView({ backup, restores, restoresLoading = false, ca
     {
       term: "Resource",
       value: backup.resource_id ? (
-        <Link className="link" href={backupRoutes.resource(backup.resource_id)} translate="no">
+        <Link className="link" {...backupRoutes.resource(backup.resource_id)} translate="no">
           {backup.resource_name}
         </Link>
       ) : (
@@ -150,8 +148,8 @@ export function BackupDetailView({ backup, restores, restoresLoading = false, ca
         crumb={formatDateTime(backup.created_at)}
         topbarEnd={topbarEnd}
         trail={[
-          { label: "Backups", href: backupRoutes.overview },
-          ...(backup.resource_id ? [{ label: backup.resource_name, href: backupRoutes.resource(backup.resource_id) }] : []),
+          { label: "Backups", link: backupRoutes.overview },
+          ...(backup.resource_id ? [{ label: backup.resource_name, link: backupRoutes.resource(backup.resource_id) }] : []),
         ]}
         status={<Status tone={status.tone} label={status.label} detail={status.detail} />}
         meta={
@@ -319,7 +317,7 @@ export function RestoresTable({ rows, loading = false, now, empty, showBackup = 
       rowKey={(row) => row.id}
       loading={loading}
       empty={empty}
-      rowHref={showBackup ? (row) => backupRoutes.backup(row.backup_id) : undefined}
+      rowLink={showBackup ? (row) => backupRoutes.backup(row.backup_id) : undefined}
       columns={[
         { key: "when", header: "When", cell: (row) => <time dateTime={row.created_at} title={formatDateTime(row.created_at)}>{formatRelative(row.created_at, now)}</time> },
         {
@@ -327,7 +325,7 @@ export function RestoresTable({ rows, loading = false, now, empty, showBackup = 
           header: "Into",
           cell: (row) =>
             row.target_resource_id && !showBackup ? (
-              <StackedCell primary={<Link className="link" href={resourceHref(row.target_resource_id) as Route} translate="no">{row.target_resource_name}</Link>} secondary={restoreModeWords[row.mode]} />
+              <StackedCell primary={<Link className="link" {...resourceLink(row.target_resource_id)} translate="no">{row.target_resource_name}</Link>} secondary={restoreModeWords[row.mode]} />
             ) : (
               <StackedCell primary={<span translate="no">{row.target_resource_name}</span>} secondary={restoreModeWords[row.mode]} />
             ),
@@ -341,7 +339,7 @@ export function RestoresTable({ rows, loading = false, now, empty, showBackup = 
             return <Status tone={row.recovery ? "warning" : status.tone} label={status.label} detail={detail} />
           },
         },
-        { key: "safety", header: "Safety backup", cell: (row) => (row.safety_backup_id ? <Link className="link" href={backupRoutes.backup(row.safety_backup_id)}>Open</Link> : <span className={styles.faint}>—</span>), hideOnNarrow: true },
+        { key: "safety", header: "Safety backup", cell: (row) => (row.safety_backup_id ? <Link className="link" {...backupRoutes.backup(row.safety_backup_id)}>Open</Link> : <span className={styles.faint}>—</span>), hideOnNarrow: true },
       ]}
     />
   )

@@ -1,9 +1,8 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
 import { ExternalLink } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
 import { useState } from "react"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { buttonClass } from "@/components/ui/button-class"
@@ -11,7 +10,7 @@ import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DetailList } from "@/components/ui/detail-list"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
+import { SwitchField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -19,15 +18,16 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, StatusDot, type Tone } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
-import { resourceHref } from "@/features/resources/model"
+import { resourceLink } from "@/features/resources/pages"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
-import { errorMessage, fieldErrors, isReason } from "@/lib/api/messages"
+import { errorMessage, isReason } from "@/lib/api/messages"
 import { invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
+import { linkTo } from "@/lib/links"
 import styles from "./cloudflare.module.css"
 import { LeaveAtCloudflareConfirm, leftBehindFrom, type LeftBehind } from "./leave-confirm"
 import { resourcesInUse } from "./left-at-cloudflare"
@@ -46,7 +46,7 @@ import {
   type TokenTemplate,
 } from "./types"
 
-const trail = [{ label: "Settings", href: "/settings" as Route }]
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
 
 export function connectionTone(status: string): Tone {
   switch (status) {
@@ -118,11 +118,21 @@ function summaryLabel(s: CapabilitySummary, zones: number): string {
 
 function ConnectDialog({ scope, open, onOpenChange }: { scope: CloudflareScope; open: boolean; onOpenChange: (open: boolean) => void }) {
   const template = useApi<TokenTemplate>(open ? "/cloudflare/token-template" : null)
-  const [token, setToken] = useState("")
-  const [name, setName] = useState("")
-  const [account, setAccount] = useState("")
   const [showAccount, setShowAccount] = useState(false)
-  const [errors, setErrors] = useState<Record<string, string>>({})
+  const form = useAppForm({
+    defaultValues: { api_token: "", name: "", account_id: "" },
+    onSubmit: async ({ value }) => {
+      const c = await api.post<CloudflareConnection>(connectionsPath(scope), {
+        api_token: value.api_token.trim(),
+        name: value.name.trim() || undefined,
+        account_id: value.account_id.trim() || undefined,
+      })
+      await invalidate(connectionsPath(scope))
+      const zones = c.zones.length
+      announce(`Connected ${c.name}. ${zones === 1 ? "1 zone found." : `${zones} zones found.`}`)
+    },
+  })
+  const ready = useSelector(form.store, (state) => state.values.api_token.trim() !== "")
   const t = template.data
   return (
     <TaskDialog
@@ -132,25 +142,8 @@ function ConnectDialog({ scope, open, onOpenChange }: { scope: CloudflareScope; 
       title="Connect Cloudflare"
       description="One Cloudflare API token lets Kubeify keep your domains’ DNS records, send them through Cloudflare, create origin certificates and prove ownership for a certificate that covers every subdomain."
       submitLabel="Connect"
-      submitDisabled={!token.trim()}
-      onSubmit={async () => {
-        setErrors({})
-        try {
-          const c = await api.post<CloudflareConnection>(connectionsPath(scope), {
-            api_token: token.trim(),
-            name: name.trim() || undefined,
-            account_id: account.trim() || undefined,
-          })
-          await invalidate(connectionsPath(scope))
-          const zones = c.zones.length
-          announce(`Connected ${c.name}. ${zones === 1 ? "1 zone found." : `${zones} zones found.`}`)
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          if (Object.keys(byField).length === 0) throw caught
-          setErrors(byField)
-          return { refused: caught }
-        }
-      }}
+      submitDisabled={!ready}
+      onSubmit={() => submitDialog(form)}
     >
       <ol className={styles.steps}>
         <li className={styles.step}>
@@ -184,16 +177,14 @@ function ConnectDialog({ scope, open, onOpenChange }: { scope: CloudflareScope; 
         </li>
         <li className={styles.step}>
           <p className={styles.stepTitle}>2. Paste it here</p>
-          <FormField label="API token" error={errors.api_token} description="Checked with Cloudflare right away, then encrypted. It is never shown again.">
-            <TextInput type="password" autoComplete="off" value={token} onValueChange={(value: string) => setToken(value)} spellCheck={false} />
-          </FormField>
-          <FormField label="Name (optional)" error={errors.name} description="Defaults to the Cloudflare account’s name.">
-            <TextInput value={name} onValueChange={(value: string) => setName(value)} placeholder="Cloudflare" />
-          </FormField>
+          <form.AppField name="api_token">
+            {(field) => <field.Text label="API token" description="Checked with Cloudflare right away, then encrypted. It is never shown again." type="password" autoComplete="off" spellCheck={false} />}
+          </form.AppField>
+          <form.AppField name="name">{(field) => <field.Text label="Name (optional)" description="Defaults to the Cloudflare account’s name." placeholder="Cloudflare" />}</form.AppField>
           {showAccount ? (
-            <FormField label="Account ID (optional)" error={errors.account_id} description="Only for an account-owned token Kubeify can’t place on its own.">
-              <TextInput mono value={account} onValueChange={(value: string) => setAccount(value)} spellCheck={false} />
-            </FormField>
+            <form.AppField name="account_id">
+              {(field) => <field.Text label="Account ID (optional)" description="Only for an account-owned token Kubeify can’t place on its own." mono spellCheck={false} />}
+            </form.AppField>
           ) : (
             <button type="button" className={`link ${styles.linkButton}`} onClick={() => setShowAccount(true)}>
               Account-owned token? Add its account ID
@@ -206,8 +197,15 @@ function ConnectDialog({ scope, open, onOpenChange }: { scope: CloudflareScope; 
 }
 
 function ReplaceTokenDialog({ scope, connection, onOpenChange }: { scope: CloudflareScope; connection: CloudflareConnection; onOpenChange: (open: boolean) => void }) {
-  const [token, setToken] = useState("")
-  const [errors, setErrors] = useState<Record<string, string>>({})
+  const form = useAppForm({
+    defaultValues: { api_token: "" },
+    onSubmit: async ({ value }) => {
+      await api.patch(connectionPath(connection.id), { api_token: value.api_token.trim() })
+      await invalidate(connectionsPath(scope))
+      notify.success("Token replaced")
+    },
+  })
+  const ready = useSelector(form.store, (state) => state.values.api_token.trim() !== "")
   return (
     <TaskDialog
       open
@@ -215,54 +213,26 @@ function ReplaceTokenDialog({ scope, connection, onOpenChange }: { scope: Cloudf
       title={`Replace the token of ${connection.name}`}
       description="The new token is checked with Cloudflare before it replaces the old one."
       submitLabel="Replace token"
-      submitDisabled={!token.trim()}
-      onSubmit={async () => {
-        setErrors({})
-        try {
-          await api.patch(connectionPath(connection.id), { api_token: token.trim() })
-          await invalidate(connectionsPath(scope))
-          notify.success("Token replaced")
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          if (Object.keys(byField).length === 0) throw caught
-          setErrors(byField)
-          return { refused: caught }
-        }
-      }}
+      submitDisabled={!ready}
+      onSubmit={() => submitDialog(form)}
     >
-      <FormField label="New API token" error={errors.api_token}>
-        <TextInput type="password" autoComplete="off" value={token} onValueChange={(value: string) => setToken(value)} spellCheck={false} />
-      </FormField>
+      <form.AppField name="api_token">{(field) => <field.Text label="New API token" type="password" autoComplete="off" spellCheck={false} />}</form.AppField>
     </TaskDialog>
   )
 }
 
 function RenameDialog({ scope, connection, onOpenChange }: { scope: CloudflareScope; connection: CloudflareConnection; onOpenChange: (open: boolean) => void }) {
-  const [name, setName] = useState(connection.name)
-  const [errors, setErrors] = useState<Record<string, string>>({})
+  const form = useAppForm({
+    defaultValues: { name: connection.name },
+    onSubmit: async ({ value }) => {
+      await api.patch(connectionPath(connection.id), { name: value.name.trim() })
+      await invalidate(connectionsPath(scope))
+    },
+  })
+  const name = useSelector(form.store, (state) => state.values.name.trim())
   return (
-    <TaskDialog
-      open
-      onOpenChange={onOpenChange}
-      title={`Rename ${connection.name}`}
-      submitLabel="Save"
-      submitDisabled={!name.trim() || name.trim() === connection.name}
-      onSubmit={async () => {
-        setErrors({})
-        try {
-          await api.patch(connectionPath(connection.id), { name: name.trim() })
-          await invalidate(connectionsPath(scope))
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          if (Object.keys(byField).length === 0) throw caught
-          setErrors(byField)
-          return { refused: caught }
-        }
-      }}
-    >
-      <FormField label="Name" error={errors.name}>
-        <TextInput value={name} onValueChange={(value: string) => setName(value)} />
-      </FormField>
+    <TaskDialog open onOpenChange={onOpenChange} title={`Rename ${connection.name}`} submitLabel="Save" submitDisabled={!name || name === connection.name} onSubmit={() => submitDialog(form)}>
+      <form.AppField name="name">{(field) => <field.Text label="Name" />}</form.AppField>
     </TaskDialog>
   )
 }
@@ -546,7 +516,7 @@ function CustomerDomainsInUse({ caught }: { caught: unknown }) {
       <ul className={styles.inUseList}>
         {resources.map((r) => (
           <li key={r.id}>
-            <Link className="link" href={resourceHref(r.id, "domains")} translate="no">
+            <Link className="link" {...resourceLink(r.id, "domains")} translate="no">
               {r.name}
             </Link>
           </li>
@@ -628,7 +598,7 @@ export function InstanceCloudflareScreen() {
           <p className={styles.note}>
             While this Kubeify has one organization, these connections also keep that organization’s domains. Once there is a second organization, each one connects its own token. To
             hide your servers’ addresses behind Cloudflare’s proxy, see{" "}
-            <Link className="link" href={"/settings/instance/domains#cloudflare" as Route}>
+            <Link className="link" to="/settings/instance/domains" hash="cloudflare">
               Addresses → Cloudflare proxy
             </Link>
             .

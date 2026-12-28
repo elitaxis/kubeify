@@ -1,16 +1,15 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
 import { ArrowDown, ArrowUp, X } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
 import { useState, type ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
+import { showFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { Copyable } from "@/components/ui/copyable"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
 import { Disclosure } from "@/components/ui/disclosure"
-import { FormField, NumberField, SelectInput, SwitchField, TextInput, CodeEditor, FieldRow } from "@/components/ui/forms"
+import { SelectInput, FieldRow } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Status, type Tone } from "@/components/ui/status"
@@ -97,6 +96,13 @@ function domainErrors(caught: unknown): Record<string, string> {
     out[head] = out[head] ? `${out[head]} ${message}` : message
   }
   return out
+}
+
+// A name another resource has comes without a field.
+function domainSaveErrors(caught: unknown): Record<string, string> {
+  const byField = domainErrors(caught)
+  if (caught instanceof ApiError && caught.status === 409) byField.hostname ??= errorMessage(caught)
+  return byField
 }
 
 function DnsResult({ check }: { check: DnsCheck }) {
@@ -361,7 +367,7 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
         <>
           Generated addresses aren’t set up yet. Instant addresses (sslip.io) such as <span className="mono">{sslipExample}</span> need no DNS setup, but turning them on{" "}
           {publishesNow(sslip.waiting) ?? "also names apps already waiting for one"}. Or{" "}
-          <Link className="link" href={"/settings/instance/domains" as Route}>
+          <Link className="link" to="/settings/instance/domains">
             set a domain for generated addresses
           </Link>
           .
@@ -369,7 +375,7 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
       ) : orgPerms.can("settings:manage") ? (
         <>
           Generated addresses need a domain of your own. Set one in{" "}
-          <Link className="link" href={"/settings/certificates#generated-domains" as Route}>
+          <Link className="link" to="/settings/certificates" hash="generated-domains">
             Settings, Domains and certificates
           </Link>
           , or ask a Kubeify admin for one.
@@ -381,7 +387,7 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
       instanceAdmin && resource.server_id ? (
         <>
           Instant addresses (sslip.io) are made from the server’s public IP address, and {server ?? "its server"} has none Kubeify can use. Set it in{" "}
-          <Link className="link" href={`/servers/${resource.server_id}/settings#server-routing` as Route}>
+          <Link className="link" to="/servers/$serverId/settings" params={{ serverId: resource.server_id }} hash="server-routing">
             {server ?? "the server"}, Settings
           </Link>
           .
@@ -391,7 +397,7 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
       )
     ) : portless ? (
       <>
-        {resource.name} has no port, so it can’t get an address. Add a port in <Link className="link" href={links.tab(resource.id, "settings")}>Settings</Link>.
+        {resource.name} has no port, so it can’t get an address. Add a port in <Link className="link" {...links.tab(resource.id, "settings")}>Settings</Link>.
       </>
     ) : reason === "not_placed" ? (
       "Deploy it first. Addresses point to the server it runs on."
@@ -526,6 +532,31 @@ function useSslipNames(resourceId: string, enabled: boolean): { enabled: boolean
   return { enabled, failed: Boolean(settings.error), waiting, button, dialog }
 }
 
+// Named like the request's fields; the texts and the limit's switch become what it takes when it is sent.
+interface DomainDraft {
+  hostname: string
+  path_prefix: string
+  strip_prefix: boolean
+  target_port: number | null
+  component: string
+  https_redirect: boolean
+  www_redirect: WwwRedirect
+  request_headers: string
+  response_headers: string
+  ip_allowlist: string
+  limited: boolean
+  // The limit's average: what is wrong with the limit shows here.
+  rate_limit: number | null
+  burst: number | null
+  basic_auth: UserDraft[]
+  upstream_scheme: "http" | "https"
+  upstream_insecure_skip_verify: boolean
+  middlewares: AttachedMiddleware[]
+  cloudflare_proxy: ProxyChoice
+}
+
+const hostOf = (text: string) => text.trim().toLowerCase()
+
 function DomainDialog({
   domain,
   ports,
@@ -547,30 +578,69 @@ function DomainDialog({
   onSaved: () => Promise<void>
 }) {
   const { resource } = useResource()
-  const [scheme, setScheme] = useState<"http" | "https">(domain?.upstream_scheme ?? "http")
-  const [insecure, setInsecure] = useState(domain?.upstream_insecure_skip_verify ?? false)
-  const [chain, setChain] = useState<AttachedMiddleware[]>(domain?.middlewares ?? [])
   const available = useApi<MiddlewareList>(middlewaresPath(resource.org_id))
   const isDatabase = resource.kind === "database"
-  const [hostname, setHostname] = useState(domain?.hostname ?? "")
-  const [pathPrefix, setPathPrefix] = useState(domain?.path_prefix ?? "/")
-  const [strip, setStrip] = useState(domain?.strip_prefix ?? false)
-  const [port, setPort] = useState<number | null>(domain?.target_port ?? ports[0] ?? null)
-  const [component, setComponent] = useState(domain?.component ?? "")
-  const [httpsRedirect, setHttpsRedirect] = useState(domain?.https_redirect ?? true)
-  const [www, setWww] = useState<WwwRedirect>((domain?.www_redirect as WwwRedirect | undefined) ?? "none")
-  const [requestHeaders, setRequestHeaders] = useState(headersToText(domain?.request_headers ?? {}))
-  const [responseHeaders, setResponseHeaders] = useState(headersToText(domain?.response_headers ?? {}))
-  const [allowlist, setAllowlist] = useState((domain?.ip_allowlist ?? []).join("\n"))
-  const [limited, setLimited] = useState(Boolean(domain?.rate_limit))
-  const [average, setAverage] = useState<number | null>(domain?.rate_limit?.average ?? 20)
-  const [burst, setBurst] = useState<number | null>(domain?.rate_limit?.burst ?? 50)
-  const [users, setUsers] = useState<UserDraft[]>((domain?.basic_auth_users ?? []).map((username) => ({ username, password: "", stored: true })))
-  const [errors, setErrors] = useState<Record<string, string>>({})
   const [dns, setDns] = useState<DnsCheck | "checking" | null>(null)
-  const [proxy, setProxy] = useState<ProxyChoice>(domain?.cloudflare_proxy ?? "auto")
+  const defaultValues: DomainDraft = {
+    hostname: domain?.hostname ?? "",
+    path_prefix: domain?.path_prefix ?? "/",
+    strip_prefix: domain?.strip_prefix ?? false,
+    target_port: domain?.target_port ?? ports[0] ?? null,
+    component: domain?.component ?? "",
+    https_redirect: domain?.https_redirect ?? true,
+    www_redirect: (domain?.www_redirect as WwwRedirect | undefined) ?? "none",
+    request_headers: headersToText(domain?.request_headers ?? {}),
+    response_headers: headersToText(domain?.response_headers ?? {}),
+    ip_allowlist: (domain?.ip_allowlist ?? []).join("\n"),
+    limited: Boolean(domain?.rate_limit),
+    rate_limit: domain?.rate_limit?.average ?? 20,
+    burst: domain?.rate_limit?.burst ?? 50,
+    basic_auth: (domain?.basic_auth_users ?? []).map((username) => ({ username, password: "", stored: true })),
+    upstream_scheme: domain?.upstream_scheme ?? "http",
+    upstream_insecure_skip_verify: domain?.upstream_insecure_skip_verify ?? false,
+    middlewares: domain?.middlewares ?? [],
+    cloudflare_proxy: domain?.cloudflare_proxy ?? "auto",
+  }
+  const form = useAppForm({
+    defaultValues,
+    onSubmit: async ({ value }) => {
+      const host = hostOf(value.hostname)
+      const body = {
+        hostname: host,
+        path_prefix: value.path_prefix.trim() || "/",
+        strip_prefix: value.strip_prefix,
+        target_port: value.target_port,
+        component: compose ? value.component.trim() || null : null,
+        https_redirect: value.https_redirect,
+        www_redirect: value.www_redirect,
+        request_headers: textToHeaders(value.request_headers),
+        response_headers: textToHeaders(value.response_headers),
+        ip_allowlist: value.ip_allowlist
+          .split(/[\s,]+/)
+          .map((entry) => entry.trim())
+          .filter(Boolean),
+        rate_limit: value.limited && value.rate_limit && value.burst ? { average: value.rate_limit, burst: value.burst } : null,
+        basic_auth: value.basic_auth
+          .filter((user) => user.username.trim())
+          .map((user) => ({ username: user.username.trim(), ...(user.password ? { password: user.password } : {}) })),
+        upstream_scheme: value.upstream_scheme,
+        upstream_insecure_skip_verify: value.upstream_scheme === "https" && value.upstream_insecure_skip_verify,
+        ...(isDatabase ? {} : { middlewares: value.middlewares.map((m) => m.id), cloudflare_proxy: value.cloudflare_proxy }),
+      }
+      if (domain) await api.put(`/domains/${domain.id}`, body)
+      else await api.post(`/resources/${resource.id}/domains`, body)
+      announce(domain ? `Saved ${host}` : `Added ${host}`)
+      await onSaved()
+    },
+  })
+  const { hostname, path_prefix: pathPrefix, target_port: port, limited, upstream_scheme: scheme } = useSelector(form.store, (state) => state.values)
+  const fieldMeta = useSelector(form.store, (state) => state.fieldMeta)
+  const errorOf = (name: keyof DomainDraft): string | undefined => {
+    const message: unknown = fieldMeta[name]?.errors[0]
+    return typeof message === "string" ? message : undefined
+  }
 
-  const host = hostname.trim().toLowerCase()
+  const host = hostOf(hostname)
   const apex = host.startsWith("www.") ? host.slice(4) : host
   const wwwOptions = [
     { value: "none", label: "No redirect" },
@@ -582,9 +652,9 @@ function DomainDialog({
   const [httpsOpen] = useState(() => Boolean(domain && (!domain.https_redirect || domain.www_redirect !== "none" || domain.upstream_scheme === "https" || (domain.cloudflare_proxy ?? "auto") !== "auto" || domain.cloudflare.length)))
   const [accessOpen] = useState(() => Boolean(domain && (domain.basic_auth_users.length || domain.ip_allowlist.length || domain.rate_limit || domain.middlewares.length)))
   const [headersOpen] = useState(() => Boolean(domain && (Object.keys(domain.request_headers).length || Object.keys(domain.response_headers).length)))
-  const httpsWrong = ["cloudflare_proxy", "www_redirect", "upstream_scheme", "upstream_insecure_skip_verify"].some((field) => errors[field])
-  const accessWrong = ["middlewares", "basic_auth", "ip_allowlist", "rate_limit"].some((field) => errors[field])
-  const headersWrong = ["request_headers", "response_headers"].some((field) => errors[field])
+  const httpsWrong = (["cloudflare_proxy", "www_redirect", "upstream_scheme", "upstream_insecure_skip_verify"] as const).some(errorOf)
+  const accessWrong = (["middlewares", "basic_auth", "ip_allowlist", "rate_limit"] as const).some(errorOf)
+  const headersWrong = (["request_headers", "response_headers"] as const).some(errorOf)
 
   const checkDns = async () => {
     setDns("checking")
@@ -592,7 +662,7 @@ function DomainDialog({
       setDns(await api.post<DnsCheck>(`/resources/${resource.id}/domains/dns-check`, { hostname: host }))
     } catch (caught) {
       setDns(null)
-      setErrors(domainErrors(caught))
+      showFieldErrors(form, domainErrors(caught))
     }
   }
 
@@ -605,106 +675,75 @@ function DomainDialog({
       description={dnsAdvice(domain?.cloudflare[0]?.zone ?? zoneOf(host, managedZones), dnsInstruction(ingress, anyServer))}
       submitLabel={domain ? "Save domain" : "Add domain"}
       submitDisabled={!host || port === null}
-      onSubmit={async () => {
-        setErrors({})
-        const body = {
-          hostname: host,
-          path_prefix: pathPrefix.trim() || "/",
-          strip_prefix: strip,
-          target_port: port,
-          component: compose ? component.trim() || null : null,
-          https_redirect: httpsRedirect,
-          www_redirect: www,
-          request_headers: textToHeaders(requestHeaders),
-          response_headers: textToHeaders(responseHeaders),
-          ip_allowlist: allowlist
-            .split(/[\s,]+/)
-            .map((entry) => entry.trim())
-            .filter(Boolean),
-          rate_limit: limited && average && burst ? { average, burst } : null,
-          basic_auth: users
-            .filter((user) => user.username.trim())
-            .map((user) => ({ username: user.username.trim(), ...(user.password ? { password: user.password } : {}) })),
-          upstream_scheme: scheme,
-          upstream_insecure_skip_verify: scheme === "https" && insecure,
-          ...(isDatabase ? {} : { middlewares: chain.map((m) => m.id), cloudflare_proxy: proxy }),
-        }
-        try {
-          if (domain) await api.put(`/domains/${domain.id}`, body)
-          else await api.post(`/resources/${resource.id}/domains`, body)
-          announce(domain ? `Saved ${host}` : `Added ${host}`)
-          await onSaved()
-        } catch (caught) {
-          const byField = domainErrors(caught)
-          if (caught instanceof ApiError && caught.status === 409) byField.hostname ??= errorMessage(caught)
-          setErrors(byField)
-          if (Object.keys(byField).length > 0) return { refused: caught }
-          throw caught
-        }
-      }}
+      onSubmit={() => submitDialog(form, { errorsFor: domainSaveErrors })}
     >
       <FieldRow>
-        <FormField label="Domain" error={errors.hostname} description="A name like app.example.com, or *.example.com for every subdomain.">
-          <TextInput
-            mono
-            value={hostname}
-            onValueChange={(next: string) => {
-              setHostname(next)
-              setDns(null)
-            }}
-            spellCheck={false}
-            autoCapitalize="off"
-            autoFocus={!domain}
-            placeholder="app.example.com"
-            name="domain-hostname"
-          />
-        </FormField>
+        <form.AppField name="hostname" listeners={{ onChange: () => setDns(null) }}>
+          {(field) => (
+            <field.Text
+              label="Domain"
+              description="A name like app.example.com, or *.example.com for every subdomain."
+              mono
+              spellCheck={false}
+              autoCapitalize="off"
+              autoFocus={!domain}
+              placeholder="app.example.com"
+              name="domain-hostname"
+            />
+          )}
+        </form.AppField>
         <Button onClick={() => void checkDns()} disabled={!host} pending={dns === "checking"}>
           Check DNS
         </Button>
       </FieldRow>
       {dns === "checking" ? <Status tone="progress" label="Looking up…" live /> : dns ? <DnsResult check={dns} /> : null}
       <div className={styles.formPair}>
-        <FormField label="Path prefix" error={errors.path_prefix} description="Use / to send every path to the app.">
-          <TextInput mono value={pathPrefix} onValueChange={(next: string) => setPathPrefix(next)} spellCheck={false} placeholder="/" name="domain-path" />
-        </FormField>
-        {ports.length > 0 && !compose ? (
-          <FormField label="Port in the app" error={errors.target_port}>
-            <SelectInput
-              options={ports.map((p) => ({ value: String(p), label: String(p) }))}
-              value={port === null ? null : String(port)}
-              onValueChange={(next) => setPort(next ? Number(next) : null)}
-            />
-          </FormField>
-        ) : (
-          <FormField label="Port in the app" error={errors.target_port}>
-            <NumberField value={port} onValueChange={(next: number | null) => setPort(next)} min={1} max={65535} format={{ useGrouping: false }} />
-          </FormField>
-        )}
+        <form.AppField name="path_prefix">
+          {(field) => <field.Text label="Path prefix" description="Use / to send every path to the app." mono spellCheck={false} placeholder="/" name="domain-path" />}
+        </form.AppField>
+        <form.AppField name="target_port">
+          {(field) =>
+            ports.length > 0 && !compose ? (
+              <field.Box label="Port in the app">
+                <SelectInput
+                  options={ports.map((p) => ({ value: String(p), label: String(p) }))}
+                  value={port === null ? null : String(port)}
+                  onValueChange={(next) => field.handleChange(next ? Number(next) : null)}
+                />
+              </field.Box>
+            ) : (
+              <field.Number label="Port in the app" min={1} max={65535} format={{ useGrouping: false }} />
+            )
+          }
+        </form.AppField>
       </div>
       {compose ? (
-        <FormField label="Compose service" error={errors.component} description="The service in the compose file that receives the traffic.">
-          <TextInput mono value={component} onValueChange={(next: string) => setComponent(next)} spellCheck={false} placeholder="web" name="domain-component" />
-        </FormField>
+        <form.AppField name="component">
+          {(field) => <field.Text label="Compose service" description="The service in the compose file that receives the traffic." mono spellCheck={false} placeholder="web" name="domain-component" />}
+        </form.AppField>
       ) : null}
       {pathPrefix.trim() !== "/" && pathPrefix.trim() !== "" ? (
-        <SwitchField label="Remove the prefix" description={`The app sees /x instead of ${pathPrefix.trim()}/x.`} checked={strip} onCheckedChange={(checked: boolean) => setStrip(checked)} />
+        <form.AppField name="strip_prefix">{(field) => <field.Switch label="Remove the prefix" description={`The app sees /x instead of ${pathPrefix.trim()}/x.`} />}</form.AppField>
       ) : null}
       <div className={styles.folds}>
         <Disclosure title="HTTPS and Cloudflare" defaultOpen={httpsOpen} invalid={httpsWrong}>
           <div className={styles.form}>
             {isDatabase ? null : (
-              <FormField
-                label="Cloudflare"
-                error={errors.cloudflare_proxy}
-                description={
-                  domain?.cloudflare.length
-                    ? "Kubeify manages this name’s record at Cloudflare. Through Cloudflare gets a Cloudflare origin certificate and strict encryption for this name only. Direct (DNS only) uses Let’s Encrypt."
-                    : "Used when a Cloudflare connection manages this name’s domain (Settings, Cloudflare). Automatic goes through Cloudflare for names its free certificate covers."
-                }
-              >
-                <SelectInput aria-label="Cloudflare" options={PROXY_OPTIONS} value={proxy} onValueChange={(next) => setProxy((next as ProxyChoice | null) ?? "auto")} />
-              </FormField>
+              <form.AppField name="cloudflare_proxy">
+                {(field) => (
+                  <field.Select
+                    label="Cloudflare"
+                    aria-label="Cloudflare"
+                    description={
+                      domain?.cloudflare.length
+                        ? "Kubeify manages this name’s record at Cloudflare. Through Cloudflare gets a Cloudflare origin certificate and strict encryption for this name only. Direct (DNS only) uses Let’s Encrypt."
+                        : "Used when a Cloudflare connection manages this name’s domain (Settings, Cloudflare). Automatic goes through Cloudflare for names its free certificate covers."
+                    }
+                    options={PROXY_OPTIONS}
+                    fallback="auto"
+                  />
+                )}
+              </form.AppField>
             )}
             {(domain?.cloudflare ?? []).map((n) =>
               n.state === "conflict" ? (
@@ -742,36 +781,37 @@ function DomainDialog({
                 <ManagedNameStatus key={n.hostname} name={n} />
               ) : null,
             )}
-            <SwitchField label="Redirect HTTP to HTTPS" description="When off, the site also works over plain HTTP." checked={httpsRedirect} onCheckedChange={(checked: boolean) => setHttpsRedirect(checked)} />
-            <FormField label="www redirect" error={errors.www_redirect}>
-              <SelectInput options={wwwOptions} value={www} onValueChange={(next) => setWww((next as WwwRedirect | null) ?? "none")} />
-            </FormField>
-            <FormField
-              label="How Kubeify connects to the app"
-              error={errors.upstream_scheme}
-              description="Choose HTTPS for apps that only serve encrypted connections on their port (Warpgate’s web UI, for example)."
-            >
-              <SelectInput
-                aria-label="How Kubeify connects to the app"
-                options={[
-                  { value: "http", label: "HTTP" },
-                  { value: "https", label: "HTTPS" },
-                ]}
-                value={scheme}
-                onValueChange={(next) => setScheme(next === "https" ? "https" : "http")}
-              />
-            </FormField>
+            <form.AppField name="https_redirect">
+              {(field) => <field.Switch label="Redirect HTTP to HTTPS" description="When off, the site also works over plain HTTP." />}
+            </form.AppField>
+            <form.AppField name="www_redirect">{(field) => <field.Select label="www redirect" options={wwwOptions} fallback="none" />}</form.AppField>
+            <form.AppField name="upstream_scheme">
+              {(field) => (
+                <field.Select
+                  label="How Kubeify connects to the app"
+                  aria-label="How Kubeify connects to the app"
+                  description="Choose HTTPS for apps that only serve encrypted connections on their port (Warpgate’s web UI, for example)."
+                  options={[
+                    { value: "http", label: "HTTP" },
+                    { value: "https", label: "HTTPS" },
+                  ]}
+                  fallback="http"
+                />
+              )}
+            </form.AppField>
             {scheme === "https" ? (
-              <SwitchField
-                label="Don’t check the app’s certificate"
-                description="For a self-signed certificate. Traffic stays encrypted, but Kubeify can’t tell it’s talking to your app. Not available in Kubernetes environments."
-                checked={insecure}
-                onCheckedChange={(checked: boolean) => setInsecure(checked)}
-              />
+              <form.AppField name="upstream_insecure_skip_verify">
+                {(field) => (
+                  <field.Switch
+                    label="Don’t check the app’s certificate"
+                    description="For a self-signed certificate. Traffic stays encrypted, but Kubeify can’t tell it’s talking to your app. Not available in Kubernetes environments."
+                  />
+                )}
+              </form.AppField>
             ) : null}
-            {errors.upstream_insecure_skip_verify ? (
+            {errorOf("upstream_insecure_skip_verify") ? (
               <Notice tone="danger" title="Can’t skip the certificate check here">
-                {errors.upstream_insecure_skip_verify}
+                {errorOf("upstream_insecure_skip_verify")}
               </Notice>
             ) : null}
           </div>
@@ -779,33 +819,41 @@ function DomainDialog({
         <Disclosure title="Who can visit" defaultOpen={accessOpen} invalid={accessWrong}>
           <div className={styles.form}>
             {isDatabase ? null : (
-              <MiddlewarePicker chain={chain} onChange={setChain} available={available.data?.middlewares ?? []} error={errors.middlewares} loading={!available.data && !available.error} />
+              <form.AppField name="middlewares">
+                {(field) => (
+                  <MiddlewarePicker
+                    chain={field.state.value}
+                    onChange={(next) => field.handleChange(next)}
+                    available={available.data?.middlewares ?? []}
+                    error={errorOf("middlewares")}
+                    loading={!available.data && !available.error}
+                  />
+                )}
+              </form.AppField>
             )}
-            <PasswordUsers id="domain-users" title="Password prompt" users={users} onChange={setUsers} error={errors.basic_auth} />
-            <FormField label="Allowed IP addresses" error={errors.ip_allowlist} description="Addresses or ranges like 203.0.113.0/24, one per line. Leave empty to allow everyone.">
-              <CodeEditor rows={3} value={allowlist} onChange={(event) => setAllowlist(event.target.value)} spellCheck={false} name="domain-allowlist" />
-            </FormField>
-            <SwitchField label="Request limit" description="Per visitor address. Requests over the limit are blocked." checked={limited} onCheckedChange={(checked: boolean) => setLimited(checked)} />
+            <form.AppField name="basic_auth">
+              {(field) => <PasswordUsers id="domain-users" title="Password prompt" users={field.state.value} onChange={(next) => field.handleChange(next)} error={errorOf("basic_auth")} />}
+            </form.AppField>
+            <form.AppField name="ip_allowlist">
+              {(field) => <field.Code label="Allowed IP addresses" description="Addresses or ranges like 203.0.113.0/24, one per line. Leave empty to allow everyone." rows={3} spellCheck={false} name="domain-allowlist" />}
+            </form.AppField>
+            <form.AppField name="limited">{(field) => <field.Switch label="Request limit" description="Per visitor address. Requests over the limit are blocked." />}</form.AppField>
             {limited ? (
               <div className={styles.formPair}>
-                <FormField label="Requests allowed" error={errors.rate_limit}>
-                  <NumberField unit="per second" value={average} onValueChange={(next: number | null) => setAverage(next)} min={1} max={100000} format={{ useGrouping: false }} />
-                </FormField>
-                <FormField label="Short bursts up to">
-                  <NumberField unit="requests" value={burst} onValueChange={(next: number | null) => setBurst(next)} min={1} max={100000} format={{ useGrouping: false }} />
-                </FormField>
+                <form.AppField name="rate_limit">{(field) => <field.Number label="Requests allowed" unit="per second" min={1} max={100000} format={{ useGrouping: false }} />}</form.AppField>
+                <form.AppField name="burst">{(field) => <field.Number label="Short bursts up to" unit="requests" min={1} max={100000} format={{ useGrouping: false }} />}</form.AppField>
               </div>
             ) : null}
           </div>
         </Disclosure>
         <Disclosure title="HTTP headers" defaultOpen={headersOpen} invalid={headersWrong}>
           <div className={styles.form}>
-            <FormField label="Request headers" error={errors.request_headers} description="Sent to the app. One Name: value per line. An empty value removes the header.">
-              <CodeEditor rows={3} value={requestHeaders} onChange={(event) => setRequestHeaders(event.target.value)} spellCheck={false} name="domain-request-headers" />
-            </FormField>
-            <FormField label="Response headers" error={errors.response_headers} description="Sent to visitors, in the same format.">
-              <CodeEditor rows={3} value={responseHeaders} onChange={(event) => setResponseHeaders(event.target.value)} spellCheck={false} name="domain-response-headers" />
-            </FormField>
+            <form.AppField name="request_headers">
+              {(field) => <field.Code label="Request headers" description="Sent to the app. One Name: value per line. An empty value removes the header." rows={3} spellCheck={false} name="domain-request-headers" />}
+            </form.AppField>
+            <form.AppField name="response_headers">
+              {(field) => <field.Code label="Response headers" description="Sent to visitors, in the same format." rows={3} spellCheck={false} name="domain-response-headers" />}
+            </form.AppField>
           </div>
         </Disclosure>
       </div>

@@ -1,5 +1,3 @@
-"use client"
-
 import { createContext, use, useEffect, useRef, useState, type ReactNode } from "react"
 
 // What the current page lends the shell: the approvals indicator's count and toggle (A) and the

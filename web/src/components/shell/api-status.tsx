@@ -1,5 +1,3 @@
-"use client"
-
 import { useEffect, useState } from "react"
 import { Status, StatusDot, type StatusTone } from "@/components/ui/status"
 import { API_BASE } from "@/lib/api"

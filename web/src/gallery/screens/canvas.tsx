@@ -1,7 +1,4 @@
-"use client"
-
 import { Maximize2, Minimize2, X } from "lucide-react"
-import type { Route } from "next"
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react"
 import { ActivityFeed } from "@/components/ui/activity"
 import { ApprovalCard } from "@/components/ui/approval-card"
@@ -26,8 +23,8 @@ import { EnvironmentSwitcher, ProjectSwitcher } from "@/features/canvas/switcher
 import { DeploymentView, PanelDeploymentsView } from "@/features/resources/deployments-tab"
 import { OverviewView } from "@/features/resources/overview-tab"
 import { ResourceFrame } from "@/features/resources/resource-screen"
-import { useNow } from "@/lib/data"
 import { useIsPhone } from "@/lib/media"
+import { useNow } from "@/lib/clock"
 import { activity, deployLog, mockRoutes, pendingChanges } from "../fixtures"
 import { SampleTag } from "../sample-tag"
 import type { GhostDraft } from "@/features/create/parts"
@@ -63,10 +60,10 @@ const environments = [
 ]
 
 const projects = [
-  { id: "larchwood", name: "larchwood", href: mockRoutes.project },
-  { id: "harbor-api", name: "harbor-api", href: mockRoutes.projects },
-  { id: "atlas-docs", name: "atlas-docs", href: mockRoutes.projects },
-  { id: "billing", name: "billing", href: mockRoutes.projects },
+  { id: "larchwood", name: "larchwood", link: mockRoutes.project },
+  { id: "harbor-api", name: "harbor-api", link: mockRoutes.projects },
+  { id: "atlas-docs", name: "atlas-docs", link: mockRoutes.projects },
+  { id: "billing", name: "billing", link: mockRoutes.projects },
 ]
 
 // The project canvas with sample data: tiles, edges, the approval waiting on api, and (optionally) api open
@@ -118,7 +115,7 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
   return (
     <>
       <TopbarPortal slot="start">
-        <ProjectSwitcher projects={projects} current={projects[0]!} settingsHref={mockRoutes.project} />
+        <ProjectSwitcher projects={projects} current={projects[0]!} settingsLink={mockRoutes.project} />
         <EnvironmentSwitcher environments={environments} current="production" onSelect={() => notify.success("Switching environments is a route change", { description: "Sample only." })} />
       </TopbarPortal>
       <TopbarPortal slot="end">
@@ -214,11 +211,11 @@ export function CanvasMock({ initialOpen = null, initialTab = "overview", deploy
               panel={{
                 headingId: "sample-panel-title",
                 onClose: () => setOpen(null),
-                expandHref: "/_gallery/screens/resource-sample" as Route,
+                expandLink: { to: "/_gallery/screens/resource-sample" },
                 maximized: resize.maximized,
                 onToggleMaximize: toggleMaximize,
                 backLabel: "larchwood / production",
-                tabHref: () => mockRoutes.app,
+                tabLink: () => mockRoutes.app,
               }}
             >
               {(current) =>

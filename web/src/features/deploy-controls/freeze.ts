@@ -1,5 +1,3 @@
-"use client"
-
 import { useEffect, useState } from "react"
 import { apiFetch } from "@/lib/api"
 import type { FreezeStatus, FreezeWindowList } from "@/lib/api/types"

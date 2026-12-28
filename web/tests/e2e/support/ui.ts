@@ -4,12 +4,12 @@ import AxeBuilder from "@axe-core/playwright"
 import { expect, type Page } from "@playwright/test"
 
 const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]
-export const phaseOneShots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-1")}/`
-export const phaseTwoShots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-2")}/`
-export const phaseThreeShots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-3")}/`
+export const phaseOneShots = `${path.resolve(import.meta.dirname, "../../../../docs/screenshots/phase-1")}/`
+export const phaseTwoShots = `${path.resolve(import.meta.dirname, "../../../../docs/screenshots/phase-2")}/`
+export const phaseThreeShots = `${path.resolve(import.meta.dirname, "../../../../docs/screenshots/phase-3")}/`
 mkdirSync(phaseOneShots, { recursive: true })
 mkdirSync(phaseTwoShots, { recursive: true })
-export const phaseFourShots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-4")}/`
+export const phaseFourShots = `${path.resolve(import.meta.dirname, "../../../../docs/screenshots/phase-4")}/`
 mkdirSync(phaseThreeShots, { recursive: true })
 mkdirSync(phaseFourShots, { recursive: true })
 

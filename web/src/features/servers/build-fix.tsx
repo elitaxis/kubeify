@@ -1,11 +1,8 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
+import { Link } from "@/components/ui/link"
 import type { EnvironmentBuildSettings, Resource, Server } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { useServerAccess } from "./access"
-import { addServerHref } from "./add-intent"
+import { addServerLink } from "./add-intent"
 import styles from "./servers.module.css"
 
 const BUILD_CODES = new Set(["no_build_server", "build_server_required", "build_server_unavailable"])
@@ -25,17 +22,17 @@ export function BuildServerFix({ code, resource }: { code: string | null | undef
   if (!relevant) return null
 
   const buildSetting = (
-    <Link className="link" href={`/resources/${resource.id}/settings#build-title` as Route}>
+    <Link className="link" to="/resources/$resourceId/settings" params={{ resourceId: resource.id }} hash="build-title">
       Build settings
     </Link>
   )
   const environmentSetting = (
-    <Link className="link" href={`/projects/${resource.project_id}/environments/${resource.environment_id}#builds-title` as Route}>
+    <Link className="link" to="/projects/$projectId/environments/$environmentId" params={{ projectId: resource.project_id, environmentId: resource.environment_id }} hash="builds-title">
       Environment builds
     </Link>
   )
   const addBuildServer = canManage ? (
-    <Link className="link" href={addServerHref("builds")}>
+    <Link className="link" {...addServerLink("builds")}>
       Add a build server
     </Link>
   ) : null
@@ -56,7 +53,7 @@ export function BuildServerFix({ code, resource }: { code: string | null | undef
   return (
     <span className={styles.fixes}>
       {required ? environmentSetting : server && server.status !== "online" ? (
-        <Link className="link" href={`/servers/${server.id}` as Route} translate="no">
+        <Link className="link" to="/servers/$serverId" params={{ serverId: server.id }} translate="no">
           Open {server.name}
         </Link>
       ) : null}

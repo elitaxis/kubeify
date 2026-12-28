@@ -1,5 +1,3 @@
-"use client"
-
 import { usePreference } from "@ui-sdk/react/preferences"
 import { useSyncExternalStore } from "react"
 import { sidebarLayout } from "@/components/theme/sidebar-layout"

@@ -1,13 +1,13 @@
-import type { Route } from "next"
-import Link from "next/link"
 import type { ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import type { ActivityDay, ActivityEntry } from "@/components/ui/activity"
 import type { Tone } from "@/components/ui/status"
-import { certificateHref } from "@/features/certs/certificates"
-import { environmentSettingsHref, projectPolicyHref, requestHref } from "@/features/deploy-controls/model"
-import { projectNotificationsHref } from "@/features/notifications/model"
-import { deploymentHref, resourceHref } from "@/features/resources/model"
+import { certificateLink } from "@/features/certs/certificates"
+import { environmentSettingsLink, projectPolicyLink, requestLink } from "@/features/deploy-controls/model"
+import { projectNotificationsLink } from "@/features/notifications/model"
+import { deploymentLink, resourceLink } from "@/features/resources/pages"
 import type { ActivityItem, Environment } from "@/lib/api/types"
+import { linkTo, type AppLink } from "@/lib/links"
 import { actionPhrase, wordsFrom } from "./actions"
 
 export type ActivityKind = ActivityItem["kind"]
@@ -29,8 +29,8 @@ export const actorOptions: readonly { value: ActorFilter; label: string }[] = [
   { value: "system", label: "Kubeify" },
 ]
 
-export function activityHref(projectId: string): Route {
-  return `/projects/${projectId}/activity` as Route
+export function activityLink(projectId: string, search: { kind?: string; environment?: string; actor?: string } = {}): AppLink {
+  return linkTo({ to: "/projects/$projectId/activity", params: { projectId }, search })
 }
 
 // Only events worth a second look carry a dot (ActivityItem shows warning, danger and progress).
@@ -86,35 +86,35 @@ function text(value: unknown): string | undefined {
 const sentenceCase = wordsFrom
 
 // Where the item's object lives, when it still has a page.
-export function targetHref(event: ActivityItem, projectId: string): Route | undefined {
+export function targetLink(event: ActivityItem, projectId: string): AppLink | undefined {
   const m = meta(event)
   const id = event.target.id ?? undefined
   const resourceId = text(m.resource_id) ?? (event.target.type === "resource" ? id : undefined)
   const family = event.action.split(".")[0]
-  if (event.target.type === "deployment_request" && id) return requestHref(id)
-  if (event.target.type === "certificate" && id) return certificateHref(id)
+  if (event.target.type === "deployment_request" && id) return requestLink(id)
+  if (event.target.type === "certificate" && id) return certificateLink(id)
   if (family === "backup" || family === "restore") {
     const backup = text(m.backup_id)
-    if (backup && event.action !== "backup.delete") return `/backups/${backup}` as Route
-    return resourceId ? (`/backups/resources/${resourceId}` as Route) : undefined
+    if (backup && event.action !== "backup.delete") return linkTo({ to: "/backups/$backupId", params: { backupId: backup } })
+    return resourceId ? (linkTo({ to: "/backups/resources/$resourceId", params: { resourceId } })) : undefined
   }
-  if (family === "backup_policy" && resourceId) return `/backups/resources/${resourceId}` as Route
-  if (family === "domain" && resourceId) return resourceHref(resourceId, "domains")
+  if (family === "backup_policy" && resourceId) return linkTo({ to: "/backups/resources/$resourceId", params: { resourceId } })
+  if (family === "domain" && resourceId) return resourceLink(resourceId, "domains")
   if (family === "deployment") {
     const deployment = text(m.deployment_id)
-    if (resourceId && deployment) return deploymentHref(resourceId, deployment)
-    return resourceId ? resourceHref(resourceId, "deployments") : undefined
+    if (resourceId && deployment) return deploymentLink(resourceId, deployment)
+    return resourceId ? resourceLink(resourceId, "deployments") : undefined
   }
-  if (family === "variable" && resourceId) return resourceHref(resourceId, "environment")
-  if (event.target.type === "resource" && resourceId) return resourceHref(resourceId)
+  if (family === "variable" && resourceId) return resourceLink(resourceId, "environment")
+  if (event.target.type === "resource" && resourceId) return resourceLink(resourceId)
   if (event.target.type === "environment" && id) {
     if (family === "freeze_window" || event.action.startsWith("environment.protection") || event.action.startsWith("environment.allowed_sources") || family === "quota")
-      return environmentSettingsHref(projectId, id)
-    if (event.action === "environment.preview_settings") return environmentSettingsHref(projectId, id, "previews")
-    return `/projects/${projectId}?environment=${encodeURIComponent(id)}` as Route
+      return environmentSettingsLink(projectId, id)
+    if (event.action === "environment.preview_settings") return environmentSettingsLink(projectId, id, "previews")
+    return linkTo({ to: "/projects/$projectId", params: { projectId }, search: { environment: id } })
   }
-  if (family === "notification_rules") return projectNotificationsHref(projectId)
-  if (event.target.type === "project" && (family === "quota" || family === "runtime_policy")) return projectPolicyHref(projectId)
+  if (family === "notification_rules") return projectNotificationsLink(projectId)
+  if (event.target.type === "project" && (family === "quota" || family === "runtime_policy")) return projectPolicyLink(projectId)
   return undefined
 }
 
@@ -144,10 +144,10 @@ export function activityEntry(event: ActivityItem, projectId: string, environmen
   const env = environments.find((item) => item.id === event.environment_id)
   const number = typeof m.number === "number" ? m.number : undefined
   const variable = event.action.startsWith("variable.") && event.action !== "variable.import" ? text(m.variable) : undefined
-  const href = targetHref(event, projectId)
+  const link = targetLink(event, projectId)
   const name = <span translate="no">{event.target.label}</span>
-  const target = href ? (
-    <Link href={href} className="link">
+  const target = link ? (
+    <Link {...link} className="link">
       {name}
     </Link>
   ) : (

@@ -1,19 +1,19 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
+import { useSelector } from "@tanstack/react-form"
 import { useCallback, useEffect, useState } from "react"
+import { showFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { buttonClass } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
 import { Disclosure } from "@/components/ui/disclosure"
 import { DialogDone, TaskDialog } from "@/components/ui/dialog"
-import { CheckboxField, FormField, LabelsInput, RadioField, Segmented, TextInput } from "@/components/ui/forms"
+import { CheckboxField, LabelsInput } from "@/components/ui/forms"
 import { Status } from "@/components/ui/status"
 import { api } from "@/lib/api"
 import { fieldErrors } from "@/lib/api/messages"
 import type { CreatedJoinToken, ItemList, JoinToken, Org, Server } from "@/lib/api/types"
-import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
+import { invalidate, useApi, usePolling } from "@/lib/data"
+import { useNow } from "@/lib/clock"
 import { countdown, JOIN_TOKENS_KEY } from "./join-tokens"
 import { joinReason, parseLabel, PURPOSE_OPTIONS, type ServerPurpose } from "./model"
 import styles from "./servers.module.css"
@@ -122,28 +122,39 @@ function JoinCommand({ token, onJoined }: { token: CreatedJoinToken; onJoined: (
   )
 }
 
+// A taken or invalid name comes as the server's or the token's.
+function errorsFor(error: unknown) {
+  const byField = fieldErrors(error)
+  return { ...byField, server_name: byField.server_name ?? byField.name }
+}
+
 export function AddServerDialog({ open, onOpenChange, defaultPurpose = "apps" }: { open: boolean; onOpenChange: (open: boolean) => void; defaultPurpose?: ServerPurpose }) {
-  const [name, setName] = useState("")
-  const [labels, setLabels] = useState<string[]>([])
-  const [purpose, setPurpose] = useState<ServerPurpose>(defaultPurpose)
-  const [ttl, setTtl] = useState("900")
-  // Untouched: shared when the instance has more than one org.
-  const [sharedChoice, setSharedChoice] = useState<boolean | null>(null)
   const orgs = useApi<ItemList<Org>>(open ? "/instance/orgs" : null)
-  const shared = sharedChoice ?? (orgs.data?.items.length ?? 0) > 1
-  const [errors, setErrors] = useState<Record<string, string>>({})
+  const severalOrgs = (orgs.data?.items.length ?? 0) > 1
   const [created, setCreated] = useState<CreatedJoinToken | null>(null)
   const [joined, setJoined] = useState<Server | null>(null)
   const [generation, setGeneration] = useState(0)
   const onJoined = useCallback((server: Server) => setJoined(server), [])
 
+  const form = useAppForm({
+    // `shared` untouched (null): shared when the instance has more than one org.
+    defaultValues: { server_name: "", labels: [] as string[], purpose: defaultPurpose, ttl_seconds: "900", shared: null as boolean | null },
+    onSubmit: async ({ value }) => {
+      const token = await api.post<CreatedJoinToken>("/join-tokens", {
+        server_name: value.server_name.trim() || null,
+        labels: labelsFromText(value.labels).labels,
+        purpose: value.purpose,
+        ttl_seconds: Number(value.ttl_seconds),
+        shared: value.shared ?? severalOrgs,
+      })
+      setCreated(token)
+      void invalidate(JOIN_TOKENS_KEY)
+    },
+  })
+  const labels = useSelector(form.store, (state) => state.values.labels)
+
   const reset = () => {
-    setName("")
-    setLabels([])
-    setPurpose(defaultPurpose)
-    setTtl("900")
-    setSharedChoice(null)
-    setErrors({})
+    form.reset()
     setCreated(null)
     setJoined(null)
     setGeneration((value) => value + 1)
@@ -167,7 +178,7 @@ export function AddServerDialog({ open, onOpenChange, defaultPurpose = "apps" }:
         joined ? (
           <>
             <DialogDone label="Done" variant="secondary" />
-            <Link href={`/servers/${joined.id}` as Route} className={buttonClass({ variant: "primary" })} onClick={() => onOpenChange(false)}>
+            <Link to="/servers/$serverId" params={{ serverId: joined.id }} className={buttonClass({ variant: "primary" })} onClick={() => onOpenChange(false)}>
               Open {joined.name}
             </Link>
           </>
@@ -175,53 +186,48 @@ export function AddServerDialog({ open, onOpenChange, defaultPurpose = "apps" }:
           <DialogDone />
         ) : undefined
       }
-      onSubmit={async () => {
-        setErrors({})
+      onSubmit={() => {
         const parsed = labelsFromText(labels)
         if (parsed.error) {
-          setErrors({ labels: parsed.error })
+          showFieldErrors(form, { labels: parsed.error })
           return false
         }
-        try {
-          const token = await api.post<CreatedJoinToken>("/join-tokens", {
-            server_name: name.trim() || null,
-            labels: parsed.labels,
-            purpose,
-            ttl_seconds: Number(ttl),
-            shared,
-          })
-          setCreated(token)
-          void invalidate(JOIN_TOKENS_KEY)
-          return false
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          if (Object.keys(byField).length === 0) throw caught
-          setErrors({ name: byField.server_name ?? byField.name ?? "", labels: byField.labels ?? "", purpose: byField.purpose ?? "", ttl: byField.ttl_seconds ?? "" })
-          return { refused: caught }
-        }
+        return submitDialog(form, { errorsFor, keepOpen: true })
       }}
     >
       {created ? (
         <JoinCommand token={created} onJoined={onJoined} />
       ) : (
         <>
-          <FormField label="Name" description="Leave empty to use the server’s own name." error={errors.name || undefined}>
-            <TextInput name="server-name" mono spellCheck={false} autoCapitalize="off" placeholder="ams-2" value={name} onValueChange={(value: string) => setName(value)} autoFocus />
-          </FormField>
-          <RadioField label="Purpose" name="server-purpose" options={PURPOSE_OPTIONS} value={purpose} onValueChange={(value) => setPurpose(value as ServerPurpose)} />
-          {errors.purpose ? <span className={styles.error}>{errors.purpose}</span> : null}
-          <FormField label="Labels" description="Apps can ask for servers by label. Type key=value, like zone=ams, then press Space or Enter." error={errors.labels || undefined}>
-            <LabelsInput key={generation} onValueChange={setLabels} placeholder="zone=ams" />
-          </FormField>
-          <CheckboxField
-            label="Let other organizations’ apps and builds run here"
-            description="Turns off the server terminal and apps that take full control of the server (privileged containers, host paths, host network). Leave it unchecked only if one organization will use this server."
-            checked={shared}
-            onCheckedChange={setSharedChoice}
-          />
-          <FormField label="Command expires after" error={errors.ttl || undefined}>
-            <Segmented aria-label="Command expires after" value={ttl} onValueChange={(value) => setTtl(String(value))} options={lifetimes} />
-          </FormField>
+          <form.AppField name="server_name">
+            {(field) => <field.Text label="Name" description="Leave empty to use the server’s own name." name="server-name" mono spellCheck={false} autoCapitalize="off" placeholder="ams-2" autoFocus />}
+          </form.AppField>
+          <form.AppField name="purpose">
+            {(field) => (
+              <>
+                <field.Radio label="Purpose" name="server-purpose" options={PURPOSE_OPTIONS} />
+                {field.state.meta.errors[0] ? <span className={styles.error}>{field.state.meta.errors[0]}</span> : null}
+              </>
+            )}
+          </form.AppField>
+          <form.AppField name="labels">
+            {(field) => (
+              <field.Box label="Labels" description="Apps can ask for servers by label. Type key=value, like zone=ams, then press Space or Enter.">
+                <LabelsInput key={generation} onValueChange={(next) => field.handleChange(next)} placeholder="zone=ams" />
+              </field.Box>
+            )}
+          </form.AppField>
+          <form.AppField name="shared">
+            {(field) => (
+              <CheckboxField
+                label="Let other organizations’ apps and builds run here"
+                description="Turns off the server terminal and apps that take full control of the server (privileged containers, host paths, host network). Leave it unchecked only if one organization will use this server."
+                checked={field.state.value ?? severalOrgs}
+                onCheckedChange={(checked) => field.handleChange(checked)}
+              />
+            )}
+          </form.AppField>
+          <form.AppField name="ttl_seconds">{(field) => <field.Segments label="Command expires after" options={lifetimes} />}</form.AppField>
         </>
       )}
     </TaskDialog>

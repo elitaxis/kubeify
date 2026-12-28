@@ -1,13 +1,11 @@
-"use client"
-
 import { Box, Clock, Cog, Database, HardDrive, type LucideIcon } from "lucide-react"
 import { forwardRef, useState, type ButtonHTMLAttributes, type CSSProperties } from "react"
 import type { GhostDraft } from "@/features/create/parts"
 import { StatusDot } from "@/components/ui/status"
 import { clock, inFlight } from "@/features/resources/model"
 import type { DeploymentStreamMessage, ResourceKind } from "@/lib/api/types"
-import { useNow } from "@/lib/data"
 import { useDeploymentEvents } from "@/lib/stream"
+import { useNow } from "@/lib/clock"
 import { STAGES, type CanvasNode, type DeployProgress, type StageKey } from "./model"
 import styles from "./canvas.module.css"
 

@@ -1,12 +1,11 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter, useSearchParams } from "next/navigation"
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate, useSearch } from "@tanstack/react-router"
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react"
+import { Link } from "@/components/ui/link"
+import { sendForm, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { Disclosure } from "@/components/ui/disclosure"
-import { CheckboxField, FormField, RadioField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
+import { FormField, RadioField, Segmented, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -17,24 +16,24 @@ import { isBuildServer } from "@/features/servers/model"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { Builder, Catalogue, CreateResourceRequest, DatabaseView, Engine, EnvironmentRuntime, HealthCheck, PortConfig, ProjectDetail, Resource, ResourceSpec, Server, VolumeMount } from "@/lib/api/types"
+import type { Builder, Catalogue, CreateResourceRequest, DatabaseView, Engine, EnvironmentRuntime, HealthCheck, Hook, PortConfig, ProjectDetail, Resource, ResourceSpec, Server, VolumeMount } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { slugify } from "@/lib/format"
-import { useLocationParams } from "@/lib/location"
 import { usePermissions } from "@/lib/workspace"
 import { PREFILL_KEY } from "@/features/create/model"
-import { resourceHref } from "./model"
+import { linkTo } from "@/lib/links"
+import { resourceLink } from "./pages"
 import { resourceTrail } from "./resource-screen"
 import { emptySource, SourceEditor, sourceFromDraft, type SourceDraft } from "./source-fields"
 import { errorAt, FilesEditor, HealthEditor, HookEditor, LimitsEditor, pathErrors, PortsEditor, VolumesEditor, type FieldErrors, type FileDraft, type RuntimeLimits } from "./spec-fields"
 import styles from "./resources.module.css"
+import { stringifySearch } from "@/lib/search"
 
 type Kind = "app" | "service" | "database" | "volume"
 
 // The add panel's "More options" hands over what was entered in this tab's session storage, under a key of its
 // own (`?prefill=<id>`). A reload of this form keeps it; leaving the form inside the app drops it.
-const stashKey = (query: URLSearchParams) => {
-  const id = query.get("prefill")
+const stashKey = (id: string | undefined) => {
   return id && /^[\w-]+$/.test(id) ? `${PREFILL_KEY}:${id}` : null
 }
 
@@ -102,15 +101,12 @@ const kindHelp: Record<Kind, string> = {
 }
 
 export function NewResourceScreen({ projectId }: { projectId: string }) {
-  const { ready } = useLocationParams()
-  // The router's own query: right after a client-side navigation (the add panel's More options) it's already
-  // the new page's, while window.location may still be the previous one.
-  const search = useSearchParams()
+  const search = useSearch({ from: "/_app/projects/$projectId/new" })
   // The handoff, read as an external store (the same answer however often React asks), merged over the query.
-  const key = stashKey(new URLSearchParams(search.toString()))
+  const key = stashKey(search.prefill)
   const raw = useSyncExternalStore(noSubscribe, () => readRaw(key), () => null)
   const query = useMemo(() => {
-    const merged = new URLSearchParams(search.toString())
+    const merged = new URLSearchParams(stringifySearch(search))
     try {
       const stash = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
       for (const [name, value] of Object.entries(stash)) if (typeof value === "string" && value) merged.set(name, value)
@@ -147,10 +143,10 @@ export function NewResourceScreen({ projectId }: { projectId: string }) {
   const perms = usePermissions({ orgId: project?.org_id, projectId, environmentId: environment?.id })
   const initialKind = (query.get("kind") as Kind | null) ?? "app"
 
-  if (!project || !ready) {
+  if (!project) {
     return (
       <>
-        <PageHeader title="New resource" trail={[{ label: "Projects", href: "/projects" as Route }]} />
+        <PageHeader title="New resource" trail={[{ label: "Projects", link: linkTo({ to: "/projects" }) }]} />
         {detail.error ? <LoadError error={detail.error} onRetry={() => detail.reload()} what="the project" /> : <SkeletonLines lines={6} label="Loading…" />}
       </>
     )
@@ -159,7 +155,7 @@ export function NewResourceScreen({ projectId }: { projectId: string }) {
     return (
       <>
         <PageHeader title="New resource" trail={resourceTrail(project, undefined)} />
-        <Notice title="This project has no environments yet." action={<Link href={`/projects/${projectId}` as Route} className="link">Add one</Link>} />
+        <Notice title="This project has no environments yet." action={<Link to="/projects/$projectId" params={{ projectId }} className="link">Add one</Link>} />
       </>
     )
   }
@@ -184,6 +180,51 @@ export function NewResourceScreen({ projectId }: { projectId: string }) {
   )
 }
 
+interface NewResourceDraft {
+  kind: Kind
+  name: string
+  slug: string
+  source: SourceDraft
+  registry: { use: boolean; server: string; username: string; password: string }
+  server_id: string
+  ports: PortConfig[]
+  health_check: HealthCheck | null
+  limits: RuntimeLimits
+  volumes: VolumeMount[]
+  files: FileDraft[]
+  pre_deploy: Hook | null
+  post_deploy: Hook | null
+  // Null until picked: the catalogue's first engine, and its default version.
+  engine: Engine | null
+  version: string | null
+}
+
+function firstDraft(kind: Kind, prefill: URLSearchParams): NewResourceDraft {
+  const { server, ...given } = readPrefill(prefill)
+  return {
+    kind,
+    slug: "",
+    ...given,
+    server_id: server,
+    health_check: null,
+    limits: { replicas: 1, cpu_millicores: null, memory_mb: null, restart: "unless_stopped" },
+    volumes: [],
+    files: [],
+    pre_deploy: null,
+    post_deploy: null,
+  }
+}
+
+const isCompose = ({ kind, source }: Pick<NewResourceDraft, "kind" | "source">) =>
+  kind !== "database" && kind !== "volume" && (source.type === "compose" || (source.type === "github" && source.githubBuild === "compose"))
+
+// The engine and version picked, or the ones offered first.
+function databaseOf(engines: Catalogue["engines"], { engine, version }: Pick<NewResourceDraft, "engine" | "version">) {
+  const chosenEngine = engines.find((item) => item.engine === engine) ?? engines[0]
+  const versions = chosenEngine?.versions ?? []
+  return { chosenEngine, versions, chosenVersion: version ?? versions.find((item) => item.default)?.version ?? versions[0]?.version ?? null }
+}
+
 function NewResourceForm({
   projectId,
   detail,
@@ -200,59 +241,26 @@ function NewResourceForm({
   canDeploy: boolean
   prefill: URLSearchParams
 }) {
-  const [initial] = useState(() => readPrefill(prefill))
-  const router = useRouter()
+  const navigate = useNavigate()
   const environment = detail.environments.find((env) => env.id === environmentId)!
   const servers = useApi<Server[]>("/servers")
   const catalogue = useApi<Catalogue>("/databases/catalogue")
-  const [kind, setKind] = useState<Kind>(initialKind)
-  const [name, setName] = useState(initial.name)
-  const [slug, setSlug] = useState("")
-  const [source, setSource] = useState<SourceDraft>(initial.source)
-  const [registry, setRegistry] = useState(initial.registry)
-  const [serverId, setServerId] = useState<string>(initial.server)
-  const [ports, setPorts] = useState<PortConfig[]>(initial.ports)
-  const [health, setHealth] = useState<HealthCheck | null>(null)
-  const [limits, setLimits] = useState<RuntimeLimits>({ replicas: 1, cpu_millicores: null, memory_mb: null, restart: "unless_stopped" })
-  const [volumes, setVolumes] = useState<VolumeMount[]>([])
-  const [files, setFiles] = useState<FileDraft[]>([])
-  const [preDeploy, setPreDeploy] = useState<ResourceSpec["pre_deploy"]>(null)
-  const [postDeploy, setPostDeploy] = useState<ResourceSpec["post_deploy"]>(null)
-  const [engine, setEngine] = useState<Engine | null>(initial.engine)
-  const [version, setVersion] = useState<string | null>(initial.version)
+  const engines = catalogue.data?.engines ?? []
+  const [defaultValues] = useState(() => firstDraft(initialKind, prefill))
   const [errors, setErrors] = useState<FieldErrors>({})
   const [failure, setFailure] = useState<string | null>(null)
-  const [pending, setPending] = useState(false)
-
-  const compose = kind !== "database" && kind !== "volume" && (source.type === "compose" || (source.type === "github" && source.githubBuild === "compose"))
-  const appServers = (servers.data ?? []).filter((server) => !server.removed_at && !isBuildServer(server))
-  const runtime = useApi<EnvironmentRuntime>(servers.data && !appServers.length ? `/environments/${environmentId}/runtime` : null)
-  const engines = catalogue.data?.engines ?? []
-  const chosenEngine = engines.find((item) => item.engine === engine) ?? engines[0]
-  const versions = chosenEngine?.versions ?? []
-  const chosenVersion = version ?? versions.find((item) => item.default)?.version ?? versions[0]?.version ?? null
-  const placement = serverId === "auto" ? {} : { server_id: serverId }
-  // A disclosure opens by itself when something in it is wrong.
-  const hasError = (...fields: string[]) => fields.some((field) => Object.keys(errors).some((path) => path.startsWith(field) || path.startsWith(`spec/${field}`)))
-  const label = kind === "app" ? "app" : kind === "service" ? "background service" : kind === "database" ? "database" : "storage"
-
-  const serverOptions = useMemo(
-    () => [
-      { value: "auto", label: "Automatic (most free memory)" },
-      ...appServers.map((server) => ({ value: server.id, label: `${server.name}${server.status === "online" ? "" : ` (${server.status})`}` })),
-    ],
-    [appServers],
-  )
-
-  const submit = async () => {
-    setErrors({})
-    setFailure(null)
-    setPending(true)
-    try {
+  // What is wrong comes by path (spec/ports/0/container_port), so it is kept beside the form.
+  const form = useAppForm({
+    defaultValues,
+    onSubmit: async ({ value }) => {
+      const { kind, name, slug, source, registry, limits, files } = value
+      const compose = isCompose(value)
+      const placement = value.server_id === "auto" ? {} : { server_id: value.server_id }
       let created: { id: string }
       // Created, but a deploy control refused its first deploy (the database still exists).
       let deployRefused: string | null = null
       if (kind === "database") {
+        const { chosenEngine, chosenVersion } = databaseOf(engines, value)
         const database = await api.post<DatabaseView>(`/environments/${environmentId}/databases`, {
           engine: chosenEngine?.engine,
           version: chosenVersion,
@@ -274,14 +282,14 @@ function NewResourceForm({
                 ...(compose
                   ? {}
                   : {
-                      ports,
-                      health_check: health,
+                      ports: value.ports,
+                      health_check: value.health_check,
                       replicas: limits.replicas,
                       restart: limits.restart,
-                      volumes,
+                      volumes: value.volumes,
                       files: files.map(({ path, secret }) => ({ path, secret })),
-                      pre_deploy: preDeploy,
-                      post_deploy: postDeploy,
+                      pre_deploy: value.pre_deploy,
+                      post_deploy: value.post_deploy,
                     }),
                 limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb },
               }
@@ -303,13 +311,38 @@ function NewResourceForm({
       }
       await invalidate(`/environments/${environmentId}/resources`)
       const needsAccess = kind !== "database" && kind !== "volume" && (source.type === "dockerfile" || (source.type === "compose" && source.composeFrom === "repository"))
-      router.push(needsAccess ? (`${resourceHref(created.id, "settings")}#repository` as Route) : resourceHref(created.id))
+      navigate(needsAccess ? resourceLink(created.id, "settings", "repository") : resourceLink(created.id))
+    },
+  })
+  const draft = useSelector(form.store, (state) => state.values)
+  const { kind, name, source, registry, ports, health_check: health, limits, volumes, files, pre_deploy: preDeploy, post_deploy: postDeploy } = draft
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
+
+  const compose = isCompose(draft)
+  const appServers = (servers.data ?? []).filter((server) => !server.removed_at && !isBuildServer(server))
+  const runtime = useApi<EnvironmentRuntime>(servers.data && !appServers.length ? `/environments/${environmentId}/runtime` : null)
+  const { chosenEngine, versions, chosenVersion } = databaseOf(engines, draft)
+  // A disclosure opens by itself when something in it is wrong.
+  const hasError = (...fields: string[]) => fields.some((field) => Object.keys(errors).some((path) => path.startsWith(field) || path.startsWith(`spec/${field}`)))
+  const label = kind === "app" ? "app" : kind === "service" ? "background service" : kind === "database" ? "database" : "storage"
+
+  const serverOptions = useMemo(
+    () => [
+      { value: "auto", label: "Automatic (most free memory)" },
+      ...appServers.map((server) => ({ value: server.id, label: `${server.name}${server.status === "online" ? "" : ` (${server.status})`}` })),
+    ],
+    [appServers],
+  )
+
+  const submit = async () => {
+    setErrors({})
+    setFailure(null)
+    try {
+      await sendForm(form)
     } catch (caught) {
       const byPath = pathErrors(caught)
       setErrors(byPath)
       setFailure(Object.keys(byPath).length ? "Check the fields marked in red and try again." : errorMessage(caught))
-    } finally {
-      setPending(false)
     }
   }
 
@@ -329,7 +362,7 @@ function NewResourceForm({
             <Segmented
               aria-label="Kind"
               value={kind}
-              onValueChange={(next) => setKind(next as Kind)}
+              onValueChange={(next) => form.setFieldValue("kind", next as Kind)}
               options={[
                 { value: "app", label: "App" },
                 { value: "database", label: "Database" },
@@ -338,12 +371,23 @@ function NewResourceForm({
               ]}
             />
             <div className={styles.formRow}>
-              <FormField label="Name" error={errorAt(errors, "name")}>
-                <TextInput name="resource-name" required value={name} onValueChange={(next: string) => setName(next)} autoFocus placeholder={kind === "database" ? "postgres" : "api"} />
-              </FormField>
-              <FormField label="Short name" description={kind === "volume" ? "Apps that use this storage refer to it by this name." : "Other apps connect to it by this name."} error={errorAt(errors, "slug")}>
-                <TextInput name="resource-slug" mono value={slug} onValueChange={(next: string) => setSlug(next)} placeholder={slugify(name) || "api"} spellCheck={false} autoCapitalize="off" />
-              </FormField>
+              <form.AppField name="name">
+                {(field) => <field.Text label="Name" error={errorAt(errors, "name")} name="resource-name" required autoFocus placeholder={kind === "database" ? "postgres" : "api"} />}
+              </form.AppField>
+              <form.AppField name="slug">
+                {(field) => (
+                  <field.Text
+                    label="Short name"
+                    description={kind === "volume" ? "Apps that use this storage refer to it by this name." : "Other apps connect to it by this name."}
+                    error={errorAt(errors, "slug")}
+                    name="resource-slug"
+                    mono
+                    placeholder={slugify(name) || "api"}
+                    spellCheck={false}
+                    autoCapitalize="off"
+                  />
+                )}
+              </form.AppField>
             </div>
           </div>
         </Section>
@@ -361,13 +405,13 @@ function NewResourceForm({
                   name="engine"
                   value={chosenEngine?.engine ?? null}
                   onValueChange={(next) => {
-                    setEngine(next as Engine)
-                    setVersion(null)
+                    form.setFieldValue("engine", next as Engine)
+                    form.setFieldValue("version", null)
                   }}
                   options={engines.map((item) => ({ value: item.engine, label: item.label, description: `Port ${item.port}` }))}
                 />
                 <FormField label="Version" error={errorAt(errors, "version")}>
-                  <SelectInput options={versions.map((item) => ({ value: item.version, label: item.default ? `${item.version} (default)` : item.version }))} value={chosenVersion} onValueChange={setVersion} />
+                  <SelectInput options={versions.map((item) => ({ value: item.version, label: item.default ? `${item.version} (default)` : item.version }))} value={chosenVersion} onValueChange={(next) => form.setFieldValue("version", next)} />
                 </FormField>
               </div>
             )}
@@ -377,21 +421,23 @@ function NewResourceForm({
         {kind === "app" || kind === "service" ? (
           <Section id="source" title="What it runs" layout="aside">
             <div className={styles.form}>
-              <SourceEditor value={source} onChange={setSource} errors={errors} environmentId={environmentId} />
+              <SourceEditor value={source} onChange={(next) => form.setFieldValue("source", next)} errors={errors} environmentId={environmentId} />
               {source.type === "image" ? (
                 <>
-                  <CheckboxField label="Sign in to a private registry" description="For private images. A registry is where app images are stored." checked={registry.use} onCheckedChange={(checked) => setRegistry({ ...registry, use: checked })} />
+                  <form.AppField name="registry.use">
+                    {(field) => <field.Checkbox label="Sign in to a private registry" description="For private images. A registry is where app images are stored." />}
+                  </form.AppField>
                   {registry.use ? (
                     <div className={styles.formRow}>
-                      <FormField label="Registry" description="Leave empty to use the image’s own registry.">
-                        <TextInput mono value={registry.server} onValueChange={(next: string) => setRegistry({ ...registry, server: next })} placeholder="ghcr.io" />
-                      </FormField>
-                      <FormField label="Username" error={errorAt(errors, "registry/username")}>
-                        <TextInput value={registry.username} onValueChange={(next: string) => setRegistry({ ...registry, username: next })} autoComplete="off" />
-                      </FormField>
-                      <FormField label="Password or token" description="Stored encrypted and never shown again." error={errorAt(errors, "registry/password")}>
-                        <TextInput type="password" value={registry.password} onValueChange={(next: string) => setRegistry({ ...registry, password: next })} autoComplete="new-password" />
-                      </FormField>
+                      <form.AppField name="registry.server">
+                        {(field) => <field.Text label="Registry" description="Leave empty to use the image’s own registry." mono placeholder="ghcr.io" />}
+                      </form.AppField>
+                      <form.AppField name="registry.username">
+                        {(field) => <field.Text label="Username" error={errorAt(errors, "registry/username")} autoComplete="off" />}
+                      </form.AppField>
+                      <form.AppField name="registry.password">
+                        {(field) => <field.Text label="Password or token" description="Stored encrypted and never shown again." error={errorAt(errors, "registry/password")} type="password" autoComplete="new-password" />}
+                      </form.AppField>
                     </div>
                   ) : null}
                 </>
@@ -402,9 +448,9 @@ function NewResourceForm({
 
         <Section id="placement" title="Where it runs" description="All copies run on the same server." layout="aside">
           <div className={styles.form}>
-            <FormField label="Server" error={errorAt(errors, "placement/server_id")}>
-              <SelectInput options={serverOptions} value={serverId} onValueChange={(next) => setServerId(next ?? "auto")} />
-            </FormField>
+            <form.AppField name="server_id">
+              {(field) => <field.Select label="Server" error={errorAt(errors, "placement/server_id")} options={serverOptions} fallback="auto" />}
+            </form.AppField>
             {runtime.data?.mode === "docker" ? <p className={styles.warning}>Add a server for apps under Servers before creating this resource.</p> : null}
           </div>
         </Section>
@@ -420,13 +466,13 @@ function NewResourceForm({
                   invalid={hasError("ports", "health_check")}
                 >
                   <div className={styles.form}>
-                    <PortsEditor value={ports} onChange={setPorts} errors={errors} />
-                    <HealthEditor value={health} onChange={setHealth} errors={errors} defaultPort={ports[0]?.container_port} />
+                    <PortsEditor value={ports} onChange={(next) => form.setFieldValue("ports", next)} errors={errors} />
+                    <HealthEditor value={health} onChange={(next) => form.setFieldValue("health_check", next)} errors={errors} defaultPort={ports[0]?.container_port} />
                   </div>
                 </Disclosure>
               ) : null}
               <Disclosure title={compose || kind === "database" ? "CPU and memory limits" : "Copies and limits"} invalid={hasError("replicas", "limits")}>
-                <LimitsEditor value={limits} onChange={setLimits} errors={errors} showReplicas={!compose && kind !== "database"} showRestart={!compose && kind !== "database"} />
+                <LimitsEditor value={limits} onChange={(next) => form.setFieldValue("limits", next)} errors={errors} showReplicas={!compose && kind !== "database"} showRestart={!compose && kind !== "database"} />
               </Disclosure>
               {(kind === "app" || kind === "service") && !compose ? (
                 <>
@@ -437,14 +483,14 @@ function NewResourceForm({
                     invalid={hasError("volumes", "files")}
                   >
                     <div className={styles.form}>
-                      <VolumesEditor value={volumes} onChange={setVolumes} errors={errors} />
-                      <FilesEditor value={files} onChange={setFiles} errors={errors} />
+                      <VolumesEditor value={volumes} onChange={(next) => form.setFieldValue("volumes", next)} errors={errors} />
+                      <FilesEditor value={files} onChange={(next) => form.setFieldValue("files", next)} errors={errors} />
                     </div>
                   </Disclosure>
                   <Disclosure title="Commands before and after a deploy" summary={preDeploy || postDeploy ? "Set" : undefined} defaultOpen={Boolean(preDeploy || postDeploy)} invalid={hasError("pre_deploy", "post_deploy")}>
                     <div className={styles.form}>
-                      <HookEditor label="Before a deploy" description="Runs once before the new version starts serving, for example to migrate a database." value={preDeploy ?? null} onChange={setPreDeploy} errors={errors} path="pre_deploy" />
-                      <HookEditor label="After a deploy" description="Runs once after the new copies are healthy." placeholder={'sh -c "./notify-release"'} value={postDeploy ?? null} onChange={setPostDeploy} errors={errors} path="post_deploy" />
+                      <HookEditor label="Before a deploy" description="Runs once before the new version starts serving, for example to migrate a database." value={preDeploy} onChange={(next) => form.setFieldValue("pre_deploy", next)} errors={errors} path="pre_deploy" />
+                      <HookEditor label="After a deploy" description="Runs once after the new copies are healthy." placeholder={'sh -c "./notify-release"'} value={postDeploy} onChange={(next) => form.setFieldValue("post_deploy", next)} errors={errors} path="post_deploy" />
                     </div>
                   </Disclosure>
                 </>
@@ -457,7 +503,7 @@ function NewResourceForm({
           <Button type="submit" variant="primary" disabled={!name.trim()} pending={pending}>
             Create {label}
           </Button>
-          <Link href={`/projects/${projectId}?environment=${encodeURIComponent(environment.slug)}` as Route} className="link muted">
+          <Link to="/projects/$projectId" params={{ projectId }} search={{ environment: environment.slug }} className="link muted">
             Cancel
           </Link>
           {failure ? (

@@ -1,5 +1,3 @@
-"use client"
-
 import { createContext, use, type ReactNode } from "react"
 import type { AttentionEntry } from "./attention"
 

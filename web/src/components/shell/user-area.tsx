@@ -1,9 +1,7 @@
-"use client"
-
+import { useLocation } from "@tanstack/react-router"
 import { Menu, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu"
 import { UserRound } from "lucide-react"
-import Link from "next/link"
-import { usePathname } from "next/navigation"
+import { Link } from "@/components/ui/link"
 import type { Workspace } from "./workspace"
 import styles from "./shell.module.css"
 
@@ -20,7 +18,7 @@ export function UserArea({
   version?: string
   placement?: "rail" | "bar"
 }) {
-  const pathname = usePathname()
+  const pathname = useLocation({ select: (location) => location.pathname })
   const current = pathname === "/account" || pathname.startsWith("/account/")
   if (account && onSignOut) {
     return (
@@ -46,13 +44,13 @@ export function UserArea({
               <span className={styles.whoName}>{account.name}</span>
               <span className={styles.whoNote}>{account.email}</span>
             </MenuGroupLabel>
-            <MenuItem className={styles.menuItem} render={<Link href="/account" />}>
+            <MenuItem className={styles.menuItem} render={<Link to="/account" />}>
               Account
             </MenuItem>
-            <MenuItem className={styles.menuItem} render={<Link href="/account/preferences" />}>
+            <MenuItem className={styles.menuItem} render={<Link to="/account/preferences" />}>
               Preferences
             </MenuItem>
-            <MenuItem className={styles.menuItem} render={<Link href="/account/security" />}>
+            <MenuItem className={styles.menuItem} render={<Link to="/account/security" />}>
               Security
             </MenuItem>
           </MenuGroup>

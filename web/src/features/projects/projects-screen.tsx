@@ -1,9 +1,6 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter } from "next/navigation"
+import { useNavigate } from "@tanstack/react-router"
 import { useEffect, useMemo, useState } from "react"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -13,7 +10,7 @@ import { Status, type Tone } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { useServerAccess } from "@/features/servers/access"
-import { addServerHref } from "@/features/servers/add-intent"
+import { addServerLink } from "@/features/servers/add-intent"
 import { LoadError } from "@/features/shared/load-error"
 import { repeatsName } from "@/features/shared/short-name"
 import { api } from "@/lib/api"
@@ -23,6 +20,7 @@ import { apiKey, invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative, plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
 import styles from "@/features/shared/screens.module.css"
+import { linkTo } from "@/lib/links"
 import { NewProjectDialog } from "./new-project-dialog"
 
 type ProjectSummary = NonNullable<Project["summary"]>
@@ -87,7 +85,7 @@ const columns: Column<Project>[] = [
 ]
 
 export function ProjectsScreen() {
-  const router = useRouter()
+  const navigate = useNavigate()
   const { org, orgsLoading, orgsError, permissions, projects, projectsLoading, projectsError } = useWorkspace()
   const [query, setQuery] = useState("")
   const [view, setView] = useState<"active" | "deleted">("active")
@@ -157,7 +155,7 @@ export function ProjectsScreen() {
       serverAccess.canManage ? (
         <>
           Apps need a server to run on, and none has been added.{" "}
-          <Link className="link" href={addServerHref()}>
+          <Link className="link" {...addServerLink()}>
             Add a server
           </Link>{" "}
           first, or start a project now.
@@ -259,7 +257,7 @@ export function ProjectsScreen() {
               rows={rows}
               rowKey={(row) => row.id}
               loading={loading}
-              rowHref={(row) => `/projects/${row.id}` as Route}
+              rowLink={(row) => linkTo({ to: "/projects/$projectId", params: { projectId: row.id } })}
               defaultSort={{ key: "name", direction: "ascending" }}
               empty="No projects match this filter."
             />
@@ -271,7 +269,7 @@ export function ProjectsScreen() {
           orgId={org.id}
           open={creating}
           onOpenChange={setCreating}
-          onCreated={(project) => router.push(`/projects/${project.id}` as Route)}
+          onCreated={(project) => navigate({ to: "/projects/$projectId", params: { projectId: project.id } })}
         />
       ) : null}
     </>

@@ -1,14 +1,12 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
 import { useMemo, useState } from "react"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm, DialogDone, TaskDialog } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, Segmented, SelectInput } from "@/components/ui/forms"
+import { Segmented } from "@/components/ui/forms"
 import { Copyable } from "@/components/ui/copyable"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -34,12 +32,13 @@ import type {
 import { apiKey, invalidate, useApi } from "@/lib/data"
 import { formatDateTime, formatRelative, timeAttrs } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
+import { linkFromAddress, linkTo } from "@/lib/links"
 import { ChannelDialog } from "./channel-dialog"
 import { EventPicker } from "./event-picker"
 import { CATALOG_KEY, channelStatus, compress, deliveryError, destination, expand, kindLabels, severityLabel, severityOptions, summarize } from "./model"
 import styles from "./notifications.module.css"
 
-const trail = [{ label: "Settings", href: "/settings" as Route }]
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
 
 export function OrgNotificationsScreen() {
   const { org } = useWorkspace()
@@ -308,8 +307,9 @@ export function RuleDialog({
   title?: string
   description?: string
 }) {
-  const [kinds, setKinds] = useState<Set<string>>(() => expand(initial?.events ?? [], catalogue))
-  const [severity, setSeverity] = useState<NotificationSeverity>(initial?.min_severity ?? "info")
+  // Kept from when it opened: the lists behind it are read again meanwhile.
+  const [defaultValues] = useState(() => ({ events: expand(initial?.events ?? [], catalogue), min_severity: initial?.min_severity ?? ("info" as NotificationSeverity) }))
+  const form = useAppForm({ defaultValues, onSubmit: ({ value }) => onSave(compress(value.events, catalogue), value.min_severity) })
   return (
     <TaskDialog
       open
@@ -318,14 +318,12 @@ export function RuleDialog({
       title={title ?? `Events for ${channel.name}`}
       description={description ?? "Sent for every project unless the project chooses differently."}
       submitLabel="Save"
-      onSubmit={async () => {
-        await onSave(compress(kinds, catalogue), severity)
-      }}
+      onSubmit={() => submitDialog(form)}
     >
-      <EventPicker catalogue={catalogue} value={kinds} onChange={setKinds} />
-      <FormField label="Minimum severity" description="Less serious events are left out.">
-        <SelectInput name="rule-severity" options={severityOptions} value={severity} onValueChange={(value) => setSeverity((value ?? "info") as NotificationSeverity)} />
-      </FormField>
+      <form.AppField name="events">{(field) => <EventPicker catalogue={catalogue} value={field.state.value} onChange={(next) => field.handleChange(() => next)} />}</form.AppField>
+      <form.AppField name="min_severity">
+        {(field) => <field.Select label="Minimum severity" description="Less serious events are left out." name="rule-severity" options={severityOptions} fallback="info" />}
+      </form.AppField>
     </TaskDialog>
   )
 }
@@ -375,7 +373,7 @@ export function DeliveryLog({
       header: "Event",
       cell: (d) => (
         <>
-          <StackedCell primary={d.link ? <Link href={d.link as Route} className="link">{d.title}</Link> : d.title} secondary={d.last_error && d.status !== "suppressed" ? <span className={styles.error}>{deliveryError(d.last_error)}</span> : undefined} />
+          <StackedCell primary={d.link ? <Link {...linkFromAddress(d.link)} className="link">{d.title}</Link> : d.title} secondary={d.last_error && d.status !== "suppressed" ? <span className={styles.error}>{deliveryError(d.last_error)}</span> : undefined} />
           <time className={styles.narrowTime} {...timeAttrs(d.created_at)}>{formatDateTime(d.created_at)}</time>
         </>
       ),

@@ -1,29 +1,29 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
+import { useState, type ReactNode } from "react"
+import { saveForm, showFieldErrors, useAppForm } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
-import type { Route } from "next"
-import { useRouter } from "next/navigation"
-import { useState, type ReactNode } from "react"
 import { DestructiveConfirm } from "@/components/ui/dialog"
 import { Tag } from "@/components/ui/tag"
-import { FormField, LabelsInput, RadioField, TextInput } from "@/components/ui/forms"
+import { LabelsInput } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
-import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { isNotFound, LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { fieldErrors } from "@/lib/api/messages"
 import type { PingResult, RotationRequested, Server, ServerEvent, ServerFirewall, ServerMesh, ServerMetrics } from "@/lib/api/types"
-import { apiKey, invalidate, setCached, useApi, useNow, usePolling } from "@/lib/data"
+import { apiKey, invalidate, setCached, useApi, usePolling } from "@/lib/data"
 import shared from "@/features/shared/screens.module.css"
+import { linkTo } from "@/lib/links"
+import { useNow } from "@/lib/clock"
 import { MANAGE_REASON, useServerAccess } from "./access"
 import { labelsFromText } from "./add-server-dialog"
-import { dockerVersion, isBuildServer, labelList, osName, POLL_MS, PURPOSE_OPTIONS, sameLabels, serverStatus, type ServerPurpose } from "./model"
+import { dockerVersion, isBuildServer, labelList, osName, POLL_MS, PURPOSE_OPTIONS, sameLabels, serverStatus } from "./model"
 import { UpdatedAgo } from "./parts"
 import { HostShellTab, WorkloadsTab } from "./server-operations"
 import { ServerOverview } from "./server-overview"
@@ -32,6 +32,7 @@ import { DedicationSection } from "./dedication"
 import { GithubRunnersSection } from "./github-runners"
 import { ServerRoutingSection } from "./server-routing"
 import { UpdatesTab } from "./server-updates"
+import { serverLink } from "./servers-table"
 
 export type ServerTab = "overview" | "workloads" | "updates" | "terminal" | "settings"
 
@@ -53,7 +54,7 @@ export function ServerHeader({
   return (
     <PageHeader
       title={server.name}
-      trail={[{ label: "Servers", href: "/servers" as Route }]}
+      trail={[{ label: "Servers", link: linkTo({ to: "/servers" }) }]}
       topbarEnd={topbarEnd}
       status={<Status tone={state.tone} label={state.label} detail={state.detail} />}
       meta={
@@ -77,12 +78,27 @@ export function ServerHeader({
   )
 }
 
+function detailErrors(error: unknown) {
+  const byField = fieldErrors(error)
+  if (error instanceof ApiError && error.status === 409) byField.name ??= "Another server already has this name."
+  return byField
+}
+
 function ServerSettings({ server, canManage }: { server: Server; canManage: boolean }) {
-  const router = useRouter()
-  const [name, setName] = useState(server.name)
-  const [labels, setLabels] = useState(() => labelList(server.labels))
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const [saving, setSaving] = useState(false)
+  const navigate = useNavigate()
+  // Kept from the first draw, like the labels input keeps its own.
+  const [defaultValues] = useState(() => ({ name: server.name, labels: labelList(server.labels) }))
+  const form = useAppForm({
+    defaultValues,
+    onSubmit: async ({ value }) => {
+      const next = await api.patch<Server>(`/servers/${server.id}`, { name: value.name.trim(), labels: labelsFromText(value.labels).labels })
+      setCached(`/servers/${server.id}`, next)
+      void invalidate("/servers")
+    },
+  })
+  const { name, labels } = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
+  const save = saveForm(form, { errorsFor: detailErrors })
   const removed = Boolean(server.removed_at)
   const editable = canManage && !removed
   const parsed = labelsFromText(labels)
@@ -98,37 +114,21 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
       >
         <form
           className={shared.form}
-          onSubmit={async (event) => {
+          onSubmit={(event) => {
             event.preventDefault()
             if (!editable) return
-            setErrors({})
-            if (parsed.error) {
-              setErrors({ labels: parsed.error })
-              return
-            }
-            const attempt = startSave(event)
-            setSaving(true)
-            try {
-              const next = await api.patch<Server>(`/servers/${server.id}`, { name: name.trim(), labels: parsed.labels })
-              setCached(`/servers/${server.id}`, next)
-              attempt.saved()
-              await invalidate("/servers")
-            } catch (caught) {
-              const byField = fieldErrors(caught)
-              if (caught instanceof ApiError && caught.status === 409) byField.name ??= "Another server already has this name."
-              setErrors(byField)
-              attempt.failed(errorMessage(caught), byField)
-            } finally {
-              setSaving(false)
-            }
+            if (parsed.error) showFieldErrors(form, { labels: parsed.error })
+            else void save(event)
           }}
         >
-          <FormField label="Name" error={errors.name} disabled={!editable}>
-            <TextInput name="server-name" mono spellCheck={false} autoCapitalize="off" required value={name} onValueChange={(value: string) => setName(value)} disabled={!editable} />
-          </FormField>
-          <FormField label="Labels" description={editable ? "Type key=value, then press Space or Enter." : undefined} error={errors.labels} disabled={!editable}>
-            <LabelsInput defaultValue={labelList(server.labels)} onValueChange={setLabels} placeholder="zone=ams" disabled={!editable} />
-          </FormField>
+          <form.AppField name="name">{(field) => <field.Text label="Name" name="server-name" mono spellCheck={false} autoCapitalize="off" required disabled={!editable} />}</form.AppField>
+          <form.AppField name="labels">
+            {(field) => (
+              <field.Box label="Labels" description={editable ? "Type key=value, then press Space or Enter." : undefined} disabled={!editable}>
+                <LabelsInput defaultValue={defaultValues.labels} onValueChange={(next) => field.handleChange(next)} placeholder="zone=ams" disabled={!editable} />
+              </field.Box>
+            )}
+          </form.AppField>
           <SaveBar canEdit={editable} dirty={dirty} pending={saving} primary />
         </form>
       </Section>
@@ -172,8 +172,9 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
               onConfirm={async () => {
                 await api.delete(`/servers/${server.id}`, { confirm: server.name })
                 notify.success(`Removed ${server.name}`)
+                // The list it leads to no longer has it.
                 await invalidate("/servers")
-                router.replace("/servers" as Route)
+                navigate({ to: "/servers", replace: true })
               }}
             />
           </div>
@@ -187,8 +188,18 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
 // change while apps run here or while the server is a cluster node, and says
 // which; that message shows under the choice.
 function PurposeSection({ server, canManage }: { server: Server; canManage: boolean }) {
-  const [purpose, setPurpose] = useState<ServerPurpose>(server.purpose)
-  const [saving, setSaving] = useState(false)
+  const form = useAppForm({
+    defaultValues: { purpose: server.purpose },
+    onSubmit: async ({ value }) => {
+      const next = await api.patch<Server>(`/servers/${server.id}`, { purpose: value.purpose })
+      setCached(`/servers/${server.id}`, next)
+      void invalidate("/servers")
+    },
+  })
+  const purpose = useSelector(form.store, (state) => state.values.purpose)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
+  // The choice has no place for an error of its own: the save row says it.
+  const save = saveForm(form, { errorsFor: () => ({}) })
   const inCluster = Boolean(server.cluster)
   const options = PURPOSE_OPTIONS.map((option) =>
     option.value === "builds" && inCluster && server.purpose !== "builds"
@@ -199,25 +210,13 @@ function PurposeSection({ server, canManage }: { server: Server; canManage: bool
     <Section id="server-purpose" title="Purpose" description={canManage ? "Builds run on a dedicated build server when there is one, otherwise on the app’s own server." : MANAGE_REASON} layout="aside">
       <form
         className={shared.form}
-        onSubmit={async (event) => {
+        onSubmit={(event) => {
           event.preventDefault()
-          if (!canManage) return
-          const attempt = startSave(event)
-          setSaving(true)
-          try {
-            const next = await api.patch<Server>(`/servers/${server.id}`, { purpose })
-            setCached(`/servers/${server.id}`, next)
-            attempt.saved()
-            await invalidate("/servers")
-          } catch (caught) {
-            attempt.failed(errorMessage(caught))
-          } finally {
-            setSaving(false)
-          }
+          if (canManage) void save(event)
         }}
       >
-        <RadioField label="Use this server for" name="server-purpose" options={options} value={purpose} onValueChange={(value) => setPurpose(value as ServerPurpose)} disabled={!canManage} />
-        <SaveBar canEdit={canManage} dirty={purpose !== server.purpose} pending={saving} primary onDiscard={() => setPurpose(server.purpose)} />
+        <form.AppField name="purpose">{(field) => <field.Radio label="Use this server for" name="server-purpose" options={options} disabled={!canManage} />}</form.AppField>
+        <SaveBar canEdit={canManage} dirty={purpose !== server.purpose} pending={saving} primary onDiscard={() => form.reset()} />
       </form>
     </Section>
   )
@@ -250,7 +249,7 @@ function OverviewTab({ server, canManage, now }: { server: Server; canManage: bo
       firewall={firewallKey ? firewall : undefined}
       onPing={live ? () => api.post<PingResult>(`/servers/${server.id}/ping`) : undefined}
       pool={pool.data}
-      purposeHref={canManage ? (`/servers/${server.id}/settings#server-purpose-title` as Route) : undefined}
+      purposeLink={canManage ? (linkTo({ to: "/servers/$serverId/settings", params: { serverId: server.id }, hash: "server-purpose-title" })) : undefined}
       onRotateKey={
         meshKey
           ? async () => {
@@ -276,9 +275,9 @@ export function ServerScreen({ serverId, tab }: { serverId: string; tab: ServerT
     const missing = isNotFound(detail.error)
     return (
       <>
-        <PageHeader title={detail.error ? (missing ? "Server not found" : "Server") : "Loading…"} trail={[{ label: "Servers", href: "/servers" as Route }]} />
+        <PageHeader title={detail.error ? (missing ? "Server not found" : "Server") : "Loading…"} trail={[{ label: "Servers", link: linkTo({ to: "/servers" }) }]} />
         {detail.error ? (
-          <LoadError error={detail.error} onRetry={() => detail.reload()} what="this server" notFound={{ what: "Server", href: "/servers" as Route, label: "Go to Servers" }} />
+          <LoadError error={detail.error} onRetry={() => detail.reload()} what="this server" notFound={{ what: "Server", link: linkTo({ to: "/servers" }), label: "Go to Servers" }} />
         ) : (
           <SkeletonLines lines={6} label="Loading server…" />
         )}
@@ -289,7 +288,7 @@ export function ServerScreen({ serverId, tab }: { serverId: string; tab: ServerT
   return (
     <>
       <ServerHeader server={server} now={now} updatedAt={detail.updatedAt} failed={Boolean(detail.error)} />
-      <ResourceTabs label={server.name} tabs={tabsFrom(SERVER_TABS, `/servers/${server.id}`)} value={tab}>
+      <ResourceTabs label={server.name} tabs={tabsFrom(SERVER_TABS, (tab) => serverLink(server, tab))} value={tab}>
         {(value) =>
           value !== tab ? null : value === "overview" ? (
             <OverviewTab server={server} canManage={canManage} now={now} />

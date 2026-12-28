@@ -1,6 +1,3 @@
-"use client"
-
-import type { Route } from "next"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DetailList } from "@/components/ui/detail-list"
@@ -11,6 +8,7 @@ import { Skeleton, SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import type { UpdatesOverview, VersionResponse } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
+import { linkTo } from "@/lib/links"
 import { RequireInstanceAdmin } from "./instance-gate"
 import { SettingsBody } from "./settings-body"
 
@@ -69,7 +67,7 @@ function About() {
 export function InstanceOverviewScreen() {
   return (
     <>
-      <PageHeader title="Overview" trail={[{ label: "Settings", href: "/settings" as Route }]} />
+      <PageHeader title="Overview" trail={[{ label: "Settings", link: linkTo({ to: "/settings" }) }]} />
       <SettingsBody>
         <RequireInstanceAdmin>
           <Section id="about" title="This Kubeify" layout="aside">

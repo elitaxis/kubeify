@@ -1,4 +1,4 @@
-import type { Route } from "next"
+import { addressOf, type AppLink, type StaticPath } from "@/lib/links"
 
 // "Needs attention": one entry per thing someone should look at, from GET /orgs/{id}/attention (or the gallery's
 // samples). The shell marks the sidebar section and every sub-navigation item or tab whose page leads to it.
@@ -10,9 +10,9 @@ export interface AttentionEntry {
   // What it is ("backup_failed"), for grouping.
   kind?: string
   // The sidebar section it belongs to ("/settings").
-  section: Route
-  // The page that shows it; sub-navigation items whose href contains this path get the same dot.
-  href: Route
+  section: StaticPath
+  // The page that shows it; sub-navigation items whose address contains this path get the same dot.
+  link: AppLink
   tone: AttentionTone
   // One sentence: "Email isn’t set up".
   title: string
@@ -27,7 +27,8 @@ export interface AttentionMark {
   count: number
 }
 
-const pathOf = (href: string) => href.split(/[?#]/)[0] ?? href
+const pathOf = (address: string) => address.split(/[?#]/)[0] ?? address
+const entryPath = (entry: AttentionEntry) => pathOf(addressOf(entry.link))
 
 function mark(entries: readonly AttentionEntry[]): AttentionMark | null {
   if (entries.length === 0) return null
@@ -44,7 +45,7 @@ export function pathMark(entries: readonly AttentionEntry[] | undefined, href: s
   const paths = [href, ...also].map(pathOf)
   return mark(
     (entries ?? []).filter((entry) => {
-      const path = pathOf(entry.href)
+      const path = entryPath(entry)
       return paths.some((base) => path === base || (!exact && path.startsWith(`${base}/`)))
     }),
   )
@@ -55,7 +56,7 @@ export function pathMark(entries: readonly AttentionEntry[] | undefined, href: s
 export function marksByHref(entries: readonly AttentionEntry[] | undefined, hrefs: readonly string[], contains: (path: string, href: string) => boolean = (path, href) => path === href || path.startsWith(`${href}/`)): Map<string, AttentionMark> {
   const groups = new Map<string, AttentionEntry[]>()
   for (const entry of entries ?? []) {
-    const path = pathOf(entry.href)
+    const path = entryPath(entry)
     let best: string | undefined
     for (const href of hrefs) {
       const base = pathOf(href)

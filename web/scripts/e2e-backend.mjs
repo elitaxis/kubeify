@@ -122,7 +122,7 @@ export async function start() {
     // The suite's mock model; a live run against a private endpoint names that one instead.
     KUBEIFY_SERVER_TRUSTED_AI_BASE_URL: process.env.E2E_TRUSTED_AI_BASE_URL ?? `http://127.0.0.1:${WEB_PORT}/__e2e/ai/v1`,
     KUBEIFY_SERVER_RATE_LIMIT_ENABLED: "false",
-    // The dashboard: the static export `pnpm build` wrote (Playwright's web server step runs it before this).
+    // The dashboard: the static build `pnpm build` wrote (Playwright's web server step runs it before this).
     KUBEIFY_SERVER_WEB_ROOT: path.join(webRoot, "out"),
     KUBEIFY_SETUP_TOKEN_HASH_FILE: tokenHashFile,
     KUBEIFY_SECRETS_MASTER_KEY_FILE: masterKeyFile,

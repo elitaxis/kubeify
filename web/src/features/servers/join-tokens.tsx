@@ -1,5 +1,3 @@
-"use client"
-
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
@@ -9,8 +7,9 @@ import { announce } from "@/components/ui/announce"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import type { JoinToken } from "@/lib/api/types"
-import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
+import { invalidate, useApi, usePolling } from "@/lib/data"
 import { formatRelative } from "@/lib/format"
+import { useNow } from "@/lib/clock"
 import { LabelTags } from "./parts"
 import styles from "./servers.module.css"
 

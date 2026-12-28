@@ -1,5 +1,3 @@
-"use client"
-
 import { createContext, Fragment, useContext, useMemo, useState, type ReactNode } from "react"
 
 export interface DraftReport {

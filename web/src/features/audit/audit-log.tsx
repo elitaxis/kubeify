@@ -1,5 +1,3 @@
-"use client"
-
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@ui-sdk/react/menu"
 import { useEffect, useMemo, useState } from "react"
 import { Button, buttonClass } from "@/components/ui/button"

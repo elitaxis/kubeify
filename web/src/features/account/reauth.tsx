@@ -1,9 +1,7 @@
-"use client"
-
 import { useCallback, useRef, useState, type ReactNode } from "react"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { TaskDialog } from "@/components/ui/dialog"
-import { FormField, TextInput } from "@/components/ui/forms"
 import { dropMediation } from "@/features/auth/login-screen"
 import { api, ApiError } from "@/lib/api"
 import type { AccountView, PasskeyOptions } from "@/lib/api/types"
@@ -54,24 +52,35 @@ export function useReauth(): { run: <T>(fn: (proof: Reauth) => Promise<T>) => Pr
   const account = useApi<AccountView>("/me")
   const { signOut } = useSession()
   const [open, setOpen] = useState(false)
-  const [password, setPassword] = useState("")
-  const [code, setCode] = useState("")
   const viaPasskey = useRef(false)
   const pending = useRef<Pending | null>(null)
+
+  // Runs what was asked for again, now with the proof.
+  const proceed = async (proof: Reauth) => {
+    const current = pending.current
+    if (!current) return
+    const result = await current.run(proof)
+    pending.current = null
+    current.resolve(result)
+  }
+
+  const form = useAppForm({
+    defaultValues: { current_password: "", totp_code: "" },
+    onSubmit: ({ value }) => proceed(value.current_password ? { current_password: value.current_password } : { totp_code: value.totp_code.trim() }),
+  })
 
   const run = useCallback(async <T,>(fn: (proof: Reauth) => Promise<T>): Promise<T> => {
     try {
       return await fn({})
     } catch (caught) {
       if (!(caught instanceof ApiError) || caught.reason !== "reauthentication_required") throw caught
-      setPassword("")
-      setCode("")
+      form.reset()
       setOpen(true)
       return new Promise<T>((resolve, reject) => {
         pending.current = { run: fn, resolve: resolve as (value: unknown) => void, reject }
       })
     }
-  }, [])
+  }, [form])
 
   const methods = reauthMethods(account.data, passkeysSupported())
   const typed = methods.password || methods.totp
@@ -100,32 +109,35 @@ export function useReauth(): { run: <T>(fn: (proof: Reauth) => Promise<T>) => Pr
         }
         const passkey = viaPasskey.current || !typed
         viaPasskey.current = false
+        // What the request itself was refused for has no field here: it's said above the buttons.
+        if (!passkey) return submitDialog(form, { errorsFor: () => ({}) })
         let proof: Reauth
-        if (passkey) {
-          try {
-            proof = await passkeyProof()
-          } catch (caught) {
-            // Closing the browser's passkey prompt keeps this dialog open to try again.
-            if (caught instanceof PasskeyCancelled) return false
-            throw caught
-          }
-        } else {
-          proof = password ? { current_password: password } : { totp_code: code.trim() }
+        try {
+          proof = await passkeyProof()
+        } catch (caught) {
+          // Closing the browser's passkey prompt keeps this dialog open to try again.
+          if (caught instanceof PasskeyCancelled) return false
+          throw caught
         }
-        const result = await current.run(proof)
-        pending.current = null
-        current.resolve(result)
+        await proceed(proof)
       }}
     >
       {methods.password ? (
-        <FormField label="Password">
-          <TextInput type="password" name="current-password" autoComplete="current-password" value={password} onValueChange={(value: string) => setPassword(value)} autoFocus />
-        </FormField>
+        <form.AppField name="current_password">{(field) => <field.Text label="Password" type="password" name="current-password" autoComplete="current-password" autoFocus />}</form.AppField>
       ) : null}
       {methods.totp ? (
-        <FormField label={methods.password ? "Or a code from your authenticator app" : "Authentication code"}>
-          <TextInput name="totp-code" inputMode="numeric" autoComplete="one-time-code" mono value={code} onValueChange={(value: string) => setCode(value)} maxLength={6} />
-        </FormField>
+        <form.AppField name="totp_code">
+          {(field) => (
+            <field.Text
+              label={methods.password ? "Or a code from your authenticator app" : "Authentication code"}
+              name="totp-code"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              mono
+              maxLength={6}
+            />
+          )}
+        </form.AppField>
       ) : null}
       {methods.passkey && typed ? (
         <div>

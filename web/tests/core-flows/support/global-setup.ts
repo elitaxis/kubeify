@@ -224,7 +224,7 @@ export default async function globalSetup() {
         KUBEIFY_SERVER_DATA_DIR: dataDir,
         KUBEIFY_SERVER_PUBLIC_BASE_URL: `http://localhost:${WEB_PORT}`,
         KUBEIFY_SERVER_RATE_LIMIT_ENABLED: "false",
-        // The dashboard: the static export `pnpm build` wrote (the web server step runs it first).
+        // The dashboard: the static build `pnpm build` wrote (the web server step runs it first).
         KUBEIFY_SERVER_WEB_ROOT: path.join(repoRoot, "web", "out"),
         KUBEIFY_SETUP_TOKEN_HASH_FILE: tokenHashFile,
         KUBEIFY_SECRETS_MASTER_KEY_FILE: masterKeyFile,

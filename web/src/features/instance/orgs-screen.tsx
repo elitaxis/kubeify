@@ -1,6 +1,3 @@
-"use client"
-
-import type { Route } from "next"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
@@ -17,8 +14,9 @@ import type { ItemList, Org } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { formatDate, plural } from "@/lib/format"
 import screen from "@/features/shared/screens.module.css"
+import { linkTo } from "@/lib/links"
 
-const trail = [{ label: "Settings", href: "/settings" as Route }]
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
 
 // Every organization of this Kubeify, read-only: being a Kubeify admin grants nothing inside one.
 export function InstanceOrgsScreen() {

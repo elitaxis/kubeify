@@ -1,8 +1,8 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { useState } from "react"
+import { saveForm, showFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
-import { useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { ComboInput } from "@/components/ui/combobox"
@@ -11,25 +11,25 @@ import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { DetailList } from "@/components/ui/detail-list"
 import { Disclosure } from "@/components/ui/disclosure"
-import { CheckboxField, FormField, SwitchField, TextInput } from "@/components/ui/forms"
+import { CheckboxField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
-import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import formStyles from "@/components/ui/forms.module.css"
 import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import { apiKey, invalidate, useApi, useNow, usePolling } from "@/lib/data"
+import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { formatDateTime, formatRelative, timeAttrs } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
 import { cronProblem, describeCron } from "@/features/resources/cron-jobs"
 import { pathErrors, type FieldErrors } from "@/features/resources/spec-fields"
+import { useNow } from "@/lib/clock"
 import { DestinationsSection, useDestinations } from "./destinations"
 import { BackupsFrame } from "./frame"
 import {
@@ -46,7 +46,6 @@ import {
   triggerWord,
   type Destination,
   type Job,
-  type Retention,
   type SelfBackupList,
   type SelfBackupProblem,
   type SelfBackupRun,
@@ -289,9 +288,15 @@ function RecoveryKeySection({ settings }: { settings: SelfBackupSettings }) {
 }
 
 function RecoveryKeyDialog({ replacing, onClose }: { replacing: string | null; onClose: () => void }) {
-  const [value, setValue] = useState("")
-  const [error, setError] = useState<string | undefined>()
-  const [rotate, setRotate] = useState(false)
+  const form = useAppForm({
+    defaultValues: { public_key: "", rotate: false },
+    onSubmit: async ({ value }) => {
+      await api.put("/instance/self-backup/recovery-key", { public_key: value.public_key.trim(), rotate: Boolean(replacing) && value.rotate })
+      notify.success("Recovery key set", { description: "Copy its verify key into the file that holds the private key." })
+      await invalidate(SETTINGS_KEY)
+    },
+  })
+  const { public_key: publicKey, rotate } = useSelector(form.store, (state) => state.values)
   return (
     <TaskDialog
       open
@@ -300,49 +305,43 @@ function RecoveryKeyDialog({ replacing, onClose }: { replacing: string | null; o
       description="Paste the public half, which starts with kubeify-rk1-. Never paste the private key here."
       submitLabel={replacing ? "Replace recovery key" : "Set recovery key"}
       submitDisabled={Boolean(replacing) && !rotate}
-      onSubmit={async () => {
-        const trimmed = value.trim()
+      onSubmit={() => {
+        const trimmed = publicKey.trim()
         if (!trimmed.startsWith("kubeify-rk1-")) {
-          setError(/^KUBEIFY-RECOVERY/i.test(trimmed) ? "That’s the private key. Keep it offline and paste only the public half." : "A public recovery key starts with kubeify-rk1-.")
+          showFieldErrors(form, { public_key: /^KUBEIFY-RECOVERY/i.test(trimmed) ? "That’s the private key. Keep it offline and paste only the public half." : "A public recovery key starts with kubeify-rk1-." })
           return false
         }
-        try {
-          await api.put("/instance/self-backup/recovery-key", { public_key: trimmed, rotate: Boolean(replacing) && rotate })
-          notify.success("Recovery key set", { description: "Copy its verify key into the file that holds the private key." })
-          await invalidate(SETTINGS_KEY)
-        } catch (caught) {
-          const byPath = pathErrors(caught)
-          if (byPath.public_key) {
-            setError(byPath.public_key)
-            return false
-          }
-          throw caught
-        }
+        return submitDialog(form, { errorsFor: (error) => ({ public_key: pathErrors(error).public_key }) })
       }}
     >
-      <FormField label="Public key" error={error}>
-        <TextInput mono value={value} onValueChange={(next: string) => setValue(next)} name="recovery-public-key" placeholder="kubeify-rk1-…" spellCheck={false} />
-      </FormField>
+      <form.AppField name="public_key">{(field) => <field.Text label="Public key" mono name="recovery-public-key" placeholder="kubeify-rk1-…" spellCheck={false} />}</form.AppField>
       {replacing ? (
-        <CheckboxField
-          label={`Replace ${replacing}`}
-          description="New backups use the new key. Older backups still need the old one, so keep it until they expire."
-          checked={rotate}
-          onCheckedChange={setRotate}
-        />
+        <form.AppField name="rotate">
+          {(field) => <field.Checkbox label={`Replace ${replacing}`} description="New backups use the new key. Older backups still need the old one, so keep it until they expire." />}
+        </form.AppField>
       ) : null}
     </TaskDialog>
   )
 }
 
 function ScheduleSection({ settings, destinations }: { settings: SelfBackupSettings; destinations: readonly Destination[] }) {
-  const [enabled, setEnabled] = useState(settings.enabled)
-  const [schedule, setSchedule] = useState(settings.schedule)
-  const [timezone, setTimezone] = useState(settings.timezone)
-  const [retention, setRetention] = useState<Retention>(settings.retention)
-  const [chosen, setChosen] = useState<string[]>(settings.destination_ids)
-  const [errors, setErrors] = useState<FieldErrors>({})
-  const [pending, setPending] = useState(false)
+  // The four counts are one field of the form; errors name each.
+  const [retentionErrors, setRetentionErrors] = useState<FieldErrors>({})
+  const form = useAppForm({
+    defaultValues: { enabled: settings.enabled, schedule: settings.schedule, timezone: settings.timezone, retention: settings.retention, destination_ids: settings.destination_ids },
+    onSubmit: async ({ value }) => {
+      try {
+        await api.patch(SETTINGS_KEY, { ...value, schedule: value.schedule.trim() })
+        void invalidate(SETTINGS_KEY)
+      } catch (caught) {
+        setRetentionErrors(pathErrors(caught))
+        throw caught
+      }
+    },
+  })
+  const { enabled, schedule, timezone, retention, destination_ids: chosen } = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
+  const save = saveForm(form, { errorsFor: pathErrors })
   const timezones = useTimeZones()
   const dirty =
     enabled !== settings.enabled ||
@@ -352,26 +351,13 @@ function ScheduleSection({ settings, destinations }: { settings: SelfBackupSetti
     [...chosen].sort().join() !== [...settings.destination_ids].sort().join()
   const cron = cronProblem(schedule)
 
-  const save = async (form: HTMLFormElement) => {
-    const local: FieldErrors = {}
-    if (cron) local.schedule = cron
-    for (const [key, message] of Object.entries(retentionProblem(retention, 1))) local[`retention/${key}`] = message
-    if (chosen.length > 8) local.destination_ids = "At most 8 destinations."
-    setErrors(local)
-    if (Object.keys(local).length) return
-    const attempt = startSave(form)
-    setPending(true)
-    try {
-      await api.patch(SETTINGS_KEY, { enabled, schedule: schedule.trim(), timezone, retention, destination_ids: chosen })
-      attempt.saved()
-      await invalidate(SETTINGS_KEY)
-    } catch (caught) {
-      const byPath = pathErrors(caught)
-      setErrors(byPath)
-      attempt.failed(errorMessage(caught), byPath)
-    } finally {
-      setPending(false)
-    }
+  // Checks before the server's.
+  const localProblems = () => {
+    const out: FieldErrors = {}
+    if (cron) out.schedule = cron
+    for (const [key, message] of Object.entries(retentionProblem(retention, 1))) out[`retention/${key}`] = message
+    if (chosen.length > 8) out.destination_ids = "At most 8 destinations."
+    return out
   }
 
   return (
@@ -380,17 +366,34 @@ function ScheduleSection({ settings, destinations }: { settings: SelfBackupSetti
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault()
-          void save(event.currentTarget)
+          const local = localProblems()
+          setRetentionErrors(local)
+          if (Object.keys(local).length) showFieldErrors(form, local)
+          else void save(event)
         }}
       >
-        <SwitchField label="Back up on a schedule" description="Back up now works either way." checked={enabled} onCheckedChange={(checked: boolean) => setEnabled(checked)} />
+        <form.AppField name="enabled">{(field) => <field.Switch label="Back up on a schedule" description="Back up now works either way." />}</form.AppField>
         <div className={styles.formRow}>
-          <FormField label="Schedule" error={errors.schedule ?? (schedule ? cron : undefined)} description={!cron ? `${describeCron(schedule)}, ${timezone}` : "Minute, hour, day, month, weekday. 0 3 * * * is every day at 03:00."}>
-            <TextInput mono value={schedule} onValueChange={(value: string) => setSchedule(value)} name="self-schedule" placeholder="0 3 * * *" spellCheck={false} />
-          </FormField>
-          <FormField label="Time zone" error={errors.timezone}>
-            <ComboInput options={timezones} value={timezone} onValueChange={(value) => setTimezone(value ?? "UTC")} placeholder="UTC" />
-          </FormField>
+          <form.AppField name="schedule">
+            {(field) => (
+              <field.Text
+                label="Schedule"
+                error={schedule ? (cron ?? undefined) : undefined}
+                description={!cron ? `${describeCron(schedule)}, ${timezone}` : "Minute, hour, day, month, weekday. 0 3 * * * is every day at 03:00."}
+                mono
+                name="self-schedule"
+                placeholder="0 3 * * *"
+                spellCheck={false}
+              />
+            )}
+          </form.AppField>
+          <form.AppField name="timezone">
+            {(field) => (
+              <field.Box label="Time zone">
+                <ComboInput options={timezones} value={timezone} onValueChange={(value) => field.handleChange(value ?? "UTC")} placeholder="UTC" />
+              </field.Box>
+            )}
+          </form.AppField>
         </div>
         <fieldset className={styles.fieldset}>
           <legend className={styles.legend}>Destinations</legend>
@@ -406,19 +409,23 @@ function ScheduleSection({ settings, destinations }: { settings: SelfBackupSetti
                     label={destination.name}
                     description={destination.kind === "mesh" ? `${test.label}. The restore command can’t read it directly.` : test.label}
                     checked={chosen.includes(destination.id)}
-                    onCheckedChange={(checked) => setChosen((current) => (checked ? [...current, destination.id] : current.filter((id) => id !== destination.id)))}
+                    onCheckedChange={(checked) => form.setFieldValue("destination_ids", (current) => (checked ? [...current, destination.id] : current.filter((id) => id !== destination.id)))}
                   />
                 )
               })}
             </div>
           )}
-          {errors.destination_ids ? (
-            <p className={formStyles.error} role="alert">
-              {errors.destination_ids}
-            </p>
-          ) : null}
+          <form.AppField name="destination_ids">
+            {(field) =>
+              field.state.meta.errors[0] ? (
+                <p className={formStyles.error} role="alert">
+                  {field.state.meta.errors[0]}
+                </p>
+              ) : null
+            }
+          </form.AppField>
         </fieldset>
-        <RetentionFields value={retention} onChange={setRetention} errors={errors} minLast={1} />
+        <RetentionFields value={retention} onChange={(next) => form.setFieldValue("retention", next)} errors={retentionErrors} minLast={1} />
         <SaveBar dirty={dirty} pending={pending} saveLabel="Save schedule" />
       </form>
     </Section>

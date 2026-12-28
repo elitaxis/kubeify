@@ -1,14 +1,14 @@
-import type { Route } from "next"
 import type { Tone } from "@/components/ui/status"
 import type { CatalogueView, ChannelKind, ChannelView, NotificationSeverity } from "@/lib/api/types"
+import { linkTo, type AppLink } from "@/lib/links"
 
 export const CATALOG_KEY = "/notifications/catalog"
 
-export const notificationsHref = "/settings/notifications" as Route
-export const accountNotificationsHref = "/account/notifications" as Route
+export const notificationsLink = linkTo({ to: "/settings/notifications" })
+export const accountNotificationsLink = linkTo({ to: "/account/notifications" })
 
-export function projectNotificationsHref(projectId: string): Route {
-  return `/projects/${projectId}/notifications` as Route
+export function projectNotificationsLink(projectId: string): AppLink {
+  return linkTo({ to: "/projects/$projectId/notifications", params: { projectId } })
 }
 
 export const kindLabels: Record<ChannelKind, string> = {

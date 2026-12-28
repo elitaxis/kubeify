@@ -1,5 +1,3 @@
-"use client"
-
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
@@ -12,8 +10,9 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
+import { addressOf } from "@/lib/links"
 import { useResourceLinks } from "./links"
-import { controlRefusal, requestHref, triggerRelease } from "@/features/deploy-controls/model"
+import { controlRefusal, requestLink, triggerRelease } from "@/features/deploy-controls/model"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -169,8 +168,8 @@ function SecurityPanel() {
               notify.success(outcome.kind === "request" ? "Waiting for approval" : `Deploying ${resource.name}`, {
                 action:
                   outcome.kind === "request"
-                    ? { label: "Open the request", href: requestHref(outcome.request.id) }
-                    : { label: `View deploy #${outcome.deployment.number}`, href: links.deployment(resource.id, outcome.deployment.id) },
+                    ? { label: "Open the request", href: addressOf(requestLink(outcome.request.id)) }
+                    : { label: `View deploy #${outcome.deployment.number}`, href: addressOf(links.deployment(resource.id, outcome.deployment.id)) },
               })
               setFixing(false)
               await Promise.all([reload(), invalidate(`/resources/${resource.id}/deployments`)])

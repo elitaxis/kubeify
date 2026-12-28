@@ -1,7 +1,4 @@
-"use client"
-
-import type { Route } from "next"
-import { useRouter, useSearchParams } from "next/navigation"
+import { useNavigate, useSearch } from "@tanstack/react-router"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { announce } from "@/components/ui/announce"
 import { Button } from "@/components/ui/button"
@@ -21,6 +18,8 @@ import type { ApproveOauthRequest, MyPermissions, OauthRedirect, OauthRequest, O
 import { useApi } from "@/lib/data"
 import { clearPendingReturn, pendingReturn } from "@/lib/location"
 import { RequireSession, safeReturnTo, useSession, useSignedInUser } from "@/lib/session"
+import { linkFromAddress } from "@/lib/links"
+import { stringifySearch } from "@/lib/search"
 import { AuthHeading, FormError } from "./auth-frame"
 import { CONSENT_PATH, granted, isLocalApp, missingProjects, oauthRequest, offerFor, safeRedirect, startingAccess, viewOnly, type Access, type Offer } from "./consent-model"
 import styles from "./consent.module.css"
@@ -29,13 +28,13 @@ import styles from "./consent.module.css"
 // Nobody is sent back to the app before the server has checked the request, and never when it refuses it.
 export function ConsentScreen() {
   return (
-    <RequireSession returnAfterEnrolling fallback={<Loading />}>
+    <RequireSession returnAfterEnrolling fallback={<ConsentPlaceholder />}>
       <Consent />
     </RequireSession>
   )
 }
 
-function Loading() {
+export function ConsentPlaceholder() {
   return (
     <div className={styles.page}>
       <SkeletonLines lines={5} label="Loading…" />
@@ -77,22 +76,24 @@ interface Checked {
 
 // A provider sign-in comes back to this page without the app's request when that was too long for the server to
 // keep; this tab still has it.
-function pendingRequest(): Route | null {
+function pendingRequest(): string | null {
   const target = safeReturnTo(pendingReturn())
   return target.startsWith(`${CONSENT_PATH}?`) ? target : null
 }
 
 function Consent() {
-  const router = useRouter()
-  const search = useSearchParams()
+  const navigate = useNavigate()
+  // This page's own parameters: the address is already the next page's while this one is on its way out.
+  const text = useSearch({ from: "/_auth/oauth/authorize", select: stringifySearch })
+  const search = useMemo(() => new URLSearchParams(text), [text])
   const request = useMemo(() => oauthRequest(search), [search])
-  const bare = search.toString() === ""
+  const bare = text === ""
   const resume = bare ? pendingRequest() : null
 
   useEffect(() => {
-    if (resume) router.replace(resume)
+    if (resume) navigate({ ...linkFromAddress(resume), replace: true })
     else if (!bare) clearPendingReturn()
-  }, [resume, bare, router])
+  }, [resume, bare, navigate])
 
   const usable = request !== null && safeRedirect(request.redirect_uri)
   const [attempt, setAttempt] = useState(0)
@@ -116,11 +117,11 @@ function Consent() {
   const [left, setLeft] = useState<{ allowed: boolean; view: OauthRequestView } | null>(null)
 
   if (left) return <Left allowed={left.allowed} view={left.view} />
-  if (resume) return <Loading />
+  if (resume) return <ConsentPlaceholder />
   if (!request) return <Refused>The link is incomplete. Go back to the app and start connecting again.</Refused>
   if (!usable) return <Refused>The app’s return address isn’t one Kubeify can open.</Refused>
   const current = checked?.request === request ? checked : null
-  if (!current) return <Loading />
+  if (!current) return <ConsentPlaceholder />
   if (!current.view) {
     const retry = canRetry(current.error)
     return (

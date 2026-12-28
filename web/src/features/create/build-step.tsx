@@ -1,7 +1,6 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
-import { FormField, Segmented, SwitchField, TextInput } from "@/components/ui/forms"
+import { useAppForm } from "@/components/ui/app-form"
 import { errorAt } from "@/features/resources/spec-fields"
 import { api } from "@/lib/api"
 import type { Builder, PortConfig, Resource, ResourceSource } from "@/lib/api/types"
@@ -17,18 +16,18 @@ import styles from "./create.module.css"
 interface BuildDraft {
   name: string
   url: string
-  branch: string
-  root: string
+  ref: string
+  context: string
   builder: Builder
   dockerfile: string
-  buildCommand: string
-  startCommand: string
+  build_command: string
+  start_command: string
   variables: string
-  server: string
-  autoDeploy: boolean
+  server_id: string
+  auto_deploy: boolean
 }
 
-function context(root: string): string {
+function contextOf(root: string): string {
   const trimmed = root.trim().replace(/^\/+/, "").replace(/\/+$/, "")
   return trimmed ? trimmed : "."
 }
@@ -38,18 +37,18 @@ function sourceOf(mode: "github" | "git", draft: BuildDraft, repo: RepoChoice | 
   const railpack = draft.builder !== "dockerfile"
   const build = {
     builder: draft.builder,
-    context: context(draft.root),
+    context: contextOf(draft.context),
     dockerfile: draft.dockerfile.trim() || "Dockerfile",
-    ...(railpack && draft.buildCommand.trim() ? { build_command: draft.buildCommand.trim() } : {}),
-    ...(railpack && draft.startCommand.trim() ? { start_command: draft.startCommand.trim() } : {}),
+    ...(railpack && draft.build_command.trim() ? { build_command: draft.build_command.trim() } : {}),
+    ...(railpack && draft.start_command.trim() ? { start_command: draft.start_command.trim() } : {}),
   }
-  const ref = draft.branch.trim()
+  const ref = draft.ref.trim()
   if (!ref) return null
   if (mode === "github") {
     if (!repo) return null
     return {
       type: "dockerfile",
-      repository: { type: "github", installation_id: repo.installationId, repository: repo.full_name, ref, ...(forDetect ? {} : { auto_deploy: draft.autoDeploy }) },
+      repository: { type: "github", installation_id: repo.installationId, repository: repo.full_name, ref, ...(forDetect ? {} : { auto_deploy: draft.auto_deploy }) },
       ...build,
     }
   }
@@ -60,21 +59,24 @@ function sourceOf(mode: "github" | "git", draft: BuildDraft, repo: RepoChoice | 
 export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github" | "git"; repo: RepoChoice | null }) {
   const { flow, environment } = ctx
   const taken = useMemo(() => ctx.resources.map((item) => item.slug), [ctx.resources])
-  const [draft, setDraft] = useState<BuildDraft>(() => ({
+  // The names taken and the repository are those of the moment it opened: a later list doesn't rename anything.
+  const [defaultValues] = useState<BuildDraft>(() => ({
     name: repo ? freeName(repoName(repo.full_name), taken) : "",
     url: "",
-    branch: repo?.default_branch ?? "main",
-    root: "",
+    ref: repo?.default_branch ?? "main",
+    context: "",
     builder: "auto",
     dockerfile: "Dockerfile",
-    buildCommand: "",
-    startCommand: "",
+    build_command: "",
+    start_command: "",
     variables: "",
-    server: "auto",
-    autoDeploy: true,
+    server_id: "auto",
+    auto_deploy: true,
   }))
+  // The form holds what's typed; sending it, its errors and Resume are the flow's.
+  const form = useAppForm({ defaultValues })
+  const draft = useSelector(form.store, (state) => state.values)
   const [nameTouched, setNameTouched] = useState(Boolean(repo))
-  const set = (patch: Partial<BuildDraft>) => setDraft((current) => ({ ...current, ...patch }))
   const created = Boolean(flow.state.bound)
   const ssh = mode === "git" && gitUrlKind(draft.url) === "ssh"
 
@@ -82,12 +84,12 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
   // SSH repositories are read with the resource's deploy key, which is generated in its Settings once it exists.
   // Nothing is detected for someone who can't add a resource here.
   const input: DetectInput | null =
-    detectSource && !ssh && ctx.can.create ? { environmentId: environment.id, source: detectSource, appServerId: draft.server === "auto" ? null : draft.server } : null
+    detectSource && !ssh && ctx.can.create ? { environmentId: environment.id, source: detectSource, appServerId: draft.server_id === "auto" ? null : draft.server_id } : null
   const { detection, retry } = useDetection(input)
-  const what = mode === "github" && repo ? `${repo.full_name}@${draft.branch.trim() || "?"}` : `${nameFromUrl(draft.url) || "the repository"}@${draft.branch.trim() || "?"}`
+  const what = mode === "github" && repo ? `${repo.full_name}@${draft.ref.trim() || "?"}` : `${nameFromUrl(draft.url) || "the repository"}@${draft.ref.trim() || "?"}`
 
   const { setGhost } = ctx
-  const meta = mode === "github" && repo ? `${repo.full_name}@${draft.branch}` : draft.url.replace(/^https?:\/\//, "") || "Git repository"
+  const meta = mode === "github" && repo ? `${repo.full_name}@${draft.ref}` : draft.url.replace(/^https?:\/\//, "") || "Git repository"
   useEffect(() => {
     setGhost(created ? null : { name: draft.name.trim() || "new app", kind: "app", meta, status: "Not deployed yet" })
   }, [setGhost, created, draft.name, meta])
@@ -102,7 +104,7 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
     ? `You can’t add resources to ${environment.name}.`
     : !draft.name.trim()
       ? "Give it a name to deploy."
-      : !draft.branch.trim()
+      : !draft.ref.trim()
         ? "Enter a branch to deploy."
         : mode === "git" && gitUrlKind(draft.url) === "unknown"
           ? "Enter the repository’s address: https://… or git@host:owner/repo.git."
@@ -140,7 +142,7 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
           kind: "app",
           name,
           slug: null,
-          placement: draft.server === "auto" ? {} : { server_id: draft.server },
+          placement: draft.server_id === "auto" ? {} : { server_id: draft.server_id },
           spec: { source, ports },
         }),
     })
@@ -156,22 +158,33 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
     installation: repo?.installationId,
     repository: repo?.full_name,
     url: mode === "git" ? draft.url.trim() : null,
-    ref: draft.branch.trim(),
-    context: context(draft.root),
+    ref: draft.ref.trim(),
+    context: contextOf(draft.context),
     dockerfile: draft.dockerfile.trim(),
     builder: draft.builder,
-    build_command: draft.buildCommand.trim(),
-    start_command: draft.startCommand.trim(),
-    server: draft.server === "auto" ? null : draft.server,
-    auto_deploy: mode === "github" ? String(draft.autoDeploy) : null,
+    build_command: draft.build_command.trim(),
+    start_command: draft.start_command.trim(),
+    server: draft.server_id === "auto" ? null : draft.server_id,
+    auto_deploy: mode === "github" ? String(draft.auto_deploy) : null,
     },
     { note: variables ? "Pasted variables don’t carry over. Add them under Settings → Variables after creating." : null },
   )
 
   const rootField = (
-    <FormField label="Folder to build from" description="The folder with the app, starting from the top of the repository. Leave empty for the whole repository." error={errorAt(flow.state.fieldErrors, "source/context")}>
-      <TextInput mono value={draft.root} onValueChange={(value: string) => set({ root: value })} placeholder="/" spellCheck={false} autoCapitalize="off" name="root-directory" />
-    </FormField>
+    <form.AppField name="context">
+      {(field) => (
+        <field.Text
+          label="Folder to build from"
+          description="The folder with the app, starting from the top of the repository. Leave empty for the whole repository."
+          error={errorAt(flow.state.fieldErrors, "source/context")}
+          mono
+          placeholder="/"
+          spellCheck={false}
+          autoCapitalize="off"
+          name="root-directory"
+        />
+      )}
+    </form.AppField>
   )
   const problemCodes = detection?.status === "done" ? detection.result.problems.map((problem) => problem.code) : []
   const rootProblem = problemCodes.some((code) => ["nothing_to_build", "build_context_missing", "dockerfile_missing", "railpack_failed"].includes(code))
@@ -186,33 +199,40 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
           name={draft.name}
           onName={(value) => {
             setNameTouched(true)
-            set({ name: value })
+            form.setFieldValue("name", value)
           }}
           nameError={nameError}
           placeholder={mode === "github" ? "docs" : "api"}
         >
-          <FormField label="Branch">
-            <TextInput mono value={draft.branch} onValueChange={(value: string) => set({ branch: value })} spellCheck={false} autoCapitalize="off" name="branch" />
-          </FormField>
+          <form.AppField name="ref">{(field) => <field.Text label="Branch" mono spellCheck={false} autoCapitalize="off" name="branch" />}</form.AppField>
           <EnvironmentSelect environments={ctx.environments} current={environment} onSelect={ctx.switchEnvironment} />
         </StepHead>
 
         {mode === "git" ? (
-          <FormField label="Repository URL" description="HTTPS addresses are read right away. SSH ones need a deploy key, which you generate in the app’s settings after creating it." error={errorAt(flow.state.fieldErrors, "source/url")}>
-            <TextInput
-              mono
-              value={draft.url}
-              onValueChange={(value: string) => {
+          <form.AppField
+            name="url"
+            listeners={{
+              onChange: ({ value }) => {
+                if (nameTouched) return
                 const base = nameFromUrl(value)
-                set({ url: value, ...(nameTouched ? {} : { name: base ? freeName(base, taken) : "" }) })
-              }}
-              placeholder="https://git.example.com/acme/api.git"
-              spellCheck={false}
-              autoCapitalize="off"
-              name="repository-url"
-              data-add-autofocus=""
-            />
-          </FormField>
+                form.setFieldValue("name", base ? freeName(base, taken) : "")
+              },
+            }}
+          >
+            {(field) => (
+              <field.Text
+                label="Repository URL"
+                description="HTTPS addresses are read right away. SSH ones need a deploy key, which you generate in the app’s settings after creating it."
+                error={errorAt(flow.state.fieldErrors, "source/url")}
+                mono
+                placeholder="https://git.example.com/acme/api.git"
+                spellCheck={false}
+                autoCapitalize="off"
+                name="repository-url"
+                data-add-autofocus=""
+              />
+            )}
+          </form.AppField>
         ) : null}
 
         {ssh ? (
@@ -230,59 +250,68 @@ export function BuildStep({ ctx, mode, repo }: { ctx: StepContext; mode: "github
             </div>
           </section>
         ) : (
-          <DetectCard detection={detection} branch={draft.branch.trim()} onRetry={retry} fix={rootProblem ? rootField : undefined} />
+          <DetectCard detection={detection} branch={draft.ref.trim()} onRetry={retry} fix={rootProblem ? rootField : undefined} />
         )}
         </fieldset>
 
         <div className={styles.folds}>
         <fieldset className={styles.group} disabled={created}>
-        <Fold title="Build and start" summary={<BuildSummary root={draft.root} builder={draft.builder} />}>
+        <Fold title="Build and start" summary={<BuildSummary root={draft.context} builder={draft.builder} />}>
           {rootField}
-          <FormField label="Build with" description="Automatic uses the Dockerfile when there is one, otherwise Railpack." error={errorAt(flow.state.fieldErrors, "source/builder")}>
-            <Segmented
-              aria-label="Build with"
-              value={draft.builder}
-              onValueChange={(next: string | null) => next && set({ builder: next as Builder })}
-              options={[
-                { value: "auto", label: "Automatic" },
-                { value: "dockerfile", label: "Dockerfile" },
-                { value: "railpack", label: "Railpack" },
-              ]}
-            />
-          </FormField>
+          <form.AppField name="builder">
+            {(field) => (
+              <field.Segments
+                label="Build with"
+                description="Automatic uses the Dockerfile when there is one, otherwise Railpack."
+                error={errorAt(flow.state.fieldErrors, "source/builder")}
+                options={[
+                  { value: "auto", label: "Automatic" },
+                  { value: "dockerfile", label: "Dockerfile" },
+                  { value: "railpack", label: "Railpack" },
+                ]}
+              />
+            )}
+          </form.AppField>
           {draft.builder !== "railpack" ? (
-            <FormField label="Dockerfile" description="Its path, starting from the folder to build from." error={errorAt(flow.state.fieldErrors, "source/dockerfile")}>
-              <TextInput mono value={draft.dockerfile} onValueChange={(value: string) => set({ dockerfile: value })} spellCheck={false} autoCapitalize="off" name="dockerfile" />
-            </FormField>
+            <form.AppField name="dockerfile">
+              {(field) => (
+                <field.Text
+                  label="Dockerfile"
+                  description="Its path, starting from the folder to build from."
+                  error={errorAt(flow.state.fieldErrors, "source/dockerfile")}
+                  mono
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  name="dockerfile"
+                />
+              )}
+            </form.AppField>
           ) : null}
           {draft.builder !== "dockerfile" ? (
             <div className={styles.pair}>
-              <FormField label="Build command" description="Railpack only. Leave empty to detect it.">
-                <TextInput mono value={draft.buildCommand} onValueChange={(value: string) => set({ buildCommand: value })} placeholder="pnpm build" spellCheck={false} autoCapitalize="off" name="build-command" />
-              </FormField>
-              <FormField label="Start command" description="Railpack only. Leave empty to detect it.">
-                <TextInput mono value={draft.startCommand} onValueChange={(value: string) => set({ startCommand: value })} placeholder="pnpm start" spellCheck={false} autoCapitalize="off" name="start-command" />
-              </FormField>
+              <form.AppField name="build_command">
+                {(field) => <field.Text label="Build command" description="Railpack only. Leave empty to detect it." mono placeholder="pnpm build" spellCheck={false} autoCapitalize="off" name="build-command" />}
+              </form.AppField>
+              <form.AppField name="start_command">
+                {(field) => <field.Text label="Start command" description="Railpack only. Leave empty to detect it." mono placeholder="pnpm start" spellCheck={false} autoCapitalize="off" name="start-command" />}
+              </form.AppField>
             </div>
           ) : null}
         </Fold>
         </fieldset>
         <fieldset className={styles.group} disabled={created && !varsEditable}>
-          <VariablesFold value={draft.variables} onChange={(value) => set({ variables: value })} canWrite={ctx.can.envWrite} open={varsEditable} />
+          <VariablesFold value={draft.variables} onChange={(value) => form.setFieldValue("variables", value)} canWrite={ctx.can.envWrite} open={varsEditable} />
         </fieldset>
         <fieldset className={styles.group} disabled={created}>
-          <ServerFold value={draft.server} onChange={(value) => set({ server: value })} error={errorAt(flow.state.fieldErrors, "placement/server_id")} />
+          <ServerFold value={draft.server_id} onChange={(value) => form.setFieldValue("server_id", value)} error={errorAt(flow.state.fieldErrors, "placement/server_id")} />
         </fieldset>
         </div>
         <fieldset className={styles.group} disabled={created}>
         {mode === "github" ? (
           <div className={styles.switchRow}>
-            <SwitchField
-              label={`Deploy on every push to ${draft.branch.trim() || "the branch"}`}
-              description="Commits with [skip deploy] in the message don’t deploy."
-              checked={draft.autoDeploy}
-              onCheckedChange={(checked: boolean) => set({ autoDeploy: checked })}
-            />
+            <form.AppField name="auto_deploy">
+              {(field) => <field.Switch label={`Deploy on every push to ${draft.ref.trim() || "the branch"}`} description="Commits with [skip deploy] in the message don’t deploy." />}
+            </form.AppField>
           </div>
         ) : null}
         </fieldset>

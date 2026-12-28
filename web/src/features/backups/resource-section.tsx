@@ -1,11 +1,10 @@
-"use client"
-
-import Link from "next/link"
+import { Link } from "@/components/ui/link"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
 import type { Resource } from "@/lib/api/types"
-import { apiKey, useApi, useNow } from "@/lib/data"
+import { apiKey, useApi } from "@/lib/data"
 import { plural } from "@/lib/format"
+import { useNow } from "@/lib/clock"
 import { backupRoutes, healthByResource, healthLine, type BackupList, type PolicyList } from "./model"
 import { canBackUp } from "./schedules"
 import styles from "./backups.module.css"
@@ -22,7 +21,7 @@ export function ResourceBackupsSettings({ resource, canRead, level }: { resource
       <div className={styles.stack}>
         <p className={styles.muted}>{!policies.data ? "Loading…" : items.length === 0 ? "No schedules yet." : `${plural(items.length, "schedule")}, ${active} running on a schedule.`}</p>
         <p>
-          <Link className="link" href={backupRoutes.resource(resource.id)}>
+          <Link className="link" {...backupRoutes.resource(resource.id)}>
             Manage backups of {resource.name}
           </Link>
         </p>
@@ -43,7 +42,7 @@ export function ResourceBackupsCard({ resource, canRead }: { resource: Resource;
       id="backups"
       title="Backups"
       actions={
-        <Link className="link muted" href={backupRoutes.resource(resource.id)}>
+        <Link className="link muted" {...backupRoutes.resource(resource.id)}>
           View all
         </Link>
       }

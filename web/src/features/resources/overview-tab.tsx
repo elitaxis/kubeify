@@ -1,7 +1,5 @@
-"use client"
-
-import Link from "next/link"
 import { useState, type ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { Copyable, Ref } from "@/components/ui/copyable"
@@ -23,8 +21,9 @@ import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ContainerList, ContainerView, DatabaseView, Deployment, DomainList, ExposureResult } from "@/lib/api/types"
-import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
+import { invalidate, useApi, usePolling } from "@/lib/data"
 import { formatRelative } from "@/lib/format"
+import { useNow } from "@/lib/clock"
 import {
   AGENT_OFFLINE,
   agentConnected,
@@ -151,7 +150,7 @@ function ActiveDeploy({ deployment, now }: { deployment: Deployment; now: number
       title={`Deploy #${deployment.number}`}
       description={<Status tone={status.tone} label={status.label} detail={`${formatDuration(deploymentDuration(deployment, now))} elapsed`} />}
       actions={
-        <Link href={links.deployment(resource.id, deployment.id)} className="link">
+        <Link {...links.deployment(resource.id, deployment.id)} className="link">
           View deploy log
         </Link>
       }
@@ -181,7 +180,7 @@ function CurrentRelease({ deployment, now }: { deployment: Deployment | undefine
           {first ? (
             perms.can("deploy:create") ? "Choose Deploy to review the settings and start the first version." : "Someone with permission to deploy can start the first version."
           ) : (
-            <>Check <Link className="link" href={links.tab(resource.id, "deployments")}>Deployments</Link> for the latest result.</>
+            <>Check <Link className="link" {...links.tab(resource.id, "deployments")}>Deployments</Link> for the latest result.</>
           )}
         </p>
       </Section>
@@ -201,13 +200,13 @@ function CurrentRelease({ deployment, now }: { deployment: Deployment | undefine
       id="current-deploy"
       title="Running version"
       actions={
-        <Link href={links.tab(resource.id, "deployments")} className="link muted">
+        <Link {...links.tab(resource.id, "deployments")} className="link muted">
           All deployments
         </Link>
       }
     >
       <p className={styles.later}>
-        <Link href={links.deployment(resource.id, deployment.id)} className="link">#{deployment.number}</Link>
+        <Link {...links.deployment(resource.id, deployment.id)} className="link">#{deployment.number}</Link>
         {" · "}{deployPast(deployment)} by {actor(deployment)} · {formatRelative(deployment.finished_at ?? deployment.created_at, now)}
       </p>
       <div className={styles.after}>
@@ -450,7 +449,7 @@ function Networking() {
       <DetailList items={items} termWidth="8.5rem" />
       {showAccess ? (
         <div className={styles.after}>
-          <Link className="link" href={links.tab(resource.id, "domains")}>
+          <Link className="link" {...links.tab(resource.id, "domains")}>
             {reach.kind === "private" && perms.can("domain:manage") ? "Set up a public address" : "View domains"}
           </Link>
         </div>

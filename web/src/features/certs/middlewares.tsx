@@ -1,12 +1,12 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
 import { useState } from "react"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, NumberField, SelectInput, SwitchField, TextInput, CodeEditor } from "@/components/ui/forms"
+import { SelectInput } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { announce } from "@/components/ui/announce"
@@ -126,129 +126,147 @@ export function OrgMiddlewares({ orgId, canManage }: { orgId: string; canManage:
   )
 }
 
+type MiddlewareForm = MiddlewareDraft & { users: UserDraft[] }
+
+// Where each of the API's fields is in this form (`config/address`, `basic_auth/0/username`, …).
+function errorsFor(error: unknown, kind: MiddlewareKind): Partial<Record<keyof MiddlewareForm, string>> {
+  const said: Record<string, string> = {}
+  if (error instanceof ApiError) {
+    for (const item of error.fieldErrors) {
+      const parts = item.field.split("/")
+      const key = parts[0] === "config" ? (parts[1] ?? "config") : (parts[0] ?? item.field)
+      said[key] = said[key] ? `${said[key]} ${item.message}` : item.message
+    }
+    if (error.status === 409) said.name ??= errorMessage(error)
+  }
+  for (const [key, message] of Object.entries(fieldErrors(error))) said[key] ??= message
+  return {
+    name: said.name,
+    kind: said.type,
+    description: said.description,
+    address: said.address,
+    responseHeaders: said.auth_response_headers,
+    requestHeaders: said.auth_request_headers,
+    users: said.basic_auth ?? said.users,
+    sourceRange: said.source_range,
+    request: said.request ?? (kind === "headers" ? said.config : undefined),
+    response: said.response,
+    average: kind === "rate_limit" ? (said.config ?? said.average) : undefined,
+    regex: said.regex,
+    replacement: said.replacement,
+  }
+}
+
+function startingValues(middleware: Middleware | null): MiddlewareForm {
+  return {
+    ...(middleware ? draftFrom(middleware.name, middleware.description, middleware.config) : emptyDraft()),
+    users:
+      middleware?.config.type === "basic_auth" ? (middleware.config.users ?? []).map((username) => ({ username, password: "", stored: true })) : [{ username: "", password: "", stored: false }],
+  }
+}
+
 function MiddlewareDialog({ orgId, middleware, onClose }: { orgId: string; middleware: Middleware | null; onClose: () => void }) {
-  const [d, setD] = useState<MiddlewareDraft>(middleware ? draftFrom(middleware.name, middleware.description, middleware.config) : emptyDraft())
-  const [users, setUsers] = useState<UserDraft[]>(
-    middleware?.config.type === "basic_auth" ? (middleware.config.users ?? []).map((username) => ({ username, password: "", stored: true })) : [{ username: "", password: "", stored: false }],
-  )
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const set = (patch: Partial<MiddlewareDraft>) => setD((current) => ({ ...current, ...patch }))
-  const err = (...keys: string[]) => keys.map((k) => errors[k]).find(Boolean)
+  const [defaultValues] = useState(() => startingValues(middleware))
+  const form = useAppForm({
+    defaultValues,
+    onSubmit: async ({ value: { users, ...draft } }) => {
+      const body = {
+        name: draft.name.trim(),
+        description: draft.description.trim(),
+        config: configFrom(draft),
+        basic_auth:
+          draft.kind === "basic_auth"
+            ? users.filter((u) => u.username.trim()).map((u) => ({ username: u.username.trim(), ...(u.password ? { password: u.password } : {}) }))
+            : [],
+      }
+      if (middleware) await api.put(`/middlewares/${middleware.id}`, body)
+      else await api.post(middlewaresPath(orgId), body)
+      await invalidate(middlewaresPath(orgId))
+      announce(middleware ? `Saved ${body.name}` : `Added ${body.name}`)
+    },
+  })
+  const kind = useSelector(form.store, (state) => state.values.kind)
+  const named = useSelector(form.store, (state) => state.values.name.trim() !== "")
   return (
     <TaskDialog
       open
       onOpenChange={(open) => (open ? undefined : onClose())}
       size="lg"
       title={middleware ? `Edit ${middleware.name}` : "Add access rule"}
-      description={KINDS.find((k) => k.value === d.kind)?.hint}
+      description={KINDS.find((k) => k.value === kind)?.hint}
       submitLabel={middleware ? "Save access rule" : "Add access rule"}
-      submitDisabled={!d.name.trim()}
-      onSubmit={async () => {
-        setErrors({})
-        const body = {
-          name: d.name.trim(),
-          description: d.description.trim(),
-          config: configFrom(d),
-          basic_auth:
-            d.kind === "basic_auth"
-              ? users.filter((u) => u.username.trim()).map((u) => ({ username: u.username.trim(), ...(u.password ? { password: u.password } : {}) }))
-              : [],
-        }
-        try {
-          if (middleware) await api.put(`/middlewares/${middleware.id}`, body)
-          else await api.post(middlewaresPath(orgId), body)
-          await invalidate(middlewaresPath(orgId))
-          announce(middleware ? `Saved ${body.name}` : `Added ${body.name}`)
-        } catch (caught) {
-          // `config/address` → `config.address`-ish keys the fields below read.
-          const byField: Record<string, string> = {}
-          if (caught instanceof ApiError) {
-            for (const item of caught.fieldErrors) {
-              const parts = item.field.split("/")
-              const key = parts[0] === "config" ? (parts[1] ?? "config") : (parts[0] ?? item.field)
-              byField[key] = byField[key] ? `${byField[key]} ${item.message}` : item.message
-            }
-            if (caught.status === 409) byField.name ??= errorMessage(caught)
-          }
-          const plain = fieldErrors(caught)
-          for (const [k, v] of Object.entries(plain)) byField[k] ??= v
-          setErrors(byField)
-          if (Object.keys(byField).length > 0) return { refused: caught }
-          throw caught
-        }
-      }}
+      submitDisabled={!named}
+      onSubmit={() => submitDialog(form, { errorsFor: (error) => errorsFor(error, form.state.values.kind) })}
     >
       <div className={resourceStyles.formPair}>
-        <FormField label="Name" error={err("name")} description="Lowercase letters, digits and dashes.">
-          <TextInput mono value={d.name} onValueChange={(name: string) => set({ name })} spellCheck={false} autoCapitalize="off" autoFocus={!middleware} placeholder="tinyauth" name="middleware-name" />
-        </FormField>
-        <FormField label="Type" error={err("type")} description={middleware ? "Fixed once created." : undefined}>
-          <SelectInput
-            aria-label="Type"
-            value={d.kind}
-            disabled={Boolean(middleware)}
-            onValueChange={(kind) => setD((current) => ({ ...emptyDraft((kind as MiddlewareKind | null) ?? "forward_auth"), name: current.name, description: current.description }))}
-            options={KINDS.map((k) => ({ value: k.value, label: k.label }))}
-          />
-        </FormField>
+        <form.AppField name="name">
+          {(field) => <field.Text label="Name" description="Lowercase letters, digits and dashes." mono spellCheck={false} autoCapitalize="off" autoFocus={!middleware} placeholder="tinyauth" name="middleware-name" />}
+        </form.AppField>
+        <form.AppField name="kind">
+          {(field) => (
+            <field.Box label="Type" description={middleware ? "Fixed once created." : undefined}>
+              <SelectInput
+                aria-label="Type"
+                value={field.state.value}
+                disabled={Boolean(middleware)}
+                onValueChange={(next) => {
+                  // Another type starts empty; the name and description stay.
+                  const { name, description, users } = form.state.values
+                  form.reset({ ...emptyDraft((next as MiddlewareKind | null) ?? "forward_auth"), name, description, users }, { keepDefaultValues: true })
+                }}
+                options={KINDS.map((k) => ({ value: k.value, label: k.label }))}
+              />
+            </field.Box>
+          )}
+        </form.AppField>
       </div>
-      <FormField label="Description (optional)" error={err("description")}>
-        <TextInput value={d.description} onValueChange={(description: string) => set({ description })} placeholder="TinyAuth for internal tools" />
-      </FormField>
-      {d.kind === "forward_auth" ? (
+      <form.AppField name="description">{(field) => <field.Text label="Description (optional)" placeholder="TinyAuth for internal tools" />}</form.AppField>
+      {kind === "forward_auth" ? (
         <>
-          <FormField
-            label="Sign-in service address"
-            error={err("address")}
-            description="Where the service answers, over HTTPS at a public name, like https://auth.example.com/api/auth/traefik for TinyAuth. Internal addresses aren’t allowed. The service receives the original address and the visitor’s IP address in X-Forwarded-* headers."
-          >
-            <TextInput mono value={d.address} onValueChange={(address: string) => set({ address })} spellCheck={false} placeholder="https://auth.example.com/api/auth/traefik" />
-          </FormField>
-          <FormField label="Headers passed to the app" error={err("auth_response_headers")} description="Copied from the service’s answer, one per line.">
-            <CodeEditor rows={3} value={d.responseHeaders} onChange={(e) => set({ responseHeaders: e.target.value })} spellCheck={false} />
-          </FormField>
-          <FormField label="Headers sent to the service (optional)" error={err("auth_request_headers")} description="Leave empty to send all of them.">
-            <CodeEditor rows={3} value={d.requestHeaders} onChange={(e) => set({ requestHeaders: e.target.value })} spellCheck={false} />
-          </FormField>
+          <form.AppField name="address">
+            {(field) => (
+              <field.Text
+                label="Sign-in service address"
+                description="Where the service answers, over HTTPS at a public name, like https://auth.example.com/api/auth/traefik for TinyAuth. Internal addresses aren’t allowed. The service receives the original address and the visitor’s IP address in X-Forwarded-* headers."
+                mono
+                spellCheck={false}
+                placeholder="https://auth.example.com/api/auth/traefik"
+              />
+            )}
+          </form.AppField>
+          <form.AppField name="responseHeaders">{(field) => <field.Code label="Headers passed to the app" description="Copied from the service’s answer, one per line." rows={3} spellCheck={false} />}</form.AppField>
+          <form.AppField name="requestHeaders">{(field) => <field.Code label="Headers sent to the service (optional)" description="Leave empty to send all of them." rows={3} spellCheck={false} />}</form.AppField>
         </>
       ) : null}
-      {d.kind === "basic_auth" ? (
-        <PasswordUsers id="middleware-users" title="Users" users={users} onChange={setUsers} error={err("basic_auth", "users")} />
+      {kind === "basic_auth" ? (
+        <form.AppField name="users">
+          {(field) => <PasswordUsers id="middleware-users" title="Users" users={field.state.value} onChange={(next) => field.handleChange(next)} error={field.state.meta.errors.find((item) => typeof item === "string")} />}
+        </form.AppField>
       ) : null}
-      {d.kind === "ip_allow_list" ? (
-        <FormField label="Allowed IP addresses" error={err("source_range")} description="IP addresses or ranges like 203.0.113.0/24, one per line.">
-          <CodeEditor rows={3} value={d.sourceRange} onChange={(e) => set({ sourceRange: e.target.value })} spellCheck={false} />
-        </FormField>
+      {kind === "ip_allow_list" ? (
+        <form.AppField name="sourceRange">{(field) => <field.Code label="Allowed IP addresses" description="IP addresses or ranges like 203.0.113.0/24, one per line." rows={3} spellCheck={false} />}</form.AppField>
       ) : null}
-      {d.kind === "headers" ? (
+      {kind === "headers" ? (
         <>
-          <FormField label="Request headers" error={err("request", "config")} description="Name: value, one per line. An empty value removes the header.">
-            <CodeEditor rows={3} value={d.request} onChange={(e) => set({ request: e.target.value })} spellCheck={false} />
-          </FormField>
-          <FormField label="Response headers" error={err("response")}>
-            <CodeEditor rows={3} value={d.response} onChange={(e) => set({ response: e.target.value })} spellCheck={false} />
-          </FormField>
+          <form.AppField name="request">{(field) => <field.Code label="Request headers" description="Name: value, one per line. An empty value removes the header." rows={3} spellCheck={false} />}</form.AppField>
+          <form.AppField name="response">{(field) => <field.Code label="Response headers" rows={3} spellCheck={false} />}</form.AppField>
         </>
       ) : null}
-      {d.kind === "rate_limit" ? (
+      {kind === "rate_limit" ? (
         <div className={resourceStyles.formPair}>
-          <FormField label="Requests per second" error={err("config", "average")}>
-            <NumberField value={d.average} onValueChange={(average: number | null) => set({ average })} min={1} max={100000} format={{ useGrouping: false }} />
-          </FormField>
-          <FormField label="Short bursts up to">
-            <NumberField value={d.burst} onValueChange={(burst: number | null) => set({ burst })} min={1} max={100000} format={{ useGrouping: false }} />
-          </FormField>
+          <form.AppField name="average">{(field) => <field.Number label="Requests per second" min={1} max={100000} format={{ useGrouping: false }} />}</form.AppField>
+          <form.AppField name="burst">{(field) => <field.Number label="Short bursts up to" min={1} max={100000} format={{ useGrouping: false }} />}</form.AppField>
         </div>
       ) : null}
-      {d.kind === "redirect_regex" ? (
+      {kind === "redirect_regex" ? (
         <>
-          <FormField label="Match (regular expression)" error={err("regex")} description="Checked against the full URL, like ^https://old\.example\.com/(.*)">
-            <TextInput mono value={d.regex} onValueChange={(regex: string) => set({ regex })} spellCheck={false} />
-          </FormField>
-          <FormField label="Redirect to" error={err("replacement")} description="Use ${1} for the part matched in brackets, like https://example.com/${1}">
-            <TextInput mono value={d.replacement} onValueChange={(replacement: string) => set({ replacement })} spellCheck={false} />
-          </FormField>
-          <SwitchField label="Permanent" description="Tells browsers and search engines the move is permanent." checked={d.permanent} onCheckedChange={(permanent: boolean) => set({ permanent })} />
+          <form.AppField name="regex">
+            {(field) => <field.Text label="Match (regular expression)" description="Checked against the full URL, like ^https://old\.example\.com/(.*)" mono spellCheck={false} />}
+          </form.AppField>
+          <form.AppField name="replacement">
+            {(field) => <field.Text label="Redirect to" description="Use ${1} for the part matched in brackets, like https://example.com/${1}" mono spellCheck={false} />}
+          </form.AppField>
+          <form.AppField name="permanent">{(field) => <field.Switch label="Permanent" description="Tells browsers and search engines the move is permanent." />}</form.AppField>
         </>
       ) : null}
     </TaskDialog>

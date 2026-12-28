@@ -1,5 +1,3 @@
-"use client"
-
 import { useMemo } from "react"
 import type { GithubApp, GithubInstallation, GithubRepositoryView, ItemList } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, useApiMany, usePolling } from "@/lib/data"

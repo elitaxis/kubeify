@@ -1,7 +1,4 @@
-"use client"
-
-import type { Route } from "next"
-import { useRouter, useSearchParams } from "next/navigation"
+import { useNavigate, useSearch } from "@tanstack/react-router"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
@@ -13,10 +10,11 @@ import { Status } from "@/components/ui/status"
 import { LoadError } from "@/features/shared/load-error"
 import { ApiError } from "@/lib/api"
 import type { Server } from "@/lib/api/types"
-import { useApi, useNow, usePolling } from "@/lib/data"
+import { useApi, usePolling } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
 import shared from "@/features/shared/screens.module.css"
+import { useNow } from "@/lib/clock"
 import { MANAGE_REASON, useServerAccess } from "./access"
 import { addServerPurpose, requestAddServer, useAddServerIntent, type AddServerOptions } from "./add-intent"
 import { AddServerDialog } from "./add-server-dialog"
@@ -37,8 +35,8 @@ export function isForbidden(error: unknown): boolean {
 export function ServersScreen() {
   const { canManage } = useServerAccess()
   const permissionsLoaded = Boolean(useWorkspace().permissions.data)
-  const router = useRouter()
-  const linkedPurpose = addServerPurpose(useSearchParams().get("add"))
+  const navigate = useNavigate()
+  const linkedPurpose = addServerPurpose(useSearch({ from: "/_app/servers/" }).add)
   const [view, setView] = useState<"current" | "removed">("current")
   const [query, setQuery] = useState("")
   const [adding, setAdding] = useState(false)
@@ -53,13 +51,13 @@ export function ServersScreen() {
     }, []),
     canManage,
   )
-  // `?add=1` (addServerHref) opens the dialog once and leaves the page's plain address in its place.
+  // `?add=1` (addServerLink) opens the dialog once and leaves the page's plain address in its place.
   useEffect(() => {
     // Before the org is known the permissions aren't even requested, so wait for their answer, not just "not loading".
     if (!linkedPurpose || !permissionsLoaded) return
     if (canManage) requestAddServer({ purpose: linkedPurpose })
-    router.replace("/servers" as Route, { scroll: false })
-  }, [linkedPurpose, permissionsLoaded, canManage, router])
+    navigate({ to: "/servers", replace: true, resetScroll: false })
+  }, [linkedPurpose, permissionsLoaded, canManage, navigate])
   const openAdd = () => {
     setAddPurpose("apps")
     setAdding(true)

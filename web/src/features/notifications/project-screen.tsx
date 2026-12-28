@@ -1,12 +1,10 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
+import { useSelector } from "@tanstack/react-form"
 import { useMemo, useState } from "react"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { TaskDialog } from "@/components/ui/dialog"
-import { FormField, RadioField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -16,8 +14,9 @@ import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import type { CatalogueView, ChannelList, ChannelView, NotificationRule, NotificationRules, NotificationSeverity, ProjectDetail } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
+import { linkTo } from "@/lib/links"
 import { EventPicker } from "./event-picker"
-import { CATALOG_KEY, compress, expand, kindLabels, notificationsHref, severityLabel, severityOptions, summarize } from "./model"
+import { CATALOG_KEY, compress, expand, kindLabels, notificationsLink, severityLabel, severityOptions, summarize } from "./model"
 import styles from "./notifications.module.css"
 
 export function ProjectNotificationsScreen({ projectId }: { projectId: string }) {
@@ -26,7 +25,7 @@ export function ProjectNotificationsScreen({ projectId }: { projectId: string })
   const rules = useApi<NotificationRules>(`/projects/${projectId}/notification-rules`)
   const channels = useApi<ChannelList>(project ? `/orgs/${project.org_id}/notification-channels` : null)
   const catalogue = useApi<CatalogueView>(CATALOG_KEY)
-  const trail = [{ label: "Projects", href: "/projects" as Route }, ...(project ? [{ label: project.name, href: `/projects/${project.id}` as Route }] : [])]
+  const trail = [{ label: "Projects", link: linkTo({ to: "/projects" }) }, ...(project ? [{ label: project.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }) }] : [])]
 
   if (detail.error && !detail.data) {
     const missing = detail.error instanceof ApiError && detail.error.status === 404
@@ -46,7 +45,7 @@ export function ProjectNotificationsScreen({ projectId }: { projectId: string })
         description={
           <>
             Each channel follows the{" "}
-            <Link href={notificationsHref} className="link">
+            <Link {...notificationsLink} className="link">
               organization’s defaults
             </Link>{" "}
             unless this project chooses differently.
@@ -58,7 +57,7 @@ export function ProjectNotificationsScreen({ projectId }: { projectId: string })
         ) : !rules.data || !channels.data || !catalogue.data ? (
           <SkeletonLines lines={4} label="Loading notification rules…" />
         ) : channels.data.channels.length === 0 ? (
-          <p className={styles.summary}>The organization has no channels yet. Add one in <Link href={notificationsHref} className="link">Settings</Link>.</p>
+          <p className={styles.summary}>The organization has no channels yet. Add one in <Link {...notificationsLink} className="link">Settings</Link>.</p>
         ) : (
           <ProjectRules projectId={projectId} rules={rules.data} channels={channels.data.channels} catalogue={catalogue.data} />
         )}
@@ -147,10 +146,18 @@ function ProjectRuleDialog({
   onClose: () => void
   onSave: (choice: Choice, events: string[], severity: NotificationSeverity) => Promise<void>
 }) {
-  const [choice, setChoice] = useState<Choice>(own ? (own.events.length === 0 ? "none" : "custom") : "default")
-  const [kinds, setKinds] = useState<Set<string>>(() => expand(own?.events.length ? own.events : (fallback?.events ?? []), catalogue))
-  const [severity, setSeverity] = useState<NotificationSeverity>(own?.min_severity ?? fallback?.min_severity ?? "info")
+  // Kept from when it opened: the lists behind it are read again meanwhile.
+  const [defaultValues] = useState(() => ({
+    choice: (own ? (own.events.length === 0 ? "none" : "custom") : "default") as Choice,
+    events: expand(own?.events.length ? own.events : (fallback?.events ?? []), catalogue),
+    min_severity: own?.min_severity ?? fallback?.min_severity ?? ("info" as NotificationSeverity),
+  }))
   const projectKinds = catalogue.kinds.filter((k) => ["deploy", "approval", "backup"].includes(k.group))
+  const form = useAppForm({
+    defaultValues,
+    onSubmit: ({ value }) => onSave(value.choice, compress(value.events, catalogue, projectKinds), value.min_severity),
+  })
+  const { choice, events } = useSelector(form.store, (state) => state.values)
   return (
     <TaskDialog
       open
@@ -158,28 +165,30 @@ function ProjectRuleDialog({
       size="lg"
       title={`Events from this project to ${channel.name}`}
       submitLabel="Save"
-      submitDisabled={choice === "custom" && kinds.size === 0}
-      onSubmit={async () => {
-        await onSave(choice, compress(kinds, catalogue, projectKinds), severity)
-      }}
+      submitDisabled={choice === "custom" && events.size === 0}
+      onSubmit={() => submitDialog(form)}
     >
-      <RadioField
-        label="What this project sends"
-        name="project-rule-choice"
-        value={choice}
-        onValueChange={(value) => setChoice(value as Choice)}
-        options={[
-          { value: "default", label: "Follow the organization", description: fallback ? summarize(fallback.events, catalogue) : "The organization sends nothing here." },
-          { value: "custom", label: "Choose for this project" },
-          { value: "none", label: "Nothing from this project" },
-        ]}
-      />
+      <form.AppField name="choice">
+        {(field) => (
+          <field.Radio
+            label="What this project sends"
+            name="project-rule-choice"
+            options={[
+              { value: "default", label: "Follow the organization", description: fallback ? summarize(fallback.events, catalogue) : "The organization sends nothing here." },
+              { value: "custom", label: "Choose for this project" },
+              { value: "none", label: "Nothing from this project" },
+            ]}
+          />
+        )}
+      </form.AppField>
       {choice === "custom" ? (
         <>
-          <EventPicker catalogue={catalogue} value={kinds} onChange={setKinds} available={projectKinds} label="Events from this project" />
-          <FormField label="Minimum severity" description="Less serious events are left out.">
-            <SelectInput name="project-rule-severity" options={severityOptions} value={severity} onValueChange={(value) => setSeverity((value ?? "info") as NotificationSeverity)} />
-          </FormField>
+          <form.AppField name="events">
+            {(field) => <EventPicker catalogue={catalogue} value={field.state.value} onChange={(next) => field.handleChange(() => next)} available={projectKinds} label="Events from this project" />}
+          </form.AppField>
+          <form.AppField name="min_severity">
+            {(field) => <field.Select label="Minimum severity" description="Less serious events are left out." name="project-rule-severity" options={severityOptions} fallback="info" />}
+          </form.AppField>
         </>
       ) : null}
     </TaskDialog>

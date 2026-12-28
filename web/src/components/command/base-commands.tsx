@@ -1,5 +1,3 @@
-"use client"
-
 import { Monitor, Moon, Palette, PanelLeftClose, PanelLeftOpen, Sun } from "lucide-react"
 import { useMemo } from "react"
 import { navItems } from "@/components/shell/nav-items"
@@ -7,6 +5,7 @@ import { SIDEBAR_KEY, toggleSidebar, useSidebarCollapsed } from "@/components/sh
 import { colorScheme } from "@/components/theme/color-scheme"
 import { useSingleKeyShortcuts } from "@/components/theme/shortcut-keys-switch"
 import { useIsPhone } from "@/lib/media"
+import { linkTo } from "@/lib/links"
 import { useRegisterCommands, type PaletteGroup } from "./registry"
 
 const themeIcons = { light: Sun, dark: Moon, system: Monitor } as const
@@ -22,9 +21,9 @@ export function BaseCommands() {
       order: 0,
       commands: navItems.map((item) => ({
         kind: "link",
-        id: `nav:${item.href}`,
+        id: `nav:${item.to}`,
         label: item.label,
-        href: item.href,
+        link: linkTo({ to: item.to }),
         icon: item.icon,
         keywords: item.keywords,
         keys: keys ? ["G", item.chord === "," ? "," : item.chord.toUpperCase()] : undefined,

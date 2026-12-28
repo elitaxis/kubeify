@@ -26,7 +26,7 @@
 //!    receiver caps deliveries itself at GitHub's 25 MB).
 //!
 //! Paths outside `/api` that no route matches are the dashboard's
-//! ([`ui`], the web app's static export), when it is installed.
+//! ([`ui`], the web app's static build), when it is installed.
 
 pub mod origin;
 pub mod rate_limit;

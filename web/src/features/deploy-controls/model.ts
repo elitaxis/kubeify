@@ -1,22 +1,22 @@
-import type { Route } from "next"
 import type { Tone } from "@/components/ui/status"
 import { apiFetch, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { Deployment, DeploymentRequest, RuntimePolicy, Weekday } from "@/lib/api/types"
+import { linkTo, type AppLink } from "@/lib/links"
 import { formatQuota, quotaDimensions } from "./quota-units"
 
-export const approvalsHref = "/projects/approvals" as Route
+export const approvalsLink = linkTo({ to: "/projects/approvals" })
 
-export function requestHref(id: string): Route {
-  return `/projects/approvals/${id}` as Route
+export function requestLink(id: string): AppLink {
+  return linkTo({ to: "/projects/approvals/$requestId", params: { requestId: id } })
 }
 
-export function environmentSettingsHref(projectId: string, environmentId: string, tab?: "controls" | "previews"): Route {
-  return `/projects/${projectId}/environments/${environmentId}${tab === "previews" ? "?tab=previews" : ""}` as Route
+export function environmentSettingsLink(projectId: string, environmentId: string, tab?: "controls" | "previews"): AppLink {
+  return linkTo({ to: "/projects/$projectId/environments/$environmentId", params: { projectId, environmentId }, search: { tab: tab === "previews" ? tab : undefined } })
 }
 
-export function projectPolicyHref(projectId: string): Route {
-  return `/projects/${projectId}/policy` as Route
+export function projectPolicyLink(projectId: string): AppLink {
+  return linkTo({ to: "/projects/$projectId/policy", params: { projectId } })
 }
 
 export type TriggerOutcome = { kind: "deployment"; deployment: Deployment } | { kind: "request"; request: DeploymentRequest }

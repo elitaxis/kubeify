@@ -1,31 +1,30 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { useState } from "react"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
-import type { Route } from "next"
-import { useState } from "react"
+import { saveForm, showFieldErrors, useAppForm } from "@/components/ui/app-form"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
 import { ConfirmDialog } from "@/components/ui/dialog"
-import { FormField, LabelsInput, NumberField, Segmented, SwitchField, TextInput } from "@/components/ui/forms"
+import { LabelsInput, Segmented } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { announce } from "@/components/ui/announce"
-import { startSave } from "@/components/ui/save-result"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { fieldErrors } from "@/lib/api/messages"
 import type { MeshSettings, UpdateMeshSettings } from "@/lib/api/types"
 import { setCached, useApi } from "@/lib/data"
 import { formatRelative, formatTimestamp } from "@/lib/format"
 import styles from "@/features/shared/screens.module.css"
+import { linkTo } from "@/lib/links"
 import instanceStyles from "./instance.module.css"
 import { WriteOnly } from "./write-only"
 
-const trail = [{ label: "Settings", href: "/settings" as Route }]
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
 
 const HOUR = 3600
 const DAY = 86_400
@@ -69,21 +68,63 @@ function sameTags(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((tag, index) => tag === b[index])
 }
 
+function valuesFrom(data: MeshSettings) {
+  const interval = splitInterval(data.rotation_interval_secs)
+  return {
+    rotate: data.rotation_interval_secs > 0,
+    amount: interval.amount as number | null,
+    unit: interval.unit,
+    overlay_cidr: data.overlay_cidr ?? "",
+    tailscale_login_server: data.tailscale?.login_server ?? "",
+    tailscale_tags: data.tailscale?.tags ?? [],
+    tailscale_auth_key: "",
+  }
+}
+type NetworkValues = ReturnType<typeof valuesFrom>
+
+// Why the typed interval can't be sent.
+function intervalProblem(data: MeshSettings, { rotate, amount, unit }: NetworkValues): string | undefined {
+  if (data.provider !== "wireguard" || !rotate) return undefined
+  const range = limits[unit]
+  if (amount !== null && Number.isInteger(amount) && amount >= range.min && amount <= range.max) return undefined
+  return `Enter a whole number of ${unit} from ${range.min} to ${range.max}.`
+}
+
+function changesOf(data: MeshSettings, values: NetworkValues): UpdateMeshSettings {
+  const next: UpdateMeshSettings = {}
+  if (data.provider === "wireguard") {
+    const secs = values.rotate ? (values.amount ?? 0) * (values.unit === "days" ? DAY : HOUR) : 0
+    if (secs !== data.rotation_interval_secs) next.rotation_interval_secs = secs
+    if (!data.cidr_locked && values.overlay_cidr.trim() !== (data.overlay_cidr ?? "")) next.overlay_cidr = values.overlay_cidr.trim()
+  }
+  if (data.provider === "tailscale") {
+    if (values.tailscale_login_server.trim() !== (data.tailscale?.login_server ?? "")) next.tailscale_login_server = values.tailscale_login_server.trim()
+    if (!sameTags(values.tailscale_tags, data.tailscale?.tags ?? [])) next.tailscale_tags = values.tailscale_tags
+    if (values.tailscale_auth_key) next.tailscale_auth_key = values.tailscale_auth_key
+  }
+  return next
+}
+
+// The interval is typed as an amount and a unit, and what's wrong with Tailscale as a whole is said at its key.
+function errorsFor(error: unknown) {
+  const byField = fieldErrors(error)
+  return { ...byField, amount: byField.rotation_interval_secs, tailscale_auth_key: byField.tailscale_auth_key ?? byField.tailscale }
+}
+
 function NetworkForm({ data }: { data: MeshSettings }) {
   const wireguard = data.provider === "wireguard"
   const tailscale = data.provider === "tailscale"
-  const initial = splitInterval(data.rotation_interval_secs)
-  const [rotate, setRotate] = useState(data.rotation_interval_secs > 0)
-  const [amount, setAmount] = useState<number | null>(initial.amount)
-  const [unit, setUnit] = useState<Unit>(initial.unit)
-  const [cidr, setCidr] = useState(data.overlay_cidr ?? "")
-  const [loginServer, setLoginServer] = useState(data.tailscale?.login_server ?? "")
-  const [tags, setTags] = useState<string[]>(data.tailscale?.tags ?? [])
-  const [authKey, setAuthKey] = useState("")
   const [replacingKey, setReplacingKey] = useState(false)
   const [removingKey, setRemovingKey] = useState(false)
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const [saving, setSaving] = useState(false)
+  const form = useAppForm({
+    defaultValues: valuesFrom(data),
+    onSubmit: async ({ value }) => {
+      const next = await api.patch<MeshSettings>("/mesh", changesOf(data, value))
+      setCached("/mesh", next)
+    },
+  })
+  const values = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
 
   if (data.provider === "none") {
     return (
@@ -93,28 +134,9 @@ function NetworkForm({ data }: { data: MeshSettings }) {
     )
   }
 
-  const changes = (): UpdateMeshSettings | { error: string } => {
-    const next: UpdateMeshSettings = {}
-    if (wireguard) {
-      let secs = 0
-      if (rotate) {
-        const range = limits[unit]
-        if (amount === null || !Number.isInteger(amount) || amount < range.min || amount > range.max) return { error: `Enter a whole number of ${unit} from ${range.min} to ${range.max}.` }
-        secs = amount * (unit === "days" ? DAY : HOUR)
-      }
-      if (secs !== data.rotation_interval_secs) next.rotation_interval_secs = secs
-      if (!data.cidr_locked && cidr.trim() !== (data.overlay_cidr ?? "")) next.overlay_cidr = cidr.trim()
-    }
-    if (tailscale) {
-      if (loginServer.trim() !== (data.tailscale?.login_server ?? "")) next.tailscale_login_server = loginServer.trim()
-      if (!sameTags(tags, data.tailscale?.tags ?? [])) next.tailscale_tags = tags
-      if (authKey) next.tailscale_auth_key = authKey
-    }
-    return next
-  }
-
-  const pending = changes()
-  const dirty = "error" in pending || Object.keys(pending).length > 0
+  const problem = intervalProblem(data, values)
+  const dirty = Boolean(problem) || Object.keys(changesOf(data, values)).length > 0
+  const save = saveForm(form, { errorsFor, note: "Servers pick up the change within seconds." })
 
   const providerItems: DetailItem[] = [
     { term: "Provider", value: providerNames[data.provider] ?? data.provider },
@@ -131,27 +153,10 @@ function NetworkForm({ data }: { data: MeshSettings }) {
 
   return (
     <form
-      onSubmit={async (event) => {
+      onSubmit={(event) => {
+        if (!problem) return save(event)
         event.preventDefault()
-        setErrors({})
-        const body = changes()
-        if ("error" in body) {
-          setErrors({ rotation_interval_secs: body.error })
-          return
-        }
-        const attempt = startSave(event)
-        setSaving(true)
-        try {
-          const next = await api.patch<MeshSettings>("/mesh", body)
-          setCached("/mesh", next)
-          attempt.saved("Servers pick up the change within seconds.")
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          setErrors(byField)
-          attempt.failed(errorMessage(caught), byField)
-        } finally {
-          setSaving(false)
-        }
+        showFieldErrors(form, { amount: problem })
       }}
     >
       {data.control_endpoint_public ? (
@@ -177,9 +182,11 @@ function NetworkForm({ data }: { data: MeshSettings }) {
             </div>
           ) : (
             <div className={styles.form}>
-              <FormField label="Address range" description="A private IPv4 range from /16 to /26. It locks once the first server joins." error={errors.overlay_cidr}>
-                <TextInput name="overlay-cidr" mono spellCheck={false} autoCapitalize="off" required value={cidr} onValueChange={(value: string) => setCidr(value)} />
-              </FormField>
+              <form.AppField name="overlay_cidr">
+                {(field) => (
+                  <field.Text label="Address range" description="A private IPv4 range from /16 to /26. It locks once the first server joins." name="overlay-cidr" mono spellCheck={false} autoCapitalize="off" required />
+                )}
+              </form.AppField>
             </div>
           )}
         </Section>
@@ -188,21 +195,27 @@ function NetworkForm({ data }: { data: MeshSettings }) {
       {wireguard ? (
         <Section id="rotation" title="Key rotation" description="Servers get new WireGuard keys one at a time, without dropping connections." layout="aside">
           <div className={styles.form}>
-            <SwitchField label="Rotate keys automatically" checked={rotate} onCheckedChange={(checked: boolean) => setRotate(checked)} />
-            {rotate ? (
+            <form.AppField name="rotate">{(field) => <field.Switch label="Rotate keys automatically" />}</form.AppField>
+            {values.rotate ? (
               <div className={instanceStyles.interval}>
-                <FormField label="Every" error={errors.rotation_interval_secs}>
-                  <NumberField name="rotation-interval" value={amount} onValueChange={(value: number | null) => setAmount(value)} min={limits[unit].min} max={limits[unit].max} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-                </FormField>
-                <Segmented
-                  aria-label="Interval unit"
-                  value={unit}
-                  onValueChange={(value) => setUnit(value === "hours" ? "hours" : "days")}
-                  options={[
-                    { value: "days", label: "Days" },
-                    { value: "hours", label: "Hours" },
-                  ]}
-                />
+                <form.AppField name="amount">
+                  {(field) => (
+                    <field.Number label="Every" name="rotation-interval" min={limits[values.unit].min} max={limits[values.unit].max} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
+                  )}
+                </form.AppField>
+                <form.AppField name="unit">
+                  {(field) => (
+                    <Segmented
+                      aria-label="Interval unit"
+                      value={field.state.value}
+                      onValueChange={(value) => field.handleChange(value === "hours" ? "hours" : "days")}
+                      options={[
+                        { value: "days", label: "Days" },
+                        { value: "hours", label: "Hours" },
+                      ]}
+                    />
+                  )}
+                </form.AppField>
               </div>
             ) : (
               <p className={styles.muted}>Keys stay until you rotate a server’s key from its page.</p>
@@ -214,12 +227,27 @@ function NetworkForm({ data }: { data: MeshSettings }) {
       {tailscale ? (
         <Section id="tailscale" title="Tailscale" description="New servers join your Tailscale network with these settings." layout="aside">
           <div className={styles.form}>
-            <FormField label="Login server" description="Your Headscale URL. Leave empty for Tailscale’s own." error={errors.tailscale_login_server}>
-              <TextInput name="tailscale-login-server" type="url" mono spellCheck={false} autoCapitalize="off" placeholder="https://headscale.example.com" value={loginServer} onValueChange={(value: string) => setLoginServer(value)} />
-            </FormField>
-            <FormField label="Tags" description="Access-control tags the servers use, like tag:kubeify. Press space or Enter to add one." error={errors.tailscale_tags}>
-              <LabelsInput defaultValue={data.tailscale?.tags ?? []} onValueChange={setTags} placeholder="tag:kubeify" />
-            </FormField>
+            <form.AppField name="tailscale_login_server">
+              {(field) => (
+                <field.Text
+                  label="Login server"
+                  description="Your Headscale URL. Leave empty for Tailscale’s own."
+                  name="tailscale-login-server"
+                  type="url"
+                  mono
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  placeholder="https://headscale.example.com"
+                />
+              )}
+            </form.AppField>
+            <form.AppField name="tailscale_tags">
+              {(field) => (
+                <field.Box label="Tags" description="Access-control tags the servers use, like tag:kubeify. Press space or Enter to add one.">
+                  <LabelsInput defaultValue={data.tailscale?.tags ?? []} onValueChange={(tags) => field.handleChange(tags)} placeholder="tag:kubeify" />
+                </field.Box>
+              )}
+            </form.AppField>
             <WriteOnly
               label="Auth key"
               isSet={Boolean(data.tailscale?.auth_key_set)}
@@ -227,13 +255,17 @@ function NetworkForm({ data }: { data: MeshSettings }) {
               onEdit={() => setReplacingKey(true)}
               onRemove={() => setRemovingKey(true)}
             >
-              <FormField
-                label="Auth key"
-                description={data.tailscale?.auth_key_set ? "Replaces the stored key when you save." : "Stored encrypted. It’s never shown again."}
-                error={errors.tailscale_auth_key ?? errors.tailscale}
-              >
-                <TextInput type="password" name="tailscale-auth-key" autoComplete="new-password" value={authKey} onValueChange={(value: string) => setAuthKey(value)} />
-              </FormField>
+              <form.AppField name="tailscale_auth_key">
+                {(field) => (
+                  <field.Text
+                    label="Auth key"
+                    description={data.tailscale?.auth_key_set ? "Replaces the stored key when you save." : "Stored encrypted. It’s never shown again."}
+                    type="password"
+                    name="tailscale-auth-key"
+                    autoComplete="new-password"
+                  />
+                )}
+              </form.AppField>
             </WriteOnly>
             <ConfirmDialog
               open={removingKey}

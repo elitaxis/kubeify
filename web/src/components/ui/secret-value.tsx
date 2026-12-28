@@ -1,5 +1,3 @@
-"use client"
-
 import { Check, Copy, Eye, EyeOff } from "lucide-react"
 import { useEffect, useId, useState } from "react"
 import { Button } from "./button"

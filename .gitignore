@@ -4,16 +4,16 @@
 **/*.rs.bk
 *.pdb
 
-# Node / Next.js (web/)
+# Node (web/)
 node_modules/
 .pnpm-store/
-.next/
 out/
-web/.next/
 web/out/
+web/dist/
+web/src/routeTree.release.gen.ts
+web/.tanstack/
 web/build/
 *.tsbuildinfo
-next-env.d.ts
 .turbo/
 .vercel/
 npm-debug.log*

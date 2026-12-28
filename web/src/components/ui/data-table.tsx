@@ -1,10 +1,9 @@
-"use client"
-
-import { createVirtualizer } from "@ui-sdk/core"
+import { createSortedRowModel, rowSortingFeature, tableFeatures, useTable, type ColumnDef, type RowData } from "@tanstack/react-table"
+import { useVirtualizer } from "@tanstack/react-virtual"
 import { ArrowDown, ArrowUp, ChevronRight } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
+import { useCallback, useLayoutEffect, useMemo, useRef, type CSSProperties, type ReactNode } from "react"
+import type { AppLink } from "@/lib/links"
+import { Link } from "./link"
 import { Skeleton } from "./skeleton"
 import styles from "./data-table.module.css"
 
@@ -13,6 +12,7 @@ export interface Column<T> {
   // Empty for a column of row actions; it's announced as "Actions".
   header: string
   cell: (row: T) => ReactNode
+  // Only from the row: rows are sorted again when they change, not when this function does.
   sortValue?: (row: T) => string | number
   align?: "start" | "end"
   mono?: boolean
@@ -38,7 +38,7 @@ export interface DataTableProps<T> {
   footer?: ReactNode
   dense?: boolean
   // Makes each row open a page: the first cell becomes a link that covers the row.
-  rowHref?: (row: T) => Route | undefined
+  rowLink?: (row: T) => AppLink | undefined
   // Makes each row open something in place (a drawer, a dialog): the first cell becomes a button.
   onRowSelect?: (row: T) => void
   // The row whose details are open beside the table (marked and announced as current).
@@ -69,26 +69,21 @@ export function StackedCell({
 
 const ROW_HEIGHT = 45
 const DENSE_ROW_HEIGHT = 37
-const noopSubscribe = () => () => {}
-const emptyItems: readonly never[] = []
+const features = tableFeatures({ rowSortingFeature, sortedRowModel: createSortedRowModel() })
 
-// The virtualizer reads rows lazily; the source is updated after each sort, outside render.
-function tableVirtualizer<T>(rowKey: (row: T) => string, rowHeight: number) {
-  let rows: readonly T[] = []
-  const source = { set: (next: readonly T[]) => void (rows = next) }
-  const virtual = createVirtualizer({
-    count: () => rows.length,
-    estimate: () => rowHeight,
-    key: (index) => {
-      const row = rows[index]
-      return row === undefined ? String(index) : rowKey(row)
-    },
-    overscan: 8,
-  })
-  return { virtual, source }
+const compare = (x: string | number, y: string | number) => (typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true }))
+
+// TanStack Table sorts the rows; what a column looks like stays in `Column`, which this component draws itself.
+function toColumnDef<T extends RowData>({ key, sortValue }: Column<T>): ColumnDef<typeof features, T> {
+  return {
+    id: key,
+    accessorFn: sortValue ?? (() => null),
+    enableSorting: sortValue !== undefined,
+    sortFn: sortValue ? (a, b) => compare(sortValue(a.original), sortValue(b.original)) : undefined,
+  }
 }
 
-export function DataTable<T>({
+export function DataTable<T extends RowData>({
   label,
   columns,
   rows,
@@ -100,31 +95,38 @@ export function DataTable<T>({
   height,
   footer,
   dense = false,
-  rowHref,
+  rowLink,
   onRowSelect,
   selectedKey,
 }: DataTableProps<T>) {
-  const [sort, setSort] = useState(defaultSort)
-  const sorted = useMemo(() => {
-    const column = columns.find((c) => c.key === sort?.key)
-    if (!sort || !column?.sortValue) return rows
-    const value = column.sortValue
-    const factor = sort.direction === "ascending" ? 1 : -1
-    return [...rows].sort((a, b) => {
-      const x = value(a)
-      const y = value(b)
-      return (typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true })) * factor
-    })
-  }, [rows, columns, sort])
+  const table = useTable({
+    features,
+    columns: useMemo(() => columns.map((column) => toColumnDef(column)), [columns]),
+    data: rows,
+    getRowId: rowKey,
+    // A header switches between ascending and descending; the rows never go back to unsorted.
+    enableSortingRemoval: false,
+    enableMultiSort: false,
+    sortDescFirst: false,
+    initialState: { sorting: defaultSort ? [{ id: defaultSort.key, desc: defaultSort.direction === "descending" }] : [] },
+  })
+  const sorted = table.getRowModel().rows
 
   const isVirtual = virtualize === true || (virtualize === "auto" && sorted.length > 50)
   const scroller = useRef<HTMLDivElement>(null)
-  const [{ virtual, source }] = useState(() => tableVirtualizer<T>(rowKey, dense ? DENSE_ROW_HEIGHT : ROW_HEIGHT))
-
-  useEffect(() => {
-    if (!isVirtual || !scroller.current) return
-    return virtual.connect(scroller.current)
-  }, [isVirtual, virtual])
+  // The same function while the rows are the same: a new one makes the virtualizer measure every row again.
+  const itemKey = useCallback((index: number) => sorted[index]?.id ?? index, [sorted])
+  // eslint-disable-next-line react-hooks/incompatible-library -- about the React Compiler, which this app doesn't use
+  const virtual = useVirtualizer({
+    count: sorted.length,
+    enabled: isVirtual,
+    getScrollElement: () => scroller.current,
+    estimateSize: () => (dense ? DENSE_ROW_HEIGHT : ROW_HEIGHT),
+    getItemKey: itemKey,
+    overscan: 8,
+    useFlushSync: false,
+  })
+  const items = isVirtual ? virtual.getVirtualItems() : []
 
   // Marks a table that's wider than its frame (its first column is then pinned) and one that's scrolled sideways.
   // Written straight to the element so resizing and scrolling never re-render the rows.
@@ -150,38 +152,19 @@ export function DataTable<T>({
     }
   }, [])
 
-  useLayoutEffect(() => {
-    source.set(sorted)
-    virtual.refresh()
-  }, [sorted, virtual, source])
-
-  const items = useSyncExternalStore(
-    isVirtual ? virtual.subscribe : noopSubscribe,
-    () => (isVirtual ? virtual.items() : emptyItems),
-    () => emptyItems,
-  )
-
-  const toggleSort = (key: string) => {
-    setSort((current) =>
-      current?.key === key
-        ? { key, direction: current.direction === "ascending" ? "descending" : "ascending" }
-        : { key, direction: "ascending" },
-    )
-  }
-
-  const visible: { row: T; index: number }[] = isVirtual
-    ? items.flatMap((item) => {
-        const row = sorted[item.index]
-        return row === undefined ? [] : [{ row, index: item.index }]
+  const visible: { id: string; row: T; index: number }[] = isVirtual
+    ? items.flatMap(({ index }) => {
+        const row = sorted[index]
+        return row === undefined ? [] : [{ id: row.id, row: row.original, index }]
       })
-    : sorted.map((row, index) => ({ row, index }))
+    : sorted.map((row, index) => ({ id: row.id, row: row.original, index }))
   const first = items[0]
   const last = items.at(-1)
   const topSpace = isVirtual && first ? first.start : 0
-  const bottomSpace = isVirtual && last ? Math.max(0, virtual.size() - (last.start + last.size)) : 0
+  const bottomSpace = isVirtual && last ? Math.max(0, virtual.getTotalSize() - last.end) : 0
   const style = height ? ({ "--table-height": height } as CSSProperties) : undefined
 
-  const linked = Boolean(rowHref || onRowSelect)
+  const linked = Boolean(rowLink || onRowSelect)
   const columnCount = columns.length + (linked ? 1 : 0)
 
   return (
@@ -200,7 +183,7 @@ export function DataTable<T>({
           <thead>
             <tr aria-rowindex={isVirtual ? 1 : undefined}>
               {columns.map((column) => {
-                const active = sort?.key === column.key
+                const order = table.getColumn(column.key)?.getIsSorted() || undefined
                 return (
                   <th
                     key={column.key}
@@ -209,12 +192,12 @@ export function DataTable<T>({
                     data-align={column.align}
                     data-optional={column.hideOnNarrow || undefined}
                     style={column.width ? { width: column.width } : undefined}
-                    aria-sort={active ? sort.direction : undefined}
+                    aria-sort={order && (order === "asc" ? "ascending" : "descending")}
                   >
                     {column.sortValue ? (
-                      <button type="button" className={styles.sort} data-active={active || undefined} onClick={() => toggleSort(column.key)}>
+                      <button type="button" className={styles.sort} data-active={order ? true : undefined} onClick={() => table.getColumn(column.key)?.toggleSorting()}>
                         {column.header}
-                        {active && sort.direction === "descending" ? <ArrowDown aria-hidden="true" /> : <ArrowUp aria-hidden="true" />}
+                        {order === "desc" ? <ArrowDown aria-hidden="true" /> : <ArrowUp aria-hidden="true" />}
                       </button>
                     ) : column.header ? (
                       column.header
@@ -256,13 +239,12 @@ export function DataTable<T>({
                     <td colSpan={columnCount} style={{ height: topSpace }} />
                   </tr>
                 ) : null}
-                {visible.map(({ row, index }) => {
-                  const href = rowHref?.(row)
-                  const selectable = !href && onRowSelect !== undefined
-                  const key = rowKey(row)
+                {visible.map(({ id: key, row, index }) => {
+                  const link = rowLink?.(row)
+                  const selectable = !link && onRowSelect !== undefined
                   const selected = selectedKey !== undefined && selectedKey === key
                   return (
-                    <tr key={key} className={styles.row} data-linked={href || selectable ? "" : undefined} data-selected={selected || undefined} aria-rowindex={isVirtual ? index + 2 : undefined}>
+                    <tr key={key} className={styles.row} data-linked={link || selectable ? "" : undefined} data-selected={selected || undefined} aria-rowindex={isVirtual ? index + 2 : undefined}>
                       {columns.map((column, columnIndex) => {
                         const Cell = columnIndex === 0 ? "th" : "td"
                         const content = column.cell(row)
@@ -276,8 +258,8 @@ export function DataTable<T>({
                             data-muted={column.muted || undefined}
                             data-optional={column.hideOnNarrow || undefined}
                           >
-                            {columnIndex === 0 && href ? (
-                              <Link href={href} className={styles.rowLink} data-row-link="" data-row-key={key} aria-current={selected ? "true" : undefined}>
+                            {columnIndex === 0 && link ? (
+                              <Link {...link} className={styles.rowLink} data-row-link="" data-row-key={key} current={selected ? "true" : undefined}>
                                 {content}
                               </Link>
                             ) : columnIndex === 0 && selectable ? (
@@ -299,7 +281,7 @@ export function DataTable<T>({
                       })}
                       {linked ? (
                         <td className={`${styles.td} ${styles.chevron}`} data-optional="">
-                          {href || selectable ? <ChevronRight aria-hidden="true" /> : null}
+                          {link || selectable ? <ChevronRight aria-hidden="true" /> : null}
                         </td>
                       ) : null}
                     </tr>

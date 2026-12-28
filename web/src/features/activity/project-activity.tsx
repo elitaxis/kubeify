@@ -1,9 +1,6 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
-import { usePathname, useRouter, useSearchParams } from "next/navigation"
+import { useNavigate, useSearch } from "@tanstack/react-router"
 import { useMemo, useState } from "react"
+import { Link } from "@/components/ui/link"
 import { ActivityFeed } from "@/components/ui/activity"
 import { Button } from "@/components/ui/button"
 import { Notice } from "@/components/ui/notice"
@@ -16,10 +13,12 @@ import { LoadError } from "@/features/shared/load-error"
 import { apiFetch, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ActivityItem, ActivityPage, Environment, Project, ProjectDetail } from "@/lib/api/types"
-import { apiKey, useApi, useNow, usePolling } from "@/lib/data"
+import { apiKey, useApi, usePolling } from "@/lib/data"
 import { useSession } from "@/lib/session"
 import { usePermissions } from "@/lib/workspace"
-import { activityDays, activityHref, actorOptions, kindOptions, type ActivityKind, type ActorFilter } from "./model"
+import { linkTo } from "@/lib/links"
+import { useNow } from "@/lib/clock"
+import { activityDays, activityLink, actorOptions, kindOptions, type ActivityKind, type ActorFilter } from "./model"
 import styles from "./activity.module.css"
 
 const PAGE_SIZE = 50
@@ -54,7 +53,7 @@ export function ActivityPreview({
       title={title}
       actions={
         page.data?.items.length ? (
-          <Link href={activityHref(project.id)} className="link muted">
+          <Link {...activityLink(project.id)} className="link muted">
             View all
           </Link>
         ) : undefined
@@ -79,21 +78,20 @@ interface Filters {
   actor: ActorFilter | ""
 }
 
-function readFilters(search: URLSearchParams | null): Filters {
-  const kind = search?.get("kind") ?? ""
-  const actor = search?.get("actor") ?? ""
+function readFilters(search: { kind?: string; actor?: string; environment?: string }): Filters {
+  const kind = search.kind ?? ""
+  const actor = search.actor ?? ""
   return {
     kind: kindOptions.some((option) => option.value === kind) ? (kind as ActivityKind) : "",
-    environment: search?.get("environment") ?? "",
+    environment: search.environment ?? "",
     actor: actorOptions.some((option) => option.value === actor) ? (actor as ActorFilter) : "",
   }
 }
 
 // One project's feed: deploys, approvals, configuration, domains and certificates, backups. Filters live in the URL.
 export function ProjectActivityScreen({ projectId }: { projectId: string }) {
-  const router = useRouter()
-  const pathname = usePathname()
-  const search = useSearchParams()
+  const navigate = useNavigate()
+  const search = useSearch({ from: "/_app/projects/$projectId/activity" })
   const { state } = useSession()
   const me = state.status === "signed-in" ? state.user.id : undefined
   const detail = useApi<ProjectDetail>(`/projects/${projectId}`)
@@ -123,11 +121,7 @@ export function ProjectActivityScreen({ projectId }: { projectId: string }) {
   const days = useDays(items, projectId, environments)
 
   const setFilter = (name: keyof Filters, value: string) => {
-    const next = new URLSearchParams(search?.toString())
-    if (value) next.set(name, value)
-    else next.delete(name)
-    const qs = next.toString()
-    router.replace(`${pathname}${qs ? `?${qs}` : ""}` as Route, { scroll: false })
+    navigate({ ...activityLink(projectId, { ...search, [name]: value || undefined }), replace: true, resetScroll: false })
   }
 
   const showOlder = async () => {
@@ -143,7 +137,7 @@ export function ProjectActivityScreen({ projectId }: { projectId: string }) {
     }
   }
 
-  const trail = [{ label: "Projects", href: "/projects" as Route }, ...(project ? [{ label: project.name, href: `/projects/${project.id}` as Route }] : [])]
+  const trail = [{ label: "Projects", link: linkTo({ to: "/projects" }) }, ...(project ? [{ label: project.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }) }] : [])]
 
   if (detail.error && !detail.data) {
     const missing = detail.error instanceof ApiError && detail.error.status === 404
@@ -163,7 +157,7 @@ export function ProjectActivityScreen({ projectId }: { projectId: string }) {
         trail={trail}
                 actions={
           project && orgPerms.can("audit:read") ? (
-            <Link href={"/settings/audit" as Route} className="link muted">
+            <Link to="/settings/audit" className="link muted">
               Audit log
             </Link>
           ) : undefined
@@ -198,7 +192,7 @@ export function ProjectActivityScreen({ projectId }: { projectId: string }) {
           />
         </span>
         {filtered ? (
-          <Button variant="ghost" size="sm" onClick={() => router.replace(pathname as Route, { scroll: false })}>
+          <Button variant="ghost" size="sm" onClick={() => navigate({ ...activityLink(projectId), replace: true, resetScroll: false })}>
             Clear filters
           </Button>
         ) : null}

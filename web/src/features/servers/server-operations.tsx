@@ -1,8 +1,5 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
 import { useState } from "react"
+import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm } from "@/components/ui/dialog"
@@ -15,7 +12,8 @@ import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { useReauth } from "@/features/account/reauth"
 import { TerminalSession } from "@/features/operations/terminal-session"
-import { agentConnected, containerLabel, containerTone, formatBytes, resourceHref } from "@/features/resources/model"
+import { agentConnected, containerLabel, containerTone, formatBytes } from "@/features/resources/model"
+import { resourceLink } from "@/features/resources/pages"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -24,6 +22,7 @@ import { invalidate, useApi, usePolling } from "@/lib/data"
 import { formatRelative } from "@/lib/format"
 import { socketUrl } from "@/lib/stream"
 import { useWorkspace } from "@/lib/workspace"
+import { linkTo } from "@/lib/links"
 import styles from "./servers.module.css"
 
 // What each of Kubeify's containers is for, in words.
@@ -60,7 +59,7 @@ export function WorkloadsTab({ server }: { server: Server }) {
       header: "Belongs to",
       cell: (row) =>
         row.resource_id ? (
-          <Link href={resourceHref(row.resource_id)} className="link">
+          <Link {...resourceLink(row.resource_id)} className="link">
             {row.resource_slug ?? "Open"}
           </Link>
         ) : (
@@ -156,7 +155,7 @@ export function hostShellAccess(permissions: MyPermissions | undefined, instance
   return permissions.held_anywhere.includes("host_shell:open") ? "allowed" : "no-role"
 }
 
-const OPERATIONS_SETTINGS = "/settings/instance/operations#host-shell-title" as Route
+const OPERATIONS_SETTINGS = linkTo({ to: "/settings/instance/operations", hash: "host-shell-title" })
 
 export function HostShellTab({ server }: { server: Server }) {
   const { permissions, instanceAdmin } = useWorkspace()
@@ -169,7 +168,7 @@ export function HostShellTab({ server }: { server: Server }) {
   if (access === "unknown" || (canSettings && !operations.data && !operations.error)) return <SkeletonLines lines={2} label="Loading…" />
   if (operations.data && !operations.data.host_shell_enabled) {
     return (
-      <EmptyState id="host-shell-off" title="The server terminal is off" action={{ label: "Turn on the server terminal", href: OPERATIONS_SETTINGS }}>
+      <EmptyState id="host-shell-off" title="The server terminal is off" action={{ label: "Turn on the server terminal", link: OPERATIONS_SETTINGS }}>
         This Kubeify doesn’t allow administrator access to its servers.
       </EmptyState>
     )

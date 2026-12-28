@@ -63,13 +63,13 @@ release build starts from a clean runner.
 3. **images**: each image is built on a native runner for its architecture.
    - `kubeify-server` copies the exact release binary into
      `distroless/static:nonroot`, with the dashboard: the web app's static
-     export (`web/out`, precompressed) in `/usr/share/kubeify/web`. Its
-     Next.js build ID is the commit SHA (`KUBEIFY_BUILD_ID` build arg, read
-     by `web/next.config.ts`), not a random per-build value, so a commit
-     always yields the same output. There is no separate web image since
-     1.1; the manifest's `web` entry repeats the server image, because 1.1
-     refuses a manifest without one (`cargo xtask release-manifest`
-     defaults `--web-image` to `--server-image`).
+     build (`web/out`, precompressed) in `/usr/share/kubeify/web`. Its file
+     names are content hashes and `web/scripts/finish-build.mjs` fixes the
+     render times in the pages, so a commit always yields the same output.
+     There is no separate web image since 1.1; the manifest's `web` entry
+     repeats the server image, because 1.1 refuses a manifest without one
+     (`cargo xtask release-manifest` defaults `--web-image` to
+     `--server-image`).
    - Each image is pushed by digest, with `rewrite-timestamp` for
      reproducible layers.
 4. **publish-images** creates the multi-arch index under the version tag, then

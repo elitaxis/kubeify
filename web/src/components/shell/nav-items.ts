@@ -1,8 +1,8 @@
-import type { Route } from "next"
 import { Archive, Gauge, Hammer, MessagesSquare, PanelsTopLeft, Server, SlidersHorizontal, type LucideIcon } from "lucide-react"
+import type { StaticPath } from "@/lib/links"
 
 export interface NavItem {
-  href: Route
+  to: StaticPath
   label: string
   icon: LucideIcon
   keywords: string[]
@@ -11,16 +11,16 @@ export interface NavItem {
 }
 
 // Where signed-in people land ("/", after sign-in, the mark and the org crumb).
-export const HOME_ROUTE = "/overview" as Route
+export const HOME_ROUTE = "/overview" satisfies StaticPath
 
 export const navItems: readonly NavItem[] = [
-  { href: "/overview", label: "Overview", icon: Gauge, keywords: ["home", "dashboard", "summary", "attention", "health", "status"], chord: "o" },
-  { href: "/projects", label: "Projects", icon: PanelsTopLeft, keywords: ["apps", "environments", "deploy"], chord: "p" },
-  { href: "/servers", label: "Servers", icon: Server, keywords: ["nodes", "hosts", "machines", "cluster"], chord: "s" },
-  { href: "/builds", label: "Builds", icon: Hammer, keywords: ["build", "cache", "insights", "analytics", "buildkit", "history"], chord: "u" },
-  { href: "/backups", label: "Backups", icon: Archive, keywords: ["restore", "snapshots", "destinations"], chord: "b" },
-  { href: "/chat", label: "AI chat", icon: MessagesSquare, keywords: ["assistant", "model", "openrouter", "openai", "conversations"], chord: "c" },
-  { href: "/settings", label: "Settings", icon: SlidersHorizontal, keywords: ["preferences", "appearance", "instance"], chord: "," },
+  { to: "/overview", label: "Overview", icon: Gauge, keywords: ["home", "dashboard", "summary", "attention", "health", "status"], chord: "o" },
+  { to: "/projects", label: "Projects", icon: PanelsTopLeft, keywords: ["apps", "environments", "deploy"], chord: "p" },
+  { to: "/servers", label: "Servers", icon: Server, keywords: ["nodes", "hosts", "machines", "cluster"], chord: "s" },
+  { to: "/builds", label: "Builds", icon: Hammer, keywords: ["build", "cache", "insights", "analytics", "buildkit", "history"], chord: "u" },
+  { to: "/backups", label: "Backups", icon: Archive, keywords: ["restore", "snapshots", "destinations"], chord: "b" },
+  { to: "/chat", label: "AI chat", icon: MessagesSquare, keywords: ["assistant", "model", "openrouter", "openai", "conversations"], chord: "c" },
+  { to: "/settings", label: "Settings", icon: SlidersHorizontal, keywords: ["preferences", "appearance", "instance"], chord: "," },
 ]
 
 export function chordLabel(key: string): string {

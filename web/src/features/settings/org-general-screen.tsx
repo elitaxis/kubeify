@@ -1,51 +1,55 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
+import { useState } from "react"
+import { saveForm, useAppForm } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
-import { useRouter } from "next/navigation"
-import { useState } from "react"
 import { HOME_ROUTE } from "@/components/shell/nav-items"
 import { DestructiveConfirm } from "@/components/ui/dialog"
-import { FormField, TextInput } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import type { Org } from "@/lib/api/types"
-import { errorMessage, fieldErrors, isReason } from "@/lib/api/messages"
+import { isReason } from "@/lib/api/messages"
 import { invalidate } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
 import styles from "@/features/shared/screens.module.css"
 import { LeaveAtCloudflareConfirm, leftBehindFrom, type LeftBehind } from "@/features/cloudflare/leave-confirm"
+import { linkTo } from "@/lib/links"
 import { SettingsBody } from "./settings-body"
 
 export function OrgGeneralScreen() {
   const { org } = useWorkspace()
   return (
     <>
-      <PageHeader title="Organization" trail={[{ label: "Settings", href: "/settings" }]} />
+      <PageHeader title="Organization" trail={[{ label: "Settings", link: linkTo({ to: "/settings" }) }]} />
       <SettingsBody>{!org ? <SkeletonLines lines={4} label="Loading organization…" /> : <KeepDraft version={org.updated_at}><OrgSettings org={org} /></KeepDraft>}</SettingsBody>
     </>
   )
 }
 
 function OrgSettings({ org }: { org: Org }) {
-  const router = useRouter()
+  const navigate = useNavigate()
   const { permissions, projects, instanceAdmin } = useWorkspace()
-  const [saving, setSaving] = useState(false)
-  const [name, setName] = useState(org.name)
-  const [slug, setSlug] = useState(org.slug)
-  const [errors, setErrors] = useState<Record<string, string>>({})
+  const form = useAppForm({
+    defaultValues: { name: org.name, slug: org.slug },
+    onSubmit: async ({ value }) => {
+      await api.patch(`/orgs/${org.id}`, { name: value.name.trim(), slug: value.slug.trim() })
+      void invalidate("/orgs")
+    },
+  })
+  const { name, slug } = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
   // What Kubeify still keeps at Cloudflare for the org (one list: DNS records, rules, certificates, customer domains
   // whose removal can no longer succeed): deleting anyway leaves it there. `billed`: stuck customer domains among it.
   const [leftBehind, setLeftBehind] = useState<LeftBehind | null>(null)
   const deleted = async () => {
     notify.success(`Deleted ${org.name}`)
     await invalidate("/orgs")
-    router.replace(HOME_ROUTE)
+    navigate({ to: HOME_ROUTE, replace: true })
   }
 
   const canManage = permissions.can("org:manage")
@@ -65,32 +69,11 @@ function OrgSettings({ org }: { org: Org }) {
   return (
           <div>
             <Section id="org-details" title="Name and short name" description={canManage ? "The short name is used in web addresses and commands." : "Only organization admins can change these."} layout="aside">
-              <form
-                className={styles.form}
-                onSubmit={async (event) => {
-                  event.preventDefault()
-                  setErrors({})
-                  const attempt = startSave(event)
-                  setSaving(true)
-                  try {
-                    await api.patch(`/orgs/${org.id}`, { name: name.trim(), slug: slug.trim() })
-                    attempt.saved()
-                    await invalidate("/orgs")
-                  } catch (caught) {
-                    const byField = fieldErrors(caught)
-                    setErrors(byField)
-                    attempt.failed(errorMessage(caught), byField)
-                  } finally {
-                    setSaving(false)
-                  }
-                }}
-              >
-                <FormField label="Name" error={errors.name} disabled={!canManage}>
-                  <TextInput name="org-name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!canManage} />
-                </FormField>
-                <FormField label="Short name" error={errors.slug} disabled={!canManage}>
-                  <TextInput name="org-slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} disabled={!canManage} />
-                </FormField>
+              <form className={styles.form} onSubmit={saveForm(form)}>
+                <form.AppField name="name">{(field) => <field.Text label="Name" name="org-name" required disabled={!canManage} />}</form.AppField>
+                <form.AppField name="slug">
+                  {(field) => <field.Text label="Short name" name="org-slug" mono spellCheck={false} autoCapitalize="off" required disabled={!canManage} />}
+                </form.AppField>
                 <SaveBar canEdit={canManage} dirty={dirty} pending={saving} primary />
               </form>
             </Section>

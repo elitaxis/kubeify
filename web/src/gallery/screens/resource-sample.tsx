@@ -1,6 +1,3 @@
-"use client"
-
-import type { Route } from "next"
 import { useMemo, useState } from "react"
 import { LogViewer } from "@/components/ui/log-viewer"
 import { SkeletonLines } from "@/components/ui/skeleton"
@@ -9,8 +6,9 @@ import { DeploymentTable, DeploymentView } from "@/features/resources/deployment
 import { OverviewView } from "@/features/resources/overview-tab"
 import { ResourceFrame, ResourceProvider, type ResourceContextValue } from "@/features/resources/resource-screen"
 import type { ContainerView, Deployment, Environment, Project, Resource, Server, StageView } from "@/lib/api/types"
-import { useNow } from "@/lib/data"
 import type { Permissions } from "@/lib/workspace"
+import { useNow } from "@/lib/clock"
+import { linkTo } from "@/lib/links"
 import { deployLog, sampleLog } from "../fixtures"
 import { SampleTag } from "../sample-tag"
 
@@ -235,11 +233,11 @@ export function DeploymentSample() {
       <DeploymentView
         deployment={active}
         trail={[
-          { label: "Projects", href: "/_gallery" as Route },
-          { label: "larchwood", href: "/_gallery" as Route },
-          { label: "production", href: "/_gallery" as Route, locked: true },
-          { label: "api", href: "/_gallery/screens/resource-sample" as Route },
-          { label: "Deployments", href: "/_gallery/screens/resource-sample" as Route },
+          { label: "Projects", link: linkTo({ to: "/_gallery" }) },
+          { label: "larchwood", link: linkTo({ to: "/_gallery" }) },
+          { label: "production", link: linkTo({ to: "/_gallery" }), locked: true },
+          { label: "api", link: linkTo({ to: "/_gallery/screens/resource-sample" }) },
+          { label: "Deployments", link: linkTo({ to: "/_gallery/screens/resource-sample" }) },
         ]}
         lines={deployLog}
         logsAllowed

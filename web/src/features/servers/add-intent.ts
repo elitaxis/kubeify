@@ -1,7 +1,5 @@
-"use client"
-
-import type { Route } from "next"
 import { useEffect } from "react"
+import { linkTo, type AppLink } from "@/lib/links"
 import type { ServerPurpose } from "./model"
 
 export interface AddServerOptions {
@@ -12,11 +10,11 @@ export interface AddServerOptions {
 // A link that opens Add server on the servers page: `?add=1`, or `?add=builds` with "Dedicated build server"
 // chosen. The page opens the dialog and drops the parameter (replace), so Back returns to where the link was
 // and a reload doesn't reopen it.
-export function addServerHref(purpose?: ServerPurpose): Route {
-  return `/servers?add=${purpose === "builds" ? "builds" : "1"}` as Route
+export function addServerLink(purpose?: ServerPurpose): AppLink {
+  return linkTo({ to: "/servers", search: { add: purpose === "builds" ? "builds" : "1" } })
 }
 
-export function addServerPurpose(param: string | null): ServerPurpose | null {
+export function addServerPurpose(param: string | undefined): ServerPurpose | null {
   if (!param) return null
   return param === "builds" ? "builds" : "apps"
 }

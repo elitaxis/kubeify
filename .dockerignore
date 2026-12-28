@@ -4,7 +4,7 @@
 **/target
 **/node_modules
 dist
-web/.next
+web/out
 web/.pnpm-store
 web/test-results
 web/playwright-report

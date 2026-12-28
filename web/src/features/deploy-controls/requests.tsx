@@ -1,14 +1,12 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter } from "next/navigation"
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
 import { useMemo, useState } from "react"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { TaskDialog } from "@/components/ui/dialog"
 import { DetailList } from "@/components/ui/detail-list"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, Segmented, TextInput } from "@/components/ui/forms"
+import { Segmented } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -16,16 +14,20 @@ import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { notify } from "@/components/ui/toast"
 import { ConfigDiff, countChanges } from "@/features/resources/config-diff"
-import { deploymentHref, resourceHref, shortCommit, shortDigest } from "@/features/resources/model"
+import { shortCommit, shortDigest } from "@/features/resources/model"
+import { deploymentLink, resourceLink } from "@/features/resources/pages"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import type { DeployOrigin, DeploymentRequest, DeploymentRequestList } from "@/lib/api/types"
-import { apiKey, invalidate, useApi, useNow, usePolling } from "@/lib/data"
+import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { formatDateTime, formatRelative } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
-import { approvalsHref, cannotDecideText, decisionError, githubCommitUrl, githubWeb, requestHref, requestStatus, timeLeft } from "./model"
+import { useNow } from "@/lib/clock"
+import { addressOf, linkTo } from "@/lib/links"
+import { approvalsLink, cannotDecideText, decisionError, githubCommitUrl, githubWeb, requestLink, requestStatus, timeLeft } from "./model"
 import styles from "./requests.module.css"
 
 export function originLabel(origin: DeployOrigin | null | undefined): string | null {
@@ -103,7 +105,7 @@ export function RequestCard({ request, emphasis = false, linked = true, level = 
       const result = await api.post<DeploymentRequest>(`/deployment-requests/${request.id}/approve`, {})
       notify.success(
         result.state === "dispatched" ? "Approved. The deploy started." : result.state === "approved" ? "Approved. It starts when it can." : `Approved (${result.approvals} of ${result.required_approvals})`,
-        result.deployment_id ? { action: { label: "View deploy", href: deploymentHref(result.resource_id, result.deployment_id) } } : undefined,
+        result.deployment_id ? { action: { label: "View deploy", href: addressOf(deploymentLink(result.resource_id, result.deployment_id)) } } : undefined,
       )
       await refreshRequests(request)
     } catch (caught) {
@@ -117,7 +119,7 @@ export function RequestCard({ request, emphasis = false, linked = true, level = 
     <article className={styles.card} aria-labelledby={titleId} data-state={request.state}>
       <div className={styles.text}>
         <Heading id={titleId} className={styles.title}>
-          {linked ? <Link href={requestHref(request.id)}>{title}</Link> : title}
+          {linked ? <Link {...requestLink(request.id)}>{title}</Link> : title}
         </Heading>
         <ul className={styles.facts} aria-label="Details">
           <li>Requested by {requester(request)}</li>
@@ -177,7 +179,7 @@ export function RequestCard({ request, emphasis = false, linked = true, level = 
           </button>
         ) : null}
         {request.deployment_id ? (
-          <Link href={deploymentHref(request.resource_id, request.deployment_id)} className="link">
+          <Link {...deploymentLink(request.resource_id, request.deployment_id)} className="link">
             Open the deploy
           </Link>
         ) : null}
@@ -191,24 +193,33 @@ export function RequestCard({ request, emphasis = false, linked = true, level = 
 }
 
 function DecisionDialogs({ request, dialog, onClose }: { request: DeploymentRequest; dialog: "reject" | "cancel" | null; onClose: () => void }) {
-  const [comment, setComment] = useState("")
+  // The reason typed is kept while the dialogs are closed, and either of them takes it.
+  const form = useAppForm({
+    defaultValues: { comment: "" },
+    onSubmit: async ({ value }) => {
+      const comment = value.comment.trim()
+      if (dialog === "reject") await api.post(`/deployment-requests/${request.id}/reject`, { comment })
+      else await api.post(`/deployment-requests/${request.id}/cancel`, comment ? { reason: comment } : {})
+      announce(dialog === "reject" ? "Request rejected" : "Request cancelled")
+      form.reset()
+      await refreshRequests(request)
+    },
+  })
+  const comment = useSelector(form.store, (state) => state.values.comment)
   const [failure, setFailure] = useState<string | null>(null)
   const close = (open: boolean) => {
     if (open) return
     setFailure(null)
     onClose()
   }
-  const run = async (path: string, body: object, done: string) => {
+  const submit = async () => {
     setFailure(null)
     try {
-      await api.post(path, body)
+      return await submitDialog(form, { errorsFor: () => ({}) })
     } catch (caught) {
       setFailure(decisionError(caught))
       return false
     }
-    announce(done)
-    setComment("")
-    await refreshRequests(request)
   }
   return (
     <>
@@ -219,11 +230,9 @@ function DecisionDialogs({ request, dialog, onClose }: { request: DeploymentRequ
         description={`${requestTitle(request)}. The requester sees your reason, and nothing is deployed.`}
         submitLabel="Reject request"
         submitDisabled={!comment.trim()}
-        onSubmit={() => run(`/deployment-requests/${request.id}/reject`, { comment: comment.trim() }, "Request rejected")}
+        onSubmit={submit}
       >
-        <FormField label="Reason" description="Required.">
-          <TextInput value={comment} onValueChange={(value: string) => setComment(value)} maxLength={1000} required autoFocus />
-        </FormField>
+        <form.AppField name="comment">{(field) => <field.Text label="Reason" description="Required." maxLength={1000} required autoFocus />}</form.AppField>
         {failure ? <Notice tone="danger" title={failure} live /> : null}
       </TaskDialog>
       <TaskDialog
@@ -232,11 +241,9 @@ function DecisionDialogs({ request, dialog, onClose }: { request: DeploymentRequ
         title={`Cancel request #${request.number}?`}
         description="It stops waiting for approval and is never deployed. You can ask for a new deploy any time."
         submitLabel="Cancel the request"
-        onSubmit={() => run(`/deployment-requests/${request.id}/cancel`, comment.trim() ? { reason: comment.trim() } : {}, "Request cancelled")}
+        onSubmit={submit}
       >
-        <FormField label="Reason (optional)">
-          <TextInput value={comment} onValueChange={(value: string) => setComment(value)} maxLength={1000} />
-        </FormField>
+        <form.AppField name="comment">{(field) => <field.Text label="Reason (optional)" maxLength={1000} />}</form.AppField>
         {failure ? <Notice tone="danger" title={failure} live /> : null}
       </TaskDialog>
     </>
@@ -258,7 +265,7 @@ export function useActionableCount(): number {
 
 export function ApprovalsInboxScreen() {
   const { org } = useWorkspace()
-  const router = useRouter()
+  const navigate = useNavigate()
   const [view, setView] = useState<"mine" | "open" | "recent">("mine")
   const key = org
     ? view === "mine"
@@ -270,7 +277,7 @@ export function ApprovalsInboxScreen() {
   const items = list.data?.items ?? []
   return (
     <>
-      <PageHeader title="Approvals" trail={[{ label: "Projects", href: "/projects" as Route }]} description="Deploys and rollbacks into protected environments wait here until someone approves them." />
+      <PageHeader title="Approvals" trail={[{ label: "Projects", link: linkTo({ to: "/projects" }) }]} description="Deploys and rollbacks into protected environments wait here until someone approves them." />
       <div className={styles.stack}>
         <Segmented
           aria-label="Show"
@@ -287,7 +294,7 @@ export function ApprovalsInboxScreen() {
         ) : !list.data ? (
           <SkeletonLines lines={6} label="Loading approvals…" />
         ) : items.length === 0 ? (
-          <EmptyState id="approvals-empty" title={view === "mine" ? "Nothing needs your decision" : "No requests"} action={{ label: "Go to Projects", onAction: () => router.push("/projects" as Route) }}>
+          <EmptyState id="approvals-empty" title={view === "mine" ? "Nothing needs your decision" : "No requests"} action={{ label: "Go to Projects", onAction: () => navigate({ to: "/projects" }) }}>
             {view === "mine" ? "Requests you can approve will appear here." : "Deploys into protected environments will appear here as requests."}
           </EmptyState>
         ) : (
@@ -310,7 +317,7 @@ export function RequestScreen({ requestId }: { requestId: string }) {
   const request = detail.data
   usePolling(request && (request.state === "pending" || request.state === "approved") ? key : null, 15_000)
   const project = useApi<{ project: { id: string; name: string } }>(request ? `/projects/${request.project_id}` : null)
-  const trail = [{ label: "Projects", href: "/projects" as Route }, { label: "Approvals", href: approvalsHref }]
+  const trail = [{ label: "Projects", link: linkTo({ to: "/projects" }) }, { label: "Approvals", link: approvalsLink }]
 
   if (!request) {
     const missing = detail.error instanceof ApiError && detail.error.status === 404
@@ -339,7 +346,7 @@ export function RequestScreen({ requestId }: { requestId: string }) {
         meta={
           <>
             <span>
-              <Link href={resourceHref(request.resource_id)} className="link">
+              <Link {...resourceLink(request.resource_id)} className="link">
                 {request.resource_name}
               </Link>{" "}
               in {request.environment_name}
@@ -376,7 +383,7 @@ export function RequestScreen({ requestId }: { requestId: string }) {
               { term: "Copies", value: String(request.replicas) },
               ...(request.override_freeze ? [{ term: "Deploy freeze", value: "Asked to override it" }] : []),
               { term: request.state === "pending" ? "Expires" : "Was open until", value: formatDateTime(request.expires_at) },
-              ...(request.superseded_by ? [{ term: "Replaced by", value: <Link href={requestHref(request.superseded_by)} className="link">the newer request</Link> }] : []),
+              ...(request.superseded_by ? [{ term: "Replaced by", value: <Link {...requestLink(request.superseded_by)} className="link">the newer request</Link> }] : []),
             ]}
           />
         </Section>

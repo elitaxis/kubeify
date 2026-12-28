@@ -1,13 +1,9 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { saveForm, showFieldErrors, useAppForm } from "@/components/ui/app-form"
 import { SaveBar } from "@/components/ui/save-bar"
-import { useState } from "react"
 import { DetailList } from "@/components/ui/detail-list"
-import { FormField, NumberField } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
-import { startSave } from "@/components/ui/save-result"
 import { api } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { Server } from "@/lib/api/types"
 import { invalidate, setCached } from "@/lib/data"
 import shared from "@/features/shared/screens.module.css"
@@ -18,11 +14,19 @@ import { autoConcurrency, checkDraft, concurrencyLine, draftFrom, MAX_CONCURRENC
 // limit wait for a free slot, and the deployment says how many are ahead.
 export function BuildCapacitySection({ server, canManage }: { server: Server; canManage: boolean }) {
   const initial = draftFrom(server.build)
-  const [draft, setDraft] = useState<BuildDraft>(initial)
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const [saving, setSaving] = useState(false)
+  const form = useAppForm({
+    defaultValues: payloadOf(initial),
+    onSubmit: async ({ value }) => {
+      const next = await api.patch<Server>(`/servers/${server.id}`, { build: value })
+      setCached(`/servers/${server.id}`, next)
+      void invalidate("/servers")
+    },
+  })
+  const values = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
+  const draft: BuildDraft = { concurrency: values.concurrency, cpus: values.cpus, memoryMb: values.memory_mb }
+  const save = saveForm(form, { note: "Limits apply once no build is running on this server." })
   const cores = server.facts?.cpu_cores ?? null
-  const set = (patch: Partial<BuildDraft>) => setDraft((current) => ({ ...current, ...patch }))
   return (
     <Section
       id="server-builds"
@@ -40,43 +44,36 @@ export function BuildCapacitySection({ server, canManage }: { server: Server; ca
       />
       <form
         className={shared.form}
-        onSubmit={async (event) => {
+        onSubmit={(event) => {
           event.preventDefault()
           if (!canManage) return
-          const found = checkDraft(draft)
-          setErrors(found)
-          if (Object.keys(found).length > 0) return
-          const attempt = startSave(event)
-          setSaving(true)
-          try {
-            const next = await api.patch<Server>(`/servers/${server.id}`, { build: payloadOf(draft) })
-            setCached(`/servers/${server.id}`, next)
-            attempt.saved("Limits apply once no build is running on this server.")
-            await invalidate("/servers")
-          } catch (caught) {
-            const byField = fieldErrors(caught)
-            setErrors(byField)
-            attempt.failed(errorMessage(caught), byField)
-          } finally {
-            setSaving(false)
-          }
+          const found = Object.entries(checkDraft(draft))
+          if (found.length > 0) showFieldErrors(form, Object.fromEntries(found.map(([path, message]) => [path.replace("build/", ""), message])))
+          else void save(event)
         }}
       >
-        <FormField
-          label="Builds at once"
-          description={`Leave empty for automatic: ${autoConcurrency(cores)} for this server (half its CPU cores, 1 to 8).`}
-          error={errors["build/concurrency"] ?? errors.concurrency}
-          disabled={!canManage}
-        >
-          <NumberField value={draft.concurrency} onValueChange={(value: number | null) => set({ concurrency: value })} min={1} max={MAX_CONCURRENCY} step={1} format={{ useGrouping: false }} disabled={!canManage} />
-        </FormField>
-        <FormField label="CPU limit" description="For each build engine on this server. Leave empty for no limit." error={errors["build/cpus"] ?? errors.cpus} disabled={!canManage}>
-          <NumberField value={draft.cpus} onValueChange={(value: number | null) => set({ cpus: value })} min={0.1} step={0.001} buttonStep={0.5} unit="cores" format={{ useGrouping: false, maximumFractionDigits: 3 }} disabled={!canManage} />
-        </FormField>
-        <FormField label="Memory limit" description="For each build engine on this server. Leave empty for no limit." error={errors["build/memory_mb"] ?? errors.memory_mb} disabled={!canManage}>
-          <NumberField value={draft.memoryMb} onValueChange={(value: number | null) => set({ memoryMb: value })} min={512} step={1} buttonStep={512} unit="MB" format={{ useGrouping: false }} disabled={!canManage} />
-        </FormField>
-        <SaveBar canEdit={canManage} dirty={!sameDraft(draft, initial)} pending={saving} primary onDiscard={() => setDraft(initial)} />
+        <form.AppField name="concurrency">
+          {(field) => (
+            <field.Number
+              label="Builds at once"
+              description={`Leave empty for automatic: ${autoConcurrency(cores)} for this server (half its CPU cores, 1 to 8).`}
+              min={1}
+              max={MAX_CONCURRENCY}
+              step={1}
+              format={{ useGrouping: false }}
+              disabled={!canManage}
+            />
+          )}
+        </form.AppField>
+        <form.AppField name="cpus">
+          {(field) => (
+            <field.Number label="CPU limit" description="For each build engine on this server. Leave empty for no limit." min={0.1} step={0.001} buttonStep={0.5} unit="cores" format={{ useGrouping: false, maximumFractionDigits: 3 }} disabled={!canManage} />
+          )}
+        </form.AppField>
+        <form.AppField name="memory_mb">
+          {(field) => <field.Number label="Memory limit" description="For each build engine on this server. Leave empty for no limit." min={512} step={1} buttonStep={512} unit="MB" format={{ useGrouping: false }} disabled={!canManage} />}
+        </form.AppField>
+        <SaveBar canEdit={canManage} dirty={!sameDraft(draft, initial)} pending={saving} primary onDiscard={() => form.reset()} />
       </form>
     </Section>
   )

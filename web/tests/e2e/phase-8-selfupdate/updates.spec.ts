@@ -13,7 +13,7 @@ import { review, settledPage } from "../support/ui"
 // `deploy/test/remote-selfupdate.sh`.
 test.describe.configure({ mode: "serial" })
 
-const shots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-8")}/`
+const shots = `${path.resolve(import.meta.dirname, "../../../../docs/screenshots/phase-8")}/`
 mkdirSync(shots, { recursive: true })
 
 // Written by the backend's start (scripts/e2e-backend.mjs), so read once the suite runs.

@@ -1,11 +1,10 @@
-"use client"
-
-import { useState } from "react"
+import { useSelector } from "@tanstack/react-form"
+import { useRef, useState } from "react"
+import { clearFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
 import { Copyable } from "@/components/ui/copyable"
 import { DialogDone, TaskDialog } from "@/components/ui/dialog"
-import { FormField, NumberField, SelectInput, TextInput } from "@/components/ui/forms"
 import { WriteOnly } from "@/features/instance/write-only"
-import { api, ApiError } from "@/lib/api"
+import { api } from "@/lib/api"
 import { fieldErrors } from "@/lib/api/messages"
 import type { ChannelKind, ChannelSaved, ChannelView, NotificationChannelSettings } from "@/lib/api/types"
 import { kindOptions } from "./model"
@@ -13,41 +12,59 @@ import styles from "./notifications.module.css"
 
 type Mode = { kind: "create"; orgId: string } | { kind: "edit"; channel: ChannelView }
 
+function errorsFor(error: unknown) {
+  const { bot_token, url, webhook_url, ...rest } = fieldErrors(error)
+  return { ...rest, credential: bot_token ?? url ?? webhook_url }
+}
+
 // Adds or changes a channel. Credentials are write-only: an edit shows "Set" with Replace until the person types a new one.
 // A generated signing secret is shown once, in the dialog's result step.
 export function ChannelDialog({ mode, open, onOpenChange, onSaved }: { mode: Mode; open: boolean; onOpenChange: (open: boolean) => void; onSaved: () => void }) {
   const editing = mode.kind === "edit" ? mode.channel : null
-  const [kind, setKind] = useState<ChannelKind>(editing?.kind ?? "slack")
-  const [name, setName] = useState(editing?.name ?? "")
-  const [address, setAddress] = useState(editing?.address ?? "")
-  const [chatId, setChatId] = useState(editing?.chat_id ?? "")
-  const [secret, setSecret] = useState("")
-  const [signing, setSigning] = useState("")
   const [replacing, setReplacing] = useState(false)
-  const [rate, setRate] = useState<number | null>(editing?.rate_limit_per_minute ?? 30)
-  const [errors, setErrors] = useState<Record<string, string>>({})
   const [shownSecret, setShownSecret] = useState<string | null>(null)
-
+  const issued = useRef(false)
+  const form = useAppForm({
+    defaultValues: {
+      kind: (editing?.kind ?? "slack") as ChannelKind,
+      name: editing?.name ?? "",
+      address: editing?.address ?? "",
+      chat_id: editing?.chat_id ?? "",
+      // The bot token, webhook address or URL, by the channel's type.
+      credential: "",
+      signing_secret: "",
+      rate_limit_per_minute: (editing?.rate_limit_per_minute ?? 30) as number | null,
+    },
+    onSubmit: async ({ value }) => {
+      const body = { name: value.name.trim(), rate_limit_per_minute: value.rate_limit_per_minute, settings: settings(value) }
+      const saved = editing
+        ? await api.patch<ChannelSaved>(`/notification-channels/${editing.id}`, body)
+        : await api.post<ChannelSaved>(`/orgs/${mode.kind === "create" ? mode.orgId : ""}/notification-channels`, { kind: value.kind, ...body })
+      onSaved()
+      issued.current = Boolean(saved.signing_secret)
+      if (saved.signing_secret) setShownSecret(saved.signing_secret)
+    },
+  })
+  const kind = useSelector(form.store, (state) => state.values.kind)
   const credentialSet = Boolean(editing?.credentials_set) && !replacing
-  const err = (field: string) => errors[field] ?? errors[`settings/${field}`]
 
-  const settings = (): NotificationChannelSettings => {
+  const settings = ({ kind, address, chat_id, credential, signing_secret }: typeof form.state.values): NotificationChannelSettings => {
     switch (kind) {
       case "email":
         return address.trim() !== (editing?.address ?? "") || !editing ? { address: address.trim() } : {}
       case "slack":
       case "discord":
-        return secret ? { webhook_url: secret.trim() } : {}
+        return credential ? { webhook_url: credential.trim() } : {}
       case "telegram": {
         const s: NotificationChannelSettings = {}
-        if (secret) s.bot_token = secret.trim()
-        if (!editing || chatId.trim() !== (editing.chat_id ?? "")) s.chat_id = chatId.trim()
+        if (credential) s.bot_token = credential.trim()
+        if (!editing || chat_id.trim() !== (editing.chat_id ?? "")) s.chat_id = chat_id.trim()
         return s
       }
       case "webhook": {
         const s: NotificationChannelSettings = {}
-        if (secret) s.url = secret.trim()
-        if (signing) s.signing_secret = signing
+        if (credential) s.url = credential.trim()
+        if (signing_secret) s.signing_secret = signing_secret
         return s
       }
     }
@@ -75,28 +92,9 @@ export function ChannelDialog({ mode, open, onOpenChange, onSaved }: { mode: Mod
       submitLabel={editing ? "Save" : "Add channel"}
       footer={shownSecret ? <DialogDone /> : undefined}
       onSubmit={async () => {
-        setErrors({})
-        try {
-          const body = editing
-            ? { name: name.trim(), rate_limit_per_minute: rate, settings: settings() }
-            : { kind, name: name.trim(), rate_limit_per_minute: rate, settings: settings() }
-          const saved = editing
-            ? await api.patch<ChannelSaved>(`/notification-channels/${editing.id}`, body)
-            : await api.post<ChannelSaved>(`/orgs/${mode.kind === "create" ? mode.orgId : ""}/notification-channels`, body)
-          onSaved()
-          if (saved.signing_secret) {
-            setShownSecret(saved.signing_secret)
-            return false
-          }
-          return true
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          if (Object.keys(byField).length > 0 && caught instanceof ApiError) {
-            setErrors(byField)
-            return { refused: caught }
-          }
-          throw caught
-        }
+        const result = await submitDialog(form, { errorsFor })
+        // A generated signing secret is shown before the dialog closes.
+        return result === undefined && issued.current ? false : result
       }}
     >
       {shownSecret ? (
@@ -107,59 +105,54 @@ export function ChannelDialog({ mode, open, onOpenChange, onSaved }: { mode: Mod
       ) : (
         <>
           {!editing ? (
-            <FormField label="Type">
-              <SelectInput
-                name="channel-kind"
-                options={kindOptions}
-                value={kind}
-                onValueChange={(value) => {
-                  setKind((value ?? "slack") as ChannelKind)
-                  setSecret("")
-                  setErrors({})
-                }}
-              />
-            </FormField>
+            <form.AppField
+              name="kind"
+              listeners={{
+                onChange: () => {
+                  form.setFieldValue("credential", "")
+                  clearFieldErrors(form)
+                },
+              }}
+            >
+              {(field) => <field.Select label="Type" name="channel-kind" options={kindOptions} fallback="slack" />}
+            </form.AppField>
           ) : null}
-          <FormField label="Name" error={err("name")}>
-            <TextInput name="channel-name" required autoComplete="off" placeholder={kind === "email" ? "Ops list" : "Deploys"} value={name} onValueChange={(value: string) => setName(value)} />
-          </FormField>
+          <form.AppField name="name">{(field) => <field.Text label="Name" name="channel-name" required autoComplete="off" placeholder={kind === "email" ? "Ops list" : "Deploys"} />}</form.AppField>
           {kind === "email" ? (
-            <FormField label="Address" description="One address. Use a mailing list address to reach a team." error={err("address")}>
-              <TextInput type="email" name="channel-address" required spellCheck={false} autoCapitalize="off" value={address} onValueChange={(value: string) => setAddress(value)} />
-            </FormField>
+            <form.AppField name="address">
+              {(field) => <field.Text label="Address" description="One address. Use a mailing list address to reach a team." type="email" name="channel-address" required spellCheck={false} autoCapitalize="off" />}
+            </form.AppField>
           ) : (
             <WriteOnly label={credentialLabel} isSet={credentialSet} editing={replacing} onEdit={() => setReplacing(true)}>
-              <FormField
-                label={credentialLabel}
-                description={editing ? "Replaces the stored value when you save." : credentialHint}
-                error={err(kind === "telegram" ? "bot_token" : kind === "webhook" ? "url" : "webhook_url")}
-              >
-                <TextInput
-                  type="password"
-                  name="channel-credential"
-                  mono
-                  required={!editing}
-                  autoComplete="new-password"
-                  spellCheck={false}
-                  value={secret}
-                  onValueChange={(value: string) => setSecret(value)}
-                />
-              </FormField>
+              <form.AppField name="credential">
+                {(field) => (
+                  <field.Text
+                    label={credentialLabel}
+                    description={editing ? "Replaces the stored value when you save." : credentialHint}
+                    type="password"
+                    name="channel-credential"
+                    mono
+                    required={!editing}
+                    autoComplete="new-password"
+                    spellCheck={false}
+                  />
+                )}
+              </form.AppField>
             </WriteOnly>
           )}
           {kind === "telegram" ? (
-            <FormField label="Chat ID" description="A number like -1001234567890, or @channelname." error={err("chat_id")}>
-              <TextInput name="channel-chat" mono required spellCheck={false} value={chatId} onValueChange={(value: string) => setChatId(value)} />
-            </FormField>
+            <form.AppField name="chat_id">
+              {(field) => <field.Text label="Chat ID" description="A number like -1001234567890, or @channelname." name="channel-chat" mono required spellCheck={false} />}
+            </form.AppField>
           ) : null}
           {kind === "webhook" && !editing ? (
-            <FormField label="Signing secret" description="Leave empty and Kubeify generates one, shown once." error={err("signing_secret")}>
-              <TextInput type="password" name="channel-signing" mono autoComplete="new-password" value={signing} onValueChange={(value: string) => setSigning(value)} />
-            </FormField>
+            <form.AppField name="signing_secret">
+              {(field) => <field.Text label="Signing secret" description="Leave empty and Kubeify generates one, shown once." type="password" name="channel-signing" mono autoComplete="new-password" />}
+            </form.AppField>
           ) : null}
-          <FormField label="Messages per minute" description="Bursts above this wait for the next minute." error={err("rate_limit_per_minute")}>
-            <NumberField value={rate} onValueChange={(value: number | null) => setRate(value)} min={1} max={600} name="channel-rate" format={{ useGrouping: false }} />
-          </FormField>
+          <form.AppField name="rate_limit_per_minute">
+            {(field) => <field.Number label="Messages per minute" description="Bursts above this wait for the next minute." min={1} max={600} name="channel-rate" format={{ useGrouping: false }} />}
+          </form.AppField>
         </>
       )}
     </TaskDialog>

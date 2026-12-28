@@ -1,5 +1,3 @@
-"use client"
-
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu"
 import { MoreHorizontal } from "lucide-react"
 import { Fragment } from "react"

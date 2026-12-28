@@ -5393,3 +5393,34 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   - Council review (2026-12-27, Opus 5.6 and Astra 6.3): before it, a name
     pointing at any Kubeify server was accepted from every server, which let a
     dedicated server's administrators obtain keys for names served elsewhere.
+
+- <a id="n93"></a>**2026-12-28, D13 "Web runtime" and spec §12 (Next.js):
+  the dashboard is a TanStack Start app.** Next.js (App Router) gave way to
+  TanStack Start with Router, Query, Form, Table and Virtual. What it is did
+  not change ([n57](#n57)): static files in the server image, served by
+  `kubeify-server` with a CSP nonce per page, no Node.js in production, no
+  auth or business logic in the frontend, the same addresses. So server
+  functions, server routes and middleware, which need a running server, are
+  not used.
+  - Routes are prerendered, ids for the placeholder `_`. Pages behind
+    sign-in are prerendered as the loading placeholder; the session check
+    moved from effects to the route (`beforeLoad`).
+  - Query strings stay plain text. The router's default JSON format would
+    have changed links people share.
+  - Assets moved from `/_next/static/` to `/assets/`. `/_next/…` still
+    answers the plain-text 404 released installers look for during an
+    upgrade, so `kubeify install`'s probe stays where it is.
+  - The pages hold no render time (`web/scripts/finish-build.mjs`), so
+    images stay reproducible without a build ID; `KUBEIFY_BUILD_ID` is gone.
+  - Council review (2026-12-28, Opus 5.6 and Astra 6.3): before it, an answer
+    that began before a change could stay as the current one, a read that
+    failed while its page was closed was never tried again, a session that
+    ended during a page's first requests went unnoticed, and a server error at
+    a field went away when the field lost focus. The refresh rules are now in
+    `web/src/lib/query-rules.ts`, with unit tests. What was read is dropped
+    when a session ends. When another person takes over a tab, the page
+    reloads and the tab's drafts are deleted, so no drafts or loaded data of
+    the last one reach the next (before, they stayed). An invite or a page to
+    return to is kept, and so is what the browser remembers for everyone who
+    uses it (organization, recent commands, panel sizes). The same person
+    signing in again keeps the page.

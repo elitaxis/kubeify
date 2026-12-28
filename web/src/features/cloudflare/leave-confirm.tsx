@@ -1,5 +1,3 @@
-"use client"
-
 import type { ReactNode } from "react"
 import { DestructiveConfirm } from "@/components/ui/dialog"
 import { ApiError } from "@/lib/api"

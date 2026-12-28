@@ -1,5 +1,3 @@
-"use client"
-
 import type { KeyboardEvent } from "react"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { Status } from "@/components/ui/status"

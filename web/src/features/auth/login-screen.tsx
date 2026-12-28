@@ -1,12 +1,11 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
 import { Fingerprint } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter } from "next/navigation"
 import { useEffect, useRef, useState, type FormEvent } from "react"
+import { sendForm, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
-import { FormField, TextInput, FieldGroup } from "@/components/ui/forms"
+import { FieldGroup } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
@@ -16,58 +15,66 @@ import { useApi } from "@/lib/data"
 import { clearPendingReturn, pendingReturn, storePendingReturn, useLocationParams } from "@/lib/location"
 import { DEFAULT_ROUTE, providerReturnTo, safeReturnTo, useSession } from "@/lib/session"
 import { conditionalMediationAvailable, getPasskey, PasskeyCancelled, passkeysSupported } from "@/lib/webauthn"
+import { linkFromAddress, linkTo, type AppLink } from "@/lib/links"
 import { BarTrail, PasswordInput } from "./auth-controls"
 import { AuthHeading, FormError, authStyles as styles, useInstanceHost } from "./auth-frame"
 import { ProviderButton, startOAuth } from "./provider-button"
 
-export function mfaRoute(response: { mfa_token: string; methods: string[] }, returnTo: string): Route {
-  const query = returnTo && returnTo !== DEFAULT_ROUTE ? `?return_to=${encodeURIComponent(returnTo)}` : ""
+export function mfaLink(response: { mfa_token: string; methods: string[] }, returnTo: string): AppLink {
   const fragment = new URLSearchParams({ mfa_token: response.mfa_token, methods: response.methods.join(",") })
-  return `/login/mfa${query}#${fragment.toString()}` as Route
+  return linkTo({ to: "/login/mfa", search: returnTo && returnTo !== DEFAULT_ROUTE ? { return_to: returnTo } : {}, hash: fragment.toString() })
 }
 
 // Sends a signed-in visitor on to where they were going.
 export function useLeaveWhenSignedIn(returnTo: string, enabled = true) {
   const { state } = useSession()
-  const router = useRouter()
+  const navigate = useNavigate()
   useEffect(() => {
-    if (enabled && state.status === "signed-in") router.replace(safeReturnTo(returnTo))
-  }, [enabled, state.status, returnTo, router])
+    if (!enabled || state.status !== "signed-in") return
+    navigate({ ...linkFromAddress(safeReturnTo(returnTo)), replace: true })
+  }, [enabled, state.status, returnTo, navigate])
 }
 
 export function LoginScreen() {
-  const router = useRouter()
+  const navigate = useNavigate()
   const { refresh } = useSession()
   const { query, ready } = useLocationParams()
   const oauthError = query.get("error")
   // A failed provider sign-in comes back without the return path.
   const returnTo = safeReturnTo(query.get("return_to") ?? (oauthError ? pendingReturn() : null))
   const options = useApi<SignInOptions>("/auth/providers")
-  const [email, setEmail] = useState("")
-  const [password, setPassword] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [unverified, setUnverified] = useState(false)
   const [resent, setResent] = useState(false)
-  const [pending, setPending] = useState(false)
   const autofill = useRef<AbortController | null>(null)
   const host = useInstanceHost()
 
   useLeaveWhenSignedIn(returnTo, ready)
 
   useEffect(() => {
-    if (options.data?.setup_available) router.replace("/setup" as Route)
-  }, [options.data, router])
+    if (options.data?.setup_available) navigate({ to: "/setup", replace: true })
+  }, [options.data, navigate])
 
   const finish = async (response: SignInResponse) => {
     if ("mfa_token" in response) {
       // The second step falls back to a provider sign-in's return path; this one isn't that.
       if (returnTo === DEFAULT_ROUTE) clearPendingReturn()
-      router.push(mfaRoute(response, returnTo))
+      navigate(mfaLink(response, returnTo))
       return
     }
     await refresh()
-    router.replace(returnTo)
+    navigate({ ...linkFromAddress(returnTo), replace: true })
   }
+
+  const form = useAppForm({
+    defaultValues: { email: "", password: "" },
+    onSubmit: async ({ value }) => {
+      autofill.current?.abort()
+      await finish(await api.post<SignInResponse>("/auth/login", { email: value.email.trim(), password: value.password }))
+    },
+  })
+  // Signed in, it stays pending until the next page is there.
+  const pending = useSelector(form.store, (state) => state.isSubmitting || state.isSubmitSuccessful)
 
   // Passkeys in the email field's autofill, where the browser supports it.
   const passkeysOn = Boolean(options.data?.passkeys)
@@ -96,16 +103,13 @@ export function LoginScreen() {
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (pending) return
-    setPending(true)
     setError(null)
     setUnverified(false)
     try {
-      autofill.current?.abort()
-      await finish(await api.post<SignInResponse>("/auth/login", { email: email.trim(), password }))
+      await sendForm(form)
     } catch (caught) {
       setUnverified(caught instanceof ApiError && caught.reason === "email_not_verified")
       setError(errorMessage(caught))
-      setPending(false)
     }
   }
 
@@ -122,7 +126,7 @@ export function LoginScreen() {
   }
 
   const resend = async () => {
-    await api.post("/auth/email/resend", { email: email.trim() })
+    await api.post("/auth/email/resend", { email: form.state.values.email.trim() })
     setResent(true)
   }
 
@@ -154,37 +158,42 @@ export function LoginScreen() {
       {passwordOn ? (
         <form onSubmit={submit}>
           <FieldGroup>
-            <FormField label="Email">
-              <TextInput
-                type="email"
-                name="email"
-                placeholder="you@company.com"
-                autoComplete={passkeys ? "username webauthn" : "username"}
-                spellCheck={false}
-                autoCapitalize="off"
-                inputSize="lg"
-                required
-                value={email}
-                onValueChange={(value: string) => setEmail(value)}
-              />
-            </FormField>
-            <FormField
-              label="Password"
-              labelAside={
-                <Link href="/forgot-password" className="link">
-                  Forgot password?
-                </Link>
-              }
-            >
-              <PasswordInput
-                name="password"
-                placeholder="Enter your password"
-                autoComplete="current-password"
-                required
-                value={password}
-                onValueChange={(value: string) => setPassword(value)}
-              />
-            </FormField>
+            <form.AppField name="email">
+              {(field) => (
+                <field.Text
+                  label="Email"
+                  type="email"
+                  name="email"
+                  placeholder="you@company.com"
+                  autoComplete={passkeys ? "username webauthn" : "username"}
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  inputSize="lg"
+                  required
+                />
+              )}
+            </form.AppField>
+            <form.AppField name="password">
+              {(field) => (
+                <field.Box
+                  label="Password"
+                  labelAside={
+                    <Link to="/forgot-password" className="link">
+                      Forgot password?
+                    </Link>
+                  }
+                >
+                  <PasswordInput
+                    name="password"
+                    placeholder="Enter your password"
+                    autoComplete="current-password"
+                    required
+                    value={field.state.value}
+                    onValueChange={(value: string) => field.handleChange(value)}
+                  />
+                </field.Box>
+              )}
+            </form.AppField>
           </FieldGroup>
           <Button variant="primary" type="submit" size="lg" block className={styles.signIn} pending={pending}>
             Sign in
@@ -237,7 +246,7 @@ export function LoginScreen() {
       {canSignUp ? (
         <p className={styles.switch}>
           New here?{" "}
-          <Link href="/signup" className="link">
+          <Link to="/signup" className="link">
             Create an account
           </Link>
         </p>

@@ -1,14 +1,13 @@
-"use client"
-
-import { usePathname } from "next/navigation"
+import { useLocation } from "@tanstack/react-router"
 import { createContext, use, useMemo, type ReactNode } from "react"
 import { ResourceTabs } from "@/components/ui/resource-tabs"
 import { SubnavBody } from "@/features/shared/subnav"
 import { useWorkspace } from "@/lib/workspace"
+import { linkTo } from "@/lib/links"
 import { accountNav, currentItem, instanceSettings, orgSettings, visibleItems, type SubnavGroup } from "./nav"
 import styles from "./settings.module.css"
 
-// True when a persistent Next.js layout (SettingsShell / AccountShell) already renders the left subnav.
+// True when a layout route (SettingsShell / AccountShell) already renders the left subnav.
 const InsideSubnavContext = createContext(false)
 
 // One list for every settings page: the organization's group, then the instance's for instance admins.
@@ -46,7 +45,7 @@ export function AccountShell({ children }: { children: ReactNode }) {
 
 // The page's item tabs (Members and Roles, Security's three) around its content, when its item has them.
 function ItemTabs({ groups, children }: { groups: readonly SubnavGroup[]; children: ReactNode }) {
-  const pathname = usePathname()
+  const pathname = useLocation({ select: (location) => location.pathname })
   const current = currentItem(
     groups.flatMap((group) => group.items),
     pathname,
@@ -55,8 +54,8 @@ function ItemTabs({ groups, children }: { groups: readonly SubnavGroup[]; childr
   const tab = tabs ? currentItem(tabs, pathname) : undefined
   if (!tabs || !tab) return <div className={styles.bodyContent}>{children}</div>
   return (
-    <ResourceTabs label={current?.label ?? "Settings"} tabs={tabs.map((item) => ({ value: item.href, label: item.label, href: item.href }))} value={tab.href}>
-      {(value) => (value === tab.href ? <div className={styles.tabContent}>{children}</div> : null)}
+    <ResourceTabs label={current?.label ?? "Settings"} tabs={tabs.map((item) => ({ value: item.to, label: item.label, link: linkTo({ to: item.to }) }))} value={tab.to}>
+      {(value) => (value === tab.to ? <div className={styles.tabContent}>{children}</div> : null)}
     </ResourceTabs>
   )
 }

@@ -1,5 +1,3 @@
-"use client"
-
 import { Button as BaseButton } from "@ui-sdk/react/button"
 import type { ComponentProps, ReactNode } from "react"
 import { Hint } from "./tooltip"

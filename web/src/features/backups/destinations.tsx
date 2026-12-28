@@ -1,8 +1,8 @@
-"use client"
-
-import Link from "next/link"
-import { useSearchParams } from "next/navigation"
+import { useSelector } from "@tanstack/react-form"
+import { useSearch } from "@tanstack/react-router"
 import { useMemo, useState } from "react"
+import { showFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
@@ -10,7 +10,7 @@ import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DestructiveConfirm, DialogDone, TaskDialog } from "@/components/ui/dialog"
 import { Disclosure } from "@/components/ui/disclosure"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, NumberField, SelectInput, Segmented, SwitchField, TextInput, CodeEditor } from "@/components/ui/forms"
+import { FormField, Segmented, SwitchField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
@@ -21,9 +21,10 @@ import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { Server } from "@/lib/api/types"
-import { invalidate, useApi, useNow } from "@/lib/data"
+import { invalidate, useApi } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
+import { useNow } from "@/lib/clock"
 import { BackupsFrame } from "./frame"
 import { pathErrors, type FieldErrors } from "@/features/resources/spec-fields"
 import {
@@ -212,24 +213,25 @@ function deleteConsequences(destination: Destination): string[] {
 interface FormState {
   name: string
   kind: DestinationKind
-  serverId: string | null
+  server_id: string | null
   endpoint: string
   region: string
   bucket: string
   prefix: string
-  pathStyle: boolean
-  accessKeyId: string
-  secretAccessKey: string
-  caPem: string
+  path_style: boolean
+  access_key_id: string
+  secret_access_key: string
+  ca_pem: string
   host: string
   port: number | null
   username: string
   auth: "password" | "key"
   password: string
-  privateKey: string
-  remotePath: string
-  hostKey: string
-  localPath: string
+  private_key: string
+  path: string
+  host_key: string
+  // The directory on a server's disk, apart from the SFTP one: switching the type keeps both.
+  local_path: string
 }
 
 function initialState(destination?: Destination): FormState {
@@ -238,24 +240,24 @@ function initialState(destination?: Destination): FormState {
   return {
     name: destination?.name ?? "",
     kind: (destination?.kind as DestinationKind) ?? "s3",
-    serverId: destination?.server_id ?? null,
+    server_id: destination?.server_id ?? null,
     endpoint: text("endpoint"),
     region: text("region"),
     bucket: text("bucket"),
     prefix: text("prefix"),
-    pathStyle: config.path_style === true,
-    accessKeyId: text("access_key_id"),
-    secretAccessKey: "",
-    caPem: text("ca_pem"),
+    path_style: config.path_style === true,
+    access_key_id: text("access_key_id"),
+    secret_access_key: "",
+    ca_pem: text("ca_pem"),
     host: text("host"),
     port: typeof config.port === "number" ? config.port : 22,
     username: text("username"),
     auth: config.private_key_set === true && config.password_set !== true ? "key" : "password",
     password: "",
-    privateKey: "",
-    remotePath: text("path"),
-    hostKey: text("host_key"),
-    localPath: text("path"),
+    private_key: "",
+    path: text("path"),
+    host_key: text("host_key"),
+    local_path: text("path"),
   }
 }
 
@@ -268,10 +270,10 @@ function buildInput(state: FormState): DestinationInput {
         region: state.region.trim(),
         bucket: state.bucket.trim(),
         prefix: state.prefix.trim(),
-        path_style: state.pathStyle,
-        access_key_id: state.accessKeyId.trim(),
-        secret_access_key: state.secretAccessKey ? state.secretAccessKey : null,
-        ca_pem: state.caPem.trim() ? state.caPem : null,
+        path_style: state.path_style,
+        access_key_id: state.access_key_id.trim(),
+        secret_access_key: state.secret_access_key ? state.secret_access_key : null,
+        ca_pem: state.ca_pem.trim() ? state.ca_pem : null,
       }
     case "sftp":
       return {
@@ -279,13 +281,13 @@ function buildInput(state: FormState): DestinationInput {
         host: state.host.trim(),
         port: state.port ?? 22,
         username: state.username.trim(),
-        path: state.remotePath.trim(),
-        host_key: state.hostKey.trim() ? state.hostKey.trim() : null,
+        path: state.path.trim(),
+        host_key: state.host_key.trim() ? state.host_key.trim() : null,
         password: state.auth === "password" && state.password ? state.password : null,
-        private_key: state.auth === "key" && state.privateKey ? state.privateKey : null,
+        private_key: state.auth === "key" && state.private_key ? state.private_key : null,
       }
     case "local":
-      return { kind: "local", path: state.localPath.trim() }
+      return { kind: "local", path: state.local_path.trim() }
     case "mesh":
       return { kind: "mesh" }
   }
@@ -300,33 +302,35 @@ function localProblems(state: FormState, editing: boolean, secrets: Record<strin
       if (!/^https?:\/\/[^/\s]+\/?$/.test(state.endpoint.trim())) out.endpoint = "Use the storage address only, like https://s3.us-east-1.amazonaws.com."
       if (!state.region.trim()) out.region = "Enter the signing region (auto for R2)."
       if (!/^[a-z0-9][a-z0-9.-]{2,62}$/.test(state.bucket.trim())) out.bucket = "3–63 lowercase letters, digits, dots and dashes."
-      if (!state.accessKeyId.trim()) out.access_key_id = "Enter the access key ID."
-      if (!state.secretAccessKey && !(editing && secrets.secret_access_key_set)) out.secret_access_key = "Enter the secret access key."
+      if (!state.access_key_id.trim()) out.access_key_id = "Enter the access key ID."
+      if (!state.secret_access_key && !(editing && secrets.secret_access_key_set)) out.secret_access_key = "Enter the secret access key."
       break
     case "sftp":
       if (!state.host.trim()) out.host = "Enter the host."
       if (!state.username.trim()) out.username = "Enter the user."
-      if (!state.remotePath.trim()) out.path = "Enter the remote directory."
+      if (!state.path.trim()) out.path = "Enter the remote directory."
       if (state.auth === "password" && !state.password && !(editing && secrets.password_set)) out.password = "Enter the password, or use a private key."
-      if (state.auth === "key" && !state.privateKey && !(editing && secrets.private_key_set)) out.private_key = "Paste an unencrypted OpenSSH private key."
+      if (state.auth === "key" && !state.private_key && !(editing && secrets.private_key_set)) out.private_key = "Paste an unencrypted OpenSSH private key."
       break
     case "local":
-      if (!state.serverId) out.server_id = "Choose the server whose disk holds the backups."
-      if (!state.localPath.trim().startsWith("/")) out.path = "Use an absolute path, like /srv/backups."
+      if (!state.server_id) out.server_id = "Choose the server whose disk holds the backups."
+      if (!state.local_path.trim().startsWith("/")) out.local_path = "Use an absolute path, like /srv/backups."
       break
     case "mesh":
-      if (!state.serverId) out.server_id = "Choose the server that stores the backups."
+      if (!state.server_id) out.server_id = "Choose the server that stores the backups."
       break
   }
   return out
 }
 
-function fieldError(errors: FieldErrors, ...keys: string[]): string | undefined {
-  for (const key of keys) {
-    const hit = errors[key] ?? errors[`config/${key}`]
-    if (hit) return hit
+// The server's errors at the form's fields: `config/bucket` is the bucket, and a path is the one of the type shown.
+function serverProblems(error: unknown, kind: DestinationKind): FieldErrors {
+  const out: FieldErrors = {}
+  for (const [path, message] of Object.entries(pathErrors(error))) {
+    const name = path.replace(/^config\//, "")
+    out[name === "path" && kind === "local" ? "local_path" : name] ??= message
   }
-  return undefined
+  return out
 }
 
 export function DestinationDialog({
@@ -343,15 +347,26 @@ export function DestinationDialog({
   onClose: () => void
 }) {
   const editing = Boolean(destination)
-  const [state, setState] = useState<FormState>(() => initialState(destination))
-  const [errors, setErrors] = useState<FieldErrors>({})
+  const [defaultValues] = useState(() => initialState(destination))
   const [saved, setSaved] = useState<Destination | null>(null)
   const [replace, setReplace] = useState<Record<string, boolean>>({})
   const secrets = useMemo(() => {
     const config = (destination?.config ?? {}) as Record<string, unknown>
     return { secret_access_key_set: config.secret_access_key_set === true, password_set: config.password_set === true, private_key_set: config.private_key_set === true }
   }, [destination])
-  const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setState((current) => ({ ...current, [key]: value }))
+  const form = useAppForm({
+    defaultValues,
+    onSubmit: async ({ value }) => {
+      const config = buildInput(value)
+      const result = destination
+        ? await api.patch<Destination>(`/backup-destinations/${destination.id}`, { name: value.name.trim(), config })
+        : await api.post<Destination>(destinationsPath(scope), { name: value.name.trim(), server_id: value.kind === "local" || value.kind === "mesh" ? value.server_id : null, config })
+      await invalidate(destinationsPath(scope))
+      setSaved(result)
+    },
+  })
+  const state = useSelector(form.store, (current) => current.values)
+  const moreInvalid = useSelector(form.store, ({ fieldMeta }) => Boolean(fieldMeta.prefix?.errors.length || fieldMeta.ca_pem?.errors.length))
   const serverOptions = servers.filter((server) => !server.removed_at).map((server) => ({ value: server.id, label: server.name }))
   const kinds = (Object.keys(kindLabels) as DestinationKind[]).filter((kind) => scope.kind === "org" || kind !== "mesh" || editing)
 
@@ -376,83 +391,77 @@ export function DestinationDialog({
       title={destination ? `Edit ${destination.name}` : "Add destination"}
       description={scope.kind === "instance" ? "For Kubeify’s own backups. Choose storage that survives this machine." : "Backups are compressed and encrypted on the server before they are written here."}
       submitLabel={destination ? "Save destination" : "Add destination"}
-      onSubmit={async () => {
+      onSubmit={() => {
         const problems = localProblems(state, editing, secrets)
-        setErrors(problems)
-        if (Object.keys(problems).length) return false
-        try {
-          const config = buildInput(state)
-          const result = destination
-            ? await api.patch<Destination>(`/backup-destinations/${destination.id}`, { name: state.name.trim(), config })
-            : await api.post<Destination>(destinationsPath(scope), { name: state.name.trim(), server_id: state.kind === "local" || state.kind === "mesh" ? state.serverId : null, config })
-          await invalidate(destinationsPath(scope))
-          setSaved(result)
+        if (Object.keys(problems).length) {
+          showFieldErrors(form, problems)
           return false
-        } catch (caught) {
-          const byPath = pathErrors(caught)
-          setErrors(byPath)
-          if (Object.keys(byPath).length) return { refused: caught }
-          throw caught
         }
+        return submitDialog(form, { errorsFor: (error) => serverProblems(error, state.kind), keepOpen: true })
       }}
     >
-      <FormField label="Name" error={fieldError(errors, "name")} description="The name you choose in schedules.">
-        <TextInput value={state.name} onValueChange={(value: string) => set("name", value)} name="destination-name" placeholder="offsite-r2" autoFocus={!editing} />
-      </FormField>
-      <FormField label="Type" description={editing ? "The type can’t change. Add another destination to use a different one." : undefined}>
-        <Segmented
-          aria-label="Type"
-          value={state.kind}
-          disabled={editing}
-          onValueChange={(value) => {
-            setErrors({})
-            set("kind", value as DestinationKind)
-          }}
-          options={kinds.map((kind) => ({ value: kind, label: kindLabels[kind] }))}
-        />
-      </FormField>
+      <form.AppField name="name">{(field) => <field.Text label="Name" description="The name you choose in schedules." name="destination-name" placeholder="offsite-r2" autoFocus={!editing} />}</form.AppField>
+      <form.AppField name="kind">
+        {(field) => (
+          <field.Box label="Type" description={editing ? "The type can’t change. Add another destination to use a different one." : undefined}>
+            <Segmented
+              aria-label="Type"
+              value={field.state.value}
+              disabled={editing}
+              onValueChange={(value) => {
+                form.setErrorMap({ onSubmit: { fields: {} } })
+                field.handleChange(value as DestinationKind)
+              }}
+              options={kinds.map((kind) => ({ value: kind, label: kindLabels[kind] }))}
+            />
+          </field.Box>
+        )}
+      </form.AppField>
 
       {state.kind === "s3" ? (
         <>
           <div className={styles.formRow}>
-            <FormField label="Endpoint" error={fieldError(errors, "endpoint")} description="The address your storage provider gives you, with no folder.">
-              <TextInput mono value={state.endpoint} onValueChange={(value: string) => set("endpoint", value)} name="s3-endpoint" placeholder="https://s3.eu-central-1.amazonaws.com" spellCheck={false} />
-            </FormField>
-            <FormField label="Region" error={fieldError(errors, "region")} description="Cloudflare R2 uses auto.">
-              <TextInput mono value={state.region} onValueChange={(value: string) => set("region", value)} name="s3-region" placeholder="eu-central-1" spellCheck={false} />
-            </FormField>
+            <form.AppField name="endpoint">
+              {(field) => <field.Text label="Endpoint" description="The address your storage provider gives you, with no folder." mono name="s3-endpoint" placeholder="https://s3.eu-central-1.amazonaws.com" spellCheck={false} />}
+            </form.AppField>
+            <form.AppField name="region">{(field) => <field.Text label="Region" description="Cloudflare R2 uses auto." mono name="s3-region" placeholder="eu-central-1" spellCheck={false} />}</form.AppField>
           </div>
           <div className={styles.formRow}>
-            <FormField label="Bucket" error={fieldError(errors, "bucket")}>
-              <TextInput mono value={state.bucket} onValueChange={(value: string) => set("bucket", value)} name="s3-bucket" placeholder="larchwood-backups" spellCheck={false} />
-            </FormField>
-            <FormField label="Access key ID" error={fieldError(errors, "access_key_id")} description="Create an access key on your storage provider’s website.">
-              <TextInput mono value={state.accessKeyId} onValueChange={(value: string) => set("accessKeyId", value)} name="s3-access-key" spellCheck={false} />
-            </FormField>
+            <form.AppField name="bucket">{(field) => <field.Text label="Bucket" mono name="s3-bucket" placeholder="larchwood-backups" spellCheck={false} />}</form.AppField>
+            <form.AppField name="access_key_id">
+              {(field) => <field.Text label="Access key ID" description="Create an access key on your storage provider’s website." mono name="s3-access-key" spellCheck={false} />}
+            </form.AppField>
           </div>
-          <SecretField
-            label="Secret access key"
-            set={editing && secrets.secret_access_key_set}
-            replacing={replace.secret_access_key ?? false}
-            onReplace={() => setReplace((current) => ({ ...current, secret_access_key: true }))}
-            value={state.secretAccessKey}
-            onChange={(value) => set("secretAccessKey", value)}
-            error={fieldError(errors, "secret_access_key")}
-            name="s3-secret"
-          />
-          <Disclosure
-            title="More options"
-            summary="Folder, request style, certificate"
-            defaultOpen={Boolean(state.prefix || state.pathStyle || state.caPem)}
-            invalid={Boolean(fieldError(errors, "prefix") || fieldError(errors, "ca_pem"))}
-          >
-            <FormField label="Prefix" error={fieldError(errors, "prefix")} description="Optional folder inside the bucket.">
-              <TextInput mono value={state.prefix} onValueChange={(value: string) => set("prefix", value)} name="s3-prefix" placeholder="kubeify/" spellCheck={false} />
-            </FormField>
-            <SwitchField label="Path-style requests" description="Turn on for MinIO and most self-hosted storage." checked={state.pathStyle} onCheckedChange={(checked: boolean) => set("pathStyle", checked)} />
-            <FormField label="Extra CA certificate" error={fieldError(errors, "ca_pem")} description="Only for storage with its own private certificate authority. Paste it in PEM format.">
-              <CodeEditor rows={3} value={state.caPem} onChange={(event) => set("caPem", event.target.value)} spellCheck={false} name="s3-ca" aria-label="Extra CA certificate" placeholder="-----BEGIN CERTIFICATE-----" />
-            </FormField>
+          <form.AppField name="secret_access_key">
+            {(field) => (
+              <SecretField
+                label="Secret access key"
+                set={editing && secrets.secret_access_key_set}
+                replacing={replace.secret_access_key ?? false}
+                onReplace={() => setReplace((current) => ({ ...current, secret_access_key: true }))}
+                value={field.state.value}
+                onChange={(value) => field.handleChange(value)}
+                error={field.state.meta.errors[0]}
+                name="s3-secret"
+              />
+            )}
+          </form.AppField>
+          <Disclosure title="More options" summary="Folder, request style, certificate" defaultOpen={Boolean(state.prefix || state.path_style || state.ca_pem)} invalid={moreInvalid}>
+            <form.AppField name="prefix">{(field) => <field.Text label="Prefix" description="Optional folder inside the bucket." mono name="s3-prefix" placeholder="kubeify/" spellCheck={false} />}</form.AppField>
+            <form.AppField name="path_style">{(field) => <field.Switch label="Path-style requests" description="Turn on for MinIO and most self-hosted storage." />}</form.AppField>
+            <form.AppField name="ca_pem">
+              {(field) => (
+                <field.Code
+                  label="Extra CA certificate"
+                  description="Only for storage with its own private certificate authority. Paste it in PEM format."
+                  rows={3}
+                  spellCheck={false}
+                  name="s3-ca"
+                  aria-label="Extra CA certificate"
+                  placeholder="-----BEGIN CERTIFICATE-----"
+                />
+              )}
+            </form.AppField>
           </Disclosure>
         </>
       ) : null}
@@ -460,63 +469,68 @@ export function DestinationDialog({
       {state.kind === "sftp" ? (
         <>
           <div className={styles.formRow}>
-            <FormField label="Host" error={fieldError(errors, "host")}>
-              <TextInput mono value={state.host} onValueChange={(value: string) => set("host", value)} name="sftp-host" placeholder="backup.example.net" spellCheck={false} />
-            </FormField>
-            <FormField label="Port" error={fieldError(errors, "port")}>
-              <NumberField value={state.port} onValueChange={(value: number | null) => set("port", value)} min={1} max={65535} format={{ useGrouping: false }} />
-            </FormField>
+            <form.AppField name="host">{(field) => <field.Text label="Host" mono name="sftp-host" placeholder="backup.example.net" spellCheck={false} />}</form.AppField>
+            <form.AppField name="port">{(field) => <field.Number label="Port" min={1} max={65535} format={{ useGrouping: false }} />}</form.AppField>
           </div>
           <div className={styles.formRow}>
-            <FormField label="Username" error={fieldError(errors, "username")}>
-              <TextInput mono value={state.username} onValueChange={(value: string) => set("username", value)} name="sftp-user" spellCheck={false} />
-            </FormField>
-            <FormField label="Remote directory" error={fieldError(errors, "path")}>
-              <TextInput mono value={state.remotePath} onValueChange={(value: string) => set("remotePath", value)} name="sftp-path" placeholder="/backups/kubeify" spellCheck={false} />
-            </FormField>
+            <form.AppField name="username">{(field) => <field.Text label="Username" mono name="sftp-user" spellCheck={false} />}</form.AppField>
+            <form.AppField name="path">{(field) => <field.Text label="Remote directory" mono name="sftp-path" placeholder="/backups/kubeify" spellCheck={false} />}</form.AppField>
           </div>
-          <FormField label="Sign in with">
-            <Segmented
-              aria-label="Sign in with"
-              value={state.auth}
-              onValueChange={(value) => set("auth", value as FormState["auth"])}
-              options={[
-                { value: "password", label: "Password" },
-                { value: "key", label: "Private key" },
-              ]}
-            />
-          </FormField>
+          <form.AppField name="auth">
+            {(field) => (
+              <field.Segments
+                label="Sign in with"
+                options={[
+                  { value: "password", label: "Password" },
+                  { value: "key", label: "Private key" },
+                ]}
+              />
+            )}
+          </form.AppField>
           {state.auth === "password" ? (
-            <SecretField
-              label="Password"
-              set={editing && secrets.password_set}
-              replacing={replace.password ?? false}
-              onReplace={() => setReplace((current) => ({ ...current, password: true }))}
-              value={state.password}
-              onChange={(value) => set("password", value)}
-              error={fieldError(errors, "password")}
-              name="sftp-password"
-            />
-          ) : editing && secrets.private_key_set && !replace.private_key ? (
-            <SecretField label="Private key" set replacing={false} onReplace={() => setReplace((current) => ({ ...current, private_key: true }))} value="" onChange={() => undefined} error={fieldError(errors, "private_key")} name="sftp-key" />
+            <form.AppField name="password">
+              {(field) => (
+                <SecretField
+                  label="Password"
+                  set={editing && secrets.password_set}
+                  replacing={replace.password ?? false}
+                  onReplace={() => setReplace((current) => ({ ...current, password: true }))}
+                  value={field.state.value}
+                  onChange={(value) => field.handleChange(value)}
+                  error={field.state.meta.errors[0]}
+                  name="sftp-password"
+                />
+              )}
+            </form.AppField>
           ) : (
-            <FormField label="Private key" error={fieldError(errors, "private_key")} description="An OpenSSH private key without a passphrase. It’s never shown again after you save.">
-              <CodeEditor rows={4} value={state.privateKey} onChange={(event) => set("privateKey", event.target.value)} spellCheck={false} name="sftp-key" aria-label="Private key" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" autoComplete="off" />
-            </FormField>
+            <form.AppField name="private_key">
+              {(field) =>
+                editing && secrets.private_key_set && !replace.private_key ? (
+                  <SecretField label="Private key" set replacing={false} onReplace={() => setReplace((current) => ({ ...current, private_key: true }))} value="" onChange={() => undefined} error={field.state.meta.errors[0]} name="sftp-key" />
+                ) : (
+                  <field.Code
+                    label="Private key"
+                    description="An OpenSSH private key without a passphrase. It’s never shown again after you save."
+                    rows={4}
+                    spellCheck={false}
+                    name="sftp-key"
+                    aria-label="Private key"
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                    autoComplete="off"
+                  />
+                )
+              }
+            </form.AppField>
           )}
-          <p className={styles.note}>{state.hostKey ? "Host key pinned. Kubeify refuses the server if its key changes." : "After saving, test the connection and pin the server’s host key: Kubeify then refuses to connect if another machine answers in its place. Until then it can’t be used."}</p>
+          <p className={styles.note}>{state.host_key ? "Host key pinned. Kubeify refuses the server if its key changes." : "After saving, test the connection and pin the server’s host key: Kubeify then refuses to connect if another machine answers in its place. Until then it can’t be used."}</p>
         </>
       ) : null}
 
       {state.kind === "local" ? (
         <>
           <div className={styles.formRow}>
-            <FormField label="Server" error={fieldError(errors, "server_id")} disabled={editing}>
-              <SelectInput options={serverOptions} value={state.serverId} onValueChange={(value) => set("serverId", value)} placeholder="Choose a server" disabled={editing} />
-            </FormField>
-            <FormField label="Directory" error={fieldError(errors, "path")}>
-              <TextInput mono value={state.localPath} onValueChange={(value: string) => set("localPath", value)} name="local-path" placeholder="/srv/kubeify-backups" spellCheck={false} />
-            </FormField>
+            <form.AppField name="server_id">{(field) => <field.Select label="Server" options={serverOptions} placeholder="Choose a server" disabled={editing} />}</form.AppField>
+            <form.AppField name="local_path">{(field) => <field.Text label="Directory" mono name="local-path" placeholder="/srv/kubeify-backups" spellCheck={false} />}</form.AppField>
           </div>
           <p className={styles.note}>Only apps on that server can back up here. Use another server to keep copies that survive losing it.</p>
         </>
@@ -524,9 +538,9 @@ export function DestinationDialog({
 
       {state.kind === "mesh" ? (
         <>
-          <FormField label="Server" error={fieldError(errors, "server_id")} disabled={editing} description="This server keeps the backups and shares them only over the private network.">
-            <SelectInput options={serverOptions} value={state.serverId} onValueChange={(value) => set("serverId", value)} placeholder="Choose a server" disabled={editing} />
-          </FormField>
+          <form.AppField name="server_id">
+            {(field) => <field.Select label="Server" description="This server keeps the backups and shares them only over the private network." options={serverOptions} placeholder="Choose a server" disabled={editing} />}
+          </form.AppField>
         </>
       ) : null}
     </TaskDialog>
@@ -645,7 +659,7 @@ export function TestDialog({
           {privateRefused && instanceAdmin ? (
             <p className={styles.note}>
               Private addresses are refused unless a Kubeify admin allows them:{" "}
-              <Link className="link" href={backupRoutes.privateEndpoints} onClick={onClose}>
+              <Link className="link" {...backupRoutes.privateEndpoints} onClick={onClose}>
                 Private addresses
               </Link>
               .
@@ -706,7 +720,7 @@ export function NoDestinationNotice({ canManage }: { canManage: boolean }) {
       title="No destination yet."
       action={
         canManage ? (
-          <Link className="link" href={`${backupRoutes.destinations}?new=1` as typeof backupRoutes.destinations}>
+          <Link className="link" {...backupRoutes.addDestination}>
             Add destination
           </Link>
         ) : undefined
@@ -719,8 +733,8 @@ export function NoDestinationNotice({ canManage }: { canManage: boolean }) {
 
 export function DestinationsScreen() {
   const { org, permissions, instanceAdmin } = useWorkspace()
-  const search = useSearchParams()
-  const [adding, setAdding] = useState(search.get("new") === "1")
+  const search = useSearch({ from: "/_app/backups/destinations" })
+  const [adding, setAdding] = useState(search.new === "1")
   const canManage = permissions.can("provider:manage")
   const list = useDestinations(org ? { kind: "org", orgId: org.id } : null)
   // With no destination yet the empty state holds the only "Add destination".

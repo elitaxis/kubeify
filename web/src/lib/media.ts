@@ -1,5 +1,3 @@
-"use client"
-
 import { useSyncExternalStore } from "react"
 
 // The shell's phone breakpoint, the same one the CSS uses (56.25rem, 900px).

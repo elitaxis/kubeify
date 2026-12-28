@@ -1,5 +1,4 @@
-"use client"
-
+import type { ReactElement } from "react"
 import { DeploymentScreen, DeploymentsTab } from "./deployments-tab"
 import { DomainsTab } from "./domains-tab"
 import { EnvironmentTab } from "./environment-tab"
@@ -12,8 +11,7 @@ import { TerminalTab } from "./terminal-tab"
 import { PageHeader } from "@/components/ui/page-header"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { LoadError } from "@/features/shared/load-error"
-import type { Route } from "next"
-import type { ReactElement } from "react"
+import { linkTo } from "@/lib/links"
 
 const panels: Record<ResourceTab, () => ReactElement> = {
   overview: OverviewTab,
@@ -41,7 +39,7 @@ export function DeploymentPage({ resourceId, deploymentId }: { resourceId: strin
   if (!value) {
     return (
       <>
-        <PageHeader title="Deploy" trail={[{ label: "Projects", href: "/projects" as Route }]} />
+        <PageHeader title="Deploy" trail={[{ label: "Projects", link: linkTo({ to: "/projects" }) }]} />
         {detail.error ? <LoadError error={detail.error} onRetry={() => detail.reload()} what="this resource" /> : <SkeletonLines lines={6} label="Loading deployment…" />}
       </>
     )

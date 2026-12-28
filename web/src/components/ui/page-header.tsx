@@ -1,13 +1,13 @@
 import { Lock } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
 import type { ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { TopbarPortal } from "@/components/shell/topbar-slot"
+import type { AppLink } from "@/lib/links"
 import styles from "./page-header.module.css"
 
 export interface TrailItem {
   label: string
-  href?: Route
+  link?: AppLink
   // Protected environments carry a lock wherever they're named.
   locked?: boolean
 }
@@ -46,8 +46,8 @@ export function PageHeader({ title, description, trail, crumb, status, meta, act
       <ol className={styles.crumbList}>
         {trail?.map((item) => (
           <li key={item.label} className={styles.crumb}>
-            {item.href ? (
-              <Link href={item.href} className={styles.crumbLink}>
+            {item.link ? (
+              <Link {...item.link} className={styles.crumbLink}>
                 <CrumbLabel item={item} />
               </Link>
             ) : (

@@ -1,5 +1,3 @@
-"use client"
-
 import { KeyRound } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "@/lib/api"

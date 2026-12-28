@@ -1,5 +1,3 @@
-"use client"
-
 import { ArrowRight, CornerDownLeft } from "lucide-react"
 import { useState, type KeyboardEvent } from "react"
 import { TextInput, type TextInputProps } from "@/components/ui/forms"

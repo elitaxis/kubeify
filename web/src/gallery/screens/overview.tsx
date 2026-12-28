@@ -1,13 +1,10 @@
-"use client"
-
 // The Overview rendered from its real view with sample data, for review and screenshots. Nothing here talks to the API.
-import type { Route } from "next"
 import { useMemo } from "react"
 import { useAttentionEntries } from "@/components/shell/attention-context"
 import { PageHeader } from "@/components/ui/page-header"
 import { OverviewView, type OverviewDeploy } from "@/features/overview/overview-view"
 import type { Project } from "@/lib/api/types"
-import { useNow } from "@/lib/data"
+import { useNow } from "@/lib/clock"
 import { SampleTag } from "../sample-tag"
 import { sampleBackupList } from "./backups"
 import { samplePool } from "./server-pool"
@@ -66,7 +63,7 @@ export function OverviewSample() {
         version="1.2.0"
         instanceUpdates
         now={now}
-        addServerHref={"/_gallery/screens/server-pool" as Route}
+        addServerLink={{ to: "/_gallery/screens/server-pool" }}
       />
     </>
   )

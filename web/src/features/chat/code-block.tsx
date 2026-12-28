@@ -1,5 +1,3 @@
-"use client"
-
 import { Check, Copy } from "lucide-react"
 import { type ReactNode, useMemo, useState } from "react"
 import { buttonClass } from "@/components/ui/button-class"

@@ -1,10 +1,8 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate, useSearch } from "@tanstack/react-router"
 import { ExternalLink } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter } from "next/navigation"
 import { useEffect, useRef, useState, type ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { buttonClass } from "@/components/ui/button-class"
 import { Copyable } from "@/components/ui/copyable"
@@ -14,7 +12,7 @@ import { DetailList } from "@/components/ui/detail-list"
 import { Disclosure } from "@/components/ui/disclosure"
 import { Tag } from "@/components/ui/tag"
 import { EmptyState } from "@/components/ui/empty-state"
-import { CheckboxField, FormField, TextInput, CodeEditor, FilePicker } from "@/components/ui/forms"
+import { FormField, TextInput, CodeEditor, FilePicker } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -22,25 +20,26 @@ import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { notify } from "@/components/ui/toast"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api, apiFetch, ApiError } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { errorMessage } from "@/lib/api/messages"
 import type { GithubApp, GithubDelivery, GithubDeliveryList, GithubInstallation, GithubRemediationPolicy, GithubRepositoryView, ItemList, ManifestFlow } from "@/lib/api/types"
 import { apiKey, invalidate, setCached, useApi } from "@/lib/data"
 import { formatDateTime, formatRelative, plural } from "@/lib/format"
-import { useLocationParams } from "@/lib/location"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
+import { linkTo, type AppLink } from "@/lib/links"
 import styles from "./github.module.css"
 import { remediationPath, VulnerabilityReports } from "./vulnerability-reports"
 
 export const INSTALL_GUIDE = "https://github.com/elitaxis/kubeify/blob/main/docs/install.md#connecting-github"
-const githubHref = "/settings/integrations/github" as Route
-const trail = [{ label: "Settings", href: "/settings" as Route }]
+const githubLink = linkTo({ to: "/settings/integrations/github" })
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
 
-export function githubAppHref(id: string): Route {
-  return `${githubHref}/${id}` as Route
+export function githubAppLink(id: string): AppLink {
+  return linkTo({ to: "/settings/integrations/github/$appId", params: { appId: id } })
 }
 
 // One line on what webhooks need, from the install guide.
@@ -61,7 +60,7 @@ export function PublicAddressFix() {
   const { instanceAdmin } = useWorkspace()
   return instanceAdmin ? (
     <>
-      Set the dashboard address in <Link className="link" href={"/settings/instance/domains" as Route}>Settings → Kubeify → Addresses</Link>, re-run <span className="mono">kubeify install --public-url https://&lt;dashboard address&gt;</span>,
+      Set the dashboard address in <Link className="link" to="/settings/instance/domains">Settings → Kubeify → Addresses</Link>, re-run <span className="mono">kubeify install --public-url https://&lt;dashboard address&gt;</span>,
       then try again.
     </>
   ) : (
@@ -129,7 +128,7 @@ export function GithubAppsScreen() {
               label="GitHub apps"
               rows={items}
               rowKey={(row) => row.id}
-              rowHref={(row) => githubAppHref(row.id)}
+              rowLink={(row) => githubAppLink(row.id)}
               columns={[
                 { key: "name", header: "App", cell: (row) => <StackedCell primary={row.name} secondary={row.slug ?? undefined} mono hideSecondaryOnNarrow /> },
                 {
@@ -183,43 +182,38 @@ function postManifest(flow: ManifestFlow) {
 }
 
 function ConnectDialog({ orgId, open, onOpenChange }: { orgId: string; open: boolean; onOpenChange: (open: boolean) => void }) {
-  const [organization, setOrganization] = useState("")
-  const [runners, setRunners] = useState(false)
-  const [name, setName] = useState("")
-  const [webUrl, setWebUrl] = useState("")
   const [needsPublicUrl, setNeedsPublicUrl] = useState(false)
-  const [errors, setErrors] = useState<Record<string, string>>({})
+  const form = useAppForm({
+    defaultValues: { organization: "", name: "", runners: false, web_url: "" },
+    onSubmit: async ({ value }) => {
+      const flow = await api.post<ManifestFlow>(`/orgs/${orgId}/github/apps/manifest`, {
+        organization: value.organization.trim() || null,
+        name: value.name.trim() || null,
+        web_url: value.web_url.trim() || null,
+        ...(value.runners ? { runners: true } : {}),
+      })
+      postManifest(flow)
+    },
+  })
+  const webUrlRefused = useSelector(form.store, (state) => Boolean(state.fieldMeta.web_url?.errors.length))
   return (
     <TaskDialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) setRunners(false)
+        if (!next) form.setFieldValue("runners", false)
         onOpenChange(next)
       }}
       title="Connect GitHub"
       description="You’ll confirm the new app on GitHub, then come back here to install it."
       submitLabel="Continue on GitHub"
       onSubmit={async () => {
-        setErrors({})
         setNeedsPublicUrl(false)
         try {
-          const flow = await api.post<ManifestFlow>(`/orgs/${orgId}/github/apps/manifest`, {
-            organization: organization.trim() || null,
-            name: name.trim() || null,
-            web_url: webUrl.trim() || null,
-            ...(runners ? { runners: true } : {}),
-          })
-          postManifest(flow)
-          return false
+          return await submitDialog(form, { keepOpen: true })
         } catch (caught) {
-          if (caught instanceof ApiError && caught.status === 409) {
-            setNeedsPublicUrl(true)
-            return false
-          }
-          const byField = fieldErrors(caught)
-          if (Object.keys(byField).length === 0) throw caught
-          setErrors(byField)
-          return { refused: caught }
+          if (!(caught instanceof ApiError && caught.status === 409)) throw caught
+          setNeedsPublicUrl(true)
+          return false
         }
       }}
     >
@@ -236,22 +230,20 @@ function ConnectDialog({ orgId, open, onOpenChange }: { orgId: string; open: boo
           GitHub has to reach Kubeify over HTTPS. <PublicAddressFix />
         </Notice>
       ) : null}
-      <FormField label="GitHub organization" description="Leave empty to create the app under your own GitHub account." error={errors.organization}>
-        <TextInput mono value={organization} onValueChange={(value: string) => setOrganization(value)} placeholder="acme" spellCheck={false} autoCapitalize="off" />
-      </FormField>
-      <FormField label="App name" description="Must be unique on GitHub. Default: Kubeify (your organization)." error={errors.name}>
-        <TextInput value={name} onValueChange={(value: string) => setName(value)} />
-      </FormField>
-      <CheckboxField
-        label="Request self-hosted runner permissions"
-        description="Lets the app manage repository administration (write), read Actions and receive workflow job events. Turn runners on separately in each server’s settings."
-        checked={runners}
-        onCheckedChange={setRunners}
-      />
-      <Disclosure title="GitHub Enterprise Server" defaultOpen={Boolean(errors.web_url)}>
-        <FormField label="Server URL" error={errors.web_url}>
-          <TextInput mono value={webUrl} onValueChange={(value: string) => setWebUrl(value)} placeholder="https://github.example.com" spellCheck={false} />
-        </FormField>
+      <form.AppField name="organization">
+        {(field) => <field.Text label="GitHub organization" description="Leave empty to create the app under your own GitHub account." mono placeholder="acme" spellCheck={false} autoCapitalize="off" />}
+      </form.AppField>
+      <form.AppField name="name">{(field) => <field.Text label="App name" description="Must be unique on GitHub. Default: Kubeify (your organization)." />}</form.AppField>
+      <form.AppField name="runners">
+        {(field) => (
+          <field.Checkbox
+            label="Request self-hosted runner permissions"
+            description="Lets the app manage repository administration (write), read Actions and receive workflow job events. Turn runners on separately in each server’s settings."
+          />
+        )}
+      </form.AppField>
+      <Disclosure title="GitHub Enterprise Server" defaultOpen={webUrlRefused}>
+        <form.AppField name="web_url">{(field) => <field.Text label="Server URL" mono placeholder="https://github.example.com" spellCheck={false} />}</form.AppField>
       </Disclosure>
       <PublicUrlHint />
     </TaskDialog>
@@ -272,18 +264,26 @@ function PemField({ label, value, onChange, error, description }: { label: strin
 }
 
 function ImportDialog({ orgId, open, onOpenChange }: { orgId: string; open: boolean; onOpenChange: (open: boolean) => void }) {
-  const router = useRouter()
-  const [appId, setAppId] = useState("")
-  const [pem, setPem] = useState("")
-  const [secret, setSecret] = useState("")
-  const [webUrl, setWebUrl] = useState("")
+  const navigate = useNavigate()
   const [created, setCreated] = useState<GithubApp | null>(null)
-  const [errors, setErrors] = useState<Record<string, string>>({})
+  const form = useAppForm({
+    defaultValues: { app_id: "", private_key: "", webhook_secret: "", web_url: "" },
+    onSubmit: async ({ value }) => {
+      const app = await api.post<GithubApp>(`/orgs/${orgId}/github/apps`, {
+        app_id: Number(value.app_id),
+        private_key: value.private_key,
+        webhook_secret: value.webhook_secret,
+        web_url: value.web_url.trim() || null,
+      })
+      await invalidate(`/orgs/${orgId}/github`)
+      setCreated(app)
+    },
+  })
   return (
     <TaskDialog
       open={open}
       onOpenChange={(next) => {
-        if (!next && created) router.push(githubAppHref(created.id))
+        if (!next && created) navigate(githubAppLink(created.id))
         if (!next) setCreated(null)
         onOpenChange(next)
       }}
@@ -291,25 +291,7 @@ function ImportDialog({ orgId, open, onOpenChange }: { orgId: string; open: bool
       description={created ? "Paste this webhook URL into the app’s settings on GitHub." : "Kubeify checks the credentials with GitHub before saving them, encrypted."}
       submitLabel="Add app"
       footer={created ? <DialogDone label="Open the app" /> : undefined}
-      onSubmit={async () => {
-        setErrors({})
-        try {
-          const app = await api.post<GithubApp>(`/orgs/${orgId}/github/apps`, {
-            app_id: Number(appId),
-            private_key: pem,
-            webhook_secret: secret,
-            web_url: webUrl.trim() || null,
-          })
-          await invalidate(`/orgs/${orgId}/github`)
-          setCreated(app)
-          return false
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          if (Object.keys(byField).length === 0) throw caught
-          setErrors(byField)
-          return { refused: caught }
-        }
-      }}
+      onSubmit={() => submitDialog(form, { keepOpen: true })}
     >
       {created ? (
         created.webhook_url ? (
@@ -319,16 +301,20 @@ function ImportDialog({ orgId, open, onOpenChange }: { orgId: string; open: bool
         )
       ) : (
         <>
-          <FormField label="App ID" description="On the app’s settings page on GitHub, under About." error={errors.app_id}>
-            <TextInput inputMode="numeric" value={appId} onValueChange={(value: string) => setAppId(value.replace(/\D/g, ""))} required mono />
-          </FormField>
-          <PemField label="Private key" value={pem} onChange={setPem} error={errors.private_key} />
-          <FormField label="Webhook secret" error={errors.webhook_secret}>
-            <TextInput type="password" value={secret} onValueChange={(value: string) => setSecret(value)} required autoComplete="new-password" />
-          </FormField>
-          <FormField label="GitHub Enterprise Server URL" description="Leave empty for github.com." error={errors.web_url}>
-            <TextInput mono value={webUrl} onValueChange={(value: string) => setWebUrl(value)} placeholder="https://github.example.com" spellCheck={false} />
-          </FormField>
+          <form.AppField name="app_id">
+            {(field) => (
+              <field.Box label="App ID" description="On the app’s settings page on GitHub, under About.">
+                <TextInput inputMode="numeric" value={field.state.value} onValueChange={(value: string) => field.handleChange(value.replace(/\D/g, ""))} required mono />
+              </field.Box>
+            )}
+          </form.AppField>
+          <form.AppField name="private_key">
+            {(field) => <PemField label="Private key" value={field.state.value} onChange={(value) => field.handleChange(value)} error={field.state.meta.errors[0]} />}
+          </form.AppField>
+          <form.AppField name="webhook_secret">{(field) => <field.Text label="Webhook secret" type="password" required autoComplete="new-password" />}</form.AppField>
+          <form.AppField name="web_url">
+            {(field) => <field.Text label="GitHub Enterprise Server URL" description="Leave empty for github.com." mono placeholder="https://github.example.com" spellCheck={false} />}
+          </form.AppField>
         </>
       )}
     </TaskDialog>
@@ -337,13 +323,11 @@ function ImportDialog({ orgId, open, onOpenChange }: { orgId: string; open: bool
 
 // GitHub sends the browser back here with ?code&state after the app was created.
 export function GithubCallbackScreen() {
-  const { query, ready } = useLocationParams()
+  const { code, state } = useSearch({ from: "/_app/settings/integrations/github/callback" })
   const [result, setResult] = useState<{ app?: GithubApp; error?: unknown } | null>(null)
   const started = useRef(false)
-  const code = query.get("code")
-  const state = query.get("state")
   useEffect(() => {
-    if (!ready || started.current) return
+    if (started.current) return
     started.current = true
     if (!code || !state) {
       queueMicrotask(() => setResult({ error: new Error("missing") }))
@@ -356,12 +340,12 @@ export function GithubCallbackScreen() {
         void invalidate((key) => key.includes("/github/"))
       })
       .catch((error: unknown) => setResult({ error }))
-  }, [ready, code, state])
+  }, [code, state])
 
   const expired = result?.error instanceof ApiError ? result.error.status === 404 : Boolean(result?.error && !(result.error instanceof ApiError))
   return (
     <>
-      <PageHeader title="Connect GitHub" trail={[...trail, { label: "GitHub", href: githubHref }]} />
+      <PageHeader title="Connect GitHub" trail={[...trail, { label: "GitHub", link: githubLink }]} />
       <SettingsBody>
         <div className={styles.stack}>
           {!result ? (
@@ -378,13 +362,13 @@ export function GithubCallbackScreen() {
                     <ExternalLink aria-hidden="true" />
                   </a>
                 ) : null}
-                <Link href={githubAppHref(result.app.id)} className="link">
+                <Link {...githubAppLink(result.app.id)} className="link">
                   Open the app in Kubeify
                 </Link>
               </div>
             </>
           ) : expired ? (
-            <Notice tone="warning" title="This link has expired. Start again." action={<Link href={githubHref} className="link">Back to GitHub settings</Link>}>
+            <Notice tone="warning" title="This link has expired. Start again." action={<Link {...githubLink} className="link">Back to GitHub settings</Link>}>
               A GitHub connection link works once, for one hour.
             </Notice>
           ) : (
@@ -398,11 +382,11 @@ export function GithubCallbackScreen() {
 
 export function GithubAppScreen({ appId }: { appId: string }) {
   const { org, canManage, perms } = useGithubPermissions()
-  const router = useRouter()
+  const navigate = useNavigate()
   const key = `/github/apps/${appId}`
   const app = useApi<GithubApp>(key)
   const data = app.data
-  const appTrail = [...trail, { label: "GitHub", href: githubHref }]
+  const appTrail = [...trail, { label: "GitHub", link: githubLink }]
   if (!data) {
     const missing = app.error instanceof ApiError && app.error.status === 404
     return (
@@ -469,7 +453,7 @@ export function GithubAppScreen({ appId }: { appId: string }) {
                     await api.delete(`/github/apps/${data.id}`, { confirm: data.slug ?? data.name })
                     announce(`Removed ${data.name}`)
                     await invalidate(`/orgs/${data.org_id}/github`)
-                    router.push(githubHref)
+                    navigate(githubLink)
                   }}
                 />
               </div>
@@ -809,23 +793,15 @@ function DeliveryPanel({ delivery, onClose, onRedelivered }: { delivery: GithubD
 
 function Credentials({ app }: { app: GithubApp }) {
   const [dialog, setDialog] = useState<"key" | "secret" | null>(null)
-  const [pem, setPem] = useState("")
-  const [secret, setSecret] = useState("")
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const submit = async (body: { private_key?: string; webhook_secret?: string }, done: string) => {
-    setErrors({})
-    try {
-      await api.put(`/github/apps/${app.id}/credentials`, body)
-      announce(done)
-      setPem("")
-      setSecret("")
-    } catch (caught) {
-      const byField = fieldErrors(caught)
-      if (Object.keys(byField).length === 0) throw caught
-      setErrors(byField)
-      return { refused: caught }
-    }
-  }
+  const form = useAppForm({
+    defaultValues: { private_key: "", webhook_secret: "" },
+    onSubmit: async ({ value }) => {
+      await api.put(`/github/apps/${app.id}/credentials`, dialog === "key" ? { private_key: value.private_key } : { webhook_secret: value.webhook_secret })
+      announce(dialog === "key" ? "Private key replaced" : "Webhook secret replaced")
+      form.reset()
+    },
+  })
+  const { private_key: pem, webhook_secret: secret } = useSelector(form.store, (state) => state.values)
   return (
     <Section id="credentials" title="Credentials" layout="aside" description="Kubeify never shows them again. Generate the new value on GitHub first.">
       <div className={styles.actions}>
@@ -839,9 +815,11 @@ function Credentials({ app }: { app: GithubApp }) {
         description="Generate a new private key on GitHub, then paste or choose it here. Delete the old key on GitHub afterwards."
         submitLabel="Replace private key"
         submitDisabled={!pem.trim()}
-        onSubmit={() => submit({ private_key: pem }, "Private key replaced")}
+        onSubmit={() => submitDialog(form)}
       >
-        <PemField label="New private key" value={pem} onChange={setPem} error={errors.private_key} />
+        <form.AppField name="private_key">
+          {(field) => <PemField label="New private key" value={field.state.value} onChange={(value) => field.handleChange(value)} error={field.state.meta.errors[0]} />}
+        </form.AppField>
       </TaskDialog>
       <TaskDialog
         open={dialog === "secret"}
@@ -850,11 +828,9 @@ function Credentials({ app }: { app: GithubApp }) {
         description="Change the secret in the app’s webhook settings on GitHub, then enter the same value here."
         submitLabel="Replace webhook secret"
         submitDisabled={!secret}
-        onSubmit={() => submit({ webhook_secret: secret }, "Webhook secret replaced")}
+        onSubmit={() => submitDialog(form)}
       >
-        <FormField label="New webhook secret" error={errors.webhook_secret}>
-          <TextInput type="password" value={secret} onValueChange={(value: string) => setSecret(value)} autoComplete="new-password" required />
-        </FormField>
+        <form.AppField name="webhook_secret">{(field) => <field.Text label="New webhook secret" type="password" autoComplete="new-password" required />}</form.AppField>
       </TaskDialog>
     </Section>
   )

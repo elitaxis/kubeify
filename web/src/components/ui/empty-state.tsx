@@ -1,8 +1,6 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
 import type { ReactNode } from "react"
+import { Link } from "@/components/ui/link"
+import type { AppLink } from "@/lib/links"
 import { Button } from "./button"
 import { buttonClass } from "./button-class"
 import styles from "./empty-state.module.css"
@@ -11,7 +9,7 @@ export interface EmptyStateAction {
   label: string
   onAction?: () => void
   // The action opens another page (a setting elsewhere) instead of acting here.
-  href?: Route
+  link?: AppLink
   // The page already has its primary button (or a sibling empty state does): this one is a secondary button.
   secondary?: boolean
   // Shown beside a disabled action whose API does not exist yet; never fake the action.
@@ -44,8 +42,8 @@ export function EmptyState({ id, title, label, children, action }: EmptyStatePro
       {children ? <div className={styles.body}>{children}</div> : null}
       {action ? (
         <div className={styles.actions}>
-          {action.href && !unavailable ? (
-            <Link href={action.href} className={buttonClass({ variant: action.secondary ? "secondary" : "primary" })}>
+          {action.link && !unavailable ? (
+            <Link {...action.link} className={buttonClass({ variant: action.secondary ? "secondary" : "primary" })}>
               {action.label}
             </Link>
           ) : (

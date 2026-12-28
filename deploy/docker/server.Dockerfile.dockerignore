@@ -1,5 +1,5 @@
 # Context for server.Dockerfile: what `cargo build -p kubeify-server` needs and
-# the web app's sources (the dashboard's static export).
+# the web app's sources (the dashboard's static build).
 *
 !Cargo.toml
 !Cargo.lock
@@ -12,10 +12,11 @@
 **/target
 !web
 web/node_modules
-web/.next
+web/dist
+web/.tanstack
+web/src/routeTree.release.gen.ts
 web/out
 web/.pnpm-store
 web/test-results
 web/playwright-report
 web/tsconfig.tsbuildinfo
-web/next-env.d.ts

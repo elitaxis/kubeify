@@ -1,5 +1,3 @@
-"use client"
-
 import { ChevronLeft, X } from "lucide-react"
 import { useLayoutEffect, useRef, type RefObject } from "react"
 import { buttonClass } from "@/components/ui/button-class"

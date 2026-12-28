@@ -1,7 +1,4 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
+import { Link } from "@/components/ui/link"
 import { SwitchField } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { announce } from "@/components/ui/announce"
@@ -55,10 +52,10 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
           ) : null}
           <p className={styles.note}>
             Pull request previews always get a generated name. Names go under your organization’s domain for generated addresses (
-            <Link href={"/settings/certificates#generated-domains" as Route}>Settings, Domains and certificates</Link>)
+            <Link to="/settings/certificates" hash="generated-domains">Settings, Domains and certificates</Link>)
             {instanceAdmin ? (
               <>
-                , otherwise under this Kubeify’s, or instant addresses (sslip.io) (<Link href={"/settings/instance/domains" as Route}>Settings, Kubeify, Domains</Link>).
+                , otherwise under this Kubeify’s, or instant addresses (sslip.io) (<Link to="/settings/instance/domains">Settings, Kubeify, Domains</Link>).
               </>
             ) : (
               ", otherwise under this Kubeify’s, which a Kubeify admin sets."

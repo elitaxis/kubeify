@@ -124,7 +124,7 @@ export default defineConfig({
     command: process.env.E2E_SKIP_BUILD ? "node scripts/e2e-serve.mjs" : "KUBEIFY_GALLERY=1 pnpm build && node scripts/e2e-serve.mjs",
     // The proxy itself: kubeify-server (pages and API) starts in the global setup, after the build.
     url: `${baseURL}/__e2e/ready`,
-    env: { PORT: String(port), NEXT_TELEMETRY_DISABLED: "1", KUBEIFY_GALLERY: "1" },
+    env: { PORT: String(port), KUBEIFY_GALLERY: "1" },
     reuseExistingServer: !process.env.CI,
     timeout: 240_000,
   },

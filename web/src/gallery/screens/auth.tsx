@@ -1,8 +1,6 @@
-"use client"
-
-import Link from "next/link"
 import { Fingerprint } from "lucide-react"
 import type { ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { FormField, TextInput, FieldGroup } from "@/components/ui/forms"
 import { BarTrail, PasswordInput } from "@/features/auth/auth-controls"
@@ -33,7 +31,7 @@ export function SignInMock() {
           <FormField
             label="Password"
             labelAside={
-              <Link href={mockRoutes.signIn} className="link">
+              <Link {...mockRoutes.signIn} className="link">
                 Forgot password?
               </Link>
             }

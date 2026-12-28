@@ -1,10 +1,9 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { saveForm, sendForm, showFieldErrors, useAppForm } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
-import { useState } from "react"
 import { Button } from "@/components/ui/button"
-import { FormField, NumberField } from "@/components/ui/forms"
+import { NumberField } from "@/components/ui/forms"
 import { UsageMeter } from "@/components/ui/meter"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
@@ -19,6 +18,8 @@ import { formatQuota, fromField, inGigabytes, quotaDimensions, toField } from ".
 import styles from "./controls.module.css"
 
 type Draft = Record<(typeof quotaDimensions)[number]["key"], number | null>
+
+const noLimits: Draft = { max_resources: null, max_replicas: null, max_cpu_millicores: null, max_memory_mb: null, max_storage_mb: null }
 
 function draftFrom(limits: QuotaLimits): Draft {
   return {
@@ -54,41 +55,39 @@ export function QuotaSection({ path, scopeLabel, canEdit, id = "quota" }: { path
 
 function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path: string; canEdit: boolean; scopeLabel: string }) {
   const initial = draftFrom(data.limits)
-  const [draft, setDraft] = useState<Draft>(initial)
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const [pending, setPending] = useState(false)
+  const form = useAppForm({
+    defaultValues: initial,
+    onSubmitMeta: { remove: false },
+    onSubmit: async ({ value, meta }) => {
+      await api.put(path, meta.remove ? noLimits : value)
+      if (!meta.remove) {
+        void invalidate(path)
+        return
+      }
+      announce("Limits removed")
+      await invalidate(path)
+      // Unsaved edits would keep the old numbers in the fields (KeepDraft), as if they were still to be saved.
+      form.reset(noLimits, { keepDefaultValues: true })
+    },
+  })
+  const draft = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial)
   const hasQuota = Object.values(initial).some((value) => value !== null)
 
-  const save = async (form: HTMLFormElement | null, body: Draft, removed = false) => {
-    const attempt = startSave(form)
-    setPending(true)
-    setErrors({})
+  const removeAll = async (element: HTMLFormElement | null) => {
+    const attempt = startSave(element)
     try {
-      await api.put(path, body)
-      if (removed) announce("Limits removed")
-      else attempt.saved()
-      await invalidate(path)
-      // Unsaved edits would keep the old numbers in the fields (KeepDraft), as if they were still to be saved.
-      if (removed) setDraft(body)
+      await sendForm(form, { remove: true })
     } catch (caught) {
       const byField = fieldErrors(caught)
-      setErrors(byField)
+      showFieldErrors(form, byField)
       attempt.failed(errorMessage(caught), byField)
-    } finally {
-      setPending(false)
     }
   }
 
   return (
-    <form
-      className={styles.form}
-      aria-label={`Limits of this ${scopeLabel}`}
-      onSubmit={(event) => {
-        event.preventDefault()
-        void save(event.currentTarget, draft)
-      }}
-    >
+    <form className={styles.form} aria-label={`Limits of this ${scopeLabel}`} onSubmit={saveForm(form)}>
       <div className={styles.meters}>
         {quotaDimensions.map((dimension) => {
           const used = Number(data.usage[dimension.usage] ?? 0)
@@ -100,20 +99,24 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
           const shownUnit = dimension.kind === "cores" ? "cores" : dimension.kind === "mb" ? (inGb ? "GB" : "MB") : dimension.noun[1]
           return (
             <div key={dimension.key} className={styles.quotaRow}>
-              <FormField label={dimension.label} error={errors[dimension.key]} disabled={!canEdit}>
-                <NumberField
-                  value={toField(dimension.kind, draft[dimension.key])}
-                  onValueChange={(value: number | null) => setDraft((current) => ({ ...current, [dimension.key]: fromField(dimension.kind, value) }))}
-                  min={0}
-                  // Typed values keep the API's own unit (one millicore, one MB): 0.25 cores stays 0.25 and any whole MB
-                  // stays as typed. The buttons and arrow keys move by half a core or 256 MB.
-                  step={dimension.kind === "cores" ? 0.001 : 1}
-                  buttonStep={dimension.kind === "cores" ? 0.5 : dimension.kind === "mb" ? 256 : undefined}
-                  format={{ useGrouping: false, maximumFractionDigits: dimension.kind === "cores" ? 3 : 0 }}
-                  unit={unit}
-                  disabled={!canEdit}
-                />
-              </FormField>
+              <form.AppField name={dimension.key}>
+                {(field) => (
+                  <field.Box label={dimension.label} disabled={!canEdit}>
+                    <NumberField
+                      value={toField(dimension.kind, field.state.value)}
+                      onValueChange={(value: number | null) => field.handleChange(fromField(dimension.kind, value))}
+                      min={0}
+                      // Typed values keep the API's own unit (one millicore, one MB): 0.25 cores stays 0.25 and any whole MB
+                      // stays as typed. The buttons and arrow keys move by half a core or 256 MB.
+                      step={dimension.kind === "cores" ? 0.001 : 1}
+                      buttonStep={dimension.kind === "cores" ? 0.5 : dimension.kind === "mb" ? 256 : undefined}
+                      format={{ useGrouping: false, maximumFractionDigits: dimension.kind === "cores" ? 3 : 0 }}
+                      unit={unit}
+                      disabled={!canEdit}
+                    />
+                  </field.Box>
+                )}
+              </form.AppField>
               {saved !== null ? (
                 <UsageMeter label={`${dimension.label} in use`} value={shown(used)} max={shown(saved)} unit={shownUnit} />
               ) : (
@@ -126,13 +129,7 @@ function QuotaForm({ data, path, canEdit, scopeLabel }: { data: QuotaView; path:
       {canEdit ? (
         <SaveBar dirty={dirty} pending={pending} primary saveLabel="Save limits">
           {hasQuota ? (
-            <Button
-              variant="ghost"
-              disabled={pending}
-              onClick={(event) =>
-                void save(event.currentTarget.closest("form"), { max_resources: null, max_replicas: null, max_cpu_millicores: null, max_memory_mb: null, max_storage_mb: null }, true)
-              }
-            >
+            <Button variant="ghost" disabled={pending} onClick={(event) => void removeAll(event.currentTarget.closest("form"))}>
               Remove all limits
             </Button>
           ) : null}

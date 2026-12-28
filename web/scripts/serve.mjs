@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Previews the static export (out/, from `pnpm build`) without kubeify-server: pages and files from out/,
+// Previews the static build (out/, from `pnpm build`) without kubeify-server: pages and files from out/,
 // /api (and its WebSockets) proxied to KUBEIFY_API_URL. Routes with ids are served from their placeholder
 // page (out/resources/_.html for /resources/<id>), like the server does. No Content-Security-Policy: in
 // production kubeify-server serves out/ itself (crates/server/src/http/ui.rs), with one.
@@ -17,7 +17,7 @@ const PLACEHOLDER = "_"
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".png": "image/png", ".ico": "image/x-icon" }
 
 if (!existsSync(path.join(root, "404.html"))) {
-  console.error("No static export found. Run `pnpm build` first.")
+  console.error("No build found. Run `pnpm build` first.")
   process.exit(1)
 }
 
@@ -43,7 +43,7 @@ function walk(prefix, segments) {
 function resolve(pathname) {
   const segments = pathname.split("/").filter(Boolean).map(decodeURIComponent)
   if (!segments.length || segments.some((s) => s === "." || s === ".." || s.includes("/") || s.includes("\\"))) return null
-  if (segments[0] === "_next") return isFile(segments.join("/")) ? segments.join("/") : null
+  if (segments[0] === "assets") return isFile(segments.join("/")) ? segments.join("/") : null
   const last = segments.at(-1)
   return walk("", segments) ?? walk("", [...segments.slice(0, -1), `${last}.html`]) ?? walk("", [...segments, "index.html"])
 }
@@ -71,7 +71,7 @@ const server = http.createServer((request, response) => {
   const file = rel ?? "404.html"
   response.writeHead(rel ? 200 : 404, {
     "content-type": TYPES[path.extname(file)] ?? "application/octet-stream",
-    "cache-control": file.startsWith("_next/static/") ? "public, max-age=31536000, immutable" : "no-cache",
+    "cache-control": file.startsWith("assets/") ? "public, max-age=31536000, immutable" : "no-cache",
   })
   response.end(readFileSync(path.join(root, file)))
 })

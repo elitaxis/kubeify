@@ -64,7 +64,7 @@ They are on the [owner checklist](owner-checklist.md).
 |---|---|---|---|
 | `kubeify-server` (Rust): REST + WebSocket API, auth, RBAC, scheduler, job runner, reconciler | Done | `crates/server` | — |
 | `kubeify-agent` (Rust) on every managed server, talks to Docker, the host and k3s, runs jobs from the control plane | Deviation | `crates/agent`; a static binary under systemd as root, not a container | D5 |
-| `kubeify-web` (Next.js App Router + UI SDK), no business logic, no DB access | Done | `web/`; calls `/api/v1` with the session cookie only | D13 |
+| `kubeify-web` (Next.js App Router + UI SDK), no business logic, no DB access | Deviation: TanStack Start instead of Next.js | `web/`; calls `/api/v1` with the session cookie only | D13, [n93](decisions.md#n93) |
 | `kubeify` CLI: install, preflight, admin recovery, scripting | Done | `crates/cli` | — |
 | PostgreSQL 16+ for all state | Done | `crates/db`, bundled `postgres:16` or external | D10 |
 
@@ -332,10 +332,10 @@ They are on the [owner checklist](owner-checklist.md).
 
 | Requirement | Status | Where | Decision |
 |---|---|---|---|
-| Next.js App Router, TypeScript strict, UI SDK for interactive components | Done | `web/`, `@ui-sdk/react` | — |
+| Next.js App Router, TypeScript strict, UI SDK for interactive components | Deviation: TanStack Start instead of Next.js | `web/`, `@ui-sdk/react` | [n93](decisions.md#n93) |
 | impeccable skill and Vercel Web Interface Guidelines | Deviation | audited in Phase 9 (`docs/audit/phase-9-ui-audit.md`); sentence case kept over Title Case | [n36](decisions.md#n36) |
-| Frontend only, session cookie, no server actions with business data | Done | `web/src/proxy.ts` (headers only) | D13 |
-| Standalone build in a container reachable only through Traefik | Deviation | a static export served by `kubeify-server` behind Traefik (no Node.js container): `crates/server/src/http/ui.rs`, `deploy/docker/server.Dockerfile` | D13, [n57](decisions.md#n57) |
+| Frontend only, session cookie, no server actions with business data | Done | `crates/server/src/http/ui.rs` sets the pages' headers | D13 |
+| Standalone build in a container reachable only through Traefik | Deviation | a static build served by `kubeify-server` behind Traefik (no Node.js container): `crates/server/src/http/ui.rs`, `deploy/docker/server.Dockerfile` | D13, [n57](decisions.md#n57) |
 | Calm look, one accent, one type scale, borders, reduced motion | Done | `docs/design.md` (01 Swiss monochrome) | — |
 | Light, dark, system themes without flash; AA in both | Done | theme boot script; CI `pnpm check:contrast`; axe in both themes in e2e | — |
 | Every action in one place, no duplicates | Done | Phase 9 audit removed duplicates | [n36](decisions.md#n36) |
@@ -346,7 +346,7 @@ They are on the [owner checklist](owner-checklist.md).
 | Fully accessible | Done | axe in every e2e screen review | — |
 | Sidebar: Projects, Servers, Backups, Settings | Deviation: Overview added above them; collapsible; attention dots on sections, sub-navigation and tabs (security findings included) | `components/shell/sidebar-nav.tsx`, `features/overview/`, `api/attention.rs`; `attention.rs`, `shell-overview.spec.ts`, phase-8 `security.spec.ts` | [n66](decisions.md#n66), [n73](decisions.md#n73) |
 | Resource tabs Overview, Deployments, Logs, Terminal, Environment, Domains, Settings | Logs and Terminal share Troubleshoot. Variables lives under Settings. Security shows image scans. Storage has only Overview and Settings. | `web/src/app/(app)/resources/[resourceId]/` | [n71](decisions.md#n71), [n72](decisions.md#n72) |
-| Server tabs Overview, Workloads, Updates, Terminal, Settings | Done | `web/src/app/(app)/servers/[serverId]/` | — |
+| Server tabs Overview, Workloads, Updates, Terminal, Settings | Done | `web/src/routes/_app/servers/$serverId/` | — |
 | One Activity feed per project | Done | `api/activity.rs`; `activity.rs`, phase-9 e2e | [n36](decisions.md#n36) |
 
 ## 13. Quality bar

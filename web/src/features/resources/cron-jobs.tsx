@@ -1,14 +1,13 @@
-"use client"
-
+import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
+import { useSelector } from "@tanstack/react-form"
 import { Plus } from "lucide-react"
 import { useMemo, useState } from "react"
-import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import { ActionMenu } from "@/components/ui/action-menu"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
 import { Disclosure } from "@/components/ui/disclosure"
-import { FormField, NumberField, RadioField, SelectInput, TextInput } from "@/components/ui/forms"
 import { LogViewer } from "@/components/ui/log-viewer"
 import { Section } from "@/components/ui/section"
 import { SidePanel } from "@/components/ui/side-panel"
@@ -24,7 +23,7 @@ import { invalidate, useApi } from "@/lib/data"
 import { formatDateTime, formatRelative } from "@/lib/format"
 import { joinCommand, splitCommand } from "./model"
 import { useResource } from "./resource-screen"
-import { pathErrors, errorAt, type FieldErrors } from "./spec-fields"
+import { pathErrors } from "./spec-fields"
 import styles from "./resources.module.css"
 import formStyles from "@/components/ui/forms.module.css"
 
@@ -214,23 +213,44 @@ function echo(schedule: string): string | undefined {
   return said === text ? undefined : `Runs ${said.charAt(0).toLowerCase()}${said.slice(1)}`
 }
 
+interface CronDraft {
+  name: string
+  schedule: string
+  timezone: string
+  command: string
+  concurrency: Concurrency
+  timeout_seconds: number | null
+  starting_deadline_seconds: number | null
+}
+
 export function CronDialog({ job, onClose }: { job: CronJob | null; onClose: () => void }) {
   const { resource } = useResource()
-  const [name, setName] = useState(job?.name ?? "")
-  const [schedule, setSchedule] = useState(job?.schedule ?? "")
-  const [timezone, setTimezone] = useState(job?.timezone ?? "UTC")
-  const [command, setCommand] = useState(joinCommand(job?.command))
-  const [concurrency, setConcurrency] = useState<Concurrency>(job?.concurrency ?? "forbid")
-  const [timeout, setTimeoutSeconds] = useState<number | null>(job?.timeout_seconds ?? 600)
-  const [deadline, setDeadline] = useState<number | null>(job?.starting_deadline_seconds ?? 300)
-  const [errors, setErrors] = useState<FieldErrors>({})
+  const form = useAppForm({
+    defaultValues: {
+      name: job?.name ?? "",
+      schedule: job?.schedule ?? "",
+      timezone: job?.timezone ?? "UTC",
+      command: joinCommand(job?.command),
+      concurrency: job?.concurrency ?? "forbid",
+      timeout_seconds: job?.timeout_seconds ?? 600,
+      starting_deadline_seconds: job?.starting_deadline_seconds ?? 300,
+    } as CronDraft,
+    onSubmit: async ({ value }) => {
+      const body = { ...value, name: value.name.trim(), schedule: value.schedule.trim(), command: splitCommand(value.command) }
+      if (job) await api.patch(`/cron-jobs/${job.id}`, body)
+      else await api.post(`/resources/${resource.id}/cron-jobs`, body)
+      announce(job ? `Saved ${body.name}` : `Created ${body.name}`)
+      await invalidate(`/resources/${resource.id}/cron-jobs`)
+    },
+  })
+  const { name, schedule, command } = useSelector(form.store, (state) => state.values)
   const [touched, setTouched] = useState(false)
   const [setAtStart] = useState(() => Boolean(job) && (job?.concurrency !== "forbid" || job?.timeout_seconds !== 600 || job?.starting_deadline_seconds !== 300))
   const timezones = useMemo(() => zones().map((zone) => ({ value: zone, label: zone })), [])
   const scheduleProblem = touched || schedule ? cronProblem(schedule) : undefined
   const commandProblem = touched && !command.trim() ? "Enter the command to run." : undefined
   const nameProblem = touched && !name.trim() ? "Enter a name." : undefined
-  const timingWrong = Boolean(errorAt(errors, "timeout_seconds") || errorAt(errors, "starting_deadline_seconds") || errorAt(errors, "concurrency"))
+  const timingWrong = useSelector(form.store, (state) => (["timeout_seconds", "starting_deadline_seconds", "concurrency"] as const).some((field) => state.fieldMeta[field]?.errors.length))
 
   return (
     <TaskDialog
@@ -240,52 +260,52 @@ export function CronDialog({ job, onClose }: { job: CronJob | null; onClose: () 
       title={job ? `Edit ${job.name}` : "New scheduled job"}
       description="Runs the command in a new copy of the app, with the app’s variables."
       submitLabel={job ? "Save job" : "Create job"}
-      onSubmit={async () => {
+      onSubmit={() => {
         setTouched(true)
         if (!name.trim() || cronProblem(schedule) || !command.trim()) return false
-        setErrors({})
-        try {
-          const body = { name: name.trim(), schedule: schedule.trim(), timezone, command: splitCommand(command), concurrency, timeout_seconds: timeout, starting_deadline_seconds: deadline }
-          if (job) await api.patch(`/cron-jobs/${job.id}`, body)
-          else await api.post(`/resources/${resource.id}/cron-jobs`, body)
-          announce(job ? `Saved ${name.trim()}` : `Created ${name.trim()}`)
-          await invalidate(`/resources/${resource.id}/cron-jobs`)
-        } catch (caught) {
-          const byPath = pathErrors(caught)
-          setErrors(byPath)
-          if (Object.keys(byPath).length) return { refused: caught }
-          throw caught
-        }
+        return submitDialog(form, { errorsFor: pathErrors })
       }}
     >
-      <FormField label="Name" error={nameProblem ?? errorAt(errors, "name")}>
-        <TextInput value={name} onValueChange={(value: string) => setName(value)} autoFocus={!job} name="cron-name" placeholder="nightly-report" />
-      </FormField>
+      <form.AppField name="name">{(field) => <field.Text label="Name" error={nameProblem} autoFocus={!job} name="cron-name" placeholder="nightly-report" />}</form.AppField>
       <div className={styles.formRow}>
-        <FormField
-          label="Schedule"
-          description={!scheduleProblem && schedule.trim() ? (echo(schedule) ?? "Runs on this schedule.") : "Minute, hour, day of month, month, day of week. For example, 0 2 * * * runs every day at 02:00. @daily also works."}
-          error={scheduleProblem ?? errorAt(errors, "schedule")}
-        >
-          <TextInput mono value={schedule} onValueChange={(value: string) => setSchedule(value)} placeholder="0 2 * * *" spellCheck={false} name="cron-schedule" />
-        </FormField>
-        <FormField label="Time zone" error={errorAt(errors, "timezone")}>
-          <SelectInput options={timezones} value={timezone} onValueChange={(value) => setTimezone(value ?? "UTC")} />
-        </FormField>
+        <form.AppField name="schedule">
+          {(field) => (
+            <field.Text
+              label="Schedule"
+              description={!scheduleProblem && schedule.trim() ? (echo(schedule) ?? "Runs on this schedule.") : "Minute, hour, day of month, month, day of week. For example, 0 2 * * * runs every day at 02:00. @daily also works."}
+              error={scheduleProblem}
+              mono
+              placeholder="0 2 * * *"
+              spellCheck={false}
+              name="cron-schedule"
+            />
+          )}
+        </form.AppField>
+        <form.AppField name="timezone">{(field) => <field.Select label="Time zone" options={timezones} fallback="UTC" />}</form.AppField>
       </div>
-      <FormField label="Command" description="The program and its arguments. Put quotes around an argument that has spaces." error={commandProblem ?? errorAt(errors, "command")}>
-        <TextInput mono value={command} onValueChange={(value: string) => setCommand(value)} placeholder='sh -c "./report --since yesterday"' spellCheck={false} name="cron-command" />
-      </FormField>
+      <form.AppField name="command">
+        {(field) => (
+          <field.Text
+            label="Command"
+            description="The program and its arguments. Put quotes around an argument that has spaces."
+            error={commandProblem}
+            mono
+            placeholder='sh -c "./report --since yesterday"'
+            spellCheck={false}
+            name="cron-command"
+          />
+        )}
+      </form.AppField>
       <Disclosure title="Overlap and time limits" defaultOpen={setAtStart} invalid={timingWrong}>
         <div className={styles.form}>
-          <RadioField label="If the last run is still going" name="concurrency" value={concurrency} onValueChange={(value) => setConcurrency(value as Concurrency)} options={overlapOptions} />
+          <form.AppField name="concurrency">{(field) => <field.Radio label="If the last run is still going" name="concurrency" options={overlapOptions} />}</form.AppField>
           <div className={styles.formPair}>
-            <FormField label="Time limit" description="A run that takes longer is stopped." error={errorAt(errors, "timeout_seconds")}>
-              <NumberField unit="seconds" value={timeout} onValueChange={(value: number | null) => setTimeoutSeconds(value)} min={1} max={3600} />
-            </FormField>
-            <FormField label="Skip if late by" description="A run that can’t start within this time is skipped." error={errorAt(errors, "starting_deadline_seconds")}>
-              <NumberField unit="seconds" value={deadline} onValueChange={(value: number | null) => setDeadline(value)} min={0} max={86400} format={{ useGrouping: false }} />
-            </FormField>
+            <form.AppField name="timeout_seconds">
+              {(field) => <field.Number label="Time limit" description="A run that takes longer is stopped." unit="seconds" min={1} max={3600} />}
+            </form.AppField>
+            <form.AppField name="starting_deadline_seconds">
+              {(field) => <field.Number label="Skip if late by" description="A run that can’t start within this time is skipped." unit="seconds" min={0} max={86400} format={{ useGrouping: false }} />}
+            </form.AppField>
           </div>
         </div>
       </Disclosure>

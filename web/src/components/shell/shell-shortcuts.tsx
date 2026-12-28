@@ -1,11 +1,8 @@
-"use client"
-
+import { useNavigate } from "@tanstack/react-router"
 import { useShortcut } from "@ui-sdk/react/shortcuts"
 import { History } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter } from "next/navigation"
 import { useEffect, useRef, useState } from "react"
+import { Link } from "@/components/ui/link"
 import { useSingleKeyShortcuts } from "@/components/theme/shortcut-keys-switch"
 import { StatusDot } from "@/components/ui/status"
 import { isPhone } from "@/lib/media"
@@ -21,11 +18,11 @@ const CHORD_MS = 1500
 // on phones, which have none); A while the indicator shows; V while the page has a Canvas/Table switch (not on
 // phones, where there's only the list).
 export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {
-  const router = useRouter()
+  const navigate = useNavigate()
   const { approvals, view } = useShellActions()
   const [chord, setChord] = useState(false)
   const timer = useRef<number | undefined>(undefined)
-  const inbox = workspace?.approvals && workspace.approvals.count > 0 ? workspace.approvals.href : null
+  const inbox = workspace?.approvals && workspace.approvals.count > 0 ? workspace.approvals.link : null
   // Single-key shortcuts can be turned off in Settings → Appearance; Cmd/Ctrl+K (the search button) stays.
   const keys = useSingleKeyShortcuts()
 
@@ -56,18 +53,18 @@ export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {
       if (item) {
         event.preventDefault()
         event.stopPropagation()
-        router.push(item.href)
+        navigate({ to: item.to })
       }
     }
     window.addEventListener("keydown", onKey, true)
     return () => window.removeEventListener("keydown", onKey, true)
-  }, [armed, router])
+  }, [armed, navigate])
 
   useEffect(() => () => window.clearTimeout(timer.current), [])
 
   useShortcut(keys && (approvals || inbox) ? "a" : null, () => {
     if (approvals) approvals.toggle()
-    else if (inbox) router.push(inbox)
+    else if (inbox) navigate(inbox)
   }, { description: "Approvals and activity" })
 
   useShortcut(keys ? SIDEBAR_KEY : null, () => {
@@ -82,7 +79,7 @@ export function ShellShortcuts({ workspace }: { workspace?: Workspace }) {
   return (
     <div className={styles.chord} role="status">
       <kbd>G</kbd> then {navItems.map((item, index) => (
-        <span key={item.href}>
+        <span key={item.to}>
           {index > 0 ? " · " : null}
           <kbd aria-label={chordLabel(item.chord)}>{item.chord.toUpperCase()}</kbd> {item.label.toLowerCase()}
         </span>
@@ -123,7 +120,7 @@ export function ApprovalsIndicator({ workspace }: { workspace?: Workspace }) {
   const inbox = workspace?.approvals
   if (!inbox || inbox.count === 0) return null
   return (
-    <Link href={inbox.href as Route} className={styles.approvals} aria-keyshortcuts={keys ? "A" : undefined}>
+    <Link {...inbox.link} className={styles.approvals} aria-keyshortcuts={keys ? "A" : undefined}>
       <StatusDot tone="warning" />
       <span>
         <span className={styles.approvalsCount}>{inbox.count}</span> waiting<span className={styles.wide}> for approval</span>

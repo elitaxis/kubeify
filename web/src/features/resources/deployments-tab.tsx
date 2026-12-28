@@ -1,7 +1,5 @@
-"use client"
-
-import Link from "next/link"
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { Ref } from "@/components/ui/copyable"
@@ -27,15 +25,15 @@ import { LoadError } from "@/features/shared/load-error"
 import { api, apiFetch, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { CommitStatusList, DeployOrigin, Deployment, DeploymentDetail, DeploymentDiff, DeploymentList, DeploymentLogPage, DeploymentStreamMessage } from "@/lib/api/types"
-import { apiKey, invalidate, setCached, useApi, useNow } from "@/lib/data"
+import { apiKey, invalidate, setCached, useApi } from "@/lib/data"
 import { MAX_LOG_LINES, useFrameBatch } from "@/lib/frame-batch"
 import { formatDateTime, formatRelative } from "@/lib/format"
 import { useDeploymentEvents } from "@/lib/stream"
+import { useNow } from "@/lib/clock"
 import { ConfigDiff } from "./config-diff"
 import {
   canRollBackTo,
   deploymentDuration,
-  deploymentHref,
   deploymentLogLine,
   deploymentStatus,
   deployLabel,
@@ -44,11 +42,11 @@ import {
   rolloutOf,
   formatDuration,
   inFlight,
-  resourceHref,
   shortCommit,
   shortDigest,
   failureSentence,
 } from "./model"
+import { deploymentLink, resourceLink } from "./pages"
 import { useActorName } from "./actor"
 import { useResourceLinks } from "./links"
 import { isForward, resourceTrail, useResource } from "./resource-screen"
@@ -214,7 +212,7 @@ export function DeploymentTable({
         columns={columns}
         rows={rows}
         rowKey={(row) => row.id}
-        rowHref={onSelect ? undefined : (row) => deploymentHref(resource.id, row.id)}
+        rowLink={onSelect ? undefined : (row) => deploymentLink(resource.id, row.id)}
         onRowSelect={onSelect}
         selectedKey={onSelect ? (selectedId ?? null) : undefined}
         dense={compact}
@@ -367,7 +365,7 @@ export function DeploymentScreen({ deploymentId }: { deploymentId: string }) {
   const { resource, project, environment } = useResource()
   const { detail, deployment, canLogs, log, streaming, progress } = useLiveDeployment(deploymentId)
 
-  const trail = [...resourceTrail(project, environment), { label: resource.name, href: resourceHref(resource.id) }, { label: "Deployments", href: resourceHref(resource.id, "deployments") }]
+  const trail = [...resourceTrail(project, environment), { label: resource.name, link: resourceLink(resource.id) }, { label: "Deployments", link: resourceLink(resource.id, "deployments") }]
 
   if (!deployment) {
     return (
@@ -421,7 +419,7 @@ export function PanelDeploymentsTab({ selectedId, onSelect }: { selectedId?: str
       onSelect={onSelect}
       more={
         deployments.length > rows.length ? (
-          <Link href={links.fullPage(resource.id, "deployments")} className="link muted">
+          <Link {...links.fullPage(resource.id, "deployments")} className="link muted">
             All deployments of {resource.name}
           </Link>
         ) : undefined
@@ -668,7 +666,7 @@ export function DeploymentView({
       <RollbackDialog target={deployment} forward={forward} open={dialog === "rollback"} onOpenChange={(open) => setDialog(open ? "rollback" : null)} resource={resource} environment={environment} perms={perms} />
       {variant === "page" ? (
         <p className={styles.note}>
-          <Link href={resourceHref(resource.id, "deployments")} className="link muted">
+          <Link {...resourceLink(resource.id, "deployments")} className="link muted">
             All deployments of {resource.name}
           </Link>
         </p>

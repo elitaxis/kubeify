@@ -1,5 +1,3 @@
-"use client"
-
 import { useEffect } from "react"
 
 type Agent = ReturnType<typeof import("@ui-sdk/react/agent").createAgent>

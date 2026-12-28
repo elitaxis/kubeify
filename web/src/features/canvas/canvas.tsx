@@ -1,5 +1,3 @@
-"use client"
-
 import { Maximize, Minus, Plus } from "lucide-react"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react"
 import type { GhostDraft } from "@/features/create/parts"

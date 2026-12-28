@@ -1,5 +1,3 @@
-"use client"
-
 import { Check, Lock } from "lucide-react"
 import { useState, type ReactNode } from "react"
 import { Button } from "./button"

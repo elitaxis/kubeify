@@ -1,22 +1,20 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { useState } from "react"
+import { saveForm, useAppForm } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
-import type { Route } from "next"
-import Link from "next/link"
-import { useState } from "react"
+import { Link } from "@/components/ui/link"
 import { DetailList } from "@/components/ui/detail-list"
-import { FormField, Segmented, TextInput } from "@/components/ui/forms"
+import { FormField, Segmented } from "@/components/ui/forms"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
 import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
 import { announce } from "@/components/ui/announce"
-import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { OriginFindings } from "@/features/shared/origin-findings"
 import { api } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { errorMessage } from "@/lib/api/messages"
 import type { CloudflareOnly, Server, ServerOrigin, ServerRouting } from "@/lib/api/types"
 import { setCached, useApi } from "@/lib/data"
 import shared from "@/features/shared/screens.module.css"
@@ -39,10 +37,16 @@ export function ServerRoutingSection({ server, canManage }: { server: Server; ca
 }
 
 function RoutingForm({ serverId, data }: { serverId: string; data: ServerRouting }) {
-  const [address, setAddress] = useState(data.public_address_override ? (data.public_address ?? "") : "")
-  const [error, setError] = useState<string | undefined>()
-  const [saving, setSaving] = useState(false)
   const current = data.public_address_override ? (data.public_address ?? "") : ""
+  const form = useAppForm({
+    defaultValues: { public_address: current },
+    onSubmit: async ({ value }) => {
+      const next = await api.put<ServerRouting>(`/servers/${serverId}/routing`, { public_address: value.public_address.trim() || null })
+      setCached(`/servers/${serverId}/routing`, next)
+    },
+  })
+  const address = useSelector(form.store, (state) => state.values.public_address)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
   return (
     <div>
       <DetailList
@@ -63,34 +67,20 @@ function RoutingForm({ serverId, data }: { serverId: string; data: ServerRouting
           ...(data.front_door ? [{ term: "HTTPS", value: "Through the main Kubeify server (port 443)" }] : []),
         ]}
       />
-      <form
-        className={shared.form}
-        onSubmit={async (event) => {
-          event.preventDefault()
-          setError(undefined)
-          const attempt = startSave(event)
-          setSaving(true)
-          try {
-            const next = await api.put<ServerRouting>(`/servers/${serverId}/routing`, { public_address: address.trim() || null })
-            setCached(`/servers/${serverId}/routing`, next)
-            attempt.saved()
-          } catch (caught) {
-            const byField = fieldErrors(caught)
-            setError(byField.public_address)
-            attempt.failed(errorMessage(caught), byField.public_address)
-          } finally {
-            setSaving(false)
-          }
-        }}
-      >
-        <FormField
-          label="Public address"
-          error={error}
-          description={data.public_address && !data.public_address_override ? `Detected as ${data.public_address}. Set it yourself if the server is behind NAT.` : "Shown as the address to point DNS records at, and used for instant addresses (sslip.io)."}
-        >
-          <TextInput mono value={address} onValueChange={(next: string) => setAddress(next)} spellCheck={false} placeholder={data.public_address ?? "203.0.113.7"} name="public-address" />
-        </FormField>
-        <SaveBar dirty={address.trim() !== current} pending={saving} saveLabel="Save address" onDiscard={() => setAddress(current)} />
+      <form className={shared.form} onSubmit={saveForm(form)}>
+        <form.AppField name="public_address">
+          {(field) => (
+            <field.Text
+              label="Public address"
+              description={data.public_address && !data.public_address_override ? `Detected as ${data.public_address}. Set it yourself if the server is behind NAT.` : "Shown as the address to point DNS records at, and used for instant addresses (sslip.io)."}
+              mono
+              spellCheck={false}
+              placeholder={data.public_address ?? "203.0.113.7"}
+              name="public-address"
+            />
+          )}
+        </form.AppField>
+        <SaveBar dirty={address.trim() !== current} pending={saving} saveLabel="Save address" onDiscard={() => form.reset()} />
       </form>
     </div>
   )
@@ -124,7 +114,7 @@ function CloudflareOnlyBlock({ serverId }: { serverId: string }) {
         description={
           <>
             Ports 80 and 443 accept only Cloudflare’s addresses, so visitors can’t go around Cloudflare. Automatic turns it on once this Kubeify is{" "}
-            <Link className="link" href={"/settings/instance/domains#cloudflare" as Route}>
+            <Link className="link" to="/settings/instance/domains" hash="cloudflare">
               behind Cloudflare
             </Link>{" "}
             and every name this server answers goes through Cloudflare.

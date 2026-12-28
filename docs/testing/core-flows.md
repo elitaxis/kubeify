@@ -31,7 +31,7 @@ this run only:
 | MinIO | `sourcemation/minio` pinned by digest (`mirror.gcr.io` has no MinIO), one bucket created with a SigV4 request |
 | TLS | a throwaway CA and a certificate for `127.0.0.1`; the GitHub mock serves HTTPS with it and kubeify-server trusts it through `SSL_CERT_FILE` (the system roots plus the test CA) |
 | Runtime harness | `crates/server/examples/e2e_runtime.rs` (built with `cargo build -p kubeify-server --example e2e_runtime`): kubeify-server in-process (configured from `KUBEIFY_*`, like `serve`), the GitHub mock from `crates/server/tests/github_mock` as a GitHub Enterprise Server (`https://127.0.0.1:<port>`, API under `/api/v3`, plus the browser pages of the manifest flow), and — once a spec hands it the join token copied from **Add server** — the agent library enrolled with that token and connected over mTLS, exactly like `kubeify-agent enroll` + `run` but without a mesh or firewall manager |
-| Dashboard | `next build` + `scripts/e2e-serve.mjs` (one origin: `/api` to the server, the rest to Next.js) |
+| Dashboard | `pnpm build` + `scripts/e2e-serve.mjs` (one origin, everything to the server, which serves `web/out` beside the API) |
 
 The harness exposes a small control API on `127.0.0.1` for what the
 "outside world" does: `POST /agent` (enroll with a token), `POST
@@ -102,7 +102,7 @@ destinations, the database's backups and a backup.
   the harness died, the teardown sweeps the same objects from the run's
   database. Postgres and MinIO carry `kubeify.test.run=<run>` and are
   removed last.
-- `E2E_SKIP_BUILD=1` reuses the last `next build`; `KUBEIFY_E2E_RUNTIME_BIN`
+- `E2E_SKIP_BUILD=1` reuses the last `pnpm build`; `KUBEIFY_E2E_RUNTIME_BIN`
   uses a prebuilt harness; `E2E_KEEP_RUNTIME=1` keeps Postgres and MinIO
   for a look afterwards (the harness itself always stops with the runner).
 - The harness log is `$TMPDIR/kubeify-core-flows/runtime.log`

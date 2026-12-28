@@ -1,5 +1,3 @@
-"use client"
-
 import "@xterm/xterm/css/xterm.css"
 import type { FitAddon } from "@xterm/addon-fit"
 import type { Terminal } from "@xterm/xterm"

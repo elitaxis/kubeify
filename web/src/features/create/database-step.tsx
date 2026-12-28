@@ -1,5 +1,3 @@
-"use client"
-
 import { Radio, RadioGroup } from "@ui-sdk/react/radio"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { DetailList } from "@/components/ui/detail-list"

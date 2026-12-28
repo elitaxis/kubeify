@@ -1,17 +1,16 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
 import { X } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter } from "next/navigation"
 import { useState } from "react"
+import { sendForm, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { Button, buttonClass } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { Disclosure } from "@/components/ui/disclosure"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -29,10 +28,11 @@ import type { ProviderKind, ProviderSettings, ProviderView } from "@/lib/api/typ
 import { invalidate, setCached, useApi } from "@/lib/data"
 import { slugify } from "@/lib/format"
 import styles from "@/features/shared/screens.module.css"
+import { linkTo } from "@/lib/links"
 import providerStyles from "./instance.module.css"
 
-const trail = [{ label: "Settings", href: "/settings" as Route }]
-const providersTrail = [...trail, { label: "Sign-in providers", href: "/settings/instance/providers" as Route }]
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
+const providersTrail = [...trail, { label: "Sign-in providers", link: linkTo({ to: "/settings/instance/providers" }) }]
 const OIDC_KINDS: ProviderKind[] = ["google", "gitlab", "microsoft", "oidc"]
 const kinds = Object.entries(providerKindLabels).map(([value, label]) => ({ value, label }))
 
@@ -101,7 +101,7 @@ export function ProvidersScreen() {
         trail={trail}
         actions={
           list.length > 0 ? (
-            <Link href={"/settings/instance/providers/new" as Route} className={buttonClass({ variant: "primary" })}>
+            <Link to="/settings/instance/providers/new" className={buttonClass({ variant: "primary" })}>
               Add provider
             </Link>
           ) : undefined
@@ -120,7 +120,7 @@ export function ProvidersScreen() {
               rows={list}
               rowKey={(row) => row.id}
               loading={!providers.data}
-              rowHref={(row) => (row.settings_unreadable ? undefined : (`/settings/instance/providers/${row.id}` as Route))}
+              rowLink={(row) => (row.settings_unreadable ? undefined : (linkTo({ to: "/settings/instance/providers/$providerId", params: { providerId: row.id } })))}
             />
           )}
         </RequireInstanceAdmin>
@@ -130,9 +130,9 @@ export function ProvidersScreen() {
 }
 
 function ProvidersEmpty() {
-  const router = useRouter()
+  const navigate = useNavigate()
   return (
-    <EmptyState id="providers-empty" title="No sign-in providers" action={{ label: "Add provider", onAction: () => router.push("/settings/instance/providers/new" as Route) }}>
+    <EmptyState id="providers-empty" title="No sign-in providers" action={{ label: "Add provider", onAction: () => navigate({ to: "/settings/instance/providers/new" }) }}>
       Let people sign in with GitHub, Google, GitLab, Microsoft, Discord or any OpenID Connect service.
     </EmptyState>
   )
@@ -242,7 +242,7 @@ export function ProviderScreen({ providerId }: { providerId: string | null }) {
 // Its stored settings can't be read (another version wrote them, or they were damaged): it can't be used or
 // edited, only deleted and configured again.
 function UnreadableProvider({ view }: { view: ProviderView }) {
-  const router = useRouter()
+  const navigate = useNavigate()
   return (
     <>
       <Notice tone="danger" title={UNREADABLE}>
@@ -250,79 +250,77 @@ function UnreadableProvider({ view }: { view: ProviderView }) {
       </Notice>
       <Section id="delete-provider" title="Delete provider" description="People who signed in with it keep their accounts but must sign in another way." layout="aside">
         <div>
-          <DeleteProvider view={view} onDeleted={() => router.replace("/settings/instance/providers" as Route)} />
+          <DeleteProvider view={view} onDeleted={() => navigate({ to: "/settings/instance/providers", replace: true })} />
         </div>
       </Section>
     </>
   )
 }
 
-function ProviderForm({ view }: { view: ProviderView | null }) {
-  const router = useRouter()
-  const creating = view === null
-  const [draft, setDraft] = useState<Draft>(() => draftFrom(view))
-  const [replaceSecret, setReplaceSecret] = useState(creating)
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const [error, setError] = useState<string | null>(null)
-  const [saving, setSaving] = useState(false)
+// By field, and by its path for the claims and the rules (`claims/email`, `group_roles/0/group`).
+function errorsOf(error: unknown): Record<string, string> {
+  const byPath: Record<string, string> = {}
+  if (error instanceof ApiError) {
+    for (const item of error.fieldErrors) byPath[item.field.replace(/^settings\//, "")] = item.message
+  }
+  return { ...fieldErrors(error), ...byPath }
+}
 
-  const set = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft((current) => ({ ...current, [key]: value }))
+function ProviderForm({ view }: { view: ProviderView | null }) {
+  const navigate = useNavigate()
+  const creating = view === null
+  const [replaceSecret, setReplaceSecret] = useState(creating)
+  // Kept beside the form, whose own errors know only its top-level fields.
+  const [refused, setRefused] = useState<unknown>(null)
+  const errors = errorsOf(refused)
+  const form = useAppForm({
+    defaultValues: draftFrom(view),
+    onSubmit: async ({ value }) => {
+      if (creating) {
+        const created = await api.post<ProviderView>("/instance/auth/providers", {
+          kind: value.kind,
+          name: value.name.trim() || null,
+          slug: value.slug.trim() || null,
+          enabled: value.enabled,
+          client_id: value.client_id.trim(),
+          client_secret: value.client_secret,
+          settings: settingsFrom(value),
+        })
+        await invalidate("/instance/auth/providers", "/auth/providers")
+        notify.success(`Added ${created.name}`, { description: "Register the redirect URI at the provider." })
+        navigate({ to: "/settings/instance/providers/$providerId", params: { providerId: created.id }, replace: true })
+      } else {
+        const updated = await api.patch<ProviderView>(`/instance/auth/providers/${view.id}`, {
+          name: value.name.trim(),
+          slug: value.slug.trim(),
+          enabled: value.enabled,
+          client_id: value.client_id.trim(),
+          ...(replaceSecret && value.client_secret ? { client_secret: value.client_secret } : {}),
+          settings: settingsFrom(value),
+        })
+        setCached(`/instance/auth/providers/${view.id}`, updated)
+        await invalidate("/instance/auth/providers", "/auth/providers")
+        setReplaceSecret(false)
+        form.setFieldValue("client_secret", "")
+        notify.success("Provider saved")
+      }
+    },
+  })
+  const draft = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
+
   const oidc = OIDC_KINDS.includes(draft.kind)
   const nextId = Math.max(-1, ...draft.group_roles.map((item) => item.id)) + 1
   // Customized scopes or fields stay open, as does any of them that has an error.
   const advancedSet = Boolean(draft.scopes.trim() || Object.values(draft.claims).some((value) => value.trim()) || draft.assume_email_verified)
   const advancedInvalid = Boolean(errors.scopes || Object.keys(errors).some((key) => key.startsWith("claims")))
 
-  const save = async () => {
-    setSaving(true)
-    setErrors({})
-    setError(null)
-    try {
-      if (creating) {
-        const created = await api.post<ProviderView>("/instance/auth/providers", {
-          kind: draft.kind,
-          name: draft.name.trim() || null,
-          slug: draft.slug.trim() || null,
-          enabled: draft.enabled,
-          client_id: draft.client_id.trim(),
-          client_secret: draft.client_secret,
-          settings: settingsFrom(draft),
-        })
-        await invalidate("/instance/auth/providers", "/auth/providers")
-        notify.success(`Added ${created.name}`, { description: "Register the redirect URI at the provider." })
-        router.replace(`/settings/instance/providers/${created.id}` as Route)
-      } else {
-        const updated = await api.patch<ProviderView>(`/instance/auth/providers/${view.id}`, {
-          name: draft.name.trim(),
-          slug: draft.slug.trim(),
-          enabled: draft.enabled,
-          client_id: draft.client_id.trim(),
-          ...(replaceSecret && draft.client_secret ? { client_secret: draft.client_secret } : {}),
-          settings: settingsFrom(draft),
-        })
-        setCached(`/instance/auth/providers/${view.id}`, updated)
-        await invalidate("/instance/auth/providers", "/auth/providers")
-        setReplaceSecret(false)
-        set("client_secret", "")
-        notify.success("Provider saved")
-      }
-    } catch (caught) {
-      const byField: Record<string, string> = {}
-      if (caught instanceof ApiError) {
-        for (const item of caught.fieldErrors) byField[item.field.replace(/^settings\//, "")] = item.message
-      }
-      setErrors({ ...fieldErrors(caught), ...byField })
-      setError(errorMessage(caught))
-    } finally {
-      setSaving(false)
-    }
-  }
-
   return (
     <form
       onSubmit={(event) => {
         event.preventDefault()
-        void save()
+        setRefused(null)
+        sendForm(form).catch(setRefused)
       }}
     >
       {view?.redirect_uri ? (
@@ -342,28 +340,36 @@ function ProviderForm({ view }: { view: ProviderView | null }) {
       <Section id="provider" title="Provider" layout="aside">
         <div className={styles.form}>
           {creating ? (
-            <FormField label="Type">
-              <SelectInput options={kinds} value={draft.kind} onValueChange={(value) => set("kind", (value ?? "github") as ProviderKind)} name="provider-kind" />
-            </FormField>
+            <form.AppField name="kind">{(field) => <field.Select label="Type" options={kinds} fallback="github" name="provider-kind" />}</form.AppField>
           ) : null}
-          <FormField label="Name" description="Shown on the sign-in button: “Continue with …”." error={errors.name}>
-            <TextInput name="provider-name" placeholder={providerKindLabels[draft.kind]} value={draft.name} onValueChange={(value: string) => set("name", value)} />
-          </FormField>
-          <FormField label="Short name" description="Part of the redirect URI." error={errors.slug}>
-            <TextInput name="provider-slug" mono spellCheck={false} autoCapitalize="off" placeholder={slugify(draft.name || draft.kind)} value={draft.slug} onValueChange={(value: string) => set("slug", value)} />
-          </FormField>
-          <SwitchField label="Enabled" description="Show it on the sign-in page." checked={draft.enabled} onCheckedChange={(checked: boolean) => set("enabled", checked)} />
+          <form.AppField name="name">
+            {(field) => <field.Text label="Name" description="Shown on the sign-in button: “Continue with …”." error={errors.name} name="provider-name" placeholder={providerKindLabels[draft.kind]} />}
+          </form.AppField>
+          <form.AppField name="slug">
+            {(field) => (
+              <field.Text label="Short name" description="Part of the redirect URI." error={errors.slug} name="provider-slug" mono spellCheck={false} autoCapitalize="off" placeholder={slugify(draft.name || draft.kind)} />
+            )}
+          </form.AppField>
+          <form.AppField name="enabled">{(field) => <field.Switch label="Enabled" description="Show it on the sign-in page." />}</form.AppField>
         </div>
       </Section>
       <Section id="credentials" title="Credentials" description="From the OAuth app you registered at the provider." layout="aside">
         <div className={styles.form}>
-          <FormField label="Client ID" error={errors.client_id}>
-            <TextInput name="client-id" mono spellCheck={false} autoCapitalize="off" required value={draft.client_id} onValueChange={(value: string) => set("client_id", value)} />
-          </FormField>
+          <form.AppField name="client_id">{(field) => <field.Text label="Client ID" error={errors.client_id} name="client-id" mono spellCheck={false} autoCapitalize="off" required />}</form.AppField>
           {replaceSecret ? (
-            <FormField label="Client secret" description={creating ? "Stored encrypted. It’s never shown again." : "Replaces the stored secret when you save."} error={errors.client_secret}>
-              <TextInput type="password" name="client-secret" autoComplete="new-password" required={creating} value={draft.client_secret} onValueChange={(value: string) => set("client_secret", value)} />
-            </FormField>
+            <form.AppField name="client_secret">
+              {(field) => (
+                <field.Text
+                  label="Client secret"
+                  description={creating ? "Stored encrypted. It’s never shown again." : "Replaces the stored secret when you save."}
+                  error={errors.client_secret}
+                  type="password"
+                  name="client-secret"
+                  autoComplete="new-password"
+                  required={creating}
+                />
+              )}
+            </form.AppField>
           ) : (
             <div className={providerStyles.secret}>
               <span className={providerStyles.secretLabel}>Client secret</span>
@@ -376,53 +382,65 @@ function ProviderForm({ view }: { view: ProviderView | null }) {
             </div>
           )}
           {draft.kind === "oidc" ? (
-            <FormField label="Issuer or discovery URL" description="Like https://id.example.com or its /.well-known/openid-configuration." error={errors.issuer_url}>
-              <TextInput name="issuer-url" type="url" spellCheck={false} required value={draft.issuer_url} onValueChange={(value: string) => set("issuer_url", value)} />
-            </FormField>
+            <form.AppField name="issuer_url">
+              {(field) => (
+                <field.Text
+                  label="Issuer or discovery URL"
+                  description="Like https://id.example.com or its /.well-known/openid-configuration."
+                  error={errors.issuer_url}
+                  name="issuer-url"
+                  type="url"
+                  spellCheck={false}
+                  required
+                />
+              )}
+            </form.AppField>
           ) : null}
           {draft.kind === "gitlab" ? (
-            <FormField label="GitLab URL" description="For self-managed GitLab. Leave empty for gitlab.com." error={errors.issuer_url}>
-              <TextInput name="issuer-url" type="url" spellCheck={false} value={draft.issuer_url} onValueChange={(value: string) => set("issuer_url", value)} />
-            </FormField>
+            <form.AppField name="issuer_url">
+              {(field) => <field.Text label="GitLab URL" description="For self-managed GitLab. Leave empty for gitlab.com." error={errors.issuer_url} name="issuer-url" type="url" spellCheck={false} />}
+            </form.AppField>
           ) : null}
           {draft.kind === "github" ? (
-            <FormField label="GitHub Enterprise URL" description="Leave empty for github.com." error={errors.base_url}>
-              <TextInput name="base-url" type="url" spellCheck={false} value={draft.base_url} onValueChange={(value: string) => set("base_url", value)} />
-            </FormField>
+            <form.AppField name="base_url">
+              {(field) => <field.Text label="GitHub Enterprise URL" description="Leave empty for github.com." error={errors.base_url} name="base-url" type="url" spellCheck={false} />}
+            </form.AppField>
           ) : null}
           {draft.kind === "microsoft" ? (
-            <FormField label="Tenant" description="common, organizations, consumers, or your tenant ID." error={errors.tenant}>
-              <TextInput name="tenant" mono spellCheck={false} required value={draft.tenant} onValueChange={(value: string) => set("tenant", value)} />
-            </FormField>
+            <form.AppField name="tenant">
+              {(field) => <field.Text label="Tenant" description="common, organizations, consumers, or your tenant ID." error={errors.tenant} name="tenant" mono spellCheck={false} required />}
+            </form.AppField>
           ) : null}
         {oidc ? (
           <Disclosure title="Advanced" summary={advancedSet ? "Customized" : "Standard"} defaultOpen={advancedSet} invalid={advancedInvalid}>
             <div className={styles.form}>
-              <FormField label="Permissions to request (scopes)" description="Separate with spaces. Default: openid email profile." error={errors.scopes}>
-                <TextInput name="scopes" mono spellCheck={false} autoCapitalize="off" placeholder="openid email profile" value={draft.scopes} onValueChange={(value: string) => set("scopes", value)} />
-              </FormField>
+              <form.AppField name="scopes">
+                {(field) => (
+                  <field.Text
+                    label="Permissions to request (scopes)"
+                    description="Separate with spaces. Default: openid email profile."
+                    error={errors.scopes}
+                    name="scopes"
+                    mono
+                    spellCheck={false}
+                    autoCapitalize="off"
+                    placeholder="openid email profile"
+                  />
+                )}
+              </form.AppField>
               <p className={styles.muted}>Which fields (OpenID Connect calls them claims) of the sign-in token hold the person’s details. Leave empty for the standard ones.</p>
               <div className={styles.split}>
                 {(["email", "email_verified", "name", "groups"] as const).map((claim) => (
-                  <FormField key={claim} label={claimLabels[claim]} error={errors[`claims/${claim}`]}>
-                    <TextInput
-                      name={`claim-${claim}`}
-                      mono
-                      spellCheck={false}
-                      autoCapitalize="off"
-                      placeholder={claim}
-                      value={draft.claims[claim]}
-                      onValueChange={(value: string) => set("claims", { ...draft.claims, [claim]: value })}
-                    />
-                  </FormField>
+                  <form.AppField key={claim} name={`claims.${claim}`}>
+                    {(field) => (
+                      <field.Text label={claimLabels[claim]} error={errors[`claims/${claim}`]} name={`claim-${claim}`} mono spellCheck={false} autoCapitalize="off" placeholder={claim} />
+                    )}
+                  </form.AppField>
                 ))}
               </div>
-              <SwitchField
-                label="Trust emails as verified"
-                description="Only for providers that check every address but don’t send the email_verified field."
-                checked={draft.assume_email_verified}
-                onCheckedChange={(checked: boolean) => set("assume_email_verified", checked)}
-              />
+              <form.AppField name="assume_email_verified">
+                {(field) => <field.Switch label="Trust emails as verified" description="Only for providers that check every address but don’t send the email_verified field." />}
+              </form.AppField>
             </div>
           </Disclosure>
         ) : null}
@@ -430,63 +448,67 @@ function ProviderForm({ view }: { view: ProviderView | null }) {
       </Section>
       {oidc ? (
         <Section id="group-roles" title="Roles from groups" description="People in these groups get the role in the default organization when they sign in. Owner can’t be granted this way." layout="aside">
-          <div className={styles.form}>
-            {draft.group_roles.length > 0 ? (
-              <ul className={providerStyles.mappings} aria-label="Group to role rules">
-                {draft.group_roles.map((rule, index) => (
-                  <li key={rule.id} className={providerStyles.mapping}>
-                    <FormField label="Group" error={errors[`group_roles/${index}/group`]}>
-                      <TextInput
-                        name={`group-${rule.id}`}
-                        mono
-                        spellCheck={false}
-                        value={rule.group}
-                        onValueChange={(value: string) => set("group_roles", draft.group_roles.map((item) => (item.id === rule.id ? { ...item, group: value } : item)))}
-                      />
-                    </FormField>
-                    <FormField label="Role" error={errors[`group_roles/${index}/role`]}>
-                      <SelectInput
-                        options={mappableRoles}
-                        value={rule.role}
-                        onValueChange={(value) => set("group_roles", draft.group_roles.map((item) => (item.id === rule.id ? { ...item, role: value ?? "viewer" } : item)))}
-                        name={`role-${rule.id}`}
-                      />
-                    </FormField>
-                    <Button
-                      variant="ghost"
-                      iconOnly
-                      className={providerStyles.remove}
-                      aria-label={`Remove rule for ${rule.group || "group"}`}
-                      onClick={() => set("group_roles", draft.group_roles.filter((item) => item.id !== rule.id))}
-                    >
-                      <X aria-hidden="true" />
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            <div>
-              <Button size="sm" onClick={() => set("group_roles", [...draft.group_roles, { id: nextId, group: "", role: "viewer" }])}>
-                Add rule
-              </Button>
-            </div>
-          </div>
+          <form.AppField name="group_roles">
+            {(field) => (
+              <div className={styles.form}>
+                {field.state.value.length > 0 ? (
+                  <ul className={providerStyles.mappings} aria-label="Group to role rules">
+                    {field.state.value.map((rule, index) => (
+                      <li key={rule.id} className={providerStyles.mapping}>
+                        <FormField label="Group" error={errors[`group_roles/${index}/group`]}>
+                          <TextInput
+                            name={`group-${rule.id}`}
+                            mono
+                            spellCheck={false}
+                            value={rule.group}
+                            onValueChange={(value: string) => field.handleChange((rules) => rules.map((item) => (item.id === rule.id ? { ...item, group: value } : item)))}
+                          />
+                        </FormField>
+                        <FormField label="Role" error={errors[`group_roles/${index}/role`]}>
+                          <SelectInput
+                            options={mappableRoles}
+                            value={rule.role}
+                            onValueChange={(value) => field.handleChange((rules) => rules.map((item) => (item.id === rule.id ? { ...item, role: value ?? "viewer" } : item)))}
+                            name={`role-${rule.id}`}
+                          />
+                        </FormField>
+                        <Button
+                          variant="ghost"
+                          iconOnly
+                          className={providerStyles.remove}
+                          aria-label={`Remove rule for ${rule.group || "group"}`}
+                          onClick={() => field.handleChange((rules) => rules.filter((item) => item.id !== rule.id))}
+                        >
+                          <X aria-hidden="true" />
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                <div>
+                  <Button size="sm" onClick={() => field.handleChange((rules) => [...rules, { id: nextId, group: "", role: "viewer" }])}>
+                    Add rule
+                  </Button>
+                </div>
+              </div>
+            )}
+          </form.AppField>
         </Section>
       ) : null}
       <div className={providerStyles.saveRow}>
         <Button type="submit" variant="primary" pending={saving}>
           {creating ? "Add provider" : "Save"}
         </Button>
-        {error ? (
+        {refused ? (
           <p className={styles.error} role="alert">
-            {error}
+            {errorMessage(refused)}
           </p>
         ) : null}
       </div>
       {view ? (
         <Section id="delete-provider" title="Delete provider" description="People who signed in with it keep their accounts but must sign in another way." layout="aside">
           <div>
-            <DeleteProvider view={view} onDeleted={() => router.replace("/settings/instance/providers" as Route)} />
+            <DeleteProvider view={view} onDeleted={() => navigate({ to: "/settings/instance/providers", replace: true })} />
           </div>
         </Section>
       ) : null}

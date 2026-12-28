@@ -1,5 +1,3 @@
-"use client"
-
 import type { ReactNode } from "react"
 import { PageHeader } from "@/components/ui/page-header"
 import { ResourceTabs, type ResourceTab } from "@/components/ui/resource-tabs"
@@ -10,9 +8,9 @@ export type BackupsTab = "overview" | "destinations" | "kubeify"
 
 export function backupsTabs(instanceAdmin: boolean): ResourceTab[] {
   return [
-    { value: "overview", label: "Overview", href: backupRoutes.overview },
-    { value: "destinations", label: "Destinations", href: backupRoutes.destinations },
-    ...(instanceAdmin ? [{ value: "kubeify", label: "Kubeify", href: backupRoutes.kubeify }] : []),
+    { value: "overview", label: "Overview", link: backupRoutes.overview },
+    { value: "destinations", label: "Destinations", link: backupRoutes.destinations },
+    ...(instanceAdmin ? [{ value: "kubeify", label: "Kubeify", link: backupRoutes.kubeify }] : []),
   ]
 }
 

@@ -1,10 +1,8 @@
-"use client"
-
 import { Menu, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu"
 import { Check, ChevronDown, ChevronsUpDown, Lock, Plus } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
+import { Link } from "@/components/ui/link"
 import { StatusDot, type Tone } from "@/components/ui/status"
+import type { AppLink } from "@/lib/links"
 import styles from "./canvas.module.css"
 
 export interface EnvironmentChoice {
@@ -89,11 +87,11 @@ export function EnvironmentSwitcher({
 export interface ProjectChoice {
   id: string
   name: string
-  href: Route
+  link: AppLink
 }
 
 // The project crumb: a menu of the org's projects (it replaced the sidebar's nested project list).
-export function ProjectSwitcher({ projects, current, settingsHref }: { projects: readonly ProjectChoice[]; current: ProjectChoice; settingsHref?: Route }) {
+export function ProjectSwitcher({ projects, current, settingsLink }: { projects: readonly ProjectChoice[]; current: ProjectChoice; settingsLink?: AppLink }) {
   return (
     <Menu>
       <MenuTrigger className={styles.crumbButton} aria-label={`Project: ${current.name}. Switch project`}>
@@ -104,18 +102,18 @@ export function ProjectSwitcher({ projects, current, settingsHref }: { projects:
         <MenuGroup>
           <MenuGroupLabel className={styles.menuLabel}>Projects</MenuGroupLabel>
           {projects.map((project) => (
-            <MenuItem key={project.id} className={styles.menuItem} render={<Link href={project.href} />} aria-current={project.id === current.id ? "page" : undefined}>
+            <MenuItem key={project.id} className={styles.menuItem} render={<Link {...project.link} current={project.id === current.id ? "page" : undefined} />}>
               <span translate="no">{project.name}</span>
               {project.id === current.id ? <Check aria-hidden="true" className={styles.menuCheck} /> : null}
             </MenuItem>
           ))}
         </MenuGroup>
         <MenuSeparator className={styles.menuSeparator} />
-        <MenuItem className={styles.menuItem} render={<Link href="/projects" />}>
+        <MenuItem className={styles.menuItem} render={<Link to="/projects" />}>
           All projects
         </MenuItem>
-        {settingsHref ? (
-          <MenuItem className={styles.menuItem} render={<Link href={settingsHref} />}>
+        {settingsLink ? (
+          <MenuItem className={styles.menuItem} render={<Link {...settingsLink} />}>
             Project settings
           </MenuItem>
         ) : null}

@@ -1,6 +1,3 @@
-"use client"
-
-import { useRouter } from "next/navigation"
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { FormField, CodeEditor } from "@/components/ui/forms"
@@ -11,7 +8,7 @@ import { useResource } from "@/features/resources/resource-screen"
 import type { DeploymentRequestList } from "@/lib/api/types"
 import { apiKey, useApi } from "@/lib/data"
 import { plural } from "@/lib/format"
-import { navigate } from "@/lib/navigation"
+import { useGo } from "@/lib/navigation"
 import { dotenvNames } from "./model"
 import { continueSteps, splitVariables, usePendingSteps, type Bound, type StepKey, type Variables } from "./flow"
 import styles from "./create.module.css"
@@ -21,7 +18,7 @@ import styles from "./create.module.css"
 // values were never stored): then it says which, and offers to paste them again or to deploy without them.
 export function ResumeStrip() {
   const { resource, environment, perms } = useResource()
-  const router = useRouter()
+  const go = useGo()
   const links = useResourceLinks()
   const pending = usePendingSteps(resource.id)
   const requestsKey = apiKey(`/orgs/${resource.org_id}/deployment-requests`, { resource_id: resource.id, state: "pending,approved", limit: 10 })
@@ -54,8 +51,8 @@ export function ResumeStrip() {
       return
     }
     setState({ running: false, error: null, refusal: null })
-    if (result.outcome.kind === "deployment") navigate(router, links.deployment(resource.id, result.outcome.deployment.id))
-    else navigate(router, links.tab(resource.id, "deployments"))
+    if (result.outcome.kind === "deployment") go(links.deployment(resource.id, result.outcome.deployment.id))
+    else go(links.tab(resource.id, "deployments"))
   }
 
   const text = pasted ?? refusedText ?? ""

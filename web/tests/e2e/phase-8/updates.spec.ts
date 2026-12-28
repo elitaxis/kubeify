@@ -12,7 +12,7 @@ import { review, settledPage } from "../support/ui"
 // `crates/server/tests/hostmaint.rs` covers the same flows end to end with an agent and real Docker.
 test.describe.configure({ mode: "serial" })
 
-const shots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-8")}/`
+const shots = `${path.resolve(import.meta.dirname, "../../../../docs/screenshots/phase-8")}/`
 mkdirSync(shots, { recursive: true })
 
 const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"
@@ -21,7 +21,7 @@ const serverName = unique("e2e-p8-host")
 const runOk = randomUUID()
 const runBack = randomUUID()
 
-const release = JSON.parse(readFileSync(path.resolve(__dirname, "../../../../deploy/release/release.json"), "utf8")) as {
+const release = JSON.parse(readFileSync(path.resolve(import.meta.dirname, "../../../../deploy/release/release.json"), "utf8")) as {
   dependencies: { traefik: { repository: string; tag: string; digest: string } }
 }
 const traefik = release.dependencies.traefik

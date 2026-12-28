@@ -1,14 +1,13 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { useState, type ReactNode } from "react"
+import { saveForm, useAppForm } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
-import type { Route } from "next"
-import { useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { DetailList } from "@/components/ui/detail-list"
-import { FormField, NumberField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { NumberField, Segmented } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -16,7 +15,6 @@ import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
-import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
@@ -27,10 +25,14 @@ import type { HostKey, ItemList, ManagedRegistry, OperationsSettings, OrgRegistr
 import { invalidate, useApi } from "@/lib/data"
 import { formatDateTime, formatRelative } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
+import { linkTo } from "@/lib/links"
 import { RecordingPlayer } from "./terminal-session"
 import styles from "./operations.module.css"
 
-const trail = [{ label: "Settings", href: "/settings" as Route }]
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
+
+// These forms say what went wrong on their save row, not at a field.
+const onTheRow = () => ({})
 
 function NeedsPermission({ permission, children }: { permission: string; children: ReactNode }) {
   const { org } = useWorkspace()
@@ -64,54 +66,52 @@ function OrgRegistrySettings() {
 }
 
 function OrgRegistryForm({ data, path }: { data: OrgRegistry; path: string }) {
-  const [mode, setMode] = useState(data.mode)
-  const [url, setUrl] = useState(data.external_url ?? "")
-  const [user, setUser] = useState(data.external_username ?? "")
-  const [password, setPassword] = useState("")
-  const [pending, setPending] = useState(false)
-  const dirty = mode !== data.mode || url !== (data.external_url ?? "") || user !== (data.external_username ?? "") || Boolean(password)
+  const saved = { mode: data.mode, external_url: data.external_url ?? "", external_username: data.external_username ?? "", external_password: "" }
+  const form = useAppForm({
+    defaultValues: saved,
+    onSubmit: async ({ value: { mode, external_url, external_username, external_password } }) => {
+      await api.put(path, mode === "managed" ? { mode } : { mode, external_url: external_url.trim(), external_username: external_username.trim(), external_password: external_password || null })
+      form.setFieldValue("external_password", "")
+      void invalidate(path)
+    },
+  })
+  const values = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
+  const dirty = values.mode !== saved.mode || values.external_url !== saved.external_url || values.external_username !== saved.external_username || Boolean(values.external_password)
   return (
     <Section id="registry" title="Image registry" description="Where built app images are stored." layout="aside">
-      <form
-        className={styles.panel}
-        onSubmit={async (event) => {
-          event.preventDefault()
-          const attempt = startSave(event)
-          setPending(true)
-          try {
-            await api.put(path, mode === "managed" ? { mode } : { mode, external_url: url.trim(), external_username: user.trim(), external_password: password || null })
-            setPassword("")
-            attempt.saved("The next build pushes there.")
-            await invalidate(path)
-          } catch (caught) {
-            attempt.failed(errorMessage(caught))
-          } finally {
-            setPending(false)
-          }
-        }}
-      >
-        <Segmented
-          aria-label="Registry"
-          value={mode}
-          onValueChange={(value) => setMode(String(value))}
-          options={[
-            { value: "managed", label: "Kubeify’s registry" },
-            { value: "external", label: "Your own registry" },
-          ]}
-        />
-        {mode === "managed" ? (
+      <form className={styles.panel} onSubmit={saveForm(form, { errorsFor: onTheRow, note: "The next build pushes there." })}>
+        <form.AppField name="mode">
+          {(field) => (
+            <Segmented
+              aria-label="Registry"
+              value={field.state.value}
+              onValueChange={(value) => field.handleChange(String(value))}
+              options={[
+                { value: "managed", label: "Kubeify’s registry" },
+                { value: "external", label: "Your own registry" },
+              ]}
+            />
+          )}
+        </form.AppField>
+        {values.mode === "managed" ? (
           <p className={styles.muted}>Images stay on the private network, in the registry Kubeify runs for you.</p>
         ) : (
           <>
-            <FormField label="Registry address" description="The registry’s address, with a folder if you use one.">
-              <TextInput mono value={url} onValueChange={(value: string) => setUrl(value)} placeholder="ghcr.io/acme" spellCheck={false} required />
-            </FormField>
-            <FormField label="Username">
-              <TextInput value={user} onValueChange={(value: string) => setUser(value)} />
-            </FormField>
-            <FormField label={data.has_password ? "New password or token" : "Password or token"} description={data.has_password ? "A password is stored. Leave empty to keep it." : "Saved encrypted and never shown again."}>
-              <TextInput type="password" value={password} onValueChange={(value: string) => setPassword(value)} autoComplete="new-password" />
-            </FormField>
+            <form.AppField name="external_url">
+              {(field) => <field.Text label="Registry address" description="The registry’s address, with a folder if you use one." mono placeholder="ghcr.io/acme" spellCheck={false} required />}
+            </form.AppField>
+            <form.AppField name="external_username">{(field) => <field.Text label="Username" />}</form.AppField>
+            <form.AppField name="external_password">
+              {(field) => (
+                <field.Text
+                  label={data.has_password ? "New password or token" : "Password or token"}
+                  description={data.has_password ? "A password is stored. Leave empty to keep it." : "Saved encrypted and never shown again."}
+                  type="password"
+                  autoComplete="new-password"
+                />
+              )}
+            </form.AppField>
           </>
         )}
         <SaveBar dirty={dirty} pending={pending} primary />
@@ -279,37 +279,24 @@ function ManagedRegistrySettings() {
 }
 
 function ManagedRegistryForm({ data, servers }: { data: ManagedRegistry; servers: Server[] }) {
-  const [saving, setSaving] = useState(false)
-  const [enabled, setEnabled] = useState(data.enabled)
-  const [serverId, setServerId] = useState(data.server_id ?? "control")
-  const [port, setPort] = useState<number | null>(data.port)
-  const dirty = enabled !== data.enabled || serverId !== (data.server_id ?? "control") || port !== data.port
+  const saved = { enabled: data.enabled, server_id: data.server_id ?? "control", port: data.port as number | null }
+  const form = useAppForm({
+    defaultValues: saved,
+    onSubmit: async ({ value: { enabled, server_id, port } }) => {
+      await api.put("/instance/registry", { enabled, server_id: server_id === "control" ? null : server_id, port })
+      void invalidate("/instance/registry")
+    },
+  })
+  const values = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
+  const dirty = values.enabled !== saved.enabled || values.server_id !== saved.server_id || values.port !== saved.port
+  const choices = [{ value: "control", label: "The main Kubeify server" }, ...servers.filter((server) => !server.removed_at).map((server) => ({ value: server.id, label: server.name }))]
   return (
     <Section id="registry-placement" title="Where it runs" description="Moving it doesn’t move stored images. The next deploys build them again." layout="aside">
-      <form
-        className={styles.panel}
-        onSubmit={async (event) => {
-          event.preventDefault()
-          const attempt = startSave(event)
-          setSaving(true)
-          try {
-            await api.put("/instance/registry", { enabled, server_id: serverId === "control" ? null : serverId, port })
-            attempt.saved()
-            await invalidate("/instance/registry")
-          } catch (caught) {
-            attempt.failed(errorMessage(caught))
-          } finally {
-            setSaving(false)
-          }
-        }}
-      >
-        <SwitchField label="Run Kubeify’s registry" checked={enabled} onCheckedChange={(checked: boolean) => setEnabled(checked)} />
-        <FormField label="Server">
-          <SelectInput options={[{ value: "control", label: "The main Kubeify server" }, ...servers.filter((server) => !server.removed_at).map((server) => ({ value: server.id, label: server.name }))]} value={serverId} onValueChange={(value) => setServerId(value ?? "control")} />
-        </FormField>
-        <FormField label="Port" description="On the server’s private-network address.">
-          <NumberField value={port} onValueChange={(value: number | null) => setPort(value)} min={1} max={65535} format={{ useGrouping: false }} />
-        </FormField>
+      <form className={styles.panel} onSubmit={saveForm(form, { errorsFor: onTheRow })}>
+        <form.AppField name="enabled">{(field) => <field.Switch label="Run Kubeify’s registry" />}</form.AppField>
+        <form.AppField name="server_id">{(field) => <field.Select label="Server" options={choices} fallback="control" />}</form.AppField>
+        <form.AppField name="port">{(field) => <field.Number label="Port" description="On the server’s private-network address." min={1} max={65535} format={{ useGrouping: false }} />}</form.AppField>
         <SaveBar dirty={dirty} pending={saving} primary />
       </form>
     </Section>
@@ -340,52 +327,55 @@ function OperationsSettingsForm() {
 }
 
 function OperationsForm({ data }: { data: OperationsSettings }) {
-  const [saving, setSaving] = useState(false)
-  const [form, setForm] = useState(data)
-  const set = (patch: Partial<OperationsSettings>) => setForm((current) => ({ ...current, ...patch }))
-  const dirty = JSON.stringify(form) !== JSON.stringify(data)
+  const form = useAppForm({
+    defaultValues: data,
+    onSubmit: async ({ value }) => {
+      await api.put("/instance/operations", value)
+      void invalidate("/instance/operations")
+    },
+  })
+  const values = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
+  const dirty = JSON.stringify(values) !== JSON.stringify(data)
   return (
-    <form
-      onSubmit={async (event) => {
-        event.preventDefault()
-        const attempt = startSave(event)
-        setSaving(true)
-        try {
-          await api.put("/instance/operations", form)
-          attempt.saved()
-          await invalidate("/instance/operations")
-        } catch (caught) {
-          attempt.failed(errorMessage(caught))
-        } finally {
-          setSaving(false)
-        }
-      }}
-    >
+    <form onSubmit={saveForm(form, { errorsFor: onTheRow })}>
       <Section id="host-shell" title="Server terminal" description="Full administrator access to a server from the browser, for Kubeify admins who confirm it’s them." layout="aside">
-        <SwitchField label="Allow the server terminal" checked={form.host_shell_enabled} onCheckedChange={(checked: boolean) => set({ host_shell_enabled: checked })} />
+        <form.AppField name="host_shell_enabled">{(field) => <field.Switch label="Allow the server terminal" />}</form.AppField>
       </Section>
       <Section id="recording" title="Session recording" description="Records terminal output (encrypted) for later review. Off by default." layout="aside">
         <div className={styles.panel}>
-          <SwitchField label="Record terminal sessions" checked={form.terminal_recording} onCheckedChange={(checked: boolean) => set({ terminal_recording: checked })} />
-          <FormField label="Keep recordings">
-            <NumberField unit="days" value={form.terminal_recording_retention_days} onValueChange={(value: number | null) => set({ terminal_recording_retention_days: value ?? 30 })} min={1} max={3650} disabled={!form.terminal_recording} />
-          </FormField>
+          <form.AppField name="terminal_recording">{(field) => <field.Switch label="Record terminal sessions" />}</form.AppField>
+          <form.AppField name="terminal_recording_retention_days">
+            {(field) => (
+              <field.Box label="Keep recordings">
+                <NumberField unit="days" value={field.state.value} onValueChange={(value: number | null) => field.handleChange(value ?? 30)} min={1} max={3650} disabled={!values.terminal_recording} />
+              </field.Box>
+            )}
+          </form.AppField>
         </div>
       </Section>
       <Section id="log-retention" title="App logs" description="Defaults for every app. An app can set lower limits." layout="aside">
         <div className={styles.panel}>
-          <FormField label="Keep logs">
-            <NumberField unit="days" value={form.log_retention_days} onValueChange={(value: number | null) => set({ log_retention_days: value ?? 7 })} min={1} max={90} />
-          </FormField>
-          <FormField label="Size limit per app">
-            <NumberField
-              unit="MB"
-              value={Math.round(form.log_max_bytes_per_resource / 1024 ** 2)}
-              onValueChange={(value: number | null) => set({ log_max_bytes_per_resource: (value ?? 1024) * 1024 ** 2 })}
-              min={1}
-              format={{ useGrouping: false }}
-            />
-          </FormField>
+          <form.AppField name="log_retention_days">
+            {(field) => (
+              <field.Box label="Keep logs">
+                <NumberField unit="days" value={field.state.value} onValueChange={(value: number | null) => field.handleChange(value ?? 7)} min={1} max={90} />
+              </field.Box>
+            )}
+          </form.AppField>
+          <form.AppField name="log_max_bytes_per_resource">
+            {(field) => (
+              <field.Box label="Size limit per app">
+                <NumberField
+                  unit="MB"
+                  value={Math.round(field.state.value / 1024 ** 2)}
+                  onValueChange={(value: number | null) => field.handleChange((value ?? 1024) * 1024 ** 2)}
+                  min={1}
+                  format={{ useGrouping: false }}
+                />
+              </field.Box>
+            )}
+          </form.AppField>
           <SaveBar dirty={dirty} pending={saving} primary />
         </div>
       </Section>

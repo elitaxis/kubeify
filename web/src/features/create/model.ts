@@ -1,6 +1,6 @@
-import type { Route } from "next"
 import type { Builder, GithubRepositoryView } from "@/lib/api/types"
 import { slugify } from "@/lib/format"
+import { linkTo, type AppLink } from "@/lib/links"
 
 // The add panel's place in the URL: `?new=` is the list, `?new=github&repo=owner/name` a repository, and so on.
 export type AddStep = "list" | "github" | "git" | "image" | "compose" | "database" | "volume"
@@ -19,17 +19,26 @@ export interface AddQuery {
 
 const STEPS: readonly AddStep[] = ["github", "git", "image", "compose", "database", "volume"]
 
-export function readAddQuery(search: URLSearchParams): AddQuery | null {
-  if (!search.has("new")) return null
-  const raw = search.get("new") ?? ""
-  const step = (STEPS as readonly string[]).includes(raw) ? (raw as AddStep) : "list"
-  return { step, repo: step === "github" ? search.get("repo") : null, engine: step === "database" ? search.get("engine") : null }
+// The add panel's part of the project page's address.
+export interface AddSearch {
+  new?: string
+  repo?: string
+  engine?: string
 }
 
-export function writeAddQuery(params: URLSearchParams, query: AddQuery): void {
-  params.set("new", query.step === "list" ? "" : query.step)
-  if (query.step === "github" && query.repo) params.set("repo", query.repo)
-  if (query.step === "database" && query.engine) params.set("engine", query.engine)
+export function readAddQuery(search: AddSearch): AddQuery | null {
+  if (search.new === undefined) return null
+  const raw = search.new
+  const step = (STEPS as readonly string[]).includes(raw) ? (raw as AddStep) : "list"
+  return { step, repo: step === "github" ? (search.repo ?? null) : null, engine: step === "database" ? (search.engine ?? null) : null }
+}
+
+export function addSearch({ step, repo, engine }: AddQuery): AddSearch {
+  return {
+    new: step === "list" ? "" : step,
+    repo: step === "github" && repo ? repo : undefined,
+    engine: step === "database" && engine ? engine : undefined,
+  }
 }
 
 // Long values from the add panel (a pasted compose file) don't fit in a URL: "More options" leaves them in this
@@ -201,10 +210,9 @@ export function lineForPath(text: string, field: string): number | null {
 
 export const builderLabel: Record<Builder, string> = { auto: "auto", dockerfile: "Dockerfile", railpack: "Railpack" }
 
-export function newHref(base: string, query: AddQuery): Route {
-  const url = new URL(base, "http://x")
-  writeAddQuery(url.searchParams, query)
-  return `${url.pathname}?${url.searchParams.toString()}` as Route
+// A project's page with the add panel open.
+export function newLink(projectId: string, query: AddQuery): AppLink {
+  return linkTo({ to: "/projects/$projectId", params: { projectId }, search: addSearch(query) })
 }
 
 // Service names of a compose file, in file order: the keys under the top-level `services:`.

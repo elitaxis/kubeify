@@ -1,14 +1,12 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { useRef, useState } from "react"
+import { saveForm, submitDialog, useAppForm } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
-import type { Route } from "next"
-import Link from "next/link"
-import { useRef, useState } from "react"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { ConfirmDialog, DestructiveConfirm } from "@/components/ui/dialog"
 import { Disclosure } from "@/components/ui/disclosure"
-import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
 import { DetailList } from "@/components/ui/detail-list"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
@@ -30,9 +28,10 @@ import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { InstanceOrigin, PanelCheck, RoutingSettings } from "@/lib/api/types"
 import { invalidate, setCached, useApi } from "@/lib/data"
 import styles from "@/features/shared/screens.module.css"
+import { linkTo } from "@/lib/links"
 import { DnsRecord } from "./dns-record"
 
-const trail = [{ label: "Settings", href: "/settings" as Route }]
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
 const KEY = "/instance/routing"
 
 const certTone: Record<string, Tone> = { valid: "success", expiring: "warning", issuing: "progress", pending: "pending", failed: "danger", none: "idle" }
@@ -75,12 +74,25 @@ async function save(body: Record<string, unknown>): Promise<RoutingSettings> {
   return next
 }
 
+// What to say at an address: its own error, or that something else has it.
+function addressError(error: unknown, field: string): string | undefined {
+  return fieldErrors(error)[field] ?? (error instanceof ApiError && error.status === 409 ? errorMessage(error) : undefined)
+}
+
 function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: () => void }) {
-  const [panel, setPanel] = useState(data.panel_domain ?? "")
-  const [error, setError] = useState<string | undefined>()
   const [check, setCheck] = useState<PanelCheck | "checking" | null>(null)
-  const [saving, setSaving] = useState(false)
+  const form = useAppForm({
+    defaultValues: { panel_domain: data.panel_domain ?? "" },
+    onSubmit: async ({ value }) => {
+      await save({ panel_domain: value.panel_domain.trim() })
+      setCheck(null)
+    },
+  })
+  const panel = useSelector(form.store, (state) => state.values.panel_domain)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
   const changed = panel.trim().toLowerCase() !== (data.panel_domain ?? "")
+  // Kept as the pending name; the current one keeps serving.
+  const isKeptPending = (error: unknown) => error instanceof ApiError && error.status === 412 && data.bootstrap_disabled
 
   const runCheck = async () => {
     setCheck("checking")
@@ -99,32 +111,32 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
         className={styles.form}
         onSubmit={async (event) => {
           event.preventDefault()
-          setError(undefined)
           const attempt = startSave(event)
-          setSaving(true)
           try {
-            await save({ panel_domain: panel.trim() })
-            setCheck(null)
-            attempt.saved(panel.trim() ? "The main Kubeify server picks it up within seconds. The certificate follows once DNS points at it." : "The installer’s address serves the dashboard again.")
+            const result = await submitDialog(form, { errorsFor: (error) => (isKeptPending(error) ? {} : { panel_domain: addressError(error, "panel_domain") }) })
+            if (typeof result === "object") attempt.failed(errorMessage(result.refused), addressError(result.refused, "panel_domain"))
+            else attempt.saved(panel.trim() ? "The main Kubeify server picks it up within seconds. The certificate follows once DNS points at it." : "The installer’s address serves the dashboard again.")
           } catch (caught) {
-            if (caught instanceof ApiError && caught.status === 412 && data.bootstrap_disabled) {
-              // Kept as the pending name; the current one keeps serving.
+            if (isKeptPending(caught)) {
               notify.warning("The dashboard address stays for now", { description: errorMessage(caught) })
               onPending()
-              return
-            }
-            const byField = fieldErrors(caught)
-            const shown = byField.panel_domain ?? (caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined)
-            setError(shown)
-            attempt.failed(errorMessage(caught), shown)
-          } finally {
-            setSaving(false)
+            } else attempt.failed(errorMessage(caught))
           }
         }}
       >
-        <FormField label="Address" error={error} description="Create the DNS record first. Leave empty to use only the installer’s address.">
-          <TextInput mono value={panel} onValueChange={(next: string) => setPanel(next)} spellCheck={false} autoCapitalize="off" placeholder="kubeify.example.com" name="panel-domain" />
-        </FormField>
+        <form.AppField name="panel_domain">
+          {(field) => (
+            <field.Text
+              label="Address"
+              description="Create the DNS record first. Leave empty to use only the installer’s address."
+              mono
+              spellCheck={false}
+              autoCapitalize="off"
+              placeholder="kubeify.example.com"
+              name="panel-domain"
+            />
+          )}
+        </form.AppField>
         {panel.trim() ? <DnsRecord type="A or AAAA" name={panel.trim().toLowerCase()} value={check && check !== "checking" && check.dns.expected.length > 0 ? check.dns.expected.join(", ") : <span>The IP address of the main Kubeify server</span>} /> : null}
         <SaveBar dirty={changed} pending={saving} primary saveLabel="Save dashboard address">
           {data.panel_domain ? (
@@ -250,10 +262,15 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
 // network to the server running the app, so DNS can point at any of them: typically one shared address every domain
 // CNAMEs to.
 function Ingress({ data }: { data: RoutingSettings }) {
-  const [saving, setSaving] = useState(false)
-  const [anyServer, setAnyServer] = useState(data.route_from_any_server)
-  const [ingress, setIngress] = useState(data.ingress_hostname ?? "")
-  const [error, setError] = useState<string | undefined>()
+  const form = useAppForm({
+    defaultValues: { route_from_any_server: data.route_from_any_server, ingress_hostname: data.ingress_hostname ?? "" },
+    onSubmit: async ({ value }) => {
+      await save({ route_from_any_server: value.route_from_any_server, ingress_hostname: value.ingress_hostname.trim() })
+      void invalidate(KEY)
+    },
+  })
+  const { route_from_any_server: anyServer, ingress_hostname: ingress } = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
   const next = ingress.trim().toLowerCase()
   const changed = anyServer !== data.route_from_any_server || next !== (data.ingress_hostname ?? "")
   return (
@@ -265,37 +282,29 @@ function Ingress({ data }: { data: RoutingSettings }) {
     >
       <form
         className={styles.form}
-        onSubmit={async (event) => {
-          event.preventDefault()
-          setError(undefined)
-          const attempt = startSave(event)
-          setSaving(true)
-          try {
-            await save({ route_from_any_server: anyServer, ingress_hostname: ingress.trim() })
-            attempt.saved("Every server’s web router is updated within seconds.")
-            await invalidate(KEY)
-          } catch (caught) {
-            const byField = fieldErrors(caught)
-            setError(byField.ingress_hostname)
-            attempt.failed(errorMessage(caught), byField.ingress_hostname)
-          } finally {
-            setSaving(false)
-          }
-        }}
+        onSubmit={saveForm(form, { errorsFor: (error) => ({ ingress_hostname: fieldErrors(error).ingress_hostname }), note: "Every server’s web router is updated within seconds." })}
       >
-        <SwitchField
-          label="Answer from any server"
-          description="Every server accepts every domain and passes it to the server running the app, over the private network. Off: a domain works only at its own server’s address."
-          checked={anyServer}
-          onCheckedChange={(checked: boolean) => setAnyServer(checked)}
-        />
-        <FormField
-          label="Shared address"
-          error={error}
-          description="A name whose A or AAAA records list your servers, like prod.example.com. Kubeify doesn’t manage its records."
-        >
-          <TextInput mono value={ingress} onValueChange={(value: string) => setIngress(value)} spellCheck={false} autoCapitalize="off" placeholder="prod.example.com" name="ingress-hostname" />
-        </FormField>
+        <form.AppField name="route_from_any_server">
+          {(field) => (
+            <field.Switch
+              label="Answer from any server"
+              description="Every server accepts every domain and passes it to the server running the app, over the private network. Off: a domain works only at its own server’s address."
+            />
+          )}
+        </form.AppField>
+        <form.AppField name="ingress_hostname">
+          {(field) => (
+            <field.Text
+              label="Shared address"
+              description="A name whose A or AAAA records list your servers, like prod.example.com. Kubeify doesn’t manage its records."
+              mono
+              spellCheck={false}
+              autoCapitalize="off"
+              placeholder="prod.example.com"
+              name="ingress-hostname"
+            />
+          )}
+        </form.AppField>
         {next ? <DnsRecord type="CNAME" name={<span>The app’s own domain</span>} value={next} /> : null}
         {next && !anyServer ? <Notice title="Answering from any server is off">A domain works only at its own server’s address, whatever the shared address says.</Notice> : null}
         <SaveBar dirty={changed} pending={saving} primary saveLabel="Save shared address" />
@@ -326,8 +335,15 @@ function blockerText(blocker: { kind: string; message: string }): string {
 }
 
 function Cloudflare({ data }: { data: RoutingSettings }) {
-  const [saving, setSaving] = useState(false)
-  const [behind, setBehind] = useState(data.behind_cloudflare)
+  const form = useAppForm({
+    defaultValues: { behind_cloudflare: data.behind_cloudflare },
+    onSubmit: async ({ value }) => {
+      await save({ behind_cloudflare: value.behind_cloudflare })
+      void invalidate(KEY, ORIGIN_KEY)
+    },
+  })
+  const behind = useSelector(form.store, (state) => state.values.behind_cloudflare)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
   const origin = useApi<InstanceOrigin>(ORIGIN_KEY)
   return (
     <Section
@@ -337,47 +353,32 @@ function Cloudflare({ data }: { data: RoutingSettings }) {
       description={
         <>
           Hide your servers’ addresses behind Cloudflare’s proxy (orange cloud) and let only Cloudflare reach ports 80 and 443. Connect your account under{" "}
-          <Link className="link" href={"/settings/instance/cloudflare" as Route}>
+          <Link className="link" to="/settings/instance/cloudflare">
             Cloudflare
           </Link>
           .
         </>
       }
     >
-      <form
-        className={styles.form}
-        onSubmit={async (event) => {
-          event.preventDefault()
-          const attempt = startSave(event)
-          setSaving(true)
-          try {
-            await save({ behind_cloudflare: behind })
-            attempt.saved("Every server’s web router restarts once, within seconds.")
-            await invalidate(KEY)
-            await invalidate(ORIGIN_KEY)
-          } catch (caught) {
-            attempt.failed(errorMessage(caught))
-          } finally {
-            setSaving(false)
-          }
-        }}
-      >
+      <form className={styles.form} onSubmit={saveForm(form, { errorsFor: () => ({}), note: "Every server’s web router restarts once, within seconds." })}>
         {origin.data?.managed_proxied ? (
           <Status tone="success" label="Behind Cloudflare" detail="Addresses whose records Kubeify manages at Cloudflare go through Cloudflare, so this turned on by itself." />
         ) : null}
-        <SwitchField
-          label={origin.data?.managed_proxied ? "Also treat addresses Kubeify doesn’t manage as going through Cloudflare" : "Behind Cloudflare"}
-          description="Turns on by itself once a record Kubeify manages goes through Cloudflare. Turn it on yourself if you keep your DNS at Cloudflare by hand: every address except instant ones (sslip.io) then counts as going through Cloudflare."
-          checked={behind}
-          onCheckedChange={(checked: boolean) => setBehind(checked)}
-        />
+        <form.AppField name="behind_cloudflare">
+          {(field) => (
+            <field.Switch
+              label={origin.data?.managed_proxied ? "Also treat addresses Kubeify doesn’t manage as going through Cloudflare" : "Behind Cloudflare"}
+              description="Turns on by itself once a record Kubeify manages goes through Cloudflare. Turn it on yourself if you keep your DNS at Cloudflare by hand: every address except instant ones (sslip.io) then counts as going through Cloudflare."
+            />
+          )}
+        </form.AppField>
         <Disclosure title="What this changes">
           <p className={styles.muted}>
             Servers trust Cloudflare’s <span className="mono">X-Forwarded-For</span> header, so allowed IP addresses, request limits and your apps see the real visitor (anyone else still can’t fake an address). The dashboard reads{" "}
             <span className="mono">CF-Connecting-IP</span>. Servers whose Cloudflare-only firewall is on Automatic let only Cloudflare reach ports 80 and 443 once every address they answer is proxied.
           </p>
         </Disclosure>
-        <SaveBar dirty={behind !== data.behind_cloudflare} pending={saving} primary onDiscard={() => setBehind(data.behind_cloudflare)} />
+        <SaveBar dirty={behind !== data.behind_cloudflare} pending={saving} primary onDiscard={() => form.reset()} />
       </form>
       {origin.error ? (
         <LoadError error={origin.error} onRetry={() => origin.reload()} what="the server address check" />
@@ -443,31 +444,32 @@ function ProxyIngressButton() {
 }
 
 function GeneratedNames({ data }: { data: RoutingSettings }) {
-  const [saving, setSaving] = useState(false)
-  const [base, setBase] = useState(data.preview_base_domain ?? "")
-  const [sslip, setSslip] = useState(data.sslip_enabled)
-  const [error, setError] = useState<string | undefined>()
   const [confirming, setConfirming] = useState(false)
+  const form = useAppForm({
+    defaultValues: { preview_base_domain: data.preview_base_domain ?? "", sslip_enabled: data.sslip_enabled },
+    onSubmit: async ({ value }) => {
+      const next = await save({ preview_base_domain: value.preview_base_domain.trim(), sslip_enabled: value.sslip_enabled })
+      for (const warning of next.warnings ?? []) notify.warning("Addresses already under this domain", { description: warning })
+      void invalidate(KEY)
+    },
+  })
+  const { preview_base_domain: base, sslip_enabled: sslip } = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
   const nextBase = base.trim().toLowerCase()
   const changed = nextBase !== (data.preview_base_domain ?? "") || sslip !== data.sslip_enabled
   // What this save publishes: a new base names everything waiting without an org base (a superset of what sslip.io
   // names would), else turning sslip.io names on names what waits on servers with a public address.
   const waiting = nextBase && nextBase !== (data.preview_base_domain ?? "") ? data.would_publish?.base : sslip && !data.sslip_enabled ? data.would_publish?.sslip : undefined
   // Read when the save starts, from Save or from the confirmation.
-  const form = useRef<HTMLFormElement>(null)
+  const element = useRef<HTMLFormElement>(null)
   const submit = async () => {
-    const attempt = startSave(form.current)
-    setError(undefined)
+    const attempt = startSave(element.current)
     try {
-      const next = await save({ preview_base_domain: base.trim(), sslip_enabled: sslip })
-      attempt.saved(waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for an address. Addresses already given out stay the same.` : "Addresses already given out stay the same.")
-      for (const warning of next.warnings ?? []) notify.warning("Addresses already under this domain", { description: warning })
-      await invalidate(KEY)
+      const result = await submitDialog(form, { errorsFor: (error) => ({ preview_base_domain: addressError(error, "preview_base_domain") }) })
+      if (typeof result === "object") attempt.failed(errorMessage(result.refused), addressError(result.refused, "preview_base_domain"))
+      else attempt.saved(waiting?.resources ? `Publishing ${waiting.resources === 1 ? "1 app" : `${waiting.resources} apps`} that waited for an address. Addresses already given out stay the same.` : "Addresses already given out stay the same.")
     } catch (caught) {
-      const byField = fieldErrors(caught)
-      const conflict = caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined
-      setError(byField.preview_base_domain ?? conflict)
-      attempt.failed(errorMessage(caught), byField.preview_base_domain ?? conflict)
+      attempt.failed(errorMessage(caught))
     }
   }
   const sslipNow = data.sslip_enabled ? null : publishesNow(data.would_publish?.sslip)
@@ -475,33 +477,38 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
   return (
     <Section id="generated-names" title="Generated addresses" layout="aside" description="Addresses for apps someone publishes with Generate domain, environments set to publish every app, and pull request previews. Apps stay private until then.">
       <form
-        ref={form}
+        ref={element}
         className={styles.form}
         onSubmit={async (event) => {
           event.preventDefault()
           if (waiting?.resources) setConfirming(true)
-          else {
-            setSaving(true)
-            await submit().finally(() => setSaving(false))
-          }
+          else await submit()
         }}
       >
-        <FormField
-          label="Domain for generated addresses"
-          error={error}
-          description={`Apps get addresses under it: apps.example.com gives web-production-shop.apps.example.com.${baseNow ? ` Setting one ${baseNow}.` : ""}`}
-        >
-          <TextInput mono value={base} onValueChange={(next: string) => setBase(next)} spellCheck={false} autoCapitalize="off" placeholder="apps.example.com" name="preview-base" />
-        </FormField>
+        <form.AppField name="preview_base_domain">
+          {(field) => (
+            <field.Text
+              label="Domain for generated addresses"
+              description={`Apps get addresses under it: apps.example.com gives web-production-shop.apps.example.com.${baseNow ? ` Setting one ${baseNow}.` : ""}`}
+              mono
+              spellCheck={false}
+              autoCapitalize="off"
+              placeholder="apps.example.com"
+              name="preview-base"
+            />
+          )}
+        </form.AppField>
         {base.trim() ? <DnsRecord type="A or AAAA" name={`*.${base.trim().toLowerCase()}`} value={<span>The IP addresses of your servers</span>} /> : null}
-        <SwitchField
-          label="Instant addresses (sslip.io)"
-          description={`Publishes apps at public addresses like web-production-shop.203-0-113-7.sslip.io, with no DNS setup, when there’s no domain above. Turning it on ${sslipNow ?? "gives addresses only to apps already waiting for one"}; any other app gets one when someone generates it. A third-party DNS service sees every lookup, anyone can guess the addresses from the server’s IP address, and they’re served over plain HTTP too.`}
-          checked={sslip}
-          onCheckedChange={(checked: boolean) => setSslip(checked)}
-        />
+        <form.AppField name="sslip_enabled">
+          {(field) => (
+            <field.Switch
+              label="Instant addresses (sslip.io)"
+              description={`Publishes apps at public addresses like web-production-shop.203-0-113-7.sslip.io, with no DNS setup, when there’s no domain above. Turning it on ${sslipNow ?? "gives addresses only to apps already waiting for one"}; any other app gets one when someone generates it. A third-party DNS service sees every lookup, anyone can guess the addresses from the server’s IP address, and they’re served over plain HTTP too.`}
+            />
+          )}
+        </form.AppField>
         {sslip && !base.trim() ? <Notice title="Fine for trying things out">For anything public, set a domain you control above.</Notice> : null}
-        <SaveBar dirty={changed} pending={saving} primary saveLabel="Save generated addresses" />
+        <SaveBar dirty={changed} pending={saving && !confirming} primary saveLabel="Save generated addresses" />
       </form>
       {waiting?.resources ? <PublishConfirm value={waiting} open={confirming} onOpenChange={setConfirming} confirmLabel="Save and publish" onConfirm={submit} /> : null}
     </Section>

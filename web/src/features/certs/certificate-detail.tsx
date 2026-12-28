@@ -1,7 +1,4 @@
-"use client"
-
-import type { Route } from "next"
-import { useRouter } from "next/navigation"
+import { useNavigate } from "@tanstack/react-router"
 import { useState } from "react"
 import { certStateLabel, certStateTone } from "@/components/certs/cert-status"
 import { Button } from "@/components/ui/button"
@@ -22,11 +19,12 @@ import { errorMessage } from "@/lib/api/messages"
 import { invalidate, useApi, usePolling } from "@/lib/data"
 import { formatDateTime, formatRelative, plural } from "@/lib/format"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
+import { linkTo } from "@/lib/links"
 import styles from "./certs.module.css"
 import { certSourceLabel, type Certificate } from "./types"
 
 export function CertificateScreen({ id }: { id: string }) {
-  const router = useRouter()
+  const navigate = useNavigate()
   const { instanceAdmin } = useWorkspace()
   const key = `/certificates/${id}`
   const cert = useApi<Certificate>(key)
@@ -36,7 +34,7 @@ export function CertificateScreen({ id }: { id: string }) {
   const c = cert.data
   const instanceOwned = c ? c.org_id === null || c.org_id === undefined : false
   const canManage = c ? (instanceOwned ? instanceAdmin : perms.can("domain:manage")) : false
-  const settingsHref = (instanceOwned ? "/settings/instance/certificates" : "/settings/certificates") as Route
+  const settingsLink = linkTo({ to: instanceOwned ? "/settings/instance/certificates" : "/settings/certificates" })
   const [renewing, setRenewing] = useState(false)
   const renew = async () => {
     setRenewing(true)
@@ -55,8 +53,8 @@ export function CertificateScreen({ id }: { id: string }) {
       <PageHeader
         title={c?.name ?? (isNotFound(cert.error) ? "Certificate not found" : "Certificate")}
         trail={[
-          { label: "Settings", href: "/settings" as Route },
-          { label: "Certificates", href: settingsHref },
+          { label: "Settings", link: linkTo({ to: "/settings" }) },
+          { label: "Certificates", link: settingsLink },
         ]}
         status={c ? <Status tone={certStateTone(c.state)} label={certStateLabel(c.state, c.not_after)} /> : undefined}
         meta={
@@ -77,7 +75,7 @@ export function CertificateScreen({ id }: { id: string }) {
       />
       <SettingsBody>
         {cert.error && !c ? (
-          <LoadError error={cert.error} onRetry={() => cert.reload()} what="the certificate" notFound={{ what: "Certificate", href: settingsHref, label: "Go to Certificates" }} />
+          <LoadError error={cert.error} onRetry={() => cert.reload()} what="the certificate" notFound={{ what: "Certificate", link: settingsLink, label: "Go to Certificates" }} />
         ) : !c ? (
           <SkeletonLines lines={6} label="Loading the certificate…" />
         ) : (
@@ -137,7 +135,7 @@ export function CertificateScreen({ id }: { id: string }) {
                   onConfirm={async () => {
                     await api.delete(`/certificates/${id}`, { confirm: c.name })
                     await invalidate((k) => k.includes("/certificates"))
-                    router.push(settingsHref)
+                    navigate(settingsLink)
                   }}
                 />
               </Section>

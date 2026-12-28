@@ -1,8 +1,5 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
 import { useState } from "react"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { ComboInput } from "@/components/ui/combobox"
 import { FormField, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
@@ -39,7 +36,7 @@ export function GithubRepositoryPicker({ value, onChange, errorAt }: { value: Gi
       <Notice
         title="No GitHub installations yet."
         action={
-          <Link href={"/settings/integrations/github" as Route} className="link">
+          <Link to="/settings/integrations/github" className="link">
             GitHub settings
           </Link>
         }
