@@ -57,21 +57,40 @@ struct Inner {
 /// otherwise), shared by this instance's request paths and refreshed by
 /// `crate::routing::origin` (decision n77).
 #[derive(Debug, Clone, Default)]
-pub struct CloudflareTrust(Arc<std::sync::RwLock<Arc<Vec<IpNet>>>>);
+pub struct CloudflareTrust {
+    ranges: Arc<std::sync::RwLock<Arc<Vec<IpNet>>>>,
+    /// Held by a refresh from its read to its write.
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
 
 impl CloudflareTrust {
     /// The current ranges (empty: not behind Cloudflare).
     #[must_use]
     pub fn ranges(&self) -> Arc<Vec<IpNet>> {
-        self.0
+        self.ranges
             .read()
             .map_or_else(|p| p.into_inner().clone(), |g| g.clone())
     }
 
+    /// Replaces the ranges with what `read` finds. Refreshes take turns, and
+    /// each reads in its own turn: one that read before a change can't put
+    /// the old ranges back after a later one.
+    ///
+    /// # Errors
+    /// `read`'s; the ranges then stay as they are.
+    pub async fn refresh<E>(
+        &self,
+        read: impl Future<Output = Result<Vec<IpNet>, E>>,
+    ) -> Result<(), E> {
+        let _turn = self.turn.lock().await;
+        self.set(read.await?);
+        Ok(())
+    }
+
     /// Replaces the ranges.
-    pub fn set(&self, ranges: Vec<IpNet>) {
+    fn set(&self, ranges: Vec<IpNet>) {
         let next = Arc::new(ranges);
-        match self.0.write() {
+        match self.ranges.write() {
             Ok(mut g) => *g = next,
             Err(p) => *p.into_inner() = next,
         }
@@ -332,6 +351,50 @@ mod tests {
             h.append("x-forwarded-for", v.parse().unwrap());
         }
         h
+    }
+
+    /// A refresh that read before a change and finishes after the one made
+    /// for that change (at start-up, or on the 30 s timer).
+    #[tokio::test]
+    async fn an_older_refresh_cannot_undo_a_newer_one() {
+        let trust = CloudflareTrust::default();
+        // What the database says: not behind Cloudflare yet.
+        let stored = Arc::new(std::sync::Mutex::new(Vec::<IpNet>::new()));
+        let (has_read, read) = tokio::sync::oneshot::channel();
+        let (go_on, wait) = tokio::sync::oneshot::channel::<()>();
+        let older = tokio::spawn({
+            let (trust, stored) = (trust.clone(), stored.clone());
+            async move {
+                trust
+                    .refresh(async {
+                        let found = stored.lock().unwrap().clone();
+                        has_read.send(()).unwrap();
+                        wait.await.unwrap();
+                        Ok::<_, ()>(found)
+                    })
+                    .await
+            }
+        });
+        read.await.unwrap();
+        // The setting is saved, and its own refresh starts.
+        let range: IpNet = "104.16.0.0/13".parse().unwrap();
+        *stored.lock().unwrap() = vec![range];
+        let newer = tokio::spawn({
+            let (trust, stored) = (trust.clone(), stored.clone());
+            async move {
+                trust
+                    .refresh(async { Ok::<_, ()>(stored.lock().unwrap().clone()) })
+                    .await
+            }
+        });
+        // As far as it gets while the older one is still at it.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        go_on.send(()).unwrap();
+        older.await.unwrap().unwrap();
+        newer.await.unwrap().unwrap();
+        assert_eq!(*trust.ranges(), vec![range]);
     }
 
     #[test]
