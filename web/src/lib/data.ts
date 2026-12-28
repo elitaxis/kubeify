@@ -1,5 +1,5 @@
 import { noop, QueryCache, QueryClient, queryOptions, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query"
-import { useCallback, useMemo } from "react"
+import { useCallback, useLayoutEffect, useMemo } from "react"
 import { apiFetch } from "./api/client"
 import { isLoading, pollDelay, refreshMatching } from "./query-rules"
 
@@ -48,7 +48,7 @@ export function getQueryClient(): QueryClient {
 const API = "api"
 
 export function apiQuery<T>(key: string) {
-  return queryOptions({ queryKey: [API, key] as const, queryFn: ({ signal }) => apiFetch<T>(key, { signal }) })
+  return queryOptions({ queryKey: [API, key] as const, queryFn: ({ signal }) => read<T>(key, signal) })
 }
 
 const pathOf = (query: Pick<Query, "queryKey">): string | null => {
@@ -112,10 +112,29 @@ export function useApi<T>(key: string | null): Snapshot<T> & { reload: () => Pro
   return { ...(key ? snapshotOf(key, result) : idle), reload }
 }
 
-// Browsers open only a few connections to one server, so a page reading many keys takes at most this many of them.
+// Browsers open only a few connections to one server, so a page reading many keys takes at most this many of them. That
+// holds for those keys whoever asks for them: a panel reading one of them, or a refresh.
 const SLOTS = 4
 let taken = 0
 const waiting: (() => void)[] = []
+// The keys that `useApiMany` reads now, with how many readers each has.
+const crowd = new Map<string, number>()
+
+function join(keys: readonly string[]): () => void {
+  for (const key of keys) crowd.set(key, (crowd.get(key) ?? 0) + 1)
+  return () => {
+    for (const key of keys) {
+      const left = (crowd.get(key) ?? 1) - 1
+      if (left) crowd.set(key, left)
+      else crowd.delete(key)
+    }
+  }
+}
+
+function read<T>(key: string, signal: AbortSignal): Promise<T> {
+  const ask = () => apiFetch<T>(key, { signal })
+  return crowd.has(key) ? inSlot(signal, ask) : ask()
+}
 
 async function inSlot<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
   if (taken >= SLOTS) {
@@ -147,11 +166,12 @@ async function inSlot<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T>
 export function useApiMany<T>(keys: readonly string[]): ReadonlyMap<string, Snapshot<T>> {
   const joined = [...new Set(keys)].join("\n")
   const list = useMemo(() => (joined ? joined.split("\n") : []), [joined])
+  // A layout effect, so it's done before Query starts reading (when the component subscribes).
+  useLayoutEffect(() => join(list), [list])
   return useQueries({
     queries: list.map((key) => ({
       ...apiQuery<T>(key),
       notifyOnChangeProps: [...READ.notifyOnChangeProps],
-      queryFn: ({ signal }: { signal: AbortSignal }) => inSlot(signal, () => apiFetch<T>(key, { signal })),
     })),
     combine: useCallback((results: ReadResult<T>[]) => new Map(results.map((result, index) => [list[index]!, snapshotOf(list[index]!, result)])), [list]),
   })

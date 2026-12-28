@@ -1,13 +1,17 @@
 import { expect, test, type Page } from "@playwright/test"
 import { hydrated } from "./helpers"
-import { account, ada, bo, held, mockApi, problem, server, type Reply } from "./support/mock-api"
+import { account, ada, bo, held, mockApi, problem, server, type MockApi, type Person, type Reply } from "./support/mock-api"
 
 // What only shows when answers come late or the server changes its mind: sessions (src/lib/session.ts), refreshes
 // (src/lib/query-rules.ts) and a tab that outlives a release (src/components/shell/message-page.tsx).
 
 test.use({ storageState: { cookies: [], origins: [] } })
 
-const signIn = async (page: Page) => {
+// The server knows the person only once the form is there: found any sooner, the sign-in page's own check would rightly
+// skip the form.
+const signIn = async (page: Page, api: MockApi, person: Person) => {
+  await expect(page.locator("input[name=password]")).toBeVisible()
+  api.person = person
   await page.getByLabel("Email").fill("someone@example.com")
   await page.locator("input[name=password]").fill("correct horse")
   await page.getByRole("button", { name: "Sign in", exact: true }).click()
@@ -19,8 +23,7 @@ test("a deep link survives sign-in, query included", async ({ page }) => {
   await page.goto("/projects/p1/activity?kind=deploy&environment=staging")
   await expect(page).toHaveURL(/\/login\?return_to=%2Fprojects%2Fp1%2Factivity%3Fkind%3Ddeploy%26environment%3Dstaging$/)
   await hydrated(page)
-  api.person = ada
-  await signIn(page)
+  await signIn(page, api, ada)
   await expect(page).toHaveURL(/\/projects\/p1\/activity\?kind=deploy&environment=staging$/)
 })
 
@@ -30,8 +33,7 @@ test("signing in for an invite ends on the invite", async ({ page }) => {
   await hydrated(page)
   await page.getByRole("link", { name: "Sign in" }).click()
   await expect(page).toHaveURL(/\/login\?return_to=%2Finvite$/)
-  api.person = ada
-  await signIn(page)
+  await signIn(page, api, ada)
   await expect(page.getByRole("button", { name: "Accept invite" })).toBeVisible()
   await page.waitForTimeout(300)
   await expect(page).toHaveURL(/\/invite$/)
@@ -50,8 +52,7 @@ test("a session check from before the sign-in doesn't undo it", async ({ page })
   await page.goto("/login?return_to=%2Finvite")
   await hydrated(page)
   await expect(page.getByLabel("Email")).toBeVisible()
-  api.person = ada
-  await signIn(page)
+  await signIn(page, api, ada)
   await expect(page).toHaveURL(/\/invite$/)
   first.release()
   await expect(page.getByRole("button", { name: "Accept invite" })).toBeVisible()
@@ -72,8 +73,7 @@ test("an app's sign-in request survives signing in, and reaches the API as it wa
     sent = body
     return problem(422, "invalid_input")
   }
-  api.person = ada
-  await signIn(page)
+  await signIn(page, api, ada)
   await expect(page.getByRole("heading", { name: "Can’t connect this app" })).toBeVisible()
   expect(sent).toMatchObject({ client_id: "c", redirect_uri: "http://localhost:9/cb", response_type: "code", scope: "a b", state: "1+1 &" })
 })
@@ -90,8 +90,7 @@ test("a session that ends while the app is open leads to sign-in and back", asyn
   await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Backups" }).click()
   await expect(page).toHaveURL(/\/login\?return_to=%2Fbackups/)
   // The same person again: the tab stays as it was, without loading the page anew.
-  api.person = ada
-  await signIn(page)
+  await signIn(page, api, ada)
   await expect(page).toHaveURL(/\/backups$/)
   await expect(orgName(page, ada.org)).toBeVisible()
   expect(loads).toBe(0)
@@ -128,12 +127,11 @@ test("the next person never sees what the last one read", async ({ page }) => {
   await expect(page).toHaveURL(/\/login/)
 
   const orgs = held()
-  api.person = bo
   api.handler = async ({ path }) => {
     if (path === "/orgs") await orgs.wait
     return undefined
   }
-  await signIn(page)
+  await signIn(page, api, bo)
   await expect(page).toHaveURL(/\/backups$/)
   await expect.poll(() => api.calls.filter((call) => call === "GET /orgs").length).toBe(2)
   await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible()
@@ -163,8 +161,7 @@ test("an answer to the last person doesn't land on the next one's page", async (
   await page.getByRole("button", { name: /^Account: Ada/ }).first().click()
   await page.getByRole("menuitem", { name: "Sign out" }).click()
   await expect(page).toHaveURL(/\/login/)
-  api.person = bo
-  await signIn(page)
+  await signIn(page, api, bo)
   await expect(page).toHaveURL(/\/overview$/)
   await page.getByRole("button", { name: /^Account: Bo/ }).first().click()
   await page.getByRole("menuitem", { name: /^Account|^Profile/ }).first().click()
@@ -257,8 +254,7 @@ test("a page check overtaken by a later one changes nothing", async ({ page }) =
     if (path === "/auth/session" && ++checks === 2) await late.wait
     return undefined
   }
-  api.person = ada
-  await signIn(page)
+  await signIn(page, api, ada)
   await expect.poll(() => checks).toBe(2)
 
   // They give up and go back, their session ends, and Bo signs in.
@@ -268,8 +264,7 @@ test("a page check overtaken by a later one changes nothing", async ({ page }) =
   await backToSignIn.click()
   await expect.poll(() => checks).toBeGreaterThan(2)
   await expect(page).toHaveURL(/\/login/)
-  api.person = bo
-  await signIn(page)
+  await signIn(page, api, bo)
   await expect(orgName(page, bo.org)).toBeVisible()
 
   const asked = () => api.calls.filter((call) => call === "GET /orgs").length
