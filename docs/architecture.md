@@ -806,11 +806,14 @@ Each instance asks the agents it holds for container status (state,
 health, restarts, CPU/memory) every `deploy.status_interval` and stores a
 summary per resource (`running`, `degraded`, `failed`, `stopped`).
 `GET /resources/{id}/containers` refreshes only that resource first (the
-agent inspects and samples its containers alone), and agents sample
-`docker stats` for up to 16 containers at once — one non-streaming sample
-waits about a second for a second CPU reading, so sampling a busy server one
-container after another took ~20 s (Phase 10 load test). The
-maintenance leader queues `resource.teardown` for resources of deleted
+agent inspects and samples its containers alone). Agents read `docker stats`
+once per container (`one-shot`) and compute CPU use since that container's
+previous reading, which they keep in memory: the periodic report leaves one
+at most `deploy.status_interval` old, so a page's CPU figure is an average
+since then. Without a usable reading (a container seen for the first time,
+restarted, or last read over 90 s ago) the agent takes a second one after
+250 ms. Letting Docker take both readings costs one to two seconds per call.
+The maintenance leader queues `resource.teardown` for resources of deleted
 projects/environments (stop; remove volumes once the scope is purged) and
 for resources past their recovery window (containers, volumes by label,
 network when unused), and closes deployments whose job ended without

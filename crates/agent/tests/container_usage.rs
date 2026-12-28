@@ -1,5 +1,6 @@
-//! Container status with usage samples many containers at once (Phase 10:
-//! one-by-one `docker stats` made the resource page wait ~20 s).
+//! Container status with usage does not wait for `docker stats` (Phase 10:
+//! one-by-one samples made the resource page wait ~20 s; at once they still
+//! took one to two seconds, because Docker waits for a second CPU reading).
 //!
 //! Needs Docker; skipped (with a message) when it is unavailable, unless
 //! `KUBEIFY_REQUIRE_DOCKER=1`.
@@ -47,7 +48,7 @@ impl Drop for Cleanup {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn usage_of_many_containers_is_sampled_concurrently() {
+async fn usage_of_many_containers_is_read_without_waiting() {
     if !docker(&["version"]).0 {
         assert!(
             std::env::var("KUBEIFY_REQUIRE_DOCKER").as_deref() != Ok("1"),
@@ -59,41 +60,66 @@ async fn usage_of_many_containers_is_sampled_concurrently() {
     let resource = uuid::Uuid::now_v7().to_string();
     let _cleanup = Cleanup(resource.clone());
     for i in 0..N {
-        let (ok, out) = docker(&[
+        // The first one uses 30 % of a core, the others nothing.
+        let command: &[&str] = if i == 0 {
+            &["sh", "-c", "while :; do :; done"]
+        } else {
+            &["sleep", "300"]
+        };
+        let name = format!("kubeify-p10usage-{}-{i}", &resource[24..]);
+        let replica = format!("kubeify.replica={i}");
+        let resource = format!("kubeify.resource={resource}");
+        let mut args = vec![
             "run",
             "-d",
             "--name",
-            &format!("kubeify-p10usage-{}-{i}", &resource[24..]),
+            &name,
+            "--cpus",
+            "0.3",
             "--label",
             "kubeify.managed=true",
             "--label",
             "kubeify.role=replica",
             "--label",
-            &format!("kubeify.resource={resource}"),
+            &resource,
             "--label",
-            &format!("kubeify.replica={i}"),
+            &replica,
             BUSYBOX,
-            "sleep",
-            "300",
-        ]);
+        ];
+        args.extend(command);
+        let (ok, out) = docker(&args);
         assert!(ok, "docker run: {out}");
     }
     let client = bollard::Docker::connect_with_local_defaults().unwrap();
+    let check = |st: &[kubeify_proto::agent::v1::ContainerStatus]| {
+        assert_eq!(st.len(), N, "{st:?}");
+        assert!(st.iter().all(|c| c.state == "running"), "{st:?}");
+        assert!(
+            st.iter().all(|c| c.memory_bytes > 0),
+            "every running container has a memory figure: {st:?}"
+        );
+        assert!(
+            (5.0..=60.0).contains(&st[0].cpu_percent),
+            "the busy container's CPU use: {st:?}"
+        );
+        assert!(st[1..].iter().all(|c| c.cpu_percent < 5.0), "{st:?}");
+    };
+    // Never seen before: both CPU readings are taken now.
+    let st = container_statuses(&client, std::slice::from_ref(&resource), true)
+        .await
+        .unwrap();
+    check(&st);
+    // From then on one reading is enough. Asking Docker for both takes at
+    // least a second however many are asked for at once.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let start = Instant::now();
     let st = container_statuses(&client, std::slice::from_ref(&resource), true)
         .await
         .unwrap();
     let took = start.elapsed();
-    assert_eq!(st.len(), N, "{st:?}");
-    assert!(st.iter().all(|c| c.state == "running"), "{st:?}");
+    check(&st);
     assert!(
-        st.iter().all(|c| c.memory_bytes > 0),
-        "every running container has a memory sample: {st:?}"
-    );
-    // Each non-streaming `docker stats` waits for a second CPU sample
-    // (about a second): one after another this takes well over N seconds.
-    assert!(
-        took < Duration::from_secs(8),
-        "sampling {N} containers took {took:?}"
+        took < Duration::from_millis(900),
+        "reading the usage of {N} containers took {took:?}"
     );
 }
