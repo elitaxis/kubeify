@@ -1,9 +1,6 @@
-"use client"
-
 import { ArrowLeft, Lock, Maximize2, Minimize2, X } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { buttonClass } from "@/components/ui/button-class"
 import { Hint } from "@/components/ui/tooltip"
@@ -180,7 +177,7 @@ export function AddPanel(props: AddPanelProps) {
     // Everything entered goes into one handoff in session storage; the URL names only the environment and it.
     more: (prefill, options = {}) => {
       const stash = Object.fromEntries(Object.entries({ ...prefill, ...options.stash }).filter((entry): entry is [string, string] => Boolean(entry[1])))
-      return { href: `/projects/${project.id}/new?environment=${encodeURIComponent(environment.slug)}` as Route, stash, note: options.note ?? null }
+      return { projectId: project.id, environment: environment.slug, stash, note: options.note ?? null }
     },
     goto: (step, extra) => setStep({ step, repo: extra?.repo ?? null, engine: extra?.engine ?? null }),
   }
@@ -196,7 +193,7 @@ export function AddPanel(props: AddPanelProps) {
           {elsewhere ? (
             <Button onClick={() => props.switchEnvironment(elsewhere.slug)}>Add to {elsewhere.name} instead</Button>
           ) : null}
-          <Link href={`/projects/${project.id}/settings#members` as Route} className="link">
+          <Link to="/projects/$projectId/settings" params={{ projectId: project.id }} hash="members" className="link">
             Who can add here
           </Link>
         </span>

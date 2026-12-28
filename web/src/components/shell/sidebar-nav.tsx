@@ -1,10 +1,8 @@
-"use client"
-
+import { useLocation } from "@tanstack/react-router"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/react/tooltip"
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react"
-import Link from "next/link"
-import { usePathname } from "next/navigation"
 import { cloneElement, type ReactElement, type ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { useSingleKeyShortcuts } from "@/components/theme/shortcut-keys-switch"
 import { attentionLabel, sectionMark, type AttentionMark } from "./attention"
 import { chordLabel, isCurrentPath, navItems } from "./nav-items"
@@ -58,23 +56,23 @@ export function SidebarTip({ label, keys, keysLabel, collapsed, trigger, childre
 // The sections, Overview first: icon and name in a row, or just the icon while the sidebar is a rail. The current
 // one is filled and set in full weight. A dot marks a section with something to look at.
 export function RailNav({ workspace }: { workspace?: Workspace }) {
-  const pathname = usePathname()
+  const pathname = useLocation({ select: (location) => location.pathname })
   const collapsed = useSidebarCollapsed()
   return (
     <nav aria-label="Main" className={styles.railNav}>
       <ul className={styles.railList}>
         {navItems.map((item) => {
-          const current = isCurrentPath(pathname, item.href)
+          const current = isCurrentPath(pathname, item.to)
           const Icon = item.icon
-          const found = sectionMark(workspace?.attention, item.href)
+          const found = sectionMark(workspace?.attention, item.to)
           return (
-            <li key={item.href}>
+            <li key={item.to}>
               <SidebarTip
                 label={attentionLabel(item.label, found)}
                 keys={["G", item.chord === "," ? "," : item.chord.toUpperCase()]}
                 keysLabel={`G then ${chordLabel(item.chord)}`}
                 collapsed={collapsed}
-                trigger={<Link href={item.href} className={styles.railItem} aria-current={current ? "page" : undefined} aria-label={found ? attentionLabel(item.label, found) : undefined} data-nav={item.href.slice(1)} />}
+                trigger={<Link to={item.to} className={styles.railItem} current={current ? "page" : undefined} aria-label={found ? attentionLabel(item.label, found) : undefined} data-nav={item.to.slice(1)} />}
               >
                 <span className={styles.railIcon}>
                   <Icon aria-hidden="true" />
@@ -111,15 +109,15 @@ export function SidebarToggle() {
 
 // Phones: the same destinations as a tab bar at the bottom.
 export function TabBar({ workspace }: { workspace?: Workspace }) {
-  const pathname = usePathname()
+  const pathname = useLocation({ select: (location) => location.pathname })
   return (
     <nav aria-label="Main" className={styles.tabBar} data-shell-chrome="">
       {navItems.map((item) => {
-        const current = isCurrentPath(pathname, item.href)
+        const current = isCurrentPath(pathname, item.to)
         const Icon = item.icon
-        const found = sectionMark(workspace?.attention, item.href)
+        const found = sectionMark(workspace?.attention, item.to)
         return (
-          <Link key={item.href} href={item.href} className={styles.tabItem} aria-current={current ? "page" : undefined} aria-label={found ? attentionLabel(item.label, found) : undefined}>
+          <Link key={item.to} to={item.to} className={styles.tabItem} current={current ? "page" : undefined} aria-label={found ? attentionLabel(item.label, found) : undefined}>
             <Icon aria-hidden="true" />
             <AttentionDot mark={found} className={styles.tabDot} />
             {item.label}

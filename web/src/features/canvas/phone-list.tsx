@@ -1,5 +1,3 @@
-"use client"
-
 import { ChevronRight } from "lucide-react"
 import { buttonClass } from "@/components/ui/button-class"
 import { StatusDot, type Tone } from "@/components/ui/status"

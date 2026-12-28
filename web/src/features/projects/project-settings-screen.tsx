@@ -1,39 +1,37 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
+import { useMemo, useState } from "react"
+import { saveForm, submitDialog, useAppForm } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter } from "next/navigation"
-import { useMemo, useState } from "react"
+import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { Tag } from "@/components/ui/tag"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { announce } from "@/components/ui/announce"
-import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
-import { environmentSettingsHref, projectPolicyHref } from "@/features/deploy-controls/model"
+import { environmentSettingsLink, projectPolicyLink } from "@/features/deploy-controls/model"
 import { isPreviewEnvironment } from "@/features/github/previews"
-import { projectNotificationsHref } from "@/features/notifications/model"
+import { projectNotificationsLink } from "@/features/notifications/model"
 import { InviteDialog, MembershipTable } from "@/features/settings/members-screen"
 import { LoadError } from "@/features/shared/load-error"
 import { repeatsName } from "@/features/shared/short-name"
 import { api, ApiError } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { errorMessage } from "@/lib/api/messages"
 import type { Environment, ItemList, Membership, Project, ProjectDetail, Resource, Role } from "@/lib/api/types"
 import { apiKey, invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative, plural } from "@/lib/format"
 import { usePermissions } from "@/lib/workspace"
 import { restoreResource } from "@/features/resources/restore"
-import { NewEnvironmentDialog } from "./new-environment"
+import { linkTo } from "@/lib/links"
+import { environmentErrors, NewEnvironmentDialog } from "./new-environment"
 import styles from "@/features/shared/screens.module.css"
 
 type EnvAction = { kind: "rename" | "delete"; env: Environment } | { kind: "create" } | null
@@ -41,7 +39,7 @@ type EnvAction = { kind: "rename" | "delete"; env: Environment } | { kind: "crea
 // Everything about a project that isn't its resources: environments, policy, notifications, members, details.
 // The project page itself is the canvas (features/canvas).
 export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
-  const router = useRouter()
+  const navigate = useNavigate()
   const detail = useApi<ProjectDetail>(`/projects/${projectId}`)
   const project = detail.data?.project
   const perms = usePermissions({ orgId: project?.org_id, projectId })
@@ -84,9 +82,9 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
             label={`Actions for ${env.name}`}
             items={[
               ...(perms.can("environment:update") ? [{ id: "rename", label: "Rename", onSelect: () => setAction({ kind: "rename", env }) }] : []),
-              ...(perms.can("settings:manage") ? [{ id: "controls", label: "Deploy controls…", onSelect: () => router.push(environmentSettingsHref(projectId, env.id)) }] : []),
+              ...(perms.can("settings:manage") ? [{ id: "controls", label: "Deploy controls…", onSelect: () => navigate(environmentSettingsLink(projectId, env.id)) }] : []),
               ...(perms.can("environment:update") && !isPreviewEnvironment(env)
-                ? [{ id: "previews", label: "Pull request previews…", onSelect: () => router.push(environmentSettingsHref(projectId, env.id, "previews")) }]
+                ? [{ id: "previews", label: "Pull request previews…", onSelect: () => navigate(environmentSettingsLink(projectId, env.id, "previews")) }]
                 : []),
               ...(perms.can("environment:delete") ? [{ id: "delete", label: "Delete", danger: true, separated: true, onSelect: () => setAction({ kind: "delete", env }) }] : []),
             ]}
@@ -94,16 +92,16 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
         ),
       },
     ],
-    [perms, router, projectId, showShortName],
+    [perms, navigate, projectId, showShortName],
   )
 
   if (detail.error && !detail.data) {
     const missing = detail.error instanceof ApiError && detail.error.status === 404
     return (
       <>
-        <PageHeader title={missing ? "Project not found" : "Project settings"} trail={[{ label: "Projects", href: "/projects" }]} />
+        <PageHeader title={missing ? "Project not found" : "Project settings"} trail={[{ label: "Projects", link: linkTo({ to: "/projects" }) }]} />
         {missing ? (
-          <Notice tone="idle" title="This project doesn’t exist, or you don’t have access to it." action={<Link href="/projects" className="link">Go to Projects</Link>} />
+          <Notice tone="idle" title="This project doesn’t exist, or you don’t have access to it." action={<Link to="/projects" className="link">Go to Projects</Link>} />
         ) : (
           <LoadError error={detail.error} onRetry={() => detail.reload()} what="this project" />
         )}
@@ -114,7 +112,7 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
   if (!project) {
     return (
       <>
-        <PageHeader title="Project settings" trail={[{ label: "Projects", href: "/projects" }]} />
+        <PageHeader title="Project settings" trail={[{ label: "Projects", link: linkTo({ to: "/projects" }) }]} />
         <SkeletonLines lines={5} label="Loading project…" />
       </>
     )
@@ -130,8 +128,8 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
         title="Project settings"
         crumb="Settings"
         trail={[
-          { label: "Projects", href: "/projects" },
-          { label: project.name, href: `/projects/${project.id}` as Route },
+          { label: "Projects", link: linkTo({ to: "/projects" }) },
+          { label: project.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }) },
         ]}
         meta={
           <>
@@ -176,14 +174,14 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
         description="What every app in this project must follow, and how much it may use."
       >
         <div>
-          <Link href={projectPolicyHref(project.id)} className="link">
+          <Link {...projectPolicyLink(project.id)} className="link">
             {perms.can("settings:manage") ? "Edit rules and limits" : "View rules and limits"}
           </Link>
         </div>
       </Section>
       <Section id="project-notifications" title="Notifications" layout="aside" description="Which of this project’s events go to the organization’s channels.">
         <div>
-          <Link href={projectNotificationsHref(project.id)} className="link">
+          <Link {...projectNotificationsLink(project.id)} className="link">
             {perms.can("project:update") || perms.can("notification:manage") ? "Edit notifications" : "View notifications"}
           </Link>
         </div>
@@ -228,7 +226,7 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
       <ProjectMembers project={project} />
       <div>
         <KeepDraft version={project.updated_at}><ProjectDetails project={project} canUpdate={perms.can("project:update")} /></KeepDraft>
-        {perms.can("project:delete") ? <DeleteProject project={project} environmentCount={environments.length} onDeleted={() => router.push("/projects" as Route)} /> : null}
+        {perms.can("project:delete") ? <DeleteProject project={project} environmentCount={environments.length} onDeleted={() => navigate({ to: "/projects" })} /> : null}
       </div>
       <EnvironmentDialogs
         key={action ? (action.kind === "create" ? "create" : `${action.kind}-${action.env.id}`) : "none"}
@@ -297,45 +295,37 @@ function ProjectMembers({ project }: { project: Project }) {
 }
 
 function ProjectDetails({ project, canUpdate }: { project: Project; canUpdate: boolean }) {
-  const [saving, setSaving] = useState(false)
-  const [name, setName] = useState(project.name)
-  const [slug, setSlug] = useState(project.slug)
-  const [description, setDescription] = useState(project.description)
-  const [errors, setErrors] = useState<Record<string, string>>({})
+  const form = useAppForm({
+    defaultValues: { name: project.name, slug: project.slug, description: project.description },
+    onSubmit: async ({ value }) => {
+      await api.patch(`/projects/${project.id}`, { name: value.name.trim(), slug: value.slug.trim(), description: value.description.trim() })
+      void invalidate(`/projects/${project.id}`, (key) => key.startsWith(`/orgs/${project.org_id}/projects`))
+    },
+  })
+  const { name, slug, description } = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
 
   const dirty = name !== project.name || slug !== project.slug || description !== project.description
 
   return (
     <Section id="project-details" title="Project details" description={canUpdate ? undefined : "Ask a project maintainer or an organization admin to change these."} layout="aside">
-      <form
-        className={styles.form}
-        onSubmit={async (event) => {
-          event.preventDefault()
-          setErrors({})
-          const attempt = startSave(event)
-          setSaving(true)
-          try {
-            await api.patch(`/projects/${project.id}`, { name: name.trim(), slug: slug.trim(), description: description.trim() })
-            attempt.saved()
-            await invalidate(`/projects/${project.id}`, (key) => key.startsWith(`/orgs/${project.org_id}/projects`))
-          } catch (caught) {
-            const byField = fieldErrors(caught)
-            setErrors(byField)
-            attempt.failed(errorMessage(caught), byField)
-          } finally {
-            setSaving(false)
-          }
-        }}
-      >
-        <FormField label="Name" error={errors.name} disabled={!canUpdate}>
-          <TextInput name="name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!canUpdate} />
-        </FormField>
-        <FormField label="Short name" description="Used in web addresses and commands. Changing it changes those addresses." error={errors.slug} disabled={!canUpdate}>
-          <TextInput name="slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} disabled={!canUpdate} />
-        </FormField>
-        <FormField label="Description" error={errors.description} disabled={!canUpdate}>
-          <TextInput name="description" value={description} onValueChange={(value: string) => setDescription(value)} disabled={!canUpdate} />
-        </FormField>
+      <form className={styles.form} onSubmit={saveForm(form)}>
+        <form.AppField name="name">{(field) => <field.Text label="Name" name="name" required disabled={!canUpdate} />}</form.AppField>
+        <form.AppField name="slug">
+          {(field) => (
+            <field.Text
+              label="Short name"
+              description="Used in web addresses and commands. Changing it changes those addresses."
+              name="slug"
+              mono
+              spellCheck={false}
+              autoCapitalize="off"
+              required
+              disabled={!canUpdate}
+            />
+          )}
+        </form.AppField>
+        <form.AppField name="description">{(field) => <field.Text label="Description" name="description" disabled={!canUpdate} />}</form.AppField>
         <SaveBar canEdit={canUpdate} dirty={dirty} pending={saving} />
       </form>
     </Section>
@@ -392,24 +382,15 @@ function EnvironmentDialogs({
   onClose: () => void
   onChanged: () => Promise<void>
 }) {
-  const [name, setName] = useState(action?.kind === "rename" ? action.env.name : "")
-  const [slug, setSlug] = useState(action?.kind === "rename" ? action.env.slug : "")
-  const [errors, setErrors] = useState<Record<string, string>>({})
-
-  const handle = async (request: () => Promise<unknown>, success: string) => {
-    setErrors({})
-    try {
-      await request()
-      announce(success)
+  const form = useAppForm({
+    defaultValues: action?.kind === "rename" ? { name: action.env.name, slug: action.env.slug } : { name: "", slug: "" },
+    onSubmit: async ({ value }) => {
+      if (action?.kind !== "rename") return
+      await api.patch(`/environments/${action.env.id}`, { name: value.name.trim(), slug: value.slug.trim() })
+      announce("Environment renamed")
       await onChanged()
-    } catch (caught) {
-      const byField = fieldErrors(caught)
-      if (caught instanceof ApiError && caught.code === "already_exists") byField.slug ??= "An environment with this short name already exists in this project."
-      setErrors(byField)
-      if (Object.keys(byField).length > 0) return { refused: caught }
-      throw caught
-    }
-  }
+    },
+  })
 
   return (
     <>
@@ -419,16 +400,12 @@ function EnvironmentDialogs({
         onOpenChange={(open) => (open ? undefined : onClose())}
         title={action?.kind === "rename" ? `Rename ${action.env.name}` : "Rename environment"}
         submitLabel="Save"
-        onSubmit={() =>
-          action?.kind === "rename" ? handle(() => api.patch(`/environments/${action.env.id}`, { name: name.trim(), slug: slug.trim() }), "Environment renamed") : undefined
-        }
+        onSubmit={() => submitDialog(form, { errorsFor: environmentErrors })}
       >
-        <FormField label="Name" error={errors.name}>
-          <TextInput name="environment-name" required value={name} onValueChange={(value: string) => setName(value)} autoFocus />
-        </FormField>
-        <FormField label="Short name" error={errors.slug}>
-          <TextInput name="environment-slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} />
-        </FormField>
+        <form.AppField name="name">{(field) => <field.Text label="Name" name="environment-name" required autoFocus />}</form.AppField>
+        <form.AppField name="slug">
+          {(field) => <field.Text label="Short name" name="environment-slug" mono spellCheck={false} autoCapitalize="off" required />}
+        </form.AppField>
       </TaskDialog>
       {action?.kind === "delete" ? (
         <DestructiveConfirm

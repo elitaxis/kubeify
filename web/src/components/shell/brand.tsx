@@ -1,4 +1,4 @@
-import Link from "next/link"
+import { Link } from "@/components/ui/link"
 import { HOME_ROUTE } from "./nav-items"
 import styles from "./shell.module.css"
 
@@ -15,7 +15,7 @@ export function BrandMark({ className }: { className?: string }) {
 
 export function Brand({ className }: { className?: string }) {
   return (
-    <Link href={HOME_ROUTE} className={className ? `${styles.brand} ${className}` : styles.brand} translate="no">
+    <Link to={HOME_ROUTE} className={className ? `${styles.brand} ${className}` : styles.brand} translate="no">
       <BrandMark />
       <span>Kubeify</span>
     </Link>

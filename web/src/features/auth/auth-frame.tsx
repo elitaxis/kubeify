@@ -1,5 +1,3 @@
-"use client"
-
 import { useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
 import { BrandMark } from "@/components/shell/brand"
 import type { VersionResponse } from "@/lib/api/types"

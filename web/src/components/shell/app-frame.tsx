@@ -1,12 +1,10 @@
-"use client"
-
-import type { ReactNode } from "react"
-import { RequireSession, SessionProvider } from "@/lib/session"
+import { Outlet } from "@tanstack/react-router"
+import { RequireSession } from "@/lib/session"
 import { WorkspaceProvider } from "@/lib/workspace"
 import { LiveShell } from "./live-shell"
 import styles from "./shell.module.css"
 
-function Placeholder() {
+export function AppPlaceholder() {
   return (
     <main id="main" className={styles.placeholder} aria-busy="true">
       <span className="visually-hidden" role="status">
@@ -16,15 +14,15 @@ function Placeholder() {
   )
 }
 
-// Signed-in pages: the session check runs first, then the org and its projects load into the shell.
-export function AppFrame({ children }: { children: ReactNode }) {
+// Signed-in pages: the route's guard checks the session first, then the org and its projects load into the shell.
+export function AppFrame() {
   return (
-    <SessionProvider>
-      <RequireSession fallback={<Placeholder />}>
-        <WorkspaceProvider>
-          <LiveShell>{children}</LiveShell>
-        </WorkspaceProvider>
-      </RequireSession>
-    </SessionProvider>
+    <RequireSession fallback={<AppPlaceholder />}>
+      <WorkspaceProvider>
+        <LiveShell>
+          <Outlet />
+        </LiveShell>
+      </WorkspaceProvider>
+    </RequireSession>
   )
 }

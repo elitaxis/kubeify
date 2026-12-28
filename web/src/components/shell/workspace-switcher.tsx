@@ -1,8 +1,6 @@
-"use client"
-
 import { Menu, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuTrigger } from "@ui-sdk/react/menu"
 import { Check, ChevronsUpDown } from "lucide-react"
-import Link from "next/link"
+import { Link } from "@/components/ui/link"
 import { BrandMark } from "./brand"
 import { HOME_ROUTE } from "./nav-items"
 import type { WorkspaceOrg } from "./workspace"
@@ -23,7 +21,7 @@ export function WorkspaceSwitcher({
   // second one exists.
   if (orgs.length < 2) {
     return (
-      <Link href={HOME_ROUTE} className={styles.org} aria-label={org} translate="no">
+      <Link to={HOME_ROUTE} className={styles.org} aria-label={org} translate="no">
         <BrandMark />
         <span className={`${styles.orgName} ${styles.railText}`} aria-hidden="true">
           {org}

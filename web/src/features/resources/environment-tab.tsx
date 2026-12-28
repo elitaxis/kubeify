@@ -1,14 +1,14 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import type { TokenInputValue } from "@ui-sdk/react/token-input"
 import { ArrowDown, ArrowUp } from "lucide-react"
 import { useMemo, useState } from "react"
-import type { TokenInputValue } from "@ui-sdk/react/token-input"
 import { ActionMenu } from "@/components/ui/action-menu"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { DataTable, type Column } from "@/components/ui/data-table"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
 import { ChangeList } from "@/components/ui/diff-view"
-import { CheckboxField, FormField, ReferenceInput, referenceCodec, SelectInput, SwitchField, TextInput, CodeEditor } from "@/components/ui/forms"
+import { ReferenceInput, referenceCodec } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SecretValue } from "@/components/ui/secret-value"
@@ -231,6 +231,12 @@ function referenceItems(resolved: readonly ResolvedVariable[], resources: readon
   })
 }
 
+function variableErrors(error: unknown) {
+  const byField = fieldErrors(error)
+  if (error instanceof ApiError && error.status === 409) byField.name ??= "A variable with this name already exists here."
+  return byField
+}
+
 function VariableDialog({
   variable,
   existing,
@@ -246,12 +252,33 @@ function VariableDialog({
 }) {
   const { resource } = useResource()
   const siblings = useApi<ItemList<Resource>>(`/environments/${resource.environment_id}/resources`)
-  const [name, setName] = useState(variable?.name ?? "")
-  const [value, setValue] = useState(variable?.secret ? "" : (variable?.value ?? ""))
-  const [secret, setSecret] = useState(variable?.secret ?? false)
-  const [build, setBuild] = useState(variable?.build ?? false)
-  const [runtime, setRuntime] = useState(variable?.runtime ?? true)
-  const [errors, setErrors] = useState<Record<string, string>>({})
+  const form = useAppForm({
+    defaultValues: {
+      name: variable?.name ?? "",
+      value: variable?.secret ? "" : (variable?.value ?? ""),
+      secret: variable?.secret ?? false,
+      build: variable?.build ?? false,
+      runtime: variable?.runtime ?? true,
+    },
+    onSubmit: async ({ value: { value, secret, build, runtime, ...draft } }) => {
+      const name = draft.name.trim()
+      const body = variable
+        ? {
+            ...(name !== variable.name ? { name } : {}),
+            ...(variable.secret && secret && value === "" ? {} : { value }),
+            secret,
+            build,
+            runtime,
+          }
+        : { name, value, secret, build, runtime }
+      const result = variable
+        ? await api.patch<VariableWriteResult>(`/variables/${variable.id}`, body)
+        : await api.post<VariableWriteResult>(`/resources/${resource.id}/variables`, body)
+      announce(variable ? `Saved ${name}` : `Added ${name}`)
+      await onSaved(result)
+    },
+  })
+  const { name, value, secret, build, runtime } = useSelector(form.store, (state) => state.values)
   const references = useMemo(() => referenceItems(resolved, siblings.data?.items ?? [], resource.slug), [resolved, siblings.data, resource.slug])
 
   const trimmed = name.trim()
@@ -278,55 +305,34 @@ function VariableDialog({
       description={variable?.secret ? "Leave the value empty to keep the saved secret." : undefined}
       submitLabel={variable ? "Save variable" : "Add variable"}
       submitDisabled={!trimmed || Boolean(nameError || duplicate) || (Boolean(variable) && changes.length === 0)}
-      onSubmit={async () => {
-        setErrors({})
-        try {
-          const body = variable
-            ? {
-                ...(trimmed !== variable.name ? { name: trimmed } : {}),
-                ...(keepSecret ? {} : { value }),
-                secret,
-                build,
-                runtime,
-              }
-            : { name: trimmed, value, secret, build, runtime }
-          const result = variable
-            ? await api.patch<VariableWriteResult>(`/variables/${variable.id}`, body)
-            : await api.post<VariableWriteResult>(`/resources/${resource.id}/variables`, body)
-          announce(variable ? `Saved ${trimmed}` : `Added ${trimmed}`)
-          await onSaved(result)
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          if (caught instanceof ApiError && caught.status === 409) byField.name ??= "A variable with this name already exists here."
-          setErrors(byField)
-          if (Object.keys(byField).length > 0) return { refused: caught }
-          throw caught
-        }
-      }}
+      onSubmit={() => submitDialog(form, { errorsFor: variableErrors })}
     >
-      <FormField label="Name" error={nameError ?? duplicate ?? errors.name}>
-        <TextInput mono value={name} onValueChange={(next: string) => setName(next)} spellCheck={false} autoCapitalize="off" autoFocus={!variable} placeholder="DATABASE_URL" name="variable-name" />
-      </FormField>
-      {secret ? (
-        <FormField label="Value" error={errors.value} description={variable?.secret ? "Leave empty to keep the stored value." : undefined}>
-          <TextInput mono type="password" value={value} onValueChange={(next: string) => setValue(next)} autoComplete="new-password" name="variable-value" />
-        </FormField>
-      ) : (
-        <FormField
-          label="Value"
-          error={errors.value}
-          description={
-            <>
-              Type $ to use another variable’s value, for example <span className="mono">{"${{ other-app.NAME }}"}</span>.
-            </>
-          }
-        >
-          <ReferenceInput references={references} defaultValue={referenceCodec.parse(value)} onValueChange={(next) => setValue(tokensToText(next))} placeholder="Value" />
-        </FormField>
-      )}
-      <SwitchField label="Secret" description="Stored encrypted and hidden everywhere, including logs. Revealing it is recorded in the audit log." checked={secret} onCheckedChange={(checked: boolean) => setSecret(checked)} />
-      <CheckboxField label="Available during the build" checked={build} onCheckedChange={(checked) => setBuild(checked === true)} description="A secret is passed to the build as a build secret." />
-      <CheckboxField label="Available while the app runs" checked={runtime} onCheckedChange={(checked) => setRuntime(checked === true)} />
+      <form.AppField name="name">
+        {(field) => <field.Text label="Name" error={nameError ?? duplicate} mono spellCheck={false} autoCapitalize="off" autoFocus={!variable} placeholder="DATABASE_URL" name="variable-name" />}
+      </form.AppField>
+      <form.AppField name="value">
+        {(field) =>
+          secret ? (
+            <field.Text label="Value" description={variable?.secret ? "Leave empty to keep the stored value." : undefined} mono type="password" autoComplete="new-password" name="variable-value" />
+          ) : (
+            <field.Box
+              label="Value"
+              description={
+                <>
+                  Type $ to use another variable’s value, for example <span className="mono">{"${{ other-app.NAME }}"}</span>.
+                </>
+              }
+            >
+              <ReferenceInput references={references} defaultValue={referenceCodec.parse(value)} onValueChange={(next) => field.handleChange(tokensToText(next))} placeholder="Value" />
+            </field.Box>
+          )
+        }
+      </form.AppField>
+      <form.AppField name="secret">
+        {(field) => <field.Switch label="Secret" description="Stored encrypted and hidden everywhere, including logs. Revealing it is recorded in the audit log." />}
+      </form.AppField>
+      <form.AppField name="build">{(field) => <field.Checkbox label="Available during the build" description="A secret is passed to the build as a build secret." />}</form.AppField>
+      <form.AppField name="runtime">{(field) => <field.Checkbox label="Available while the app runs" />}</form.AppField>
       {changes.length > 0 ? (
         <div>
           <p className={styles.note}>What changes with the next deploy</p>
@@ -339,16 +345,21 @@ function VariableDialog({
 
 function ImportDialog({ open, onOpenChange, onImported }: { open: boolean; onOpenChange: (open: boolean) => void; onImported: (result: VariableWriteResult) => Promise<void> }) {
   const { resource } = useResource()
-  const [text, setText] = useState("")
-  const [secret, setSecret] = useState(false)
-  const [overwrite, setOverwrite] = useState(false)
-  const [build, setBuild] = useState(false)
+  const form = useAppForm({
+    defaultValues: { dotenv: "", secret: false, overwrite: false, build: false },
+    onSubmit: async ({ value }) => {
+      const result = await api.post<VariableWriteResult>(`/resources/${resource.id}/variables/import`, { ...value, runtime: true })
+      announce(result.items.length === 1 ? "Imported 1 variable" : `Imported ${result.items.length} variables`)
+      await onImported(result)
+    },
+  })
+  const text = useSelector(form.store, (state) => state.values.dotenv)
   const lines = text.split("\n").filter((line) => /^\s*(export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=/.test(line)).length
   return (
     <TaskDialog
       open={open}
       onOpenChange={(next) => {
-        if (next) setText("")
+        if (next) form.setFieldValue("dotenv", "")
         onOpenChange(next)
       }}
       size="lg"
@@ -356,25 +367,32 @@ function ImportDialog({ open, onOpenChange, onImported }: { open: boolean; onOpe
       description="One NAME=value per line. Quotes, “export” and comments are fine."
       submitLabel={lines ? `Import ${lines} ${lines === 1 ? "variable" : "variables"}` : "Import"}
       submitDisabled={lines === 0}
-      onSubmit={async () => {
-        const result = await api.post<VariableWriteResult>(`/resources/${resource.id}/variables/import`, { dotenv: text, secret, overwrite, build, runtime: true })
-        announce(result.items.length === 1 ? "Imported 1 variable" : `Imported ${result.items.length} variables`)
-        await onImported(result)
-      }}
+      onSubmit={() => submitDialog(form)}
     >
-      <FormField label="Contents">
-        <CodeEditor rows={10} value={text} onChange={(event) => setText(event.target.value)} spellCheck={false} name="dotenv" placeholder={"DATABASE_URL=postgres://…\nLOG_LEVEL=info"} />
-      </FormField>
-      <CheckboxField label="Store new variables as secrets" checked={secret} onCheckedChange={(checked) => setSecret(checked === true)} />
-      <CheckboxField label="Also available during the build" checked={build} onCheckedChange={(checked) => setBuild(checked === true)} />
-      <CheckboxField label="Replace variables that already exist" description="Otherwise they are skipped." checked={overwrite} onCheckedChange={(checked) => setOverwrite(checked === true)} />
+      <form.AppField name="dotenv">
+        {(field) => <field.Code label="Contents" rows={10} spellCheck={false} name="dotenv" placeholder={"DATABASE_URL=postgres://…\nLOG_LEVEL=info"} />}
+      </form.AppField>
+      <form.AppField name="secret">{(field) => <field.Checkbox label="Store new variables as secrets" />}</form.AppField>
+      <form.AppField name="build">{(field) => <field.Checkbox label="Also available during the build" />}</form.AppField>
+      <form.AppField name="overwrite">{(field) => <field.Checkbox label="Replace variables that already exist" description="Otherwise they are skipped." />}</form.AppField>
     </TaskDialog>
   )
 }
 
 function ExportDialog({ open, onOpenChange, canReveal }: { open: boolean; onOpenChange: (open: boolean) => void; canReveal: boolean }) {
   const { resource } = useResource()
-  const [reveal, setReveal] = useState(false)
+  const form = useAppForm({
+    defaultValues: { reveal: false },
+    onSubmit: async ({ value }) => {
+      const result = await api.get<ExportResult>(`/resources/${resource.id}/variables/export`, { query: { reveal: value.reveal || undefined } })
+      const url = URL.createObjectURL(new Blob([result.dotenv], { type: "text/plain" }))
+      const link = document.createElement("a")
+      link.href = url
+      link.download = `${resource.slug}.env`
+      link.click()
+      URL.revokeObjectURL(url)
+    },
+  })
   return (
     <TaskDialog
       open={open}
@@ -382,18 +400,12 @@ function ExportDialog({ open, onOpenChange, canReveal }: { open: boolean; onOpen
       title="Export .env"
       description="Downloads the variables set on this app."
       submitLabel="Download"
-      onSubmit={async () => {
-        const result = await api.get<ExportResult>(`/resources/${resource.id}/variables/export`, { query: { reveal: reveal || undefined } })
-        const url = URL.createObjectURL(new Blob([result.dotenv], { type: "text/plain" }))
-        const link = document.createElement("a")
-        link.href = url
-        link.download = `${resource.slug}.env`
-        link.click()
-        URL.revokeObjectURL(url)
-      }}
+      onSubmit={() => submitDialog(form)}
     >
       {canReveal ? (
-        <CheckboxField label="Include secret values" description="Recorded in the audit log. Otherwise secrets are left empty." checked={reveal} onCheckedChange={(checked) => setReveal(checked === true)} />
+        <form.AppField name="reveal">
+          {(field) => <field.Checkbox label="Include secret values" description="Recorded in the audit log. Otherwise secrets are left empty." />}
+        </form.AppField>
       ) : (
         <p className={styles.muted}>Secret values are left empty because your role can’t reveal secrets.</p>
       )}
@@ -458,7 +470,6 @@ function useGroups() {
 function AttachedGroups({ groups: state, visible }: { groups: ReturnType<typeof useGroups>; visible: boolean }) {
   const { resource } = useResource()
   const { key, attached, all, picking, setPicking, canWrite, groups, available } = state
-  const [choice, setChoice] = useState<string | null>(null)
   const save = async (ids: string[], message: string) => {
     try {
       await api.put(key, { group_ids: ids })
@@ -468,6 +479,13 @@ function AttachedGroups({ groups: state, visible }: { groups: ReturnType<typeof 
       notify.error("Couldn’t change the groups", { description: errorMessage(caught) })
     }
   }
+  const form = useAppForm({
+    defaultValues: { group_id: null as string | null },
+    onSubmit: async ({ value }) => {
+      if (value.group_id) await save([...groups.map((group) => group.id), value.group_id], "Group attached")
+    },
+  })
+  const choice = useSelector(form.store, (state) => state.values.group_id)
   const move = (index: number, by: number) => {
     const ids = groups.map((group) => group.id)
     const [item] = ids.splice(index, 1)
@@ -484,11 +502,11 @@ function AttachedGroups({ groups: state, visible }: { groups: ReturnType<typeof 
       description="Its variables apply to this app. They override the environment’s and are overridden by the app’s own."
       submitLabel="Attach"
       submitDisabled={!choice}
-      onSubmit={() => (choice ? save([...groups.map((group) => group.id), choice], "Group attached") : undefined)}
+      onSubmit={() => submitDialog(form)}
     >
-      <FormField label="Group">
-        <SelectInput options={available.map((group) => ({ value: group.id, label: `${group.name} (${group.project_id ? "project" : "organization"})` }))} value={choice} onValueChange={setChoice} />
-      </FormField>
+      <form.AppField name="group_id">
+        {(field) => <field.Select label="Group" options={available.map((group) => ({ value: group.id, label: `${group.name} (${group.project_id ? "project" : "organization"})` }))} />}
+      </form.AppField>
     </TaskDialog>
   )
   if (!visible) return picker
@@ -499,7 +517,7 @@ function AttachedGroups({ groups: state, visible }: { groups: ReturnType<typeof 
       actions={
         canWrite && available.length > 0 ? (
           <Button size="sm" onClick={() => {
-              setChoice(null)
+              form.reset()
               setPicking(true)
             }}>
             Attach group

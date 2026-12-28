@@ -1,5 +1,3 @@
-"use client"
-
 import { Menu, MenuContent, MenuGroupLabel, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu"
 import { Check, ChevronDown } from "lucide-react"
 import type { ChatThinking } from "@/lib/api"

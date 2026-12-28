@@ -1,5 +1,3 @@
-"use client"
-
 import { useMemo } from "react"
 import { FormField, SelectInput } from "@/components/ui/forms"
 import type { ProjectDetail, Resource } from "@/lib/api/types"

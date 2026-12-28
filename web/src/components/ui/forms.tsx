@@ -1,5 +1,3 @@
-"use client"
-
 import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox"
 import { Field, FieldDescription, FieldError, FieldLabel } from "@ui-sdk/react/field"
 import { Input } from "@ui-sdk/react/input"
@@ -24,6 +22,7 @@ import {
   SelectValue,
 } from "@ui-sdk/react/select"
 import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
+import { Textarea } from "@ui-sdk/react/textarea"
 import {
   TokenInput,
   TokenInputEditor,
@@ -42,7 +41,6 @@ import {
   type TriggerMenuDataItem,
 } from "@ui-sdk/react/trigger-menu"
 import { Check, ChevronsUpDown, Minus, Plus, Search, X } from "lucide-react"
-import { Textarea } from "@ui-sdk/react/textarea"
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react"
 import { buttonClass } from "./button-class"
 import styles from "./forms.module.css"

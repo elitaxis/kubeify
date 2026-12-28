@@ -1,8 +1,6 @@
-"use client"
-
-import Link from "next/link"
 import { Plus, RotateCw } from "lucide-react"
 import { useState, type ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { TopbarSlotProvider } from "@/components/shell/topbar-slot"
 import { BrandMark } from "@/components/shell/brand"
 import { ActivityFeed } from "@/components/ui/activity"
@@ -35,6 +33,7 @@ import { Status, type Tone } from "@/components/ui/status"
 import { TerminalFrame, TerminalPlaceholder } from "@/components/ui/terminal-frame"
 import { notify } from "@/components/ui/toast"
 import { Hint } from "@/components/ui/tooltip"
+import { addressOf, linkTo, type AppLink } from "@/lib/links"
 import { activity, deployments, envAfter, envBefore, mockRoutes, pendingChanges, references, resources, sampleLog, SAMPLE_NOTE, type SampleResource } from "./fixtures"
 import { SampleTag } from "./sample-tag"
 import { ButtonStates, ChoiceStates, FieldStates } from "./states"
@@ -132,25 +131,25 @@ const deploymentColumns: Column<Deployment>[] = [
   { key: "duration", header: "Took", cell: (row) => `${Math.floor(row.durationSeconds / 60)}m ${row.durationSeconds % 60}s`, sortValue: (row) => row.durationSeconds, align: "end", width: "5rem" },
 ]
 
-const mocks: { href: string; title: string; note: string }[] = [
-  { href: mockRoutes.setup, title: "First-run setup", note: "Create the owner account on a fresh install" },
-  { href: mockRoutes.signIn, title: "Sign in", note: "Password, passkey, GitHub and SSO" },
-  { href: mockRoutes.overview, title: "Overview", note: "The org at a glance: counts, what needs attention, projects, deploys, servers, backups" },
-  { href: mockRoutes.projects, title: "Projects", note: "The list, with a filter" },
-  { href: mockRoutes.project, title: "Project overview", note: "Environments, approval, resources, Activity" },
-  { href: mockRoutes.create, title: "Add a resource", note: "The ranked list, detection, and Resume after a failed step" },
-  { href: mockRoutes.app, title: "App resource", note: "Overview tab with the current deploy" },
-  { href: mockRoutes.deployLog, title: "Deploy log", note: "A deploy in progress and its build output" },
-  { href: mockRoutes.servers, title: "Servers", note: "Capacity at a glance" },
-  { href: mockRoutes.server, title: "Server overview", note: "Workloads, updates and usage" },
-  { href: "/_gallery/screens/server-pool", title: "Servers (Phase 2)", note: "The real list, with sample servers" },
-  { href: "/_gallery/screens/server-host", title: "Server (Phase 2)", note: "The real overview: usage, mesh, firewall, events" },
-  { href: "/_gallery/screens/resource-sample", title: "Resource (Phase 3)", note: "The real resource tabs: release timeline, copies, deployments, logs, terminal" },
-  { href: "/_gallery/screens/deployment-sample", title: "Deploy (Phase 3)", note: "The real deploy page: stages, live build log, config diff" },
-  { href: "/_gallery/screens/backups-sample", title: "Backups (Phase 7)", note: "Health by resource, missed schedules, history, destinations" },
-  { href: "/_gallery/screens/backup-sample", title: "Backup (Phase 7)", note: "Copies, checksums, restore test, restores" },
-  { href: "/_gallery/screens/resource-backups-sample", title: "Resource backups (Phase 7)", note: "Schedules and the point-in-time list" },
-  { href: "/_gallery/screens/self-backup-sample", title: "Kubeify’s own backups (Phase 7)", note: "Recovery key, schedule, history, disaster recovery" },
+const mocks: { link: AppLink; title: string; note: string }[] = [
+  { link: mockRoutes.setup, title: "First-run setup", note: "Create the owner account on a fresh install" },
+  { link: mockRoutes.signIn, title: "Sign in", note: "Password, passkey, GitHub and SSO" },
+  { link: mockRoutes.overview, title: "Overview", note: "The org at a glance: counts, what needs attention, projects, deploys, servers, backups" },
+  { link: mockRoutes.projects, title: "Projects", note: "The list, with a filter" },
+  { link: mockRoutes.project, title: "Project overview", note: "Environments, approval, resources, Activity" },
+  { link: mockRoutes.create, title: "Add a resource", note: "The ranked list, detection, and Resume after a failed step" },
+  { link: mockRoutes.app, title: "App resource", note: "Overview tab with the current deploy" },
+  { link: mockRoutes.deployLog, title: "Deploy log", note: "A deploy in progress and its build output" },
+  { link: mockRoutes.servers, title: "Servers", note: "Capacity at a glance" },
+  { link: mockRoutes.server, title: "Server overview", note: "Workloads, updates and usage" },
+  { link: linkTo({ to: "/_gallery/screens/server-pool" }), title: "Servers (Phase 2)", note: "The real list, with sample servers" },
+  { link: linkTo({ to: "/_gallery/screens/server-host" }), title: "Server (Phase 2)", note: "The real overview: usage, mesh, firewall, events" },
+  { link: linkTo({ to: "/_gallery/screens/resource-sample" }), title: "Resource (Phase 3)", note: "The real resource tabs: release timeline, copies, deployments, logs, terminal" },
+  { link: linkTo({ to: "/_gallery/screens/deployment-sample" }), title: "Deploy (Phase 3)", note: "The real deploy page: stages, live build log, config diff" },
+  { link: linkTo({ to: "/_gallery/screens/backups-sample" }), title: "Backups (Phase 7)", note: "Health by resource, missed schedules, history, destinations" },
+  { link: linkTo({ to: "/_gallery/screens/backup-sample" }), title: "Backup (Phase 7)", note: "Copies, checksums, restore test, restores" },
+  { link: linkTo({ to: "/_gallery/screens/resource-backups-sample" }), title: "Resource backups (Phase 7)", note: "Schedules and the point-in-time list" },
+  { link: linkTo({ to: "/_gallery/screens/self-backup-sample" }), title: "Kubeify’s own backups (Phase 7)", note: "Recovery key, schedule, history, disaster recovery" },
 ]
 
 const sparkStart = Date.UTC(2026, 11, 1, 12)
@@ -414,12 +413,12 @@ export function KitGallery() {
 
       <Section id="data" title="Data" description="Ruled tables and key-value lists on one left edge">
         <div className={styles.specimens}>
-          <Specimen name="DataTable" note="Sort from the headers; rowHref makes the whole row open a page">
-            <DataTable label="Resources in production" columns={resourceColumns} rows={resources} rowKey={(row) => row.id} rowHref={() => mockRoutes.app} defaultSort={{ key: "name", direction: "ascending" }} />
+          <Specimen name="DataTable" note="Sort from the headers; rowLink makes the whole row open a page">
+            <DataTable label="Resources in production" columns={resourceColumns} rows={resources} rowKey={(row) => row.id} rowLink={() => mockRoutes.app} defaultSort={{ key: "name", direction: "ascending" }} />
           </Specimen>
           <Specimen name="DataTable, open row and pinned column" note="selectedKey marks the row whose details are open; a table wider than its frame keeps its first column in place">
             <div className={styles.narrowTable}>
-              <DataTable label="Resources, narrow" columns={resourceColumns} rows={resources} rowKey={(row) => row.id} rowHref={() => mockRoutes.app} selectedKey={resources[1]?.id} />
+              <DataTable label="Resources, narrow" columns={resourceColumns} rows={resources} rowKey={(row) => row.id} rowLink={() => mockRoutes.app} selectedKey={resources[1]?.id} />
             </div>
           </Specimen>
           <Specimen name="DataTable, virtualized" note="240 deploys; only the rows in view render">
@@ -541,7 +540,7 @@ export function KitGallery() {
               >
                 Show error
               </Button>
-              <Button onClick={() => notify.success("Backup finished", { description: "postgres, 14.2 GB", action: { label: "View backup", href: "#feedback-title" } })}>Show an action</Button>
+              <Button onClick={() => notify.success("Backup finished", { description: "postgres, 14.2 GB", action: { label: "View backup", href: addressOf(linkTo({ to: "/_gallery", hash: "feedback-title" })) } })}>Show an action</Button>
               <Button onClick={() => notify.warning("Created api, not deployed", { description: "A deploy freeze is on until Monday 08:00." })}>Show warning</Button>
               <Button onClick={() => notify("Restart requested")}>Show plain</Button>
               <Button
@@ -741,8 +740,8 @@ export function KitGallery() {
       <Section id="mocks" title="Screen mocks" description="Static targets for later phases, not wired to the API">
         <ul className={styles.mockList}>
           {mocks.map((mock) => (
-            <li key={mock.href}>
-              <Link href={mock.href as typeof mockRoutes.project} className={styles.mockLink}>
+            <li key={mock.title}>
+              <Link {...mock.link} className={styles.mockLink}>
                 <span className={styles.mockTitle}>{mock.title}</span>
                 <span className={styles.mockNote}>{mock.note}</span>
               </Link>

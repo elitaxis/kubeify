@@ -1,5 +1,3 @@
-"use client"
-
 import { Drawer, DrawerBackdrop, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from "@ui-sdk/react/drawer"
 import { X } from "lucide-react"
 import type { ReactNode } from "react"

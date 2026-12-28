@@ -12,7 +12,7 @@ import { review, settledPage } from "../support/ui"
 // integration test (`crates/server/tests/clusters.rs`) covers the same endpoints against a real k3s.
 test.describe.configure({ mode: "serial" })
 
-const shots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-6")}/`
+const shots = `${path.resolve(import.meta.dirname, "../../../../docs/screenshots/phase-6")}/`
 mkdirSync(shots, { recursive: true })
 const clusterId = randomUUID()
 const clusterName = unique("edge").toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 30)

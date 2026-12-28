@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test"
 import { hydrated } from "./helpers"
 import { installSampleApi, sampleIds } from "./support/sample-api"
 
-// The dashboard is a static export served by kubeify-server (crates/server/src/http/ui.rs): a route with ids
+// The dashboard is a static build served by kubeify-server (crates/server/src/http/ui.rs): a route with ids
 // is built once for the placeholder id "_" and served for every id. These check that the real id is what the
 // page uses — on a deep link, after a reload and after client navigation — and that "_" never reaches the API.
 
@@ -28,7 +28,7 @@ test("a page with an id works from a deep link, after a reload and through clien
   await expect(tiles.first()).toBeAttached()
   await expect(page).toHaveURL(new RegExp(`/projects/${sampleIds.project}\\?`))
 
-  // Client navigation away and back (the router fetches the route's payload, served from the placeholder's).
+  // Client navigation away and back.
   await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Servers" }).click()
   await expect(page).toHaveURL(/\/servers$/)
   await page.goBack()
@@ -38,7 +38,7 @@ test("a page with an id works from a deep link, after a reload and through clien
   expect(placeholderCalls).toEqual([])
 })
 
-test("the server answers id routes, their payloads, the root and unknown paths", async ({ request }) => {
+test("the server answers id routes, their scripts, the root and unknown paths", async ({ request }) => {
   const page = await request.get(`/projects/${sampleIds.project}/settings`)
   expect(page.status()).toBe(200)
   expect(page.headers()["content-type"]).toContain("text/html")
@@ -50,11 +50,10 @@ test("the server answers id routes, their payloads, the root and unknown paths",
   expect(html).toContain(`<script nonce="${nonce}"`)
   expect(html).not.toMatch(/<script(?![^>]*nonce=)[\s>]/)
 
-  const payload = await request.get(`/projects/${sampleIds.project}.txt`)
-  expect(payload.status()).toBe(200)
-  expect(payload.headers()["content-type"]).toContain("text/plain")
+  // The page has its own title before any script runs.
+  expect(html).toContain("<title>Project settings · Kubeify</title>")
 
-  const asset = /\/_next\/static\/[^"]+\.js/.exec(html)?.[0]
+  const asset = /\/assets\/[^"]+\.js/.exec(html)?.[0]
   expect(asset).toBeTruthy()
   const js = await request.get(asset!)
   expect(js.headers()["cache-control"]).toBe("public, max-age=31536000, immutable")

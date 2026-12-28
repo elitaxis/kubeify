@@ -1,12 +1,12 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
 import { useMemo, useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
+import { showFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm, DialogDone, TaskDialog } from "@/components/ui/dialog"
-import { FormField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { FormField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -15,13 +15,14 @@ import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { errorMessage } from "@/lib/api/messages"
 import type { CreatedInvite, Invite, ItemList, Membership, ProjectDetail, Role } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { formatRelative, plural } from "@/lib/format"
 import { useSignedInUser } from "@/lib/session"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "@/features/shared/screens.module.css"
+import { linkTo } from "@/lib/links"
 import { ScopeLabel, scopeSortKey } from "./scope"
 import { SettingsBody } from "./settings-body"
 
@@ -79,7 +80,7 @@ export function MembersScreen() {
     <>
       <PageHeader
         title="Members"
-        trail={[{ label: "Settings", href: "/settings" }]}
+        trail={[{ label: "Settings", link: linkTo({ to: "/settings" }) }]}
         meta={
           members.data ? (
             <>
@@ -266,70 +267,62 @@ export function InviteDialog({
   project?: { id: string; name: string }
 }) {
   const { projects } = useWorkspace()
-  const [email, setEmail] = useState("")
-  const [roleId, setRoleId] = useState<string | null>(null)
-  const [scope, setScope] = useState<"org" | "project" | "environment">(pinned ? "project" : "org")
-  const [projectId, setProjectId] = useState<string | null>(pinned?.id ?? null)
-  const [environmentId, setEnvironmentId] = useState<string | null>(null)
-  const [expires, setExpires] = useState("168")
-  const [sendEmail, setSendEmail] = useState(true)
-  const [errors, setErrors] = useState<Record<string, string>>({})
   const [created, setCreated] = useState<CreatedInvite | null>(null)
-  const project = useApi<ProjectDetail>(scope === "environment" && projectId ? `/projects/${projectId}` : null)
   const defaultRole = roles.find((role) => role.key === "viewer")?.id ?? null
-
-  const reset = () => {
-    setEmail("")
-    setRoleId(null)
-    setScope(pinned ? "project" : "org")
-    setProjectId(pinned?.id ?? null)
-    setEnvironmentId(null)
-    setExpires("168")
-    setSendEmail(true)
-    setErrors({})
-    setCreated(null)
-  }
+  const form = useAppForm({
+    defaultValues: {
+      email: "",
+      // Until one is chosen it's the default role, which arrives with the roles.
+      role_id: null as string | null,
+      scope: (pinned ? "project" : "org") as "org" | "project" | "environment",
+      project_id: (pinned?.id ?? null) as string | null,
+      environment_id: null as string | null,
+      expires_in_hours: "168",
+      send_email: true,
+    },
+    onSubmit: async ({ value }) => {
+      const result = await api.post<CreatedInvite>(`/orgs/${orgId}/invites`, {
+        email: value.email.trim(),
+        role_id: value.role_id ?? defaultRole,
+        project_id: value.scope === "org" ? null : value.project_id,
+        environment_id: value.scope === "environment" ? value.environment_id : null,
+        expires_in_hours: Number(value.expires_in_hours),
+        send_email: value.send_email,
+      })
+      setCreated(result)
+      onCreated()
+    },
+  })
+  const scope = useSelector(form.store, (state) => state.values.scope)
+  const projectId = useSelector(form.store, (state) => state.values.project_id)
+  const project = useApi<ProjectDetail>(scope === "environment" && projectId ? `/projects/${projectId}` : null)
+  const clearEnvironment = () => form.setFieldValue("environment_id", null)
 
   return (
     <TaskDialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) reset()
+        if (!next) {
+          form.reset()
+          setCreated(null)
+        }
         onOpenChange(next)
       }}
       title={created ? "Invite sent" : pinned ? `Invite to ${pinned.name}` : "Invite member"}
       submitLabel="Create invite"
       footer={created ? <DialogDone /> : undefined}
       onSubmit={async () => {
-        setErrors({})
-        const role = roleId ?? defaultRole
-        if (!role) return false
-        if (scope !== "org" && !projectId) {
-          setErrors({ project_id: "Choose a project." })
+        const value = form.state.values
+        if (!(value.role_id ?? defaultRole)) return false
+        if (value.scope !== "org" && !value.project_id) {
+          showFieldErrors(form, { project_id: "Choose a project." })
           return false
         }
-        if (scope === "environment" && !environmentId) {
-          setErrors({ environment_id: "Choose an environment." })
+        if (value.scope === "environment" && !value.environment_id) {
+          showFieldErrors(form, { environment_id: "Choose an environment." })
           return false
         }
-        try {
-          const result = await api.post<CreatedInvite>(`/orgs/${orgId}/invites`, {
-            email: email.trim(),
-            role_id: role,
-            project_id: scope === "org" ? null : projectId,
-            environment_id: scope === "environment" ? environmentId : null,
-            expires_in_hours: Number(expires),
-            send_email: sendEmail,
-          })
-          setCreated(result)
-          onCreated()
-          return false
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          setErrors(byField)
-          if (Object.keys(byField).length > 0) return { refused: caught }
-          throw caught
-        }
+        return submitDialog(form, { keepOpen: true })
       }}
     >
       {created ? (
@@ -356,70 +349,76 @@ export function InviteDialog({
         </>
       ) : (
         <>
-      <FormField label="Email" error={errors.email}>
-        <TextInput type="email" name="invite-email" required spellCheck={false} autoCapitalize="off" value={email} onValueChange={(value: string) => setEmail(value)} autoFocus />
-      </FormField>
-      <FormField label="Role" error={errors.role_id}>
-        <SelectInput options={roleOptions(roles, canGrantOwner)} value={roleId ?? defaultRole} onValueChange={setRoleId} name="invite-role" />
-      </FormField>
-      <FormField label="Access to">
-        <Segmented
-          aria-label="Access to"
-          value={scope}
-          onValueChange={(value) => {
-            setScope(value === "project" || value === "environment" ? value : pinned ? "project" : "org")
-            setEnvironmentId(null)
-          }}
-          options={[
-            ...(pinned ? [] : [{ value: "org", label: "Whole organization" }]),
-            { value: "project", label: pinned ? "This project" : "One project" },
-            { value: "environment", label: "One environment" },
-          ]}
-        />
-      </FormField>
+      <form.AppField name="email">
+        {(field) => <field.Text label="Email" type="email" name="invite-email" required spellCheck={false} autoCapitalize="off" autoFocus />}
+      </form.AppField>
+      <form.AppField name="role_id">
+        {(field) => (
+          <field.Box label="Role">
+            <SelectInput options={roleOptions(roles, canGrantOwner)} value={field.state.value ?? defaultRole} onValueChange={(value) => field.handleChange(value)} name="invite-role" />
+          </field.Box>
+        )}
+      </form.AppField>
+      <form.AppField name="scope" listeners={{ onChange: clearEnvironment }}>
+        {(field) => (
+          <field.Segments
+            label="Access to"
+            options={[
+              ...(pinned ? [] : [{ value: "org", label: "Whole organization" }]),
+              { value: "project", label: pinned ? "This project" : "One project" },
+              { value: "environment", label: "One environment" },
+            ]}
+          />
+        )}
+      </form.AppField>
       {scope !== "org" ? (
         <div className={styles.split}>
-          <FormField label="Project" error={errors.project_id} disabled={Boolean(pinned)}>
-            <SelectInput
-              options={pinned ? [{ value: pinned.id, label: pinned.name }] : projects.map((item) => ({ value: item.id, label: item.name }))}
-              disabled={Boolean(pinned)}
-              value={projectId}
-              onValueChange={(value) => {
-                setProjectId(value)
-                setEnvironmentId(null)
-              }}
-              placeholder="Choose a project"
-              name="invite-project"
-            />
-          </FormField>
-          {scope === "environment" ? (
-            <FormField label="Environment" error={errors.environment_id}>
-              <SelectInput
-                options={(project.data?.environments ?? []).map((env) => ({ value: env.id, label: env.name }))}
-                value={environmentId}
-                onValueChange={setEnvironmentId}
-                placeholder={projectId ? "Choose an environment" : "Choose a project first"}
-                disabled={!projectId}
-                name="invite-environment"
+          <form.AppField name="project_id" listeners={{ onChange: clearEnvironment }}>
+            {(field) => (
+              <field.Select
+                label="Project"
+                options={pinned ? [{ value: pinned.id, label: pinned.name }] : projects.map((item) => ({ value: item.id, label: item.name }))}
+                disabled={Boolean(pinned)}
+                placeholder="Choose a project"
+                name="invite-project"
               />
-            </FormField>
+            )}
+          </form.AppField>
+          {scope === "environment" ? (
+            <form.AppField name="environment_id">
+              {(field) => (
+                // Only the select is off without a project, not its cell.
+                <field.Box label="Environment">
+                  <SelectInput
+                    options={(project.data?.environments ?? []).map((env) => ({ value: env.id, label: env.name }))}
+                    value={field.state.value}
+                    onValueChange={(value) => field.handleChange(value)}
+                    placeholder={projectId ? "Choose an environment" : "Choose a project first"}
+                    disabled={!projectId}
+                    name="invite-environment"
+                  />
+                </field.Box>
+              )}
+            </form.AppField>
           ) : null}
         </div>
       ) : null}
-      <FormField label="Expires after">
-        <SelectInput
-          options={[
-            { value: "24", label: "1 day" },
-            { value: "72", label: "3 days" },
-            { value: "168", label: "7 days" },
-            { value: "720", label: "30 days" },
-          ]}
-          value={expires}
-          onValueChange={(value) => setExpires(value ?? "168")}
-          name="invite-expires"
-        />
-      </FormField>
-      <SwitchField label="Email the invite" checked={sendEmail} onCheckedChange={(checked: boolean) => setSendEmail(checked)} />
+      <form.AppField name="expires_in_hours">
+        {(field) => (
+          <field.Select
+            label="Expires after"
+            fallback="168"
+            options={[
+              { value: "24", label: "1 day" },
+              { value: "72", label: "3 days" },
+              { value: "168", label: "7 days" },
+              { value: "720", label: "30 days" },
+            ]}
+            name="invite-expires"
+          />
+        )}
+      </form.AppField>
+      <form.AppField name="send_email">{(field) => <field.Switch label="Email the invite" />}</form.AppField>
         </>
       )}
     </TaskDialog>
@@ -439,32 +438,40 @@ function ChangeRoleDialog({
   onClose: () => void
   onChanged: () => Promise<void>
 }) {
-  const [roleId, setRoleId] = useState<string | null>(null)
+  const form = useAppForm({
+    // Nothing chosen yet: the role they have.
+    defaultValues: { role_id: null as string | null },
+    onSubmit: async ({ value }) => {
+      if (!membership) return
+      const next = value.role_id ?? membership.role_id
+      if (next === membership.role_id) return
+      await api.patch(`/memberships/${membership.id}`, { role_id: next })
+      announce("Role changed")
+      form.reset()
+      await onChanged()
+    },
+  })
   return (
     <TaskDialog
       open={membership !== null}
       onOpenChange={(open) => {
         if (!open) {
-          setRoleId(null)
+          form.reset()
           onClose()
         }
       }}
       title={membership ? `Change role for ${membership.user.display_name || membership.user.email}` : "Change role"}
       description={membership ? <>Applies at <ScopeLabel scope={membership.scope} />.</> : undefined}
       submitLabel="Change role"
-      onSubmit={async () => {
-        if (!membership) return
-        const next = roleId ?? membership.role_id
-        if (next === membership.role_id) return
-        await api.patch(`/memberships/${membership.id}`, { role_id: next })
-        announce("Role changed")
-        setRoleId(null)
-        await onChanged()
-      }}
+      onSubmit={() => submitDialog(form)}
     >
-      <FormField label="Role">
-        <SelectInput options={roleOptions(roles, canGrantOwner)} value={roleId ?? membership?.role_id ?? null} onValueChange={setRoleId} name="member-role" />
-      </FormField>
+      <form.AppField name="role_id">
+        {(field) => (
+          <field.Box label="Role">
+            <SelectInput options={roleOptions(roles, canGrantOwner)} value={field.state.value ?? membership?.role_id ?? null} onValueChange={(value) => field.handleChange(value)} name="member-role" />
+          </field.Box>
+        )}
+      </form.AppField>
     </TaskDialog>
   )
 }

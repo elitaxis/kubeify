@@ -1,5 +1,3 @@
-"use client"
-
 import { ArrowLeft, Maximize2, Minimize2, X } from "lucide-react"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { buttonClass } from "@/components/ui/button-class"
@@ -13,9 +11,9 @@ import type { RepoChoice } from "@/features/create/github"
 import { repoName } from "@/features/create/model"
 import { BuildSummary, EnvironmentSelect, FlowFooter, Fold, StepHead, type GhostDraft } from "@/features/create/parts"
 import type { CatalogueEngine, DetectSourceResponse, Environment } from "@/lib/api/types"
-import { useNow } from "@/lib/data"
 import { readOnlyScroll } from "@/features/create/parts"
 import styles from "@/features/create/create.module.css"
+import { useNow } from "@/lib/clock"
 
 const MIN = 60_000
 

@@ -1,7 +1,4 @@
-"use client"
-
-import type { Route } from "next"
-import { useState } from "react"
+import { useNavigate, useSearch } from "@tanstack/react-router"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { ResourceTabs } from "@/components/ui/resource-tabs"
@@ -12,8 +9,8 @@ import { LoadError } from "@/features/shared/load-error"
 import { ApiError } from "@/lib/api"
 import type { ProjectDetail } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
-import { useLocationParams } from "@/lib/location"
 import { usePermissions } from "@/lib/workspace"
+import { linkTo } from "@/lib/links"
 import { DeployControls } from "./environment-controls"
 
 const tabs = [
@@ -27,14 +24,13 @@ export function EnvironmentSettingsScreen({ projectId, environmentId }: { projec
   const project = detail.data?.project
   const environment = detail.data?.environments.find((env) => env.id === environmentId)
   const perms = usePermissions({ orgId: project?.org_id, projectId, environmentId })
-  const { query, ready } = useLocationParams()
-  const [chosen, setChosen] = useState<string | null>(null)
-  const asked = query.get("tab")
-  const tab = chosen ?? (asked === "previews" || asked === "domains" ? asked : "controls")
+  const { tab: asked } = useSearch({ from: "/_app/projects/$projectId/environments/$environmentId" })
+  const navigate = useNavigate()
+  const tab = asked === "previews" || asked === "domains" ? asked : "controls"
   const trail = [
-    { label: "Projects", href: "/projects" as Route },
-    ...(project ? [{ label: project.name, href: `/projects/${project.id}` as Route }] : []),
-    ...(project && environment ? [{ label: environment.name, href: `/projects/${project.id}?environment=${encodeURIComponent(environment.slug)}` as Route, locked: environment.protected }] : []),
+    { label: "Projects", link: linkTo({ to: "/projects" }) },
+    ...(project ? [{ label: project.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }) }] : []),
+    ...(project && environment ? [{ label: environment.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id }, search: { environment: environment.slug } }), locked: environment.protected }] : []),
   ]
 
   if (detail.error && !detail.data) {
@@ -54,7 +50,7 @@ export function EnvironmentSettingsScreen({ projectId, environmentId }: { projec
       </>
     )
   }
-  if (!environment || !ready || perms.loading) {
+  if (!environment || perms.loading) {
     return (
       <>
         <PageHeader title="Environment settings" trail={trail} />
@@ -71,11 +67,8 @@ export function EnvironmentSettingsScreen({ projectId, environmentId }: { projec
         tabs={tabs}
         value={tab}
         onValueChange={(next) => {
-          setChosen(next)
-          const url = new URL(window.location.href)
-          if (next === "previews" || next === "domains") url.searchParams.set("tab", next)
-          else url.searchParams.delete("tab")
-          window.history.replaceState(window.history.state, "", url)
+          const tab = next === "previews" || next === "domains" ? next : undefined
+          navigate({ to: "/projects/$projectId/environments/$environmentId", params: { projectId, environmentId }, search: (previous) => ({ ...previous, tab }), hash: true, replace: true, resetScroll: false })
         }}
       >
         {(value) =>

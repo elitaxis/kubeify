@@ -1,11 +1,9 @@
-"use client"
-
 import { Command, CommandEmpty, CommandGroup, CommandGroupLabel, CommandInput, CommandItem, CommandItemIcon, CommandList } from "@ui-sdk/react/command"
 import { ArrowDown, ArrowUp, Box, FolderGit2, ChevronRight, CornerDownLeft, Database, GitBranch, HardDrive, Layers, LoaderCircle, Search, type LucideIcon } from "lucide-react"
 import { useMemo, useState, type ReactNode } from "react"
 import type { CatalogueEngine } from "@/lib/api/types"
-import { useNow } from "@/lib/data"
 import { rank, type Rankable } from "@/lib/rank"
+import { useNow } from "@/lib/clock"
 import type { RepoChoice } from "./github"
 import { pushedAgo, repoName, sourceLabels, type AddStep } from "./model"
 import styles from "./create.module.css"

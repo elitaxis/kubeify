@@ -1,23 +1,21 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { saveForm, useAppForm } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
-import type { Route } from "next"
-import Link from "next/link"
-import { useState } from "react"
+import { Link } from "@/components/ui/link"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
-import { FormField, NumberField, SwitchField } from "@/components/ui/forms"
+import { NumberField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
-import { startSave } from "@/components/ui/save-result"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { fieldErrors } from "@/lib/api/messages"
 import type { Environment, ItemList, Preview, PreviewSettings } from "@/lib/api/types"
-import { invalidate, useApi, useNow } from "@/lib/data"
+import { invalidate, useApi } from "@/lib/data"
 import { formatRelative } from "@/lib/format"
+import { useNow } from "@/lib/clock"
 import styles from "./github.module.css"
 
 // Pull request preview environments are marked by the API (the "pr-" slug prefix is reserved for them).
@@ -47,67 +45,63 @@ export function PreviewSettingsSection({ environment, canEdit, canReadSecrets }:
   )
 }
 
+// A conflict names no field: the save row says what it means here.
+function errorsFor(error: unknown) {
+  return error instanceof ApiError && error.status === 409 ? { environment: "Previews can’t have previews of their own." } : fieldErrors(error)
+}
+
 function PreviewForm({ data, path, canEdit, canReadSecrets }: { data: PreviewSettings; path: string; canEdit: boolean; canReadSecrets: boolean }) {
-  const [draft, setDraft] = useState({
-    enabled: data.enabled,
-    include_secrets: Boolean(data.include_secrets),
-    fork_previews: Boolean(data.fork_previews),
-    max_previews: data.max_previews ?? 5,
-    ttl_hours: data.ttl_hours ?? 72,
-  })
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const [pending, setPending] = useState(false)
   const initial = { enabled: data.enabled, include_secrets: Boolean(data.include_secrets), fork_previews: Boolean(data.fork_previews), max_previews: data.max_previews ?? 5, ttl_hours: data.ttl_hours ?? 72 }
+  const form = useAppForm({
+    defaultValues: initial,
+    onSubmit: async ({ value }) => {
+      await api.put(path, value)
+      void invalidate(path)
+    },
+  })
+  const draft = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial)
-  const set = (patch: Partial<typeof draft>) => setDraft((current) => ({ ...current, ...patch }))
   const off = !canEdit || !draft.enabled
 
   return (
-    <form
-      className={styles.stack}
-      aria-label="Preview settings"
-      onSubmit={async (event) => {
-        event.preventDefault()
-        setErrors({})
-        const attempt = startSave(event)
-        setPending(true)
-        try {
-          await api.put(path, draft)
-          attempt.saved()
-          await invalidate(path)
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          setErrors(byField)
-          attempt.failed(caught instanceof ApiError && caught.status === 409 ? "Previews can’t have previews of their own." : errorMessage(caught), byField)
-        } finally {
-          setPending(false)
-        }
-      }}
-    >
+    <form className={styles.stack} aria-label="Preview settings" onSubmit={saveForm(form, { errorsFor })}>
       {!canEdit ? <p className={styles.note}>Ask an organization admin to change previews.</p> : null}
-      <SwitchField label="Preview pull requests" checked={draft.enabled} onCheckedChange={(checked: boolean) => set({ enabled: checked })} disabled={!canEdit} />
+      <form.AppField name="enabled">{(field) => <field.Switch label="Preview pull requests" disabled={!canEdit} />}</form.AppField>
       <div className={styles.pickerRow}>
-        <FormField label="Most previews at once" description="Between 1 and 50." error={errors.max_previews} disabled={off}>
-          <NumberField value={draft.max_previews} onValueChange={(value: number | null) => set({ max_previews: value ?? 1 })} min={1} max={50} disabled={off} />
-        </FormField>
-        <FormField label="Remove after" description="If there are no new commits. Between 1 and 720 hours." error={errors.ttl_hours} disabled={off}>
-          <NumberField value={draft.ttl_hours} onValueChange={(value: number | null) => set({ ttl_hours: value ?? 1 })} min={1} max={720} unit="hours" disabled={off} />
-        </FormField>
+        <form.AppField name="max_previews">
+          {(field) => (
+            <field.Box label="Most previews at once" description="Between 1 and 50." disabled={off}>
+              <NumberField value={field.state.value} onValueChange={(value: number | null) => field.handleChange(value ?? 1)} min={1} max={50} disabled={off} />
+            </field.Box>
+          )}
+        </form.AppField>
+        <form.AppField name="ttl_hours">
+          {(field) => (
+            <field.Box label="Remove after" description="If there are no new commits. Between 1 and 720 hours." disabled={off}>
+              <NumberField value={field.state.value} onValueChange={(value: number | null) => field.handleChange(value ?? 1)} min={1} max={720} unit="hours" disabled={off} />
+            </field.Box>
+          )}
+        </form.AppField>
       </div>
-      <SwitchField
-        label="Include secrets"
-        description={canReadSecrets ? "Only for pull requests from this repository. Forks never get secrets." : "Your role can’t read secrets. Only for pull requests from this repository; forks never get secrets."}
-        checked={draft.include_secrets}
-        onCheckedChange={(checked: boolean) => set({ include_secrets: checked })}
-        disabled={off || (!canReadSecrets && !draft.include_secrets)}
-      />
-      <SwitchField
-        label="Preview pull requests from forks"
-        description="Fork code runs on your servers. The environment’s allowed sources must also allow fork pull requests."
-        checked={draft.fork_previews}
-        onCheckedChange={(checked: boolean) => set({ fork_previews: checked })}
-        disabled={off}
-      />
+      <form.AppField name="include_secrets">
+        {(field) => (
+          <field.Switch
+            label="Include secrets"
+            description={canReadSecrets ? "Only for pull requests from this repository. Forks never get secrets." : "Your role can’t read secrets. Only for pull requests from this repository; forks never get secrets."}
+            disabled={off || (!canReadSecrets && !draft.include_secrets)}
+          />
+        )}
+      </form.AppField>
+      <form.AppField name="fork_previews">
+        {(field) => (
+          <field.Switch
+            label="Preview pull requests from forks"
+            description="Fork code runs on your servers. The environment’s allowed sources must also allow fork pull requests."
+            disabled={off}
+          />
+        )}
+      </form.AppField>
       {draft.fork_previews && draft.enabled ? <Notice tone="warning" title="Anyone who can open a pull request can run code on your servers.">Previews of forks never receive secrets.</Notice> : null}
       {(initial.enabled && !draft.enabled) || (initial.enabled && draft.enabled && initial.fork_previews && !draft.fork_previews) ? (
         <Notice tone="warning" title="Saving removes live previews these settings no longer allow.">
@@ -164,7 +158,7 @@ function PreviewList({ environment }: { environment: Environment }) {
               cell: (row) =>
                 row.environment_id && row.state === "active" ? (
                   <span className={styles.inline}>
-                    <Link href={`/projects/${environment.project_id}?environment=${row.environment_id}` as Route} className="link">
+                    <Link to="/projects/$projectId" params={{ projectId: environment.project_id }} search={{ environment: row.environment_id }} className="link">
                       Open
                     </Link>
                     {row.url ? (

@@ -1,5 +1,3 @@
-"use client"
-
 import { useMemo, useState, type PointerEvent } from "react"
 import styles from "./sparkline.module.css"
 

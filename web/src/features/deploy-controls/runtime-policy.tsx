@@ -1,27 +1,27 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { saveForm, useAppForm } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
-import type { Route } from "next"
-import Link from "next/link"
-import { useState } from "react"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { SwitchField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { startSave } from "@/components/ui/save-result"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
-import { errorMessage } from "@/lib/api/messages"
-import type { PolicyOverrides, ProjectDetail, ProjectPolicy, RuntimePolicy } from "@/lib/api/types"
+import type { ProjectDetail, ProjectPolicy, RuntimePolicy } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
+import { linkTo } from "@/lib/links"
 import { policyRules } from "./model"
 import { QuotaSection } from "./quota"
 import styles from "./controls.module.css"
+
+// Switches have no place for an error of their own: the save row says it.
+const saving = { note: "They apply from the next deploy.", errorsFor: () => ({}) }
 
 export function OrgRuntimePolicyScreen() {
   const { org } = useWorkspace()
@@ -30,7 +30,7 @@ export function OrgRuntimePolicyScreen() {
   const policy = useApi<RuntimePolicy>(org ? path : null)
   return (
     <>
-      <PageHeader title="Security" trail={[{ label: "Settings", href: "/settings" as Route }]} />
+      <PageHeader title="Security" trail={[{ label: "Settings", link: linkTo({ to: "/settings" }) }]} />
       <SettingsBody>
         <Section
           id="runtime-policy"
@@ -52,28 +52,18 @@ export function OrgRuntimePolicyScreen() {
 }
 
 function OrgPolicyForm({ data, path, canEdit }: { data: RuntimePolicy; path: string; canEdit: boolean }) {
-  const [draft, setDraft] = useState<RuntimePolicy>(data)
-  const [pending, setPending] = useState(false)
+  const form = useAppForm({
+    defaultValues: data,
+    onSubmit: async ({ value }) => {
+      await api.put(path, value)
+      void invalidate(path, (key) => key.endsWith("/runtime-policy"))
+    },
+  })
+  const draft = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   const dirty = JSON.stringify(draft) !== JSON.stringify(data)
   return (
-    <form
-      className={styles.form}
-      aria-label="Organization safety rules"
-      onSubmit={async (event) => {
-        event.preventDefault()
-        const attempt = startSave(event)
-        setPending(true)
-        try {
-          await api.put(path, draft)
-          attempt.saved("They apply from the next deploy.")
-          await invalidate(path, (key) => key.endsWith("/runtime-policy"))
-        } catch (caught) {
-          attempt.failed(errorMessage(caught))
-        } finally {
-          setPending(false)
-        }
-      }}
-    >
+    <form className={styles.form} aria-label="Organization safety rules" onSubmit={saveForm(form, saving)}>
       {!canEdit ? <p className={styles.note}>Ask an organization admin to change them.</p> : null}
       <p className={styles.note}>
         The first four rules protect the server itself. Turning one off only takes effect on servers and clusters a Kubeify admin has set aside for this organization (“Exclusive use” in the server’s settings). On shared ones they always apply.
@@ -81,7 +71,7 @@ function OrgPolicyForm({ data, path, canEdit }: { data: RuntimePolicy; path: str
       <ul className={styles.policyList} aria-label="Rules">
         {policyRules.map((rule) => (
           <li key={rule.key} className={styles.policyRow}>
-            <SwitchField label={rule.label} description={rule.help} checked={draft[rule.key]} onCheckedChange={(checked: boolean) => setDraft((current) => ({ ...current, [rule.key]: checked }))} disabled={!canEdit} />
+            <form.AppField name={rule.key}>{(field) => <field.Switch label={rule.label} description={rule.help} disabled={!canEdit} />}</form.AppField>
           </li>
         ))}
       </ul>
@@ -95,7 +85,7 @@ export function ProjectPolicyScreen({ projectId }: { projectId: string }) {
   const project = detail.data?.project
   const perms = usePermissions({ orgId: project?.org_id, projectId })
   const orgPerms = usePermissions({ orgId: project?.org_id })
-  const trail = [{ label: "Projects", href: "/projects" as Route }, ...(project ? [{ label: project.name, href: `/projects/${project.id}` as Route }] : [])]
+  const trail = [{ label: "Projects", link: linkTo({ to: "/projects" }) }, ...(project ? [{ label: project.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }) }] : [])]
   if (detail.error && !detail.data) {
     const missing = detail.error instanceof ApiError && detail.error.status === 404
     return (
@@ -131,7 +121,7 @@ function ProjectPolicySection({ projectId, canEdit, canLoosen }: { projectId: st
       description={
         <>
           Starts from the{" "}
-          <Link href={"/settings/runtime-policy" as Route} className="link">
+          <Link to="/settings/runtime-policy" className="link">
             organization’s defaults
           </Link>
           . Rules that differ from them are marked. This project can be stricter, and only an organization admin can allow what the organization blocks.
@@ -150,30 +140,19 @@ function ProjectPolicySection({ projectId, canEdit, canLoosen }: { projectId: st
 }
 
 function ProjectPolicyForm({ data, path, canEdit, canLoosen }: { data: ProjectPolicy; path: string; canEdit: boolean; canLoosen: boolean }) {
-  const [overrides, setOverrides] = useState<PolicyOverrides>(data.overrides)
-  const [pending, setPending] = useState(false)
+  const form = useAppForm({
+    defaultValues: data.overrides,
+    onSubmit: async ({ value }) => {
+      await api.put(path, Object.fromEntries(policyRules.map((rule) => [rule.key, value[rule.key] ?? null])))
+      void invalidate(path)
+    },
+  })
+  const overrides = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   const dirty = policyRules.some((rule) => (overrides[rule.key] ?? null) !== (data.overrides[rule.key] ?? null))
 
   return (
-    <form
-      className={styles.form}
-      aria-label="Project safety rules"
-      onSubmit={async (event) => {
-        event.preventDefault()
-        const attempt = startSave(event)
-        setPending(true)
-        try {
-          const body = Object.fromEntries(policyRules.map((rule) => [rule.key, overrides[rule.key] ?? null]))
-          await api.put(path, body)
-          attempt.saved("They apply from the next deploy.")
-          await invalidate(path)
-        } catch (caught) {
-          attempt.failed(errorMessage(caught))
-        } finally {
-          setPending(false)
-        }
-      }}
-    >
+    <form className={styles.form} aria-label="Project safety rules" onSubmit={saveForm(form, saving)}>
       {!canEdit ? <p className={styles.note}>Ask an organization admin to change them.</p> : null}
       <ul className={styles.policyList} aria-label="Rules">
         {policyRules.map((rule) => {
@@ -201,12 +180,12 @@ function ProjectPolicyForm({ data, path, canEdit, canLoosen }: { data: ProjectPo
                     </>
                   }
                   checked={effective}
-                  onCheckedChange={(checked: boolean) => setOverrides((current) => ({ ...current, [rule.key]: checked === orgValue ? null : checked }))}
+                  onCheckedChange={(checked: boolean) => form.setFieldValue(rule.key, checked === orgValue ? null : checked)}
                   disabled={disabled}
                 />
               </div>
               {canEdit && override !== null && (!wasLoosened || canLoosen) ? (
-                <Button size="sm" variant="ghost" onClick={() => setOverrides((current) => ({ ...current, [rule.key]: null }))} aria-label={`Reset ${rule.label} to the organization’s setting`}>
+                <Button size="sm" variant="ghost" onClick={() => form.setFieldValue(rule.key, null)} aria-label={`Reset ${rule.label} to the organization’s setting`}>
                   Reset
                 </Button>
               ) : null}

@@ -1,13 +1,10 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
+import { useSelector } from "@tanstack/react-form"
 import { useState } from "react"
-import { CheckboxField, FormField, SelectInput } from "@/components/ui/forms"
+import { saveForm, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { Notice } from "@/components/ui/notice"
 import { SaveBar } from "@/components/ui/save-bar"
 import { Section } from "@/components/ui/section"
-import { startSave } from "@/components/ui/save-result"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ItemList, Org } from "@/lib/api/types"
@@ -21,6 +18,11 @@ export function dedicationLabel(orgId: string | null | undefined, orgs: readonly
   if (!orgId) return "Shared by every organization"
   return orgs.find((o) => o.id === orgId)?.name ?? "Another organization"
 }
+
+const needsAcknowledgement = (error: unknown) => error instanceof ApiError && error.reason === "host_access_acknowledgement_required"
+
+// The notice says it when the host needs acknowledging; anything else is said on the save row.
+const errorsFor = (error: unknown): Record<string, string> => (needsAcknowledgement(error) ? { host_access: errorMessage(error) } : {})
 
 // Making a server or cluster exclusive to one organization (Kubeify admins). Only on
 // an exclusive target may that organization's safety rules turn off the host-escape
@@ -47,12 +49,28 @@ export function DedicationSection({
 }) {
   const orgs = useApi<ItemList<Org>>(canManage ? "/instance/orgs" : null)
   const list = orgs.data?.items ?? []
-  const [choice, setChoice] = useState<string>(orgId ?? SHARED)
-  const [saving, setSaving] = useState(false)
   // Set when the API asks to acknowledge that the org it's exclusive to could use
   // host-level access here (its workloads may have changed the host).
   const [hostAccess, setHostAccess] = useState<string | null>(null)
-  const [acknowledged, setAcknowledged] = useState(false)
+  const form = useAppForm({
+    defaultValues: { org_id: orgId ?? SHARED, acknowledge_host_access: false },
+    onSubmit: async ({ value }) => {
+      try {
+        await api.put(`${path}/dedication`, {
+          org_id: value.org_id === SHARED ? null : value.org_id,
+          acknowledge_host_access: hostAccess !== null && value.acknowledge_host_access,
+        })
+      } catch (caught) {
+        if (needsAcknowledgement(caught)) setHostAccess(errorMessage(caught))
+        throw caught
+      }
+      setHostAccess(null)
+      form.setFieldValue("acknowledge_host_access", false)
+      void onSaved()
+    },
+  })
+  const { org_id: choice, acknowledge_host_access: acknowledged } = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
   const dirty = choice !== (orgId ?? SHARED)
   const options = [{ value: SHARED, label: "Shared by every organization" }, ...list.map((o) => ({ value: o.id, label: o.name }))]
   return (
@@ -69,7 +87,7 @@ export function DedicationSection({
       {cluster ? (
         <p className={shared.muted}>
           {orgId ? "Exclusive to one organization" : "Shared by every organization"}, set on the cluster{" "}
-          <Link className="link" href={`/servers/clusters/${cluster.id}` as Route} translate="no">
+          <Link className="link" to="/servers/clusters/$clusterId" params={{ clusterId: cluster.id }} translate="no">
             {cluster.name}
           </Link>
           . A server follows its cluster.
@@ -77,56 +95,35 @@ export function DedicationSection({
       ) : canManage ? (
         <form
           className={shared.form}
-          onSubmit={async (event) => {
-            event.preventDefault()
-            const attempt = startSave(event)
-            setSaving(true)
-            try {
-              await api.put(`${path}/dedication`, {
-                org_id: choice === SHARED ? null : choice,
-                acknowledge_host_access: hostAccess !== null && acknowledged,
-              })
-              attempt.saved()
-              setHostAccess(null)
-              setAcknowledged(false)
-              await onSaved()
-            } catch (caught) {
-              if (caught instanceof ApiError && caught.reason === "host_access_acknowledgement_required") {
-                const shown = errorMessage(caught)
-                setHostAccess(shown)
-                attempt.failed(shown, shown)
-                return
-              }
-              attempt.failed(errorMessage(caught))
-            } finally {
-              setSaving(false)
-            }
-          }}
+          onSubmit={saveForm(form, { errorsFor })}
         >
-          <FormField
-            label="Exclusive to"
-            description={`Can’t change while another organization has ${kind === "server" ? "apps or builds on this server" : "environments on this cluster or apps on its servers"}, or while this organization has apps here with full control of the server.`}
-          >
-            <SelectInput
-              value={choice}
-              onValueChange={(value: string | null) => {
-                setChoice(value ?? SHARED)
+          <form.AppField
+            name="org_id"
+            listeners={{
+              onChange: () => {
                 setHostAccess(null)
-                setAcknowledged(false)
-              }}
-              options={options}
-              aria-label="Exclusive to"
-            />
-          </FormField>
+                form.setFieldValue("acknowledge_host_access", false)
+              },
+            }}
+          >
+            {(field) => (
+              <field.Select
+                label="Exclusive to"
+                description={`Can’t change while another organization has ${kind === "server" ? "apps or builds on this server" : "environments on this cluster or apps on its servers"}, or while this organization has apps here with full control of the server.`}
+                fallback={SHARED}
+                options={options}
+                aria-label="Exclusive to"
+              />
+            )}
+          </form.AppField>
           {hostAccess ? (
             <Notice tone="warning" title="This organization’s apps could have changed the server itself">
               {hostAccess}
-              <CheckboxField
-                label={kind === "server" ? "The server was set up again, or I accept the risk" : "The servers were set up again, or I accept the risk"}
-                description="Recorded in the audit log."
-                checked={acknowledged}
-                onCheckedChange={setAcknowledged}
-              />
+              <form.AppField name="acknowledge_host_access">
+                {(field) => (
+                  <field.Checkbox label={kind === "server" ? "The server was set up again, or I accept the risk" : "The servers were set up again, or I accept the risk"} description="Recorded in the audit log." />
+                )}
+              </form.AppField>
             </Notice>
           ) : null}
           {controlPlane && choice !== SHARED ? (
@@ -140,9 +137,8 @@ export function DedicationSection({
             saveDisabled={hostAccess !== null && !acknowledged}
             pending={saving}
             onDiscard={() => {
-              setChoice(orgId ?? SHARED)
+              form.reset()
               setHostAccess(null)
-              setAcknowledged(false)
             }}
           />
         </form>

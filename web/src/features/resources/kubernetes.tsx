@@ -1,12 +1,12 @@
-"use client"
-
 // Kubernetes-mode parts of the resource screens (Phase 6): pods instead of containers on the
 // overview, the cluster settings (rollout strategy and canary steps, autoscaling, scheduling,
 // storage) and the advanced panel (generated YAML, override patches).
 
+import { useSelector } from "@tanstack/react-form"
+import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react"
 import { SaveBar } from "@/components/ui/save-bar"
-import { useEffect, useMemo, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
+import { saveForm, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
@@ -20,7 +20,6 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
 import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
-import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api, ApiError, apiUrl } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -360,54 +359,56 @@ export function EventsView({ events, error }: { events?: KubernetesEvent[]; erro
 
 // ---------------------------------------------------------------- settings
 
+// The errors of the cluster settings, by their path in them (rollout/steps/0/weight_percent).
+function kubernetesErrors(error: unknown): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (error instanceof ApiError) for (const item of error.fieldErrors) out[item.field.replace(/^\/?spec\/kubernetes\//, "")] ??= item.message
+  return out
+}
+
 function useKubernetesSave() {
   const { resource, reload } = useResource()
-  const [pending, setPending] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
-  const save = async (event: FormEvent<HTMLFormElement>, patch: (stored: KubernetesSettings) => Partial<KubernetesSettings>) => {
-    const attempt = startSave(event)
-    setPending(true)
+  const save = async (patch: (stored: KubernetesSettings) => Partial<KubernetesSettings>) => {
     setErrors({})
     try {
       await updateResource(resource.id, (stored) => ({ spec: { ...stored.spec, kubernetes: { ...kubernetesOf(stored), ...patch(kubernetesOf(stored)) } } as SpecWithKubernetes }))
-      attempt.saved(resource.current_deployment_id ? "It applies with the next deploy." : undefined)
-      await reload()
-      return true
     } catch (caught) {
-      const out: Record<string, string> = {}
-      if (caught instanceof ApiError) for (const item of caught.fieldErrors) out[item.field.replace(/^\/?spec\/kubernetes\//, "")] ??= item.message
-      setErrors(out)
-      attempt.failed(errorMessage(caught), out)
-      return false
-    } finally {
-      setPending(false)
+      setErrors(kubernetesErrors(caught))
+      throw caught
     }
+    // It is saved by now: the row says so without waiting for the page to catch up.
+    void reload()
   }
-  return { save, pending, errors }
+  // For saveForm.
+  const options = { errorsFor: kubernetesErrors, note: resource.current_deployment_id ? "It applies with the next deploy." : undefined }
+  return { save, errors, options }
 }
-
 
 function firstError(errors: Record<string, string>, prefix: string): string | undefined {
   return Object.entries(errors).find(([key]) => key.startsWith(prefix))?.[1]
 }
 
+// A canary's steps are always sent, the default ones too.
+const withSteps = (rollout: Rollout): Rollout => (rollout.type === "canary" ? { ...rollout, steps: rollout.steps ?? DEFAULT_STEPS } : rollout)
+
 export function RolloutSection({ canEdit }: { canEdit: boolean }) {
   const { resource } = useResource()
   const initial: Rollout = kubernetesOf(resource).rollout ?? { type: "rolling" }
-  const [rollout, setRollout] = useState<Rollout>(initial)
-  const { save, pending, errors } = useKubernetesSave()
+  const { save, errors, options } = useKubernetesSave()
+  const form = useAppForm({
+    defaultValues: { rollout: initial },
+    onSubmit: ({ value }) => save(() => ({ rollout: withSteps(value.rollout) })),
+  })
+  const rollout = useSelector(form.store, (state) => state.values.rollout)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
+  const setRollout = (next: Rollout) => form.setFieldValue("rollout", next)
   const steps = rollout.type === "canary" ? (rollout.steps ?? DEFAULT_STEPS) : []
   const setSteps = (next: CanaryStep[]) => rollout.type === "canary" && setRollout({ ...rollout, steps: next })
   const app = resource.kind === "app" || resource.kind === "service"
   return (
     <Section id="rollout" title="Update strategy" description="How a new version replaces the running one." layout="aside" level={3}>
-      <form
-        className={styles.form}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void save(event, () => ({ rollout: rollout.type === "canary" ? { ...rollout, steps } : rollout }))
-        }}
-      >
+      <form className={styles.form} onSubmit={saveForm(form, options)}>
         <FormField label="Strategy" disabled={!canEdit || !app} error={firstError(errors, "rollout")}>
           <Segmented
             aria-label="Strategy"
@@ -470,7 +471,7 @@ export function RolloutSection({ canEdit }: { canEdit: boolean }) {
             </FormField>
           </>
         ) : null}
-        <SaveBar dirty={JSON.stringify(initial) !== JSON.stringify(rollout.type === "canary" ? { ...rollout, steps } : rollout)} pending={pending} canEdit={canEdit} />
+        <SaveBar dirty={JSON.stringify(initial) !== JSON.stringify(withSteps(rollout))} pending={pending} canEdit={canEdit} />
       </form>
     </Section>
   )
@@ -479,20 +480,23 @@ export function RolloutSection({ canEdit }: { canEdit: boolean }) {
 export function AutoscalingSection({ canEdit }: { canEdit: boolean }) {
   const { resource } = useResource()
   const initial = kubernetesOf(resource).autoscaling ?? null
-  const [enabled, setEnabled] = useState(initial !== null)
-  const [value, setValue] = useState<Autoscaling>(initial ?? { min_replicas: Math.max(1, resource.spec.replicas ?? 1), max_replicas: Math.max(2, (resource.spec.replicas ?? 1) * 2), cpu_percent: 80, memory_percent: null })
-  const { save, pending, errors } = useKubernetesSave()
-  const next = enabled ? value : null
+  const start: Autoscaling = initial ?? { min_replicas: Math.max(1, resource.spec.replicas ?? 1), max_replicas: Math.max(2, (resource.spec.replicas ?? 1) * 2), cpu_percent: 80, memory_percent: null }
+  const { save, errors, options } = useKubernetesSave()
+  const form = useAppForm({
+    defaultValues: { enabled: initial !== null, autoscaling: start },
+    onSubmit: ({ value: { enabled, autoscaling } }) => save(() => ({ autoscaling: enabled ? autoscaling : null })),
+  })
+  const { enabled, autoscaling: value } = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
+  const setValue = (next: Autoscaling) => form.setFieldValue("autoscaling", next)
   return (
     <Section id="autoscaling" title="Scale with load" description="The number of copies follows load, between a minimum and a maximum. Limits count the maximum." layout="aside" level={3}>
-      <form
-        className={styles.form}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void save(event, () => ({ autoscaling: next }))
-        }}
-      >
-        <SwitchField label="Add and remove copies with load" checked={enabled} onCheckedChange={setEnabled} disabled={!canEdit} description={enabled ? undefined : `Runs ${resource.spec.replicas ?? 1} ${(resource.spec.replicas ?? 1) === 1 ? "copy" : "copies"}.`} />
+      <form className={styles.form} onSubmit={saveForm(form, options)}>
+        <form.AppField name="enabled">
+          {(field) => (
+            <field.Switch label="Add and remove copies with load" disabled={!canEdit} description={enabled ? undefined : `Runs ${resource.spec.replicas ?? 1} ${(resource.spec.replicas ?? 1) === 1 ? "copy" : "copies"}.`} />
+          )}
+        </form.AppField>
         {enabled ? (
           <div className={styles.formPair}>
             <FormField label="Fewest copies" error={errors["autoscaling/min_replicas"]}>
@@ -509,7 +513,7 @@ export function AutoscalingSection({ canEdit }: { canEdit: boolean }) {
             </FormField>
           </div>
         ) : null}
-        <SaveBar dirty={JSON.stringify(next) !== JSON.stringify(initial)} pending={pending} canEdit={canEdit} />
+        <SaveBar dirty={JSON.stringify(enabled ? value : null) !== JSON.stringify(initial)} pending={pending} canEdit={canEdit} />
       </form>
     </Section>
   )
@@ -534,40 +538,44 @@ export function SchedulingSection({ canEdit }: { canEdit: boolean }) {
     disruption_budget: k.disruption_budget ?? true,
     session_affinity: k.session_affinity ?? false,
   }
-  const [value, setValue] = useState(initial)
-  const { save, pending, errors } = useKubernetesSave()
+  const { save, errors, options } = useKubernetesSave()
+  const form = useAppForm({
+    defaultValues: initial,
+    onSubmit: ({ value: { node_selector, spread, zone_spread, disruption_budget, session_affinity } }) =>
+      save(({ scheduling }) => ({ scheduling: { ...scheduling, node_selector, spread, zone_spread }, disruption_budget, session_affinity })),
+  })
+  const value = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   return (
     <Section id="scheduling" title="Where copies run" description="Which servers copies may run on and how they spread out." layout="aside" level={3}>
-      <form
-        className={styles.form}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void save(event, ({ scheduling }) => ({
-            scheduling: { ...scheduling, node_selector: value.node_selector, spread: value.spread, zone_spread: value.zone_spread },
-            disruption_budget: value.disruption_budget,
-            session_affinity: value.session_affinity,
-          }))
-        }}
-      >
-        <FormField label="Server labels" description="Copies run only on servers that have every label (key=value)." error={firstError(errors, "scheduling/node_selector")} disabled={!canEdit}>
-          <LabelsInput defaultValue={Object.entries(initial.node_selector).map(([key, v]) => `${key}=${v}`)} onValueChange={(labels) => setValue({ ...value, node_selector: labelsToMap(labels) })} placeholder="disktype=ssd" disabled={!canEdit} />
-        </FormField>
-        <FormField label="Spread copies over servers" disabled={!canEdit}>
-          <Segmented
-            aria-label="Spread copies over servers"
-            options={[
-              { value: "preferred", label: "When possible" },
-              { value: "required", label: "Always" },
-              { value: "none", label: "Off" },
-            ]}
-            value={value.spread}
-            disabled={!canEdit}
-            onValueChange={(spread) => setValue({ ...value, spread: (spread as "preferred" | "required" | "none") ?? "preferred" })}
-          />
-        </FormField>
-        <SwitchField label="Also spread over zones" checked={value.zone_spread} onCheckedChange={(zone_spread) => setValue({ ...value, zone_spread })} disabled={!canEdit} />
-        <SwitchField label="Keep copies running during server maintenance" description="With 2 or more copies, apps are moved off a server one copy at a time." checked={value.disruption_budget} onCheckedChange={(disruption_budget) => setValue({ ...value, disruption_budget })} disabled={!canEdit} />
-        <SwitchField label="Keep each visitor on the same copy" description="A visitor keeps reaching the copy they started with." checked={value.session_affinity} onCheckedChange={(session_affinity) => setValue({ ...value, session_affinity })} disabled={!canEdit} />
+      <form className={styles.form} onSubmit={saveForm(form, options)}>
+        <form.AppField name="node_selector">
+          {(field) => (
+            <field.Box label="Server labels" description="Copies run only on servers that have every label (key=value)." error={firstError(errors, "scheduling/node_selector")} disabled={!canEdit}>
+              <LabelsInput defaultValue={Object.entries(initial.node_selector).map(([key, v]) => `${key}=${v}`)} onValueChange={(labels) => field.handleChange(labelsToMap(labels))} placeholder="disktype=ssd" disabled={!canEdit} />
+            </field.Box>
+          )}
+        </form.AppField>
+        <form.AppField name="spread">
+          {(field) => (
+            <field.Segments
+              label="Spread copies over servers"
+              options={[
+                { value: "preferred", label: "When possible" },
+                { value: "required", label: "Always" },
+                { value: "none", label: "Off" },
+              ]}
+              disabled={!canEdit}
+            />
+          )}
+        </form.AppField>
+        <form.AppField name="zone_spread">{(field) => <field.Switch label="Also spread over zones" disabled={!canEdit} />}</form.AppField>
+        <form.AppField name="disruption_budget">
+          {(field) => <field.Switch label="Keep copies running during server maintenance" description="With 2 or more copies, apps are moved off a server one copy at a time." disabled={!canEdit} />}
+        </form.AppField>
+        <form.AppField name="session_affinity">
+          {(field) => <field.Switch label="Keep each visitor on the same copy" description="A visitor keeps reaching the copy they started with." disabled={!canEdit} />}
+        </form.AppField>
         <SaveBar dirty={JSON.stringify(value) !== JSON.stringify(initial)} pending={pending} canEdit={canEdit} />
       </form>
     </Section>
@@ -578,43 +586,47 @@ export function StorageSection({ canEdit }: { canEdit: boolean }) {
   const { resource } = useResource()
   const k = kubernetesOf(resource)
   const classes = useApi<{ items: StorageClass[] }>(`/resources/${resource.id}/kubernetes/storage-classes`)
-  const initial = { storage_class: k.storage_class ?? "", access: k.volume_access_mode ?? "read_write_once", read_only: k.read_only_root_filesystem ?? false }
-  const [value, setValue] = useState(initial)
-  const { save, pending, errors } = useKubernetesSave()
+  const initial = { storage_class: k.storage_class ?? "", volume_access_mode: k.volume_access_mode ?? "read_write_once", read_only_root_filesystem: k.read_only_root_filesystem ?? false }
+  const { save, options } = useKubernetesSave()
+  const form = useAppForm({
+    defaultValues: initial,
+    onSubmit: ({ value: { storage_class, ...rest } }) => save(() => ({ storage_class: storage_class || null, ...rest })),
+  })
+  const value = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   const hasVolumes = (resource.spec.volumes ?? []).length > 0 || resource.kind === "volume" || resource.kind === "database"
   return (
     <Section id="storage" title="Storage in the cluster" description="Each storage volume becomes a claim in the cluster. A claim keeps its storage class once created." layout="aside" level={3}>
-      <form
-        className={styles.form}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void save(event, () => ({ storage_class: value.storage_class || null, volume_access_mode: value.access, read_only_root_filesystem: value.read_only }))
-        }}
-      >
-        <FormField label="Storage class" error={errors["storage_class"]} disabled={!canEdit || !hasVolumes} description={hasVolumes ? undefined : "No storage to place yet."}>
-          <SelectInput
-            options={[
-              { value: "", label: "Cluster default" },
-              ...(classes.data?.items ?? []).map((c) => ({ value: c.name, label: `${c.name}${c.default ? " (default)" : ""} · ${c.provisioner}` })),
-            ]}
-            value={value.storage_class}
-            onValueChange={(storage_class) => setValue({ ...value, storage_class: storage_class ?? "" })}
-            disabled={!canEdit || !hasVolumes}
-          />
-        </FormField>
-        <FormField label="Used by" disabled={!canEdit || !hasVolumes}>
-          <Segmented
-            aria-label="Volume access"
-            options={[
-              { value: "read_write_once", label: "One server" },
-              { value: "read_write_many", label: "Many servers" },
-            ]}
-            value={value.access}
-            disabled={!canEdit || !hasVolumes}
-            onValueChange={(access) => setValue({ ...value, access: (access as "read_write_once" | "read_write_many") ?? "read_write_once" })}
-          />
-        </FormField>
-        <SwitchField label="Make the app’s own files read-only" description="Only storage volumes and /tmp can be written to." checked={value.read_only} onCheckedChange={(read_only) => setValue({ ...value, read_only })} disabled={!canEdit} />
+      <form className={styles.form} onSubmit={saveForm(form, options)}>
+        <form.AppField name="storage_class">
+          {(field) => (
+            <field.Select
+              label="Storage class"
+              description={hasVolumes ? undefined : "No storage to place yet."}
+              options={[
+                { value: "", label: "Cluster default" },
+                ...(classes.data?.items ?? []).map((c) => ({ value: c.name, label: `${c.name}${c.default ? " (default)" : ""} · ${c.provisioner}` })),
+              ]}
+              disabled={!canEdit || !hasVolumes}
+            />
+          )}
+        </form.AppField>
+        <form.AppField name="volume_access_mode">
+          {(field) => (
+            <field.Segments
+              label="Used by"
+              aria-label="Volume access"
+              options={[
+                { value: "read_write_once", label: "One server" },
+                { value: "read_write_many", label: "Many servers" },
+              ]}
+              disabled={!canEdit || !hasVolumes}
+            />
+          )}
+        </form.AppField>
+        <form.AppField name="read_only_root_filesystem">
+          {(field) => <field.Switch label="Make the app’s own files read-only" description="Only storage volumes and /tmp can be written to." disabled={!canEdit} />}
+        </form.AppField>
         <SaveBar dirty={JSON.stringify(value) !== JSON.stringify(initial)} pending={pending} canEdit={canEdit} />
       </form>
     </Section>

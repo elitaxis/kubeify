@@ -1,5 +1,3 @@
-"use client"
-
 import { createContext, use, useCallback, useMemo, useSyncExternalStore, type ReactNode } from "react"
 import type { ItemList, MyPermissions, Org, Project } from "./api/types"
 import { apiKey, useApi } from "./data"

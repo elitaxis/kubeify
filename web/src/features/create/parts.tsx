@@ -1,9 +1,6 @@
-"use client"
-
 import { Check, ChevronRight, CircleAlert, CornerDownLeft, LoaderCircle } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
 import { Children, isValidElement, useMemo, useState, useSyncExternalStore, type ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { CodeEditor, FieldRow, FieldStack, FormField, SelectInput, TextInput } from "@/components/ui/forms"
 import { wordsFrom } from "@/features/activity/actions"
@@ -12,6 +9,7 @@ import { isBuildServer } from "@/features/servers/model"
 import type { Builder, Environment, Server } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { plural } from "@/lib/format"
+import { linkTo } from "@/lib/links"
 import { builderLabel, dotenvNames, PREFILL_KEY } from "./model"
 import type { FlowState, StepView } from "./flow"
 import styles from "./create.module.css"
@@ -187,7 +185,8 @@ export interface FooterAction {
 // storage under a key of its own (`?prefill=<id>`), written as soon as the link is pressed. A new tab (Ctrl/⌘-click,
 // a middle click, the context menu) has its own session storage, so the form there starts from the environment only.
 export interface MoreOptions {
-  href: Route
+  projectId: string
+  environment: string
   stash: Record<string, string>
   // What won't carry over, said next to the link.
   note?: string | null
@@ -197,7 +196,7 @@ const STASH_TTL_MS = 60 * 60 * 1000
 
 function MoreLink({ more }: { more: MoreOptions }) {
   const [id] = useState(() => crypto.randomUUID())
-  const href = `${more.href}&prefill=${id}` as Route
+  const link = linkTo({ to: "/projects/$projectId/new", params: { projectId: more.projectId }, search: { environment: more.environment, prefill: id } })
   const write = () => {
     try {
       // Presses that never navigated leave handoffs behind: drop the ones older than an hour.
@@ -221,7 +220,7 @@ function MoreLink({ more }: { more: MoreOptions }) {
   return (
     <span className={styles.more}>
       <Link
-        href={href}
+        {...link}
         className="link"
         onPointerDown={write}
         onKeyDown={write}

@@ -12,7 +12,7 @@ import { review, settledPage } from "../support/ui"
 // SMTP receivers are covered by `crates/server/tests/notifications.rs`.
 test.describe.configure({ mode: "serial" })
 
-const shots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-9")}/`
+const shots = `${path.resolve(import.meta.dirname, "../../../../docs/screenshots/phase-9")}/`
 mkdirSync(shots, { recursive: true })
 
 const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"

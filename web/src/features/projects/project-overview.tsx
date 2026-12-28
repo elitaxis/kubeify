@@ -1,18 +1,16 @@
-"use client"
-
-import type { Route } from "next"
 import { useEffect, useState } from "react"
 import type { Tone } from "@/components/ui/status"
 import { apiFetch } from "@/lib/api"
 import type { Environment, ItemList, Resource } from "@/lib/api/types"
 import { plural } from "@/lib/format"
+import { linkTo, type AppLink } from "@/lib/links"
 
-export function newResourceHref(projectId: string, environment: Environment, kind?: string): Route {
-  return `/projects/${projectId}/new?environment=${encodeURIComponent(environment.slug)}${kind ? `&kind=${kind}` : ""}` as Route
+export function newResourceLink(projectId: string, environment: Environment, kind?: string): AppLink {
+  return linkTo({ to: "/projects/$projectId/new", params: { projectId }, search: { environment: environment.slug, kind } })
 }
 
-export function environmentHref(projectId: string, environment: Environment): Route {
-  return `/projects/${projectId}?environment=${encodeURIComponent(environment.slug)}` as Route
+export function environmentLink(projectId: string, environment: Environment): AppLink {
+  return linkTo({ to: "/projects/$projectId", params: { projectId }, search: { environment: environment.slug } })
 }
 
 // An environment's state in one sentence, as the environment switcher and canvas header show it.

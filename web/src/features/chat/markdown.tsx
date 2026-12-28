@@ -1,5 +1,3 @@
-"use client"
-
 // Loaded on demand (see message.tsx): react-markdown, GFM and a small highlight.js language set.
 // Model output never reaches the DOM as HTML: raw HTML in Markdown is shown as text (no rehype-raw), links
 // are limited to http(s) and mailto, and images are links, so a reply can't load remote content.

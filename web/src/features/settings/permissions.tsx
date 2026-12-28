@@ -1,5 +1,3 @@
-"use client"
-
 import { CheckboxField } from "@/components/ui/forms"
 import type { PermissionInfo } from "@/lib/api/types"
 import styles from "./roles.module.css"

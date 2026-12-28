@@ -11,7 +11,7 @@ import { review, settledPage } from "../support/ui"
 // certificate page, and the instance ACME settings. No CA is ever contacted.
 test.describe.configure({ mode: "serial" })
 
-const shots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-5")}/`
+const shots = `${path.resolve(import.meta.dirname, "../../../../docs/screenshots/phase-5")}/`
 mkdirSync(shots, { recursive: true })
 const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"
 const zone = `${unique("certs")}.example.com`

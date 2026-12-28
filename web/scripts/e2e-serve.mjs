@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The suite's front door, the way Traefik is in production: one origin on PORT, every request forwarded to
-// kubeify-server (E2E_API_PORT), which serves the API and the dashboard (the static export in out/, see
+// kubeify-server (E2E_API_PORT), which serves the API and the dashboard (the static build in out/, see
 // e2e-backend.mjs). Adds X-Forwarded-For/-Proto like Traefik. GET /__e2e/ready answers here, so Playwright
 // can wait for this proxy before its global setup starts the backend.
 import http from "node:http"

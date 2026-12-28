@@ -10,7 +10,7 @@ import { axeWithStaticChrome, settledPage } from "../support/ui"
 // pass axe in both themes and is captured to docs/screenshots/phase-9/mobile/.
 // Independent tests: each worker seeds its own project (beforeAll), so one failing screen doesn’t hide the rest.
 
-const shots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-9/mobile")}/`
+const shots = `${path.resolve(import.meta.dirname, "../../../../docs/screenshots/phase-9/mobile")}/`
 mkdirSync(shots, { recursive: true })
 
 const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"

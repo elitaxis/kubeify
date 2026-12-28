@@ -11,7 +11,7 @@ import { review, settledPage } from "../support/ui"
 // domains) are inserted into the audit log; the suite has no agents.
 test.describe.configure({ mode: "serial" })
 
-const shots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-9")}/`
+const shots = `${path.resolve(import.meta.dirname, "../../../../docs/screenshots/phase-9")}/`
 mkdirSync(shots, { recursive: true })
 
 const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"

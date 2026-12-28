@@ -1,5 +1,3 @@
-"use client"
-
 import { Plus } from "lucide-react"
 import type { CSSProperties, ReactNode } from "react"
 import { Button, type ButtonVariant } from "@/components/ui/button"

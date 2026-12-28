@@ -1,16 +1,14 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
 import { ArrowUpRight, ChevronLeft, FileText, Maximize2, Minimize2, Redo2, RotateCw, SquareTerminal, Undo2, X } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
 import { createContext, use, useEffect, useMemo, useState, type ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { useRegisterCommands, type PaletteGroup } from "@/components/command/registry"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { buttonClass } from "@/components/ui/button-class"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
-import { FormField, NumberField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader, type TrailItem } from "@/components/ui/page-header"
 import { RESOURCE_TABS, ResourceTabs, tabsFrom } from "@/components/ui/resource-tabs"
@@ -26,9 +24,11 @@ import { errorMessage } from "@/lib/api/messages"
 import type { DatabaseView, Deployment, DeploymentList, DeployPreview, DomainList, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, type Permissions } from "@/lib/workspace"
+import { addressOf, linkTo, type AppLink } from "@/lib/links"
 import { domainsKey, exposure, exposureLabel, isWildcard, needsDomainsForExposure, routed, shownDomain, useGenerateDomain } from "./address"
 import { ConfigDiff, countChanges } from "./config-diff"
-import { canRollBackTo, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
+import { canRollBackTo, inFlight, kindLabel, resourceStatus, shortCommit, sourceSummary } from "./model"
+import { resourceLink } from "./pages"
 import { useResourceLinks } from "./links"
 import styles from "./resources.module.css"
 
@@ -61,10 +61,10 @@ export function ResourceProvider({ value, children }: { value: ResourceContextVa
 
 export function resourceTrail(project: Project | undefined, environment: Environment | undefined): TrailItem[] {
   return [
-    { label: "Projects", href: "/projects" as Route },
-    ...(project ? [{ label: project.name, href: `/projects/${project.id}` as Route }] : []),
+    { label: "Projects", link: linkTo({ to: "/projects" }) },
+    ...(project ? [{ label: project.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }) }] : []),
     ...(project && environment
-      ? [{ label: environment.name, href: `/projects/${project.id}?environment=${encodeURIComponent(environment.slug)}` as Route, locked: environment.protected }]
+      ? [{ label: environment.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id }, search: { environment: environment.slug } }), locked: environment.protected }]
       : []),
   ]
 }
@@ -142,9 +142,9 @@ export function ResourceScreen({ resourceId, tab, children }: { resourceId: stri
     const missing = detail.error instanceof ApiError && detail.error.status === 404
     return (
       <>
-        <PageHeader title={detail.error ? (missing ? "Resource not found" : "Resource") : "Loading…"} trail={[{ label: "Projects", href: "/projects" as Route }]} />
+        <PageHeader title={detail.error ? (missing ? "Resource not found" : "Resource") : "Loading…"} trail={[{ label: "Projects", link: linkTo({ to: "/projects" }) }]} />
         {missing ? (
-          <Notice title="This resource doesn’t exist, or you don’t have access to it." action={<Link href={"/projects" as Route} className="link">Go to Projects</Link>} />
+          <Notice title="This resource doesn’t exist, or you don’t have access to it." action={<Link to="/projects" className="link">Go to Projects</Link>} />
         ) : detail.error ? (
           <LoadError error={detail.error} onRetry={() => detail.reload()} what="this resource" />
         ) : (
@@ -155,7 +155,7 @@ export function ResourceScreen({ resourceId, tab, children }: { resourceId: stri
   }
 
   return (
-    <ResourceFrame value={value} tab={tab} hrefBase={`/resources/${resourceId}`}>
+    <ResourceFrame value={value} tab={tab} linked>
       {(current) => (current === tab ? children : null)}
     </ResourceFrame>
   )
@@ -166,13 +166,13 @@ export interface PanelChrome {
   headingId: string
   onClose: () => void
   // The full page of the open tab.
-  expandHref: Route
+  expandLink: AppLink
   // In-place maximize toggle beside the canvas (desktop only).
   maximized?: boolean
   onToggleMaximize?: () => void
   // Phones: the full-screen panel's way back ("larchwood / production").
   backLabel: string
-  tabHref: (tab: string) => Route
+  tabLink: (tab: string) => AppLink
 }
 
 // Header, palette commands and tabs around a resource's data. Tabs are links on the real page; the gallery
@@ -180,7 +180,7 @@ export interface PanelChrome {
 export function ResourceFrame({
   value,
   tab,
-  hrefBase,
+  linked = false,
   onTabChange,
   topbarEnd,
   panel,
@@ -188,7 +188,8 @@ export function ResourceFrame({
 }: {
   value: ResourceContextValue
   tab: string
-  hrefBase?: string
+  // The tabs are the resource's pages.
+  linked?: boolean
   onTabChange?: (tab: string) => void
   topbarEnd?: ReactNode
   panel?: PanelChrome
@@ -198,10 +199,10 @@ export function ResourceFrame({
   const section = tab === "terminal" ? "logs" : tab === "environment" ? "settings" : tab
   const storage = value.resource.kind === "volume"
   const linksFor = (labels: readonly string[]) =>
-    tabsFrom(labels, hrefBase).map((item) => ({
+    tabsFrom(labels, linked ? (tab) => resourceLink(value.resource.id, tab) : undefined).map((item) => ({
       ...item,
-      href: onTabChange ? undefined : panel ? panel.tabHref(item.value) : item.href,
-      attentionHref: resourceHref(value.resource.id, item.value === "overview" ? undefined : item.value),
+      link: onTabChange ? undefined : panel ? panel.tabLink(item.value) : item.link,
+      attentionLink: resourceLink(value.resource.id, item.value === "overview" ? undefined : item.value),
     }))
   const groups: Record<string, ReturnType<typeof linksFor>> = storage
     ? {}
@@ -211,14 +212,14 @@ export function ResourceFrame({
     .filter((item) => !storage || item.value === "overview" || item.value === "settings" || item.value === section)
     .map((item) => ({
       ...item,
-      also: groups[item.value]?.slice(1).map((child) => child.attentionHref),
+      also: groups[item.value]?.slice(1).map((child) => child.attentionLink),
     }))
   const subtabs = groups[section]
   return (
     <ResourceProvider value={value}>
       <ResourceHeader topbarEnd={topbarEnd} panel={panel} />
       {/* In the canvas, the canvas registers most of every resource's tabs; the panel adds the rest and its deploy actions. */}
-      <ResourceCommands tabHref={panel?.tabHref} links={!panel} />
+      <ResourceCommands tabLink={panel?.tabLink} links={!panel} />
       <ResourceTabs label={panel ? `${value.resource.name} sections` : value.resource.name} tabs={tabs} wrapOnNarrow={!storage} value={section} onValueChange={onTabChange} variant={panel ? "panel" : "page"}>
         {(current) => current !== section ? null : subtabs ? (
           <ResourceTabs label={section === "logs" ? "Troubleshooting tools" : "Resource settings"} tabs={subtabs} value={tab} onValueChange={onTabChange} variant="subsection">
@@ -260,7 +261,7 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
     try {
       const deployment = await api.post<Deployment>(`/resources/${resource.id}/${action}`, {})
       notify.success(`${action === "restart" ? "Restarting" : action === "start" ? "Starting" : "Stopping"} ${resource.name}`, {
-        action: { label: `View deploy #${deployment.number}`, href: links.deployment(resource.id, deployment.id) },
+        action: { label: `View deploy #${deployment.number}`, href: addressOf(links.deployment(resource.id, deployment.id)) },
       })
       await Promise.all([reload(), invalidate(`/resources/${resource.id}/deployments`)])
     } catch (caught) {
@@ -344,7 +345,7 @@ function ResourceHeader({ topbarEnd, panel }: { topbarEnd?: ReactNode; panel?: P
               <Hint
                 hint="Open as a page"
                 side="bottom"
-                render={<Link href={panel.expandHref} />}
+                render={<Link {...panel.expandLink} />}
                 className={buttonClass({ variant: "ghost", iconOnly: true })}
                 aria-label={`Open ${resource.name} as a page`}
               >
@@ -480,7 +481,16 @@ export function isForward(target: Deployment, deployments: readonly Deployment[]
 
 function ScaleDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const { resource, reload } = useResource()
-  const [replicas, setReplicas] = useState<number | null>(resource.spec.replicas ?? 1)
+  const current = resource.spec.replicas ?? 1
+  const form = useAppForm({
+    defaultValues: { replicas: current as number | null },
+    onSubmit: async ({ value }) => {
+      await api.post(`/resources/${resource.id}/scale`, { replicas: value.replicas ?? 1, idempotency_key: crypto.randomUUID() })
+      notify.success(`Scaling ${resource.name} to ${value.replicas}`)
+      await Promise.all([reload(), invalidate(`/resources/${resource.id}/deployments`)])
+    },
+  })
+  const replicas = useSelector(form.store, (state) => state.values.replicas)
   return (
     <TaskDialog
       open={open}
@@ -488,44 +498,38 @@ function ScaleDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
       title={`Scale ${resource.name}`}
       description="All copies run on this resource’s server. Scaling to 0 stops it without removing anything."
       submitLabel="Scale"
-      submitDisabled={replicas === null || replicas === (resource.spec.replicas ?? 1)}
-      onSubmit={async () => {
-        await api.post(`/resources/${resource.id}/scale`, { replicas: replicas ?? 1, idempotency_key: crypto.randomUUID() })
-        notify.success(`Scaling ${resource.name} to ${replicas}`)
-        await Promise.all([reload(), invalidate(`/resources/${resource.id}/deployments`)])
-      }}
+      submitDisabled={replicas === null || replicas === current}
+      onSubmit={() => submitDialog(form)}
     >
-      <FormField label="Copies">
-        <NumberField value={replicas} onValueChange={(value: number | null) => setReplicas(value)} min={0} max={50} />
-      </FormField>
+      <form.AppField name="replicas">{(field) => <field.Number label="Copies" min={0} max={50} />}</form.AppField>
     </TaskDialog>
   )
 }
 
-function ResourceCommands({ tabHref, links = true }: { tabHref?: (tab: string) => Route; links?: boolean }) {
+function ResourceCommands({ tabLink, links = true }: { tabLink?: (tab: string) => AppLink; links?: boolean }) {
   const { resource, perms } = useResource()
-  const href = (tab?: string) => (tabHref ? tabHref(tab ?? "overview") : resourceHref(resource.id, tab))
+  const linkFor = (tab?: string) => (tabLink ? tabLink(tab ?? "overview") : resourceLink(resource.id, tab))
   const group = useMemo<PaletteGroup>(
     () => ({
       id: "resource",
       label: resource.name,
       order: 5,
       commands: [
-        { kind: "link", id: "resource:overview", label: `Open ${resource.name}`, href: href(), keywords: ["overview", resource.slug] },
-        { kind: "link", id: "resource:deployments", label: `${resource.name} deployments`, href: href("deployments"), keywords: ["deploy", "history", "rollback"] },
-        ...(perms.can("log:read") ? [{ kind: "link" as const, id: "resource:logs", label: `${resource.name} logs`, href: href("logs"), icon: FileText, keywords: ["troubleshoot", "tail", "output"] }] : []),
+        { kind: "link", id: "resource:overview", label: `Open ${resource.name}`, link: linkFor(), keywords: ["overview", resource.slug] },
+        { kind: "link", id: "resource:deployments", label: `${resource.name} deployments`, link: linkFor("deployments"), keywords: ["deploy", "history", "rollback"] },
+        ...(perms.can("log:read") ? [{ kind: "link" as const, id: "resource:logs", label: `${resource.name} logs`, link: linkFor("logs"), icon: FileText, keywords: ["troubleshoot", "tail", "output"] }] : []),
         ...(perms.can("terminal:open")
-          ? [{ kind: "link" as const, id: "resource:terminal", label: `Open a terminal in ${resource.name}`, href: href("terminal"), icon: SquareTerminal, keywords: ["troubleshoot", "shell", "exec", "console"] }]
+          ? [{ kind: "link" as const, id: "resource:terminal", label: `Open a terminal in ${resource.name}`, link: linkFor("terminal"), icon: SquareTerminal, keywords: ["troubleshoot", "shell", "exec", "console"] }]
           : []),
-        { kind: "link", id: "resource:environment", label: `${resource.name} variables`, href: href("environment"), keywords: ["env", "secrets", "variables"] },
+        { kind: "link", id: "resource:environment", label: `${resource.name} variables`, link: linkFor("environment"), keywords: ["env", "secrets", "variables"] },
         ...(resource.kind !== "volume"
-          ? [{ kind: "link" as const, id: "resource:security", label: `${resource.name} vulnerabilities`, href: href("security"), keywords: ["security", "cve", "scan", "patch"] }]
+          ? [{ kind: "link" as const, id: "resource:security", label: `${resource.name} vulnerabilities`, link: linkFor("security"), keywords: ["security", "cve", "scan", "patch"] }]
           : []),
-        { kind: "link", id: "resource:settings", label: `${resource.name} settings`, href: href("settings") },
+        { kind: "link", id: "resource:settings", label: `${resource.name} settings`, link: linkFor("settings") },
       ],
     }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `href` follows tabHref, which changes with the URL
-    [resource.id, resource.kind, resource.name, resource.slug, perms, tabHref],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `linkFor` follows tabLink, which changes with the URL
+    [resource.id, resource.kind, resource.name, resource.slug, perms, tabLink],
   )
   // In the canvas the canvas registers every resource's logs, deployments, variables and terminal; the panel
   // keeps Overview and Settings. Those are also the only destinations for storage.

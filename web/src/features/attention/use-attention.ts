@@ -1,6 +1,4 @@
-"use client"
-
-import { usePathname } from "next/navigation"
+import { useLocation } from "@tanstack/react-router"
 import { useEffect, useMemo } from "react"
 import { sortAttention, type AttentionEntry } from "@/components/shell/attention"
 import type { AttentionList } from "@/lib/api/types"
@@ -20,7 +18,7 @@ export function useAttention(): { entries: AttentionEntry[]; loading: boolean; e
   const key = org ? attentionKey(org.id) : null
   const list = useApi<AttentionList>(key)
   usePolling(key, ATTENTION_POLL_MS)
-  const pathname = usePathname()
+  const pathname = useLocation({ select: (location) => location.pathname })
   const updatedAt = list.updatedAt
   useEffect(() => {
     if (key && updatedAt && Date.now() - updatedAt > REFRESH_ON_NAVIGATION_MS) void invalidate(key)

@@ -1,17 +1,14 @@
-"use client"
-
-import type { Route } from "next"
-import { useRouter } from "next/navigation"
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
+import { useEffect, useRef, useState, type ReactNode } from "react"
+import { saveForm, useAppForm, type SubmitOptions } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { Button } from "@/components/ui/button"
 import { DestructiveConfirm } from "@/components/ui/dialog"
-import { FormField, NumberField, SelectInput, TextInput } from "@/components/ui/forms"
 import { SaveBar } from "@/components/ui/save-bar"
 import { Section } from "@/components/ui/section"
 import { SecretValue } from "@/components/ui/secret-value"
 import { announce } from "@/components/ui/announce"
-import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -27,12 +24,13 @@ import { FileBrowser } from "./file-browser"
 import { UpdatesSection, watchesImages } from "./image-updates"
 import { BuildPlanSummary } from "./build-plan"
 import { AdvancedSections, AutoscalingSection, ClaimFiles, ClusterPlacement, RolloutSection, SchedulingSection, StorageSection, useKubernetes } from "./kubernetes"
-import { repositoryOf, resourceHref } from "./model"
+import { repositoryOf } from "./model"
+import { resourceLink } from "./pages"
 import { RepositoryAccess } from "./repository-access"
 import { useResource } from "./resource-screen"
 import { updateResource, type ResourceChange } from "./update-resource"
 import { restoreResource } from "./restore"
-import { draftFromSource, SourceEditor, sourceFromDraft, type SourceDraft } from "./source-fields"
+import { draftFromSource, SourceEditor, sourceFromDraft } from "./source-fields"
 import { errorAt, FilesEditor, HealthEditor, HookEditor, LimitsEditor, pathErrors, PortsEditor, unsealedWithoutContent, VolumesEditor, type FieldErrors, type FileDraft, type RuntimeLimits } from "./spec-fields"
 import styles from "./resources.module.css"
 
@@ -41,26 +39,28 @@ import styles from "./resources.module.css"
 function useSpecSave() {
   const { resource, reload } = useResource()
   const [errors, setErrors] = useState<FieldErrors>({})
-  const [pending, setPending] = useState(false)
-  const save = async (event: FormEvent<HTMLFormElement>, patch: (stored: ResourceSpec) => Partial<ResourceSpec>, extra: (stored: Resource) => Pick<ResourceChange, "files" | "placement"> = () => ({})) => {
-    const attempt = startSave(event)
+  const save = async (patch: (stored: ResourceSpec) => Partial<ResourceSpec>, extra: (stored: Resource) => Pick<ResourceChange, "files" | "placement"> = () => ({})) => {
     setErrors({})
-    setPending(true)
     try {
       await updateResource(resource.id, (stored) => ({ spec: { ...stored.spec, ...patch(stored.spec) }, ...extra(stored) }))
-      attempt.saved(resource.current_deployment_id ? "It applies with the next deploy." : undefined)
-      await Promise.all([reload(), invalidate(`/resources/${resource.id}/deploy/preview`)])
-      return true
     } catch (caught) {
-      const byPath = pathErrors(caught)
-      setErrors(byPath)
-      attempt.failed(errorMessage(caught), byPath)
-      return false
-    } finally {
-      setPending(false)
+      setErrors(pathErrors(caught))
+      throw caught
     }
+    // It is saved by now: the row says so without waiting for the page to catch up.
+    void Promise.all([reload(), invalidate(`/resources/${resource.id}/deploy/preview`)])
   }
-  return { save, errors, pending }
+  // For saveForm.
+  const options = { errorsFor: pathErrors, note: resource.current_deployment_id ? "It applies with the next deploy." : undefined }
+  return { save, errors, options }
+}
+
+// The errors by path, and under the names of the form's own fields, whose path in the request is another one.
+function errorsNamed(paths: Record<string, string>): SubmitOptions["errorsFor"] {
+  return (error) => {
+    const byPath = pathErrors(error)
+    return { ...byPath, ...Object.fromEntries(Object.entries(paths).map(([name, path]) => [name, errorAt(byPath, path)])) }
+  }
 }
 
 interface GroupDef {
@@ -278,61 +278,36 @@ function useScrollToHash() {
 
 function GeneralSection({ canEdit }: { canEdit: boolean }) {
   const { resource, reload } = useResource()
-  const [name, setName] = useState(resource.name)
-  const [slug, setSlug] = useState(resource.slug)
-  const [description, setDescription] = useState(resource.description)
-  const [errors, setErrors] = useState<FieldErrors>({})
-  const [pending, setPending] = useState(false)
+  const form = useAppForm({
+    defaultValues: { name: resource.name, slug: resource.slug, description: resource.description },
+    onSubmit: async ({ value }) => {
+      await updateResource(resource.id, () => ({ name: value.name.trim(), slug: value.slug.trim(), description: value.description.trim() }))
+      void reload()
+    },
+  })
+  const { name, slug, description } = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   const dirty = name !== resource.name || slug !== resource.slug || description !== resource.description
   return (
     <Section id="general" title="Name and description" layout="aside" level={3}>
-      <form
-        className={styles.form}
-        onSubmit={async (event) => {
-          event.preventDefault()
-          const attempt = startSave(event)
-          setPending(true)
-          setErrors({})
-          try {
-            await updateResource(resource.id, () => ({ name: name.trim(), slug: slug.trim(), description: description.trim() }))
-            attempt.saved()
-            await reload()
-          } catch (caught) {
-            const byPath = pathErrors(caught)
-            setErrors(byPath)
-            attempt.failed(errorMessage(caught), byPath)
-          } finally {
-            setPending(false)
-          }
-        }}
-      >
+      <form className={styles.form} onSubmit={saveForm(form, { errorsFor: pathErrors })}>
         <div className={styles.formPair}>
-          <FormField label="Name" error={errorAt(errors, "name")} disabled={!canEdit}>
-            <TextInput value={name} onValueChange={(next: string) => setName(next)} disabled={!canEdit} required />
-          </FormField>
-          <FormField
-            label="Short name"
-            description={resource.kind === "volume" ? "Apps that use this storage refer to it by this name. If you change it, update those apps." : "Other apps connect to it by this name. If you change it, update the apps that use it."}
-            error={errorAt(errors, "slug")}
-            disabled={!canEdit}
-          >
-            <TextInput mono value={slug} onValueChange={(next: string) => setSlug(next)} disabled={!canEdit} spellCheck={false} autoCapitalize="off" />
-          </FormField>
+          <form.AppField name="name">{(field) => <field.Text label="Name" disabled={!canEdit} required />}</form.AppField>
+          <form.AppField name="slug">
+            {(field) => (
+              <field.Text
+                label="Short name"
+                description={resource.kind === "volume" ? "Apps that use this storage refer to it by this name. If you change it, update those apps." : "Other apps connect to it by this name. If you change it, update the apps that use it."}
+                mono
+                disabled={!canEdit}
+                spellCheck={false}
+                autoCapitalize="off"
+              />
+            )}
+          </form.AppField>
         </div>
-        <FormField label="Description" disabled={!canEdit}>
-          <TextInput value={description} onValueChange={(next: string) => setDescription(next)} disabled={!canEdit} />
-        </FormField>
-        <SaveBar
-          dirty={dirty}
-          pending={pending}
-          canEdit={canEdit}
-          onDiscard={() => {
-            setName(resource.name)
-            setSlug(resource.slug)
-            setDescription(resource.description)
-            setErrors({})
-          }}
-        />
+        <form.AppField name="description">{(field) => <field.Text label="Description" disabled={!canEdit} />}</form.AppField>
+        <SaveBar dirty={dirty} pending={pending} canEdit={canEdit} onDiscard={() => form.reset()} />
       </form>
     </Section>
   )
@@ -341,46 +316,61 @@ function GeneralSection({ canEdit }: { canEdit: boolean }) {
 function SourceSection({ canEdit }: { canEdit: boolean }) {
   const { resource } = useResource()
   const initial = draftFromSource(resource.spec.source)
-  const [draft, setDraft] = useState<SourceDraft>(initial)
-  const { save, errors, pending } = useSpecSave()
+  const { save, errors, options } = useSpecSave()
+  const form = useAppForm({
+    defaultValues: { source: initial },
+    onSubmit: ({ value }) => save(() => ({ source: sourceFromDraft(value.source) })),
+  })
+  const draft = useSelector(form.store, (state) => state.values.source)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   const dirty = JSON.stringify(sourceFromDraft(draft)) !== JSON.stringify(sourceFromDraft(initial))
   return (
     <Section id="source" title="Source" layout="aside" level={3}>
-      <form
-        className={styles.form}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void save(event, () => ({ source: sourceFromDraft(draft) }))
-        }}
-      >
+      <form className={styles.form} onSubmit={saveForm(form, options)}>
         <fieldset className={`${styles.form} ${styles.bare}`} disabled={!canEdit}>
-          <SourceEditor value={draft} onChange={setDraft} errors={errors} environmentId={resource.environment_id} />
+          <SourceEditor value={draft} onChange={(next) => form.setFieldValue("source", next)} errors={errors} environmentId={resource.environment_id} />
         </fieldset>
-        <SaveBar dirty={dirty} pending={pending} canEdit={canEdit} onDiscard={() => setDraft(initial)} />
+        <SaveBar dirty={dirty} pending={pending} canEdit={canEdit} onDiscard={() => form.reset()} />
       </form>
     </Section>
   )
 }
 
+interface BuildDraft {
+  server_id: string
+  timeout_seconds: number | null
+  platforms: string
+}
+
+const buildFromDraft = (draft: BuildDraft): BuildSettings => ({
+  server_id: draft.server_id === "auto" ? null : draft.server_id,
+  timeout_seconds: draft.timeout_seconds ?? 1800,
+  platforms: draft.platforms
+    .split(/[\s,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean),
+})
+
+const buildErrors = errorsNamed({ server_id: "build/server_id", timeout_seconds: "build/timeout_seconds", platforms: "build/platforms" })
+
 function BuildSection({ canEdit }: { canEdit: boolean }) {
   const { resource, servers } = useResource()
   const build: BuildSettings = resource.spec.build ?? {}
-  const [serverId, setServerId] = useState(build.server_id ?? "auto")
-  const [timeout, setTimeoutSeconds] = useState<number | null>(build.timeout_seconds ?? 1800)
-  const [platforms, setPlatforms] = useState((build.platforms ?? []).join(", "))
   const [cliToken, setCliToken] = useState(false)
   // `kubeify build` builds Dockerfile and Git sources (n88).
   const cliBuilds = resource.spec.source?.type === "dockerfile" || resource.spec.source?.type === "git"
-  const { save, errors, pending } = useSpecSave()
-  const next: BuildSettings = {
-    server_id: serverId === "auto" ? null : serverId,
-    timeout_seconds: timeout ?? 1800,
-    platforms: platforms
-      .split(/[\s,]+/)
-      .map((item) => item.trim())
-      .filter(Boolean),
-  }
-  const dirty = JSON.stringify(next) !== JSON.stringify({ server_id: build.server_id ?? null, timeout_seconds: build.timeout_seconds ?? 1800, platforms: build.platforms ?? [] })
+  const { save, options } = useSpecSave()
+  const defaultValues: BuildDraft = { server_id: build.server_id ?? "auto", timeout_seconds: build.timeout_seconds ?? 1800, platforms: (build.platforms ?? []).join(", ") }
+  const form = useAppForm({
+    defaultValues,
+    // allow_app_server no longer does anything; keep what's stored.
+    // Fields this form doesn't edit (the cache size and location, n87) are kept.
+    onSubmit: ({ value }) =>
+      save(({ build: stored }) => ({ build: { ...stored, ...buildFromDraft(value), cache_mb: stored?.cache_mb ?? 4096, allow_app_server: stored?.allow_app_server ?? false } })),
+  })
+  const draft = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
+  const dirty = JSON.stringify(buildFromDraft(draft)) !== JSON.stringify({ server_id: build.server_id ?? null, timeout_seconds: build.timeout_seconds ?? 1800, platforms: build.platforms ?? [] })
   // Dedicated build servers first; a chosen server that went offline stays
   // listed so the form still shows it.
   const choices = servers
@@ -388,50 +378,40 @@ function BuildSection({ canEdit }: { canEdit: boolean }) {
     .sort((a, b) => Number(isBuildServer(b)) - Number(isBuildServer(a)))
   return (
     <Section id="build" title="Build" layout="aside" level={3}>
-      <form
-        className={styles.form}
-        onSubmit={(event) => {
-          event.preventDefault()
-          // allow_app_server no longer does anything; keep what's stored.
-          // Fields this form doesn't edit (the cache size and location, n87) are kept.
-          void save(event, ({ build: stored }) => ({ build: { ...stored, ...next, cache_mb: stored?.cache_mb ?? 4096, allow_app_server: stored?.allow_app_server ?? false } }))
-        }}
-      >
+      <form className={styles.form} onSubmit={saveForm(form, { ...options, errorsFor: buildErrors })}>
         <div className={styles.formPair}>
-          <FormField label="Build server" description="Automatic uses a dedicated build server when there is one." error={errorAt(errors, "build/server_id")} disabled={!canEdit}>
-            <SelectInput
-              options={[
-                { value: "auto", label: "Automatic" },
-                ...choices.map((server) => ({ value: server.id, label: isBuildServer(server) ? `${server.name} (build server)` : server.name })),
-              ]}
-              value={serverId}
-              onValueChange={(value) => setServerId(value ?? "auto")}
-              disabled={!canEdit}
-            />
-          </FormField>
-          <FormField label="Time limit" error={errorAt(errors, "build/timeout_seconds")} disabled={!canEdit}>
-            <NumberField unit="seconds" value={timeout} onValueChange={(value: number | null) => setTimeoutSeconds(value)} min={60} max={14400} step={60} format={{ useGrouping: false }} disabled={!canEdit} />
-          </FormField>
+          <form.AppField name="server_id">
+            {(field) => (
+              <field.Select
+                label="Build server"
+                description="Automatic uses a dedicated build server when there is one."
+                options={[
+                  { value: "auto", label: "Automatic" },
+                  ...choices.map((server) => ({ value: server.id, label: isBuildServer(server) ? `${server.name} (build server)` : server.name })),
+                ]}
+                fallback="auto"
+                disabled={!canEdit}
+              />
+            )}
+          </form.AppField>
+          <form.AppField name="timeout_seconds">
+            {(field) => <field.Number label="Time limit" unit="seconds" min={60} max={14400} step={60} format={{ useGrouping: false }} disabled={!canEdit} />}
+          </form.AppField>
         </div>
-        <FormField
-          label="Platforms"
-          description="Leave empty to build for the servers it runs on. Each platform builds on a server of that platform if there is one, otherwise by emulation, which is slower."
-          error={errorAt(errors, "build/platforms")}
-          disabled={!canEdit}
-        >
-          <TextInput mono value={platforms} onValueChange={(value: string) => setPlatforms(value)} placeholder="linux/amd64, linux/arm64" disabled={!canEdit} spellCheck={false} />
-        </FormField>
+        <form.AppField name="platforms">
+          {(field) => (
+            <field.Text
+              label="Platforms"
+              description="Leave empty to build for the servers it runs on. Each platform builds on a server of that platform if there is one, otherwise by emulation, which is slower."
+              mono
+              placeholder="linux/amd64, linux/arm64"
+              disabled={!canEdit}
+              spellCheck={false}
+            />
+          )}
+        </form.AppField>
         <BuildPlanSummary resourceId={resource.id} updatedAt={resource.updated_at} />
-        <SaveBar
-          dirty={dirty}
-          pending={pending}
-          canEdit={canEdit}
-          onDiscard={() => {
-            setServerId(build.server_id ?? "auto")
-            setTimeoutSeconds(build.timeout_seconds ?? 1800)
-            setPlatforms((build.platforms ?? []).join(", "))
-          }}
-        >
+        <SaveBar dirty={dirty} pending={pending} canEdit={canEdit} onDiscard={() => form.reset()}>
           {cliBuilds ? (
             <Button variant="ghost" onClick={() => setCliToken(true)}>
               Build from the command line
@@ -446,10 +426,16 @@ function BuildSection({ canEdit }: { canEdit: boolean }) {
 
 function RegistrySection({ canEdit }: { canEdit: boolean }) {
   const { resource, reload } = useResource()
-  const [server, setServer] = useState(resource.registry?.server ?? "")
-  const [username, setUsername] = useState(resource.registry?.username ?? "")
-  const [password, setPassword] = useState("")
-  const [pending, setPending] = useState(false)
+  const form = useAppForm({
+    defaultValues: { server: resource.registry?.server ?? "", username: resource.registry?.username ?? "", password: "" },
+    onSubmit: async ({ value }) => {
+      await api.put(`/resources/${resource.id}/registry-credentials`, { server: value.server.trim() || null, username: value.username.trim(), password: value.password })
+      form.setFieldValue("password", "")
+      void reload()
+    },
+  })
+  const { username, password } = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   return (
     <Section
       id="registry"
@@ -458,45 +444,16 @@ function RegistrySection({ canEdit }: { canEdit: boolean }) {
       layout="aside"
       level={3}
     >
-      <form
-        className={styles.form}
-        onSubmit={async (event) => {
-          event.preventDefault()
-          const attempt = startSave(event)
-          setPending(true)
-          try {
-            await api.put(`/resources/${resource.id}/registry-credentials`, { server: server.trim() || null, username: username.trim(), password })
-            setPassword("")
-            attempt.saved()
-            await reload()
-          } catch (caught) {
-            attempt.failed(errorMessage(caught))
-          } finally {
-            setPending(false)
-          }
-        }}
-      >
+      {/* What is wrong is said on the row. */}
+      <form className={styles.form} onSubmit={saveForm(form, { errorsFor: () => ({}) })}>
         <div className={styles.formRow}>
-          <FormField label="Registry" disabled={!canEdit}>
-            <TextInput mono value={server} onValueChange={(value: string) => setServer(value)} placeholder="ghcr.io" disabled={!canEdit} />
-          </FormField>
-          <FormField label="Username" disabled={!canEdit}>
-            <TextInput value={username} onValueChange={(value: string) => setUsername(value)} disabled={!canEdit} />
-          </FormField>
-          <FormField label={resource.registry ? "New password or token" : "Password or token"} disabled={!canEdit}>
-            <TextInput type="password" value={password} onValueChange={(value: string) => setPassword(value)} autoComplete="new-password" disabled={!canEdit} />
-          </FormField>
+          <form.AppField name="server">{(field) => <field.Text label="Registry" mono placeholder="ghcr.io" disabled={!canEdit} />}</form.AppField>
+          <form.AppField name="username">{(field) => <field.Text label="Username" disabled={!canEdit} />}</form.AppField>
+          <form.AppField name="password">
+            {(field) => <field.Text label={resource.registry ? "New password or token" : "Password or token"} type="password" autoComplete="new-password" disabled={!canEdit} />}
+          </form.AppField>
         </div>
-        <SaveBar
-          dirty={Boolean(username.trim() && password)}
-          pending={pending}
-          canEdit={canEdit}
-          onDiscard={() => {
-            setServer(resource.registry?.server ?? "")
-            setUsername(resource.registry?.username ?? "")
-            setPassword("")
-          }}
-        >
+        <SaveBar dirty={Boolean(username.trim() && password)} pending={pending} canEdit={canEdit} onDiscard={() => form.reset()}>
           {resource.registry ? (
             <Button
               variant="ghost"
@@ -519,39 +476,39 @@ function RegistrySection({ canEdit }: { canEdit: boolean }) {
   )
 }
 
+const placementErrors = errorsNamed({ server_id: "placement/server_id" })
+
 function PlacementSection({ canEdit }: { canEdit: boolean }) {
   const { resource, servers } = useResource()
-  const [serverId, setServerId] = useState(resource.placement.server_id ?? "auto")
-  const { save, errors, pending } = useSpecSave()
+  const { save, options } = useSpecSave()
+  const stored = resource.placement.server_id ?? "auto"
+  const form = useAppForm({
+    defaultValues: { server_id: stored },
+    onSubmit: ({ value }) => save(() => ({}), ({ placement }) => ({ placement: { ...placement, server_id: value.server_id === "auto" ? null : value.server_id } })),
+  })
+  const serverId = useSelector(form.store, (state) => state.values.server_id)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   const current = servers.find((server) => server.id === resource.server_id)
   return (
     <Section id="placement" title="Server" description={current ? `Runs on ${current.name}.` : "Not placed on a server yet."} layout="aside" level={3}>
-      <form
-        className={styles.form}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void save(event, () => ({}), ({ placement }) => ({ placement: { ...placement, server_id: serverId === "auto" ? null : serverId } }))
-        }}
-      >
-        <FormField
-          label="Server"
-          description={`Moving it redeploys it on the new server. Data in storage volumes doesn’t move.${servers.some(isBuildServer) ? " Dedicated build servers only run builds." : ""}`}
-          error={errorAt(errors, "placement/server_id")}
-          disabled={!canEdit}
-        >
-          <SelectInput
-            options={[
-              { value: "auto", label: "Automatic" },
-              ...servers
-                .filter((server) => !server.removed_at)
-                .map((server) => (isBuildServer(server) ? { value: server.id, label: `${server.name} (build server, builds only)`, disabled: true } : { value: server.id, label: server.name })),
-            ]}
-            value={serverId}
-            onValueChange={(value) => setServerId(value ?? "auto")}
-            disabled={!canEdit}
-          />
-        </FormField>
-        <SaveBar dirty={serverId !== (resource.placement.server_id ?? "auto")} pending={pending} canEdit={canEdit} onDiscard={() => setServerId(resource.placement.server_id ?? "auto")} />
+      <form className={styles.form} onSubmit={saveForm(form, { ...options, errorsFor: placementErrors })}>
+        <form.AppField name="server_id">
+          {(field) => (
+            <field.Select
+              label="Server"
+              description={`Moving it redeploys it on the new server. Data in storage volumes doesn’t move.${servers.some(isBuildServer) ? " Dedicated build servers only run builds." : ""}`}
+              options={[
+                { value: "auto", label: "Automatic" },
+                ...servers
+                  .filter((server) => !server.removed_at)
+                  .map((server) => (isBuildServer(server) ? { value: server.id, label: `${server.name} (build server, builds only)`, disabled: true } : { value: server.id, label: server.name })),
+              ]}
+              fallback="auto"
+              disabled={!canEdit}
+            />
+          )}
+        </form.AppField>
+        <SaveBar dirty={serverId !== stored} pending={pending} canEdit={canEdit} onDiscard={() => form.reset()} />
       </form>
     </Section>
   )
@@ -565,22 +522,21 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
 function RuntimeLimits({ canEdit }: { canEdit: boolean }) {
   const { resource } = useResource()
-  const spec = resource.spec
-  const [limits, setLimits] = useState(limitsOf(spec))
-  const limitsSave = useSpecSave()
+  const stored = limitsOf(resource.spec)
+  const { save, errors, options } = useSpecSave()
+  const form = useAppForm({
+    defaultValues: { limits: stored },
+    onSubmit: ({ value: { limits } }) => save(() => ({ replicas: limits.replicas, restart: limits.restart, limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb } })),
+  })
+  const limits = useSelector(form.store, (state) => state.values.limits)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   return (
     <Section id="limits" title="Copies and limits" description="To change the number of copies right away, use Scale in the page’s menu." layout="aside" level={3}>
-      <form
-        className={styles.form}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void limitsSave.save(event, () => ({ replicas: limits.replicas, restart: limits.restart, limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb } }))
-        }}
-      >
+      <form className={styles.form} onSubmit={saveForm(form, options)}>
         <fieldset disabled={!canEdit} className={styles.bare}>
-          <LimitsEditor value={limits} onChange={setLimits} errors={limitsSave.errors} />
+          <LimitsEditor value={limits} onChange={(next) => form.setFieldValue("limits", next)} errors={errors} />
         </fieldset>
-        <SaveBar dirty={!same(limits, limitsOf(spec))} pending={limitsSave.pending} canEdit={canEdit} onDiscard={() => setLimits(limitsOf(spec))} />
+        <SaveBar dirty={!same(limits, stored)} pending={pending} canEdit={canEdit} onDiscard={() => form.reset()} />
       </form>
     </Section>
   )
@@ -590,38 +546,36 @@ function RuntimeLimits({ canEdit }: { canEdit: boolean }) {
 function RuntimeTraffic({ canEdit }: { canEdit: boolean }) {
   const { resource } = useResource()
   const spec = resource.spec
-  const [ports, setPorts] = useState(spec.ports ?? [])
-  const [health, setHealth] = useState(spec.health_check ?? null)
   const portsSave = useSpecSave()
   const healthSave = useSpecSave()
+  const portsForm = useAppForm({
+    defaultValues: { ports: spec.ports ?? [] },
+    onSubmit: ({ value }) => portsSave.save(() => ({ ports: value.ports })),
+  })
+  const healthForm = useAppForm({
+    defaultValues: { health_check: spec.health_check ?? null },
+    onSubmit: ({ value }) => healthSave.save(() => ({ health_check: value.health_check })),
+  })
+  const ports = useSelector(portsForm.store, (state) => state.values.ports)
+  const savingPorts = useSelector(portsForm.store, (state) => state.isSubmitting)
+  const health = useSelector(healthForm.store, (state) => state.values.health_check)
+  const savingHealth = useSelector(healthForm.store, (state) => state.isSubmitting)
   return (
     <>
       <Section id="ports" title="Ports" description={resource.ports.length ? `Open to the internet on ${resource.ports.map((port) => port.host_port).join(", ")}.` : undefined} layout="aside" level={3}>
-        <form
-          className={styles.form}
-          onSubmit={(event) => {
-            event.preventDefault()
-            void portsSave.save(event, () => ({ ports }))
-          }}
-        >
+        <form className={styles.form} onSubmit={saveForm(portsForm, portsSave.options)}>
           <fieldset disabled={!canEdit} className={styles.bare}>
-            <PortsEditor value={ports} onChange={setPorts} errors={portsSave.errors} allocated={resource.ports} />
+            <PortsEditor value={ports} onChange={(next) => portsForm.setFieldValue("ports", next)} errors={portsSave.errors} allocated={resource.ports} />
           </fieldset>
-          <SaveBar dirty={!same(ports, spec.ports ?? [])} pending={portsSave.pending} canEdit={canEdit} onDiscard={() => setPorts(spec.ports ?? [])} />
+          <SaveBar dirty={!same(ports, spec.ports ?? [])} pending={savingPorts} canEdit={canEdit} onDiscard={() => portsForm.reset()} />
         </form>
       </Section>
       <Section id="health" title="Health check" description="New copies get traffic only once they are healthy." layout="aside" level={3}>
-        <form
-          className={styles.form}
-          onSubmit={(event) => {
-            event.preventDefault()
-            void healthSave.save(event, () => ({ health_check: health }))
-          }}
-        >
+        <form className={styles.form} onSubmit={saveForm(healthForm, healthSave.options)}>
           <fieldset disabled={!canEdit} className={styles.bare}>
-            <HealthEditor value={health} onChange={setHealth} errors={healthSave.errors} defaultPort={ports[0]?.container_port} />
+            <HealthEditor value={health} onChange={(next) => healthForm.setFieldValue("health_check", next)} errors={healthSave.errors} defaultPort={ports[0]?.container_port} />
           </fieldset>
-          <SaveBar dirty={!same(health, spec.health_check ?? null)} pending={healthSave.pending} canEdit={canEdit} onDiscard={() => setHealth(spec.health_check ?? null)} />
+          <SaveBar dirty={!same(health, spec.health_check ?? null)} pending={savingHealth} canEdit={canEdit} onDiscard={() => healthForm.reset()} />
         </form>
       </Section>
     </>
@@ -630,22 +584,21 @@ function RuntimeTraffic({ canEdit }: { canEdit: boolean }) {
 
 function RuntimeStorage({ canEdit }: { canEdit: boolean }) {
   const { resource } = useResource()
-  const spec = resource.spec
-  const [volumes, setVolumes] = useState(spec.volumes ?? [])
-  const volumesSave = useSpecSave()
+  const stored = resource.spec.volumes ?? []
+  const { save, errors, options } = useSpecSave()
+  const form = useAppForm({
+    defaultValues: { volumes: stored },
+    onSubmit: ({ value }) => save(() => ({ volumes: value.volumes })),
+  })
+  const volumes = useSelector(form.store, (state) => state.values.volumes)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   return (
     <Section id="volumes" title="Storage volumes" description="Kept between deploys." layout="aside" level={3}>
-      <form
-        className={styles.form}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void volumesSave.save(event, () => ({ volumes }))
-        }}
-      >
+      <form className={styles.form} onSubmit={saveForm(form, options)}>
         <fieldset disabled={!canEdit} className={styles.bare}>
-          <VolumesEditor value={volumes} onChange={setVolumes} errors={volumesSave.errors} />
+          <VolumesEditor value={volumes} onChange={(next) => form.setFieldValue("volumes", next)} errors={errors} />
         </fieldset>
-        <SaveBar dirty={!same(volumes, spec.volumes ?? [])} pending={volumesSave.pending} canEdit={canEdit} onDiscard={() => setVolumes(spec.volumes ?? [])} />
+        <SaveBar dirty={!same(volumes, stored)} pending={pending} canEdit={canEdit} onDiscard={() => form.reset()} />
       </form>
     </Section>
   )
@@ -653,32 +606,22 @@ function RuntimeStorage({ canEdit }: { canEdit: boolean }) {
 
 function HooksSection({ canEdit }: { canEdit: boolean }) {
   const { resource } = useResource()
-  const spec = resource.spec
-  const [pre, setPre] = useState(spec.pre_deploy ?? null)
-  const [post, setPost] = useState(spec.post_deploy ?? null)
-  const hooksSave = useSpecSave()
+  const stored = { pre_deploy: resource.spec.pre_deploy ?? null, post_deploy: resource.spec.post_deploy ?? null }
+  const { save, errors, options } = useSpecSave()
+  const form = useAppForm({
+    defaultValues: stored,
+    onSubmit: ({ value }) => save(() => ({ pre_deploy: value.pre_deploy, post_deploy: value.post_deploy })),
+  })
+  const { pre_deploy: pre, post_deploy: post } = useSelector(form.store, (state) => state.values)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   return (
     <Section id="hooks" title="Commands" description="If a command fails, the deploy stops and the running version keeps serving." layout="aside" level={3}>
-      <form
-        className={styles.form}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void hooksSave.save(event, () => ({ pre_deploy: pre, post_deploy: post }))
-        }}
-      >
+      <form className={styles.form} onSubmit={saveForm(form, options)}>
         <fieldset disabled={!canEdit} className={`${styles.form} ${styles.bare}`}>
-          <HookEditor label="Before a deploy" description="Runs once before the new version starts serving, for example to migrate a database." value={pre} onChange={setPre} errors={hooksSave.errors} path="pre_deploy" />
-          <HookEditor label="After a deploy" description="Runs once after the new copies are healthy." placeholder={'sh -c "./notify-release"'} value={post} onChange={setPost} errors={hooksSave.errors} path="post_deploy" />
+          <HookEditor label="Before a deploy" description="Runs once before the new version starts serving, for example to migrate a database." value={pre} onChange={(next) => form.setFieldValue("pre_deploy", next)} errors={errors} path="pre_deploy" />
+          <HookEditor label="After a deploy" description="Runs once after the new copies are healthy." placeholder={'sh -c "./notify-release"'} value={post} onChange={(next) => form.setFieldValue("post_deploy", next)} errors={errors} path="post_deploy" />
         </fieldset>
-        <SaveBar
-          dirty={!same(pre, spec.pre_deploy ?? null) || !same(post, spec.post_deploy ?? null)}
-          pending={hooksSave.pending}
-          canEdit={canEdit}
-          onDiscard={() => {
-            setPre(spec.pre_deploy ?? null)
-            setPost(spec.post_deploy ?? null)
-          }}
-        />
+        <SaveBar dirty={!same(pre, stored.pre_deploy) || !same(post, stored.post_deploy)} pending={pending} canEdit={canEdit} onDiscard={() => form.reset()} />
       </form>
     </Section>
   )
@@ -686,21 +629,21 @@ function HooksSection({ canEdit }: { canEdit: boolean }) {
 
 function LimitsOnly({ canEdit }: { canEdit: boolean }) {
   const { resource } = useResource()
-  const [limits, setLimits] = useState(limitsOf(resource.spec))
-  const { save, errors, pending } = useSpecSave()
+  const stored = limitsOf(resource.spec)
+  const { save, errors, options } = useSpecSave()
+  const form = useAppForm({
+    defaultValues: { limits: stored },
+    onSubmit: ({ value: { limits } }) => save(() => ({ limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb } })),
+  })
+  const limits = useSelector(form.store, (state) => state.values.limits)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   return (
     <Section id="limits" title="Limits" description="Ports, storage, health checks and copies come from the compose file." layout="aside" level={3}>
-      <form
-        className={styles.form}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void save(event, () => ({ limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb } }))
-        }}
-      >
+      <form className={styles.form} onSubmit={saveForm(form, options)}>
         <fieldset disabled={!canEdit} className={styles.bare}>
-          <LimitsEditor value={limits} onChange={setLimits} errors={errors} showReplicas={false} showRestart={false} />
+          <LimitsEditor value={limits} onChange={(next) => form.setFieldValue("limits", next)} errors={errors} showReplicas={false} showRestart={false} />
         </fieldset>
-        <SaveBar dirty={JSON.stringify(limits) !== JSON.stringify(limitsOf(resource.spec))} pending={pending} canEdit={canEdit} onDiscard={() => setLimits(limitsOf(resource.spec))} />
+        <SaveBar dirty={!same(limits, stored)} pending={pending} canEdit={canEdit} onDiscard={() => form.reset()} />
       </form>
     </Section>
   )
@@ -712,8 +655,17 @@ function FilesSection({ canEdit }: { canEdit: boolean }) {
     const view = resource.files.find((file) => file.path === mount.path)
     return { ...mount, content: view?.secret ? "" : (view?.content ?? ""), stored: true, storedSecret: Boolean(view?.secret) }
   })
-  const [files, setFiles] = useState(initial)
-  const { save, errors: saveErrors, pending } = useSpecSave()
+  const { save, errors: saveErrors, options } = useSpecSave()
+  const form = useAppForm({
+    defaultValues: { files: initial },
+    onSubmit: ({ value: { files } }) =>
+      save(
+        () => ({ files: files.map(({ path, secret, mode, uid, gid }) => ({ path, secret, mode, uid, gid })) }),
+        () => ({ files: files.filter((file) => file.path && !(file.secret && file.stored && file.content === "")).map((file) => ({ path: file.path, content: file.content })) }),
+      ),
+  })
+  const files = useSelector(form.store, (state) => state.values.files)
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
   const [localErrors, setLocalErrors] = useState<FieldErrors>({})
   const errors = { ...saveErrors, ...localErrors }
   const secrets = resource.files.filter((file) => file.secret)
@@ -727,15 +679,11 @@ function FilesSection({ canEdit }: { canEdit: boolean }) {
           const unsealed = unsealedWithoutContent(files)
           setLocalErrors(unsealed)
           if (Object.keys(unsealed).length > 0) return
-          void save(
-            event,
-            () => ({ files: files.map(({ path, secret, mode, uid, gid }) => ({ path, secret, mode, uid, gid })) }),
-            () => ({ files: files.filter((file) => file.path && !(file.secret && file.stored && file.content === "")).map((file) => ({ path: file.path, content: file.content })) }),
-          )
+          void saveForm(form, options)(event)
         }}
       >
         <fieldset className={styles.bare} disabled={!canEdit}>
-          <FilesEditor value={files} onChange={setFiles} errors={errors} />
+          <FilesEditor value={files} onChange={(next) => form.setFieldValue("files", next)} errors={errors} />
         </fieldset>
         {secrets.length > 0 ? (
           <div className={styles.listEditor}>
@@ -752,7 +700,7 @@ function FilesSection({ canEdit }: { canEdit: boolean }) {
             ))}
           </div>
         ) : null}
-        <SaveBar dirty={dirty} pending={pending} canEdit={canEdit} onDiscard={() => setFiles(initial)} />
+        <SaveBar dirty={dirty} pending={pending} canEdit={canEdit} onDiscard={() => form.reset()} />
       </form>
     </Section>
   )
@@ -762,7 +710,7 @@ const kindNoun: Record<string, string> = { app: "app", service: "background serv
 
 function DangerZone() {
   const { resource } = useResource()
-  const router = useRouter()
+  const navigate = useNavigate()
   const noun = kindNoun[resource.kind] ?? "resource"
   return (
     <Section id="delete-resource" title={`Delete this ${noun}`} description="You can restore it from the project page until it’s removed for good." layout="aside" level={3}>
@@ -784,12 +732,12 @@ function DangerZone() {
               action: {
                 label: "Undo",
                 onAction: async () => {
-                  if (await restoreResource(resource)) router.push(resourceHref(resource.id))
+                  if (await restoreResource(resource)) navigate(resourceLink(resource.id))
                 },
               },
             })
             await invalidate(`/environments/${resource.environment_id}/resources`)
-            router.replace(`/projects/${resource.project_id}` as Route)
+            navigate({ to: "/projects/$projectId", params: { projectId: resource.project_id }, replace: true })
           }}
         />
       </div>

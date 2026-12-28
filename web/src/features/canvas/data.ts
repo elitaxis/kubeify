@@ -1,5 +1,3 @@
-"use client"
-
 import { useMemo } from "react"
 import { inFlight, kindLabel, resourceStatus, shortCommit } from "@/features/resources/model"
 import { useApiMany } from "@/lib/data"

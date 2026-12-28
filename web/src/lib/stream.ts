@@ -1,5 +1,3 @@
-"use client"
-
 import { useEffect, useRef, useState } from "react"
 import { apiUrl, type ApiRequestInit } from "./api/client"
 

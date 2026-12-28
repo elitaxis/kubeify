@@ -1,7 +1,7 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
 import { CircleAlert, TriangleAlert } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { useAppForm } from "@/components/ui/app-form"
 import { DataTable } from "@/components/ui/data-table"
 import { FormField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
 import { StatusDot } from "@/components/ui/status"
@@ -92,14 +92,20 @@ function ComposeEditor({ value, onChange, marked, editorRef }: { value: string; 
 export function ComposeStep({ ctx }: { ctx: StepContext }) {
   const { flow, environment } = ctx
   const taken = useMemo(() => ctx.resources.map((item) => item.slug), [ctx.resources])
-  const [name, setName] = useState(() => freeName("stack", taken))
-  const [from, setFrom] = useState<"paste" | "repository">("paste")
-  const [text, setText] = useState("")
-  const [values, setValues] = useState<Record<string, string>>({})
-  const [repo, setRepo] = useState<string | null>(null)
-  const [url, setUrl] = useState("")
-  const [branch, setBranch] = useState("main")
-  const [path, setPath] = useState("")
+  const [defaultValues] = useState(() => ({
+    name: freeName("stack", taken),
+    from: "paste" as "paste" | "repository",
+    inline: "",
+    // What the file's variables are set to, by name.
+    values: {} as Record<string, string>,
+    repository: null as string | null,
+    url: "",
+    ref: "main",
+    path: "",
+  }))
+  // The form holds what's typed; sending it, its errors and Resume are the flow's.
+  const form = useAppForm({ defaultValues })
+  const { name, from, inline: text, values, repository: repo, url, ref: branch, path } = useSelector(form.store, (state) => state.values)
   const editor = useRef<HTMLTextAreaElement>(null)
   const github = useGithubRepos(ctx.project.org_id)
   const created = Boolean(flow.state.bound)
@@ -211,14 +217,14 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
         <div className={styles.formBody}>
         <fieldset className={styles.group} disabled={created}>
         <legend className="visually-hidden">Deploy a Docker Compose stack</legend>
-        <StepHead name={name} onName={setName} nameError={errorAt(flow.state.fieldErrors, "name") ?? errorAt(flow.state.fieldErrors, "slug")} placeholder="analytics">
+        <StepHead name={name} onName={(value) => form.setFieldValue("name", value)} nameError={errorAt(flow.state.fieldErrors, "name") ?? errorAt(flow.state.fieldErrors, "slug")} placeholder="analytics">
           <EnvironmentSelect environments={ctx.environments} current={environment} onSelect={ctx.switchEnvironment} />
         </StepHead>
         <div className={styles.composeBar}>
           <Segmented
             aria-label="Compose file from"
             value={from}
-            onValueChange={(next: string | null) => next && setFrom(next as "paste" | "repository")}
+            onValueChange={(next: string | null) => next && form.setFieldValue("from", next as "paste" | "repository")}
             options={[
               { value: "paste", label: "Paste" },
               { value: "repository", label: "From a repository" },
@@ -228,7 +234,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
         </div>
         {from === "paste" ? (
           <>
-            <ComposeEditor value={text} onChange={setText} marked={marked} editorRef={editor} />
+            <ComposeEditor value={text} onChange={(value) => form.setFieldValue("inline", value)} marked={marked} editorRef={editor} />
             <div id="compose-result" className={styles.composeResult} aria-live="polite">
               {!check ? null : check.status === "checking" ? (
                 <p className={styles.quiet}>Checking…</p>
@@ -285,30 +291,57 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
         ) : (
           <div className={styles.repoPick}>
             {github.connected ? (
-              <FormField label="Repository">
-                <SelectInput
-                  value={repo}
-                  placeholder={github.reposLoading ? "Loading repositories…" : "Choose a repository…"}
-                  onValueChange={(next) => {
-                    setRepo(next)
-                    const found = github.repos.find((item) => item.full_name === next)
-                    if (found) setBranch(found.default_branch)
-                  }}
-                  options={github.repos.map((item) => ({ value: item.full_name, label: item.full_name }))}
-                />
-              </FormField>
+              <form.AppField
+                name="repository"
+                listeners={{
+                  onChange: ({ value }) => {
+                    const found = github.repos.find((item) => item.full_name === value)
+                    if (found) form.setFieldValue("ref", found.default_branch)
+                  },
+                }}
+              >
+                {(field) => (
+                  <field.Box label="Repository">
+                    <SelectInput
+                      value={field.state.value}
+                      placeholder={github.reposLoading ? "Loading repositories…" : "Choose a repository…"}
+                      onValueChange={(next) => field.handleChange(next)}
+                      options={github.repos.map((item) => ({ value: item.full_name, label: item.full_name }))}
+                    />
+                  </field.Box>
+                )}
+              </form.AppField>
             ) : (
-              <FormField label="Repository URL" description="An HTTPS address, or SSH with a deploy key you add after creating it.">
-                <TextInput mono value={url} onValueChange={(value: string) => setUrl(value)} placeholder="https://git.example.com/acme/stack.git" spellCheck={false} autoCapitalize="off" name="repository-url" />
-              </FormField>
+              <form.AppField name="url">
+                {(field) => (
+                  <field.Text
+                    label="Repository URL"
+                    description="An HTTPS address, or SSH with a deploy key you add after creating it."
+                    mono
+                    placeholder="https://git.example.com/acme/stack.git"
+                    spellCheck={false}
+                    autoCapitalize="off"
+                    name="repository-url"
+                  />
+                )}
+              </form.AppField>
             )}
             <div className={styles.pair}>
-              <FormField label="Branch">
-                <TextInput mono value={branch} onValueChange={(value: string) => setBranch(value)} spellCheck={false} autoCapitalize="off" name="branch" />
-              </FormField>
-              <FormField label="Path in the repository" description="Leave empty to use the first of compose.yaml, compose.yml or docker-compose.yml that exists." error={pathProblem ?? errorAt(flow.state.fieldErrors, "source/path")}>
-                <TextInput mono value={path} onValueChange={(value: string) => setPath(value)} placeholder="deploy/compose.yaml" spellCheck={false} autoCapitalize="off" name="compose-path" />
-              </FormField>
+              <form.AppField name="ref">{(field) => <field.Text label="Branch" mono spellCheck={false} autoCapitalize="off" name="branch" />}</form.AppField>
+              <form.AppField name="path">
+                {(field) => (
+                  <field.Text
+                    label="Path in the repository"
+                    description="Leave empty to use the first of compose.yaml, compose.yml or docker-compose.yml that exists."
+                    error={pathProblem ?? errorAt(flow.state.fieldErrors, "source/path")}
+                    mono
+                    placeholder="deploy/compose.yaml"
+                    spellCheck={false}
+                    autoCapitalize="off"
+                    name="compose-path"
+                  />
+                )}
+              </form.AppField>
             </div>
             {Object.keys(flow.state.fieldErrors).length ? (
               <ul className={styles.problems} aria-label="Problems the server found">
@@ -339,7 +372,7 @@ export function ComposeStep({ ctx }: { ctx: StepContext }) {
                       label={variable}
                       description={`${defaults.has(variable) ? "Optional, because the file has a default. " : ""}${plainUse.has(variable) ? "Stored as a plain variable, because the file uses it outside a service’s environment section." : "Stored as a secret."}`}
                     >
-                      <TextInput type="password" value={values[variable] ?? ""} onValueChange={(value: string) => setValues((current) => ({ ...current, [variable]: value }))} placeholder={defaults.has(variable) ? "default from the file" : "required"} autoComplete="new-password" />
+                      <TextInput type="password" value={values[variable] ?? ""} onValueChange={(value: string) => form.setFieldValue("values", (current) => ({ ...current, [variable]: value }))} placeholder={defaults.has(variable) ? "default from the file" : "required"} autoComplete="new-password" />
                     </FormField>
                   </div>
                 ))}

@@ -7,7 +7,7 @@ import { installSampleApi, sampleIds, type CreateOptions } from "./support/sampl
 
 // The add-a-resource flow in the running app with the sample larchwood API, into docs/screenshots/railway/create/
 // under the prototype's names: dark and light at 1440×900, plus 02, 04 and 06 at 390 in dark.
-const dir = `${path.resolve(__dirname, "../../../docs/screenshots/railway/create")}/`
+const dir = `${path.resolve(import.meta.dirname, "../../../docs/screenshots/railway/create")}/`
 mkdirSync(dir, { recursive: true })
 
 const canvas = (environment = "staging", query = "") => `/projects/${sampleIds.project}?environment=${environment}${query}`

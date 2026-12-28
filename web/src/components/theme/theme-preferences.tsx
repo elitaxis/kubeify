@@ -1,5 +1,3 @@
-"use client"
-
 import { Preferences } from "@ui-sdk/react/preferences"
 import { useEffect, type ReactNode } from "react"
 import { colorScheme, themeColors } from "./color-scheme"

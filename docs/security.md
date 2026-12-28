@@ -4267,7 +4267,7 @@ Every dashboard page carries a per-request `Content-Security-Policy`
 theme boot script carries the nonce; styles keep `'unsafe-inline'` for
 style attributes; `connect-src` same origin and its WebSocket;
 `frame-ancestors 'none'`; `form-action 'self' https:` for the GitHub App
-manifest post), set by the web app (`web/src/proxy.ts`). On the panel
+manifest post), set by the server (`crates/server/src/http/ui.rs`). On the panel
 domain (its own certificate) Traefik adds
 `Strict-Transport-Security: max-age=31536000` (no `includeSubDomains`:
 tenant apps may live below it); never on the bootstrap port with its

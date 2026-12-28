@@ -1,6 +1,4 @@
-import type { Route } from "next"
-
-export const DEFAULT_ROUTE = "/overview" as Route
+export const DEFAULT_ROUTE = "/overview"
 
 // Pages a sign-in must not return to (they would loop or restart setup).
 const AUTH_PAGES = ["/login", "/setup", "/signup"]
@@ -13,7 +11,7 @@ const AUTH_PAGES = ["/login", "/setup", "/signup"]
  * "//evil.example"), anything that does not resolve to this origin, and a resolved path that still
  * starts with "//". Kept pure (no imports at run time) so `pnpm test:unit` can run it in Node.
  */
-export function safeReturnTo(value: string | null | undefined, origin: string = currentOrigin()): Route {
+export function safeReturnTo(value: string | null | undefined, origin: string = currentOrigin()): string {
   if (!value || !value.startsWith("/")) return DEFAULT_ROUTE
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i)
@@ -32,7 +30,7 @@ export function safeReturnTo(value: string | null | undefined, origin: string = 
   if (path.startsWith("//")) return DEFAULT_ROUTE
   // Prefix match, as before: "/login", "/login/x" and "/loginx" are all refused.
   if (AUTH_PAGES.some((page) => url.pathname.startsWith(page))) return DEFAULT_ROUTE
-  return path as Route
+  return path
 }
 
 // The longest return path the server keeps while someone signs in with a provider (`safe_return_to` in
@@ -40,10 +38,10 @@ export function safeReturnTo(value: string | null | undefined, origin: string = 
 const PROVIDER_RETURN_MAX = 4096
 
 /** The return path to give a sign-in provider's round trip: the page without its query when the whole is too long. */
-export function providerReturnTo(path: Route): Route {
+export function providerReturnTo(path: string): string {
   if (path.length <= PROVIDER_RETURN_MAX) return path
   const page = path.split(/[?#]/)[0] ?? ""
-  return page && page.length <= PROVIDER_RETURN_MAX ? (page as Route) : DEFAULT_ROUTE
+  return page && page.length <= PROVIDER_RETURN_MAX ? page : DEFAULT_ROUTE
 }
 
 function currentOrigin(): string {

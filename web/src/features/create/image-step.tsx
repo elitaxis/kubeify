@@ -1,7 +1,6 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
-import { FormField, TextInput } from "@/components/ui/forms"
+import { useAppForm } from "@/components/ui/app-form"
 import { errorAt } from "@/features/resources/spec-fields"
 import { shortImage } from "@/features/canvas/model"
 import { api } from "@/lib/api"
@@ -23,13 +22,12 @@ function nameFromImage(image: string): string {
 export function ImageStep({ ctx }: { ctx: StepContext }) {
   const { flow, environment } = ctx
   const taken = useMemo(() => ctx.resources.map((item) => item.slug), [ctx.resources])
-  const [image, setImage] = useState("")
-  const [port, setPort] = useState("")
-  const [name, setName] = useState("")
+  // The form holds what's typed; sending it, its errors and Resume are the flow's.
+  const form = useAppForm({
+    defaultValues: { name: "", image: "", container_port: "", registry: { server: "", username: "", password: "" }, variables: "", server_id: "auto" },
+  })
+  const { name, image, container_port: port, registry, variables, server_id: server } = useSelector(form.store, (state) => state.values)
   const [nameTouched, setNameTouched] = useState(false)
-  const [registry, setRegistry] = useState({ server: "", username: "", password: "" })
-  const [variables, setVariables] = useState("")
-  const [server, setServer] = useState("auto")
   const created = Boolean(flow.state.bound)
   const portNumber = port.trim() ? Number(port.trim()) : null
   const portInvalid = portNumber !== null && (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535)
@@ -95,55 +93,70 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
           name={name}
           onName={(value) => {
             setNameTouched(true)
-            setName(value)
+            form.setFieldValue("name", value)
           }}
           nameError={errorAt(flow.state.fieldErrors, "name") ?? errorAt(flow.state.fieldErrors, "slug")}
           placeholder="imgproxy"
         >
           <EnvironmentSelect environments={ctx.environments} current={environment} onSelect={ctx.switchEnvironment} />
         </StepHead>
-        <FormField label="Image" description="From any image registry. Add @sha256:… to run an exact version." error={errorAt(flow.state.fieldErrors, "source/image")}>
-          <TextInput
-            mono
-            value={image}
-            onValueChange={(value: string) => {
-              setImage(value)
-              if (!nameTouched) setName(nameFromImage(value) ? freeName(nameFromImage(value), taken) : "")
-            }}
-            placeholder="ghcr.io/imgproxy/imgproxy:v3.27.2"
-            spellCheck={false}
-            autoCapitalize="off"
-            name="image"
-            data-add-autofocus=""
-          />
-        </FormField>
+        <form.AppField
+          name="image"
+          listeners={{
+            onChange: ({ value }) => {
+              if (!nameTouched) form.setFieldValue("name", nameFromImage(value) ? freeName(nameFromImage(value), taken) : "")
+            },
+          }}
+        >
+          {(field) => (
+            <field.Text
+              label="Image"
+              description="From any image registry. Add @sha256:… to run an exact version."
+              error={errorAt(flow.state.fieldErrors, "source/image")}
+              mono
+              placeholder="ghcr.io/imgproxy/imgproxy:v3.27.2"
+              spellCheck={false}
+              autoCapitalize="off"
+              name="image"
+              data-add-autofocus=""
+            />
+          )}
+        </form.AppField>
         <div className={styles.narrow}>
-          <FormField label="Port (optional)" description="The port the app listens on. Leave empty if it receives no traffic, like a background worker." error={portInvalid ? "A number from 1 to 65535." : errorAt(flow.state.fieldErrors, "ports/0/container_port")}>
-            <TextInput mono inputMode="numeric" value={port} onValueChange={(value: string) => setPort(value)} placeholder="8080" name="port" />
-          </FormField>
+          <form.AppField name="container_port">
+            {(field) => (
+              <field.Text
+                label="Port (optional)"
+                description="The port the app listens on. Leave empty if it receives no traffic, like a background worker."
+                error={portInvalid ? "A number from 1 to 65535." : errorAt(flow.state.fieldErrors, "ports/0/container_port")}
+                mono
+                inputMode="numeric"
+                placeholder="8080"
+                name="port"
+              />
+            )}
+          </form.AppField>
         </div>
         </fieldset>
         <div className={styles.folds}>
         <fieldset className={styles.group} disabled={created}>
         <Fold title="Registry sign-in" summary={registry.username.trim() ? registry.username.trim() : "Only for private images"}>
           <div className={styles.pair}>
-            <FormField label="Registry" description="Leave empty to use the image’s own registry.">
-              <TextInput mono value={registry.server} onValueChange={(value: string) => setRegistry({ ...registry, server: value })} placeholder="ghcr.io" spellCheck={false} />
-            </FormField>
-            <FormField label="User" description="Leave empty for a public image.">
-              <TextInput value={registry.username} onValueChange={(value: string) => setRegistry({ ...registry, username: value })} autoComplete="off" />
-            </FormField>
+            <form.AppField name="registry.server">
+              {(field) => <field.Text label="Registry" description="Leave empty to use the image’s own registry." mono placeholder="ghcr.io" spellCheck={false} />}
+            </form.AppField>
+            <form.AppField name="registry.username">{(field) => <field.Text label="User" description="Leave empty for a public image." autoComplete="off" />}</form.AppField>
           </div>
-          <FormField label="Password or token" description="Stored encrypted and never shown again.">
-            <TextInput type="password" value={registry.password} onValueChange={(value: string) => setRegistry({ ...registry, password: value })} autoComplete="new-password" />
-          </FormField>
+          <form.AppField name="registry.password">
+            {(field) => <field.Text label="Password or token" description="Stored encrypted and never shown again." type="password" autoComplete="new-password" />}
+          </form.AppField>
         </Fold>
         </fieldset>
         <fieldset className={styles.group} disabled={created && !varsEditable}>
-          <VariablesFold value={variables} onChange={setVariables} canWrite={ctx.can.envWrite} open={varsEditable} />
+          <VariablesFold value={variables} onChange={(value) => form.setFieldValue("variables", value)} canWrite={ctx.can.envWrite} open={varsEditable} />
         </fieldset>
         <fieldset className={styles.group} disabled={created}>
-          <ServerFold value={server} onChange={setServer} error={errorAt(flow.state.fieldErrors, "placement/server_id")} />
+          <ServerFold value={server} onChange={(value) => form.setFieldValue("server_id", value)} error={errorAt(flow.state.fieldErrors, "placement/server_id")} />
         </fieldset>
         </div>
         </div>
@@ -174,7 +187,9 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
 export function VolumeStep({ ctx }: { ctx: StepContext }) {
   const { flow, environment } = ctx
   const taken = useMemo(() => ctx.resources.map((item) => item.slug), [ctx.resources])
-  const [name, setName] = useState(() => freeName("data", taken))
+  const [defaultValues] = useState(() => ({ name: freeName("data", taken) }))
+  const form = useAppForm({ defaultValues })
+  const name = useSelector(form.store, (state) => state.values.name)
   const created = Boolean(flow.state.bound)
   const { setGhost } = ctx
   useEffect(() => {
@@ -203,7 +218,7 @@ export function VolumeStep({ ctx }: { ctx: StepContext }) {
       <div className={styles.formScroll} {...readOnlyScroll(created)}>
         <fieldset className={styles.formBody} disabled={created}>
         <legend className="visually-hidden">Add storage</legend>
-        <StepHead name={name} onName={setName} nameError={errorAt(flow.state.fieldErrors, "name") ?? errorAt(flow.state.fieldErrors, "slug")} placeholder="data">
+        <StepHead name={name} onName={(value) => form.setFieldValue("name", value)} nameError={errorAt(flow.state.fieldErrors, "name") ?? errorAt(flow.state.fieldErrors, "slug")} placeholder="data">
           <EnvironmentSelect environments={ctx.environments} current={environment} onSelect={ctx.switchEnvironment} />
         </StepHead>
         <p className={styles.note}>Storage that several apps in {environment.name} can use. Nothing runs in it. Connect it to an app from the app’s settings.</p>

@@ -1,19 +1,17 @@
-"use client"
-
-import Link from "next/link"
-import { useRouter } from "next/navigation"
-import { useResourceLinks } from "@/features/resources/links"
-import { navigate } from "@/lib/navigation"
+import { useSelector } from "@tanstack/react-form"
 import { useState, type ReactNode } from "react"
+import { Link } from "@/components/ui/link"
+import { useResourceLinks } from "@/features/resources/links"
+import { useGo } from "@/lib/navigation"
 import { announce } from "@/components/ui/announce"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { buttonClass } from "@/components/ui/button-class"
 import { DialogDone, TaskDialog } from "@/components/ui/dialog"
-import { CheckboxField, FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import type { Deployment, DeploymentRequest, Environment, Resource } from "@/lib/api/types"
 import { invalidate } from "@/lib/data"
 import type { Permissions } from "@/lib/workspace"
-import { controlRefusal, policyRules, dimensionWord, formatDimension, formatWhen, requestHref, ruleLabel, triggerRelease, type Refusal } from "./model"
+import { controlRefusal, policyRules, dimensionWord, formatDimension, formatWhen, requestLink, ruleLabel, triggerRelease, type Refusal } from "./model"
 import styles from "./controls.module.css"
 
 // What a deploy control said, in plain words: the rule, source, window or limit it names.
@@ -57,7 +55,7 @@ export function RequestCreatedNotice({ request }: { request: DeploymentRequest }
       title="Waiting for approval"
       live
       action={
-        <Link href={requestHref(request.id)} className="link">
+        <Link {...requestLink(request.id)} className="link">
           Open request #{request.number}
         </Link>
       }
@@ -67,15 +65,7 @@ export function RequestCreatedNotice({ request }: { request: DeploymentRequest }
   )
 }
 
-interface ReleaseState {
-  refusal: Refusal | null
-  request: DeploymentRequest | null
-  override: boolean
-  reason: string
-  emergency: boolean
-}
-
-const fresh: ReleaseState = { refusal: null, request: null, override: false, reason: "", emergency: false }
+const fresh = { reason: "", override_freeze: false, emergency: false }
 
 interface ReleaseDialogProps {
   open: boolean
@@ -96,96 +86,102 @@ interface ReleaseDialogProps {
 // Deploy, redeploy and rollback with the deploy controls in the loop: a protected environment answers with a
 // request, a freeze can be overridden by people allowed to, and every other refusal names its rule.
 export function ReleaseDialog({ open, onOpenChange, resource, environment, perms, title, description, submitLabel, action, started, children }: ReleaseDialogProps) {
-  const router = useRouter()
+  const go = useGo()
   const links = useResourceLinks()
-  const [state, setState] = useState<ReleaseState>(fresh)
-  const set = (patch: Partial<ReleaseState>) => setState((current) => ({ ...current, ...patch }))
+  const [refusal, setRefusal] = useState<Refusal | null>(null)
+  const [request, setRequest] = useState<DeploymentRequest | null>(null)
+  const form = useAppForm({
+    defaultValues: fresh,
+    onSubmit: async ({ value }) => {
+      const body: Record<string, unknown> = { idempotency_key: crypto.randomUUID(), ...action.body }
+      if (value.reason.trim()) body.reason = value.reason.trim()
+      if (value.override_freeze) body.override_freeze = true
+      if (value.emergency) body.emergency = true
+      const outcome = await triggerRelease(`/resources/${resource.id}/${action.path}`, body)
+      await invalidate(`/resources/${resource.id}`, (key) => key.startsWith(`/orgs/${resource.org_id}/deployment-requests`))
+      if (outcome.kind === "request") {
+        setRequest(outcome.request)
+        setRefusal(null)
+        return
+      }
+      announce(started(outcome.deployment))
+      go(links.deployment(resource.id, outcome.deployment.id))
+      form.reset()
+      setRefusal(null)
+      onOpenChange(false)
+    },
+  })
+  const { reason, override_freeze: override, emergency } = useSelector(form.store, (state) => state.values)
   const rollback = action.path === "rollback"
   const canEmergency = rollback && perms.can("deploy:emergency_rollback")
   const canOverride = perms.can("deploy:override_freeze")
-  const frozen = state.refusal?.reason === "frozen"
-  const needsReason = state.override || state.emergency
+  const frozen = refusal?.reason === "frozen"
+  const needsReason = override || emergency
   const protectedEnv = Boolean(environment?.protected) && action.path !== "redeploy"
 
   return (
     <TaskDialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) setState(fresh)
+        if (!next) {
+          form.reset()
+          setRefusal(null)
+          setRequest(null)
+        }
         onOpenChange(next)
       }}
       size="lg"
       title={title}
       description={description}
-      submitLabel={state.emergency ? "Roll back now" : state.override ? `${submitLabel} anyway` : submitLabel}
-      submitDisabled={needsReason && !state.reason.trim()}
+      submitLabel={emergency ? "Roll back now" : override ? `${submitLabel} anyway` : submitLabel}
+      submitDisabled={needsReason && !reason.trim()}
       footer={
-        state.request ? (
+        request ? (
           <>
             <DialogDone label="Close" variant="secondary" />
-            <Link href={requestHref(state.request.id)} className={buttonClass({ variant: "primary" })}>
+            <Link {...requestLink(request.id)} className={buttonClass({ variant: "primary" })}>
               Open the request
             </Link>
           </>
         ) : undefined
       }
       onSubmit={async () => {
-        const body: Record<string, unknown> = { idempotency_key: crypto.randomUUID(), ...action.body }
-        if (state.reason.trim()) body.reason = state.reason.trim()
-        if (state.override) body.override_freeze = true
-        if (state.emergency) body.emergency = true
         try {
-          const outcome = await triggerRelease(`/resources/${resource.id}/${action.path}`, body)
-          await invalidate(`/resources/${resource.id}`, (key) => key.startsWith(`/orgs/${resource.org_id}/deployment-requests`))
-          if (outcome.kind === "request") {
-            set({ request: outcome.request, refusal: null })
-            return false
-          }
-          announce(started(outcome.deployment))
-          navigate(router, links.deployment(resource.id, outcome.deployment.id))
+          // Every error is said above the buttons, or is a refusal with a notice of its own.
+          return await submitDialog(form, { keepOpen: true, errorsFor: () => ({}) })
         } catch (caught) {
-          const refusal = controlRefusal(caught)
-          if (!refusal) throw caught
-          set({ refusal })
+          const refused = controlRefusal(caught)
+          if (!refused) throw caught
+          setRefusal(refused)
           return false
         }
       }}
     >
-      {state.request ? (
-        <RequestCreatedNotice request={state.request} />
+      {request ? (
+        <RequestCreatedNotice request={request} />
       ) : (
         <>
           {children}
-          {state.refusal ? <RefusalNotice refusal={state.refusal} environment={environment?.name} /> : null}
-          {frozen && canOverride && !state.emergency ? (
-            <CheckboxField
-              label="Override the freeze"
-              description="Lets you deploy during a freeze. The override and your reason are recorded in the audit log."
-              checked={state.override}
-              onCheckedChange={(checked: boolean) => set({ override: checked })}
-            />
+          {refusal ? <RefusalNotice refusal={refusal} environment={environment?.name} /> : null}
+          {frozen && canOverride && !emergency ? (
+            <form.AppField name="override_freeze">
+              {(field) => <field.Checkbox label="Override the freeze" description="Lets you deploy during a freeze. The override and your reason are recorded in the audit log." />}
+            </form.AppField>
           ) : null}
           {frozen && !canOverride ? <p className={styles.note}>Only people allowed to override a freeze can deploy before it ends.</p> : null}
           {canEmergency && (protectedEnv || frozen) ? (
-            <CheckboxField
-              label="Emergency rollback"
-              description="Skips approval and any deploy freeze. Recorded in the audit log with your reason."
-              checked={state.emergency}
-              onCheckedChange={(checked: boolean) => set({ emergency: checked, override: false })}
-            />
+            <form.AppField name="emergency" listeners={{ onChange: () => form.setFieldValue("override_freeze", false) }}>
+              {(field) => <field.Checkbox label="Emergency rollback" description="Skips approval and any deploy freeze. Recorded in the audit log with your reason." />}
+            </form.AppField>
           ) : null}
           {needsReason ? (
-            <FormField label="Reason" description="Required. Recorded in the audit log.">
-              <TextInput value={state.reason} onValueChange={(value: string) => set({ reason: value })} maxLength={1000} required autoFocus />
-            </FormField>
+            <form.AppField name="reason">{(field) => <field.Text label="Reason" description="Required. Recorded in the audit log." maxLength={1000} required autoFocus />}</form.AppField>
           ) : protectedEnv ? (
             <>
               <Notice tone="idle" title={`${environment?.name ?? "This environment"} is protected`}>
                 This {rollback ? "rollback" : "deploy"} waits for approval before it starts.
               </Notice>
-              <FormField label="Note for approvers" description="Optional.">
-                <TextInput value={state.reason} onValueChange={(value: string) => set({ reason: value })} maxLength={1000} />
-              </FormField>
+              <form.AppField name="reason">{(field) => <field.Text label="Note for approvers" description="Optional." maxLength={1000} />}</form.AppField>
             </>
           ) : null}
         </>

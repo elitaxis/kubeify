@@ -1,11 +1,10 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter } from "next/navigation"
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
 import { useEffect, useRef, useState, type FormEvent } from "react"
+import { sendForm, showFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { Button, buttonClass } from "@/components/ui/button"
-import { FormField, TextInput, FieldGroup } from "@/components/ui/forms"
+import { FieldGroup } from "@/components/ui/forms"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
@@ -13,14 +12,15 @@ import type { SignInOptions, SignInResponse } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { clearFragment, clearPendingInvite, pendingInvite, storePendingInvite, useLocationParams } from "@/lib/location"
 import { DEFAULT_ROUTE, useSession } from "@/lib/session"
+import { linkTo } from "@/lib/links"
 import { BarTrail, PasswordInput } from "./auth-controls"
 import { AuthHeading, FormError, authStyles as styles } from "./auth-frame"
-import { mfaRoute, useLeaveWhenSignedIn } from "./login-screen"
+import { mfaLink, useLeaveWhenSignedIn } from "./login-screen"
 
 function BackToSignIn({ label = "Back to sign in" }: { label?: string }) {
   return (
     <p className={styles.switch}>
-      <Link href="/login" className="link">
+      <Link to="/login" className="link">
         {label}
       </Link>
     </p>
@@ -28,21 +28,48 @@ function BackToSignIn({ label = "Back to sign in" }: { label?: string }) {
 }
 
 export function SignupScreen() {
-  const router = useRouter()
+  const navigate = useNavigate()
   const { refresh } = useSession()
   const { query, ready } = useLocationParams()
   const options = useApi<SignInOptions>("/auth/providers")
-  const [name, setName] = useState("")
-  const [email, setEmail] = useState("")
-  const [password, setPassword] = useState("")
-  const [errors, setErrors] = useState<Record<string, string>>({})
   const [error, setError] = useState<string | null>(null)
-  const [pending, setPending] = useState(false)
   const [sentTo, setSentTo] = useState<string | null>(null)
   const [accountReady, setReady] = useState(false)
 
   useLeaveWhenSignedIn(DEFAULT_ROUTE, ready && !query.has("invite"))
   const invite = ready && query.has("invite") ? pendingInvite() : null
+
+  const form = useAppForm({
+    defaultValues: { display_name: "", email: "", password: "" },
+    onSubmit: async ({ value }) => {
+      const email = value.email.trim()
+      const response = await api.post<{ status: string }>("/auth/signup", {
+        display_name: value.display_name.trim(),
+        email,
+        password: value.password,
+        invite_token: invite,
+      })
+      clearPendingInvite()
+      if (response.status !== "sign_in") {
+        setSentTo(email)
+        return
+      }
+      // The account is ready (sign-up itself never signs in): sign in with what was just typed.
+      try {
+        const signedIn = await api.post<SignInResponse>("/auth/login", { email, password: value.password })
+        if ("mfa_token" in signedIn) {
+          navigate({ ...mfaLink(signedIn, DEFAULT_ROUTE), replace: true })
+          return
+        }
+        await refresh()
+        navigate({ to: DEFAULT_ROUTE, replace: true })
+      } catch {
+        setReady(true)
+      }
+    },
+  })
+  // Signed in, it stays pending until the next page is there.
+  const pending = useSelector(form.store, (state) => state.isSubmitting || state.isSubmitSuccessful)
 
   if (!options.data || !ready) return <SkeletonLines lines={4} label="Loading…" />
 
@@ -60,7 +87,7 @@ export function SignupScreen() {
     return (
       <div className={styles.form}>
         <AuthHeading title="Your account is ready" lead="Sign in with your email and password to continue." />
-        <Link href="/login" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
+        <Link to="/login" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
           Sign in
           <BarTrail />
         </Link>
@@ -80,40 +107,11 @@ export function SignupScreen() {
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (pending) return
-    setPending(true)
-    setErrors({})
     setError(null)
     try {
-      const response = await api.post<{ status: string }>("/auth/signup", {
-        display_name: name.trim(),
-        email: email.trim(),
-        password,
-        invite_token: invite,
-      })
-      clearPendingInvite()
-      if (response.status !== "sign_in") {
-        setSentTo(email.trim())
-        setPending(false)
-        return
-      }
-      // The account is ready (sign-up itself never signs in): sign in with what was just typed.
-      try {
-        const signedIn = await api.post<SignInResponse>("/auth/login", { email: email.trim(), password })
-        if ("mfa_token" in signedIn) {
-          router.replace(mfaRoute(signedIn, DEFAULT_ROUTE))
-          return
-        }
-        await refresh()
-        router.replace(DEFAULT_ROUTE)
-      } catch {
-        setReady(true)
-        setPending(false)
-      }
+      await submitDialog(form)
     } catch (caught) {
-      const byField = fieldErrors(caught)
-      setErrors(byField)
-      if (Object.keys(byField).length === 0) setError(errorMessage(caught))
-      setPending(false)
+      setError(errorMessage(caught))
     }
   }
 
@@ -124,15 +122,17 @@ export function SignupScreen() {
         lead={invite ? "Use the email address the invite was sent to." : mode === "email_domain" ? "Sign-up is limited to your organization’s email domains." : undefined}
       />
       <FieldGroup>
-        <FormField label="Your name" error={errors.display_name}>
-          <TextInput name="name" autoComplete="name" inputSize="lg" required value={name} onValueChange={(value: string) => setName(value)} />
-        </FormField>
-        <FormField label="Email" error={errors.email}>
-          <TextInput type="email" name="email" autoComplete="email" spellCheck={false} autoCapitalize="off" inputSize="lg" required value={email} onValueChange={(value: string) => setEmail(value)} />
-        </FormField>
-        <FormField label="Password" description="At least 12 characters. A few unrelated words work well." error={errors.password}>
-          <PasswordInput name="new-password" autoComplete="new-password" required minLength={12} value={password} onValueChange={(value: string) => setPassword(value)} />
-        </FormField>
+        <form.AppField name="display_name">{(field) => <field.Text label="Your name" name="name" autoComplete="name" inputSize="lg" required />}</form.AppField>
+        <form.AppField name="email">
+          {(field) => <field.Text label="Email" type="email" name="email" autoComplete="email" spellCheck={false} autoCapitalize="off" inputSize="lg" required />}
+        </form.AppField>
+        <form.AppField name="password">
+          {(field) => (
+            <field.Box label="Password" description="At least 12 characters. A few unrelated words work well.">
+              <PasswordInput name="new-password" autoComplete="new-password" required minLength={12} value={field.state.value} onValueChange={(value: string) => field.handleChange(value)} />
+            </field.Box>
+          )}
+        </form.AppField>
       </FieldGroup>
       <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={pending}>
         Create account
@@ -141,7 +141,7 @@ export function SignupScreen() {
       {error ? <FormError>{error}</FormError> : null}
       <p className={styles.switch}>
         Have an account?{" "}
-        <Link href={invite ? ("/login?return_to=%2Finvite" as Route) : "/login"} className="link">
+        <Link {...(invite ? linkTo({ to: "/login", search: { return_to: "/invite" } }) : { to: "/login" })} className="link">
           Sign in
         </Link>
       </p>
@@ -150,10 +150,17 @@ export function SignupScreen() {
 }
 
 export function ForgotPasswordScreen() {
-  const [email, setEmail] = useState("")
   const [sent, setSent] = useState(false)
-  const [sending, setSending] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const form = useAppForm({
+    defaultValues: { email: "" },
+    onSubmit: async ({ value }) => {
+      await api.post("/auth/password/forgot", { email: value.email.trim() })
+      setSent(true)
+    },
+  })
+  const email = useSelector(form.store, (state) => state.values.email)
+  const sending = useSelector(form.store, (state) => state.isSubmitting)
 
   if (sent) {
     return (
@@ -170,22 +177,18 @@ export function ForgotPasswordScreen() {
       onSubmit={async (event) => {
         event.preventDefault()
         setError(null)
-        setSending(true)
         try {
-          await api.post("/auth/password/forgot", { email: email.trim() })
-          setSent(true)
+          await sendForm(form)
         } catch (caught) {
           setError(errorMessage(caught))
-        } finally {
-          setSending(false)
         }
       }}
     >
       <AuthHeading title="Reset your password" lead="We’ll email you a link to choose a new one." />
       <FieldGroup>
-        <FormField label="Email">
-          <TextInput type="email" name="email" autoComplete="email" spellCheck={false} autoCapitalize="off" inputSize="lg" required value={email} onValueChange={(value: string) => setEmail(value)} />
-        </FormField>
+        <form.AppField name="email">
+          {(field) => <field.Text label="Email" type="email" name="email" autoComplete="email" spellCheck={false} autoCapitalize="off" inputSize="lg" required />}
+        </form.AppField>
       </FieldGroup>
       <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={sending}>
         Send reset link
@@ -219,19 +222,23 @@ function InvalidLink({ title, children }: { title: string; children?: React.Reac
 
 export function ResetPasswordScreen() {
   const { token, ready } = useFragmentToken()
-  const [password, setPassword] = useState("")
-  const [confirm, setConfirm] = useState("")
-  const [errors, setErrors] = useState<Record<string, string>>({})
   const [error, setError] = useState<string | null>(null)
   const [invalid, setInvalid] = useState(false)
   const [done, setDone] = useState(false)
-  const [changing, setChangingPassword] = useState(false)
+  const form = useAppForm({
+    defaultValues: { password: "", confirm: "" },
+    onSubmit: async ({ value }) => {
+      await api.post("/auth/password/reset", { token, password: value.password })
+      setDone(true)
+    },
+  })
+  const changing = useSelector(form.store, (state) => state.isSubmitting)
 
   if (!ready) return <SkeletonLines lines={3} label="Loading…" />
   if (!token || invalid) {
     return (
       <InvalidLink title="Can’t reset the password">
-        <Link href="/forgot-password" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
+        <Link to="/forgot-password" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
           Request a new link
           <BarTrail />
         </Link>
@@ -242,7 +249,7 @@ export function ResetPasswordScreen() {
     return (
       <div className={styles.form}>
         <AuthHeading title="Password changed" lead="Other sessions were signed out. Sign in with your new password." />
-        <Link href="/login" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
+        <Link to="/login" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
           Sign in
           <BarTrail />
         </Link>
@@ -255,34 +262,36 @@ export function ResetPasswordScreen() {
       className={styles.form}
       onSubmit={async (event) => {
         event.preventDefault()
-        setErrors({})
         setError(null)
+        const { password, confirm } = form.state.values
         if (password !== confirm) {
-          setErrors({ confirm: "The passwords don’t match." })
+          showFieldErrors(form, { confirm: "The passwords don’t match." })
           return
         }
-        setChangingPassword(true)
         try {
-          await api.post("/auth/password/reset", { token, password })
-          setDone(true)
+          await submitDialog(form, { errorsFor: (caught) => ({ password: fieldErrors(caught).password }) })
         } catch (caught) {
           if (caught instanceof ApiError && caught.reason === "token_invalid") setInvalid(true)
-          const byField = fieldErrors(caught)
-          setErrors(byField)
-          if (!byField.password) setError(errorMessage(caught))
-        } finally {
-          setChangingPassword(false)
+          setError(errorMessage(caught))
         }
       }}
     >
       <AuthHeading title="Choose a new password" />
       <FieldGroup>
-        <FormField label="New password" description="At least 12 characters." error={errors.password}>
-          <PasswordInput name="new-password" autoComplete="new-password" required minLength={12} value={password} onValueChange={(value: string) => setPassword(value)} />
-        </FormField>
-        <FormField label="Confirm new password" error={errors.confirm}>
-          <PasswordInput name="confirm-password" autoComplete="new-password" required value={confirm} onValueChange={(value: string) => setConfirm(value)} />
-        </FormField>
+        <form.AppField name="password">
+          {(field) => (
+            <field.Box label="New password" description="At least 12 characters.">
+              <PasswordInput name="new-password" autoComplete="new-password" required minLength={12} value={field.state.value} onValueChange={(value: string) => field.handleChange(value)} />
+            </field.Box>
+          )}
+        </form.AppField>
+        <form.AppField name="confirm">
+          {(field) => (
+            <field.Box label="Confirm new password">
+              <PasswordInput name="confirm-password" autoComplete="new-password" required value={field.state.value} onValueChange={(value: string) => field.handleChange(value)} />
+            </field.Box>
+          )}
+        </form.AppField>
       </FieldGroup>
       <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={changing}>
         Change password
@@ -319,7 +328,7 @@ export function VerifyEmailScreen() {
     return (
       <div className={styles.form}>
         <AuthHeading title="Email verified" lead={signedIn ? "You’re all set." : "Sign in to continue."} />
-        <Link href={signedIn ? DEFAULT_ROUTE : "/login"} className={buttonClass({ variant: "primary", size: "lg", block: true })}>
+        <Link to={signedIn ? DEFAULT_ROUTE : "/login"} className={buttonClass({ variant: "primary", size: "lg", block: true })}>
           {signedIn ? "Go to Projects" : "Sign in"}
           <BarTrail />
         </Link>
@@ -343,27 +352,27 @@ export function VerifyEmailScreen() {
 }
 
 function ResendVerification() {
-  const [email, setEmail] = useState("")
   const [sent, setSent] = useState(false)
-  const [sending, setSending] = useState(false)
+  const form = useAppForm({
+    defaultValues: { email: "" },
+    onSubmit: async ({ value }) => {
+      await api.post("/auth/email/resend", { email: value.email.trim() })
+      setSent(true)
+    },
+  })
+  const sending = useSelector(form.store, (state) => state.isSubmitting)
   if (sent) return <p className={styles.message}>If that address has an account waiting for verification, we sent a new link.</p>
   return (
     <form
       onSubmit={async (event) => {
         event.preventDefault()
-        setSending(true)
-        try {
-          await api.post("/auth/email/resend", { email: email.trim() })
-          setSent(true)
-        } finally {
-          setSending(false)
-        }
+        await sendForm(form)
       }}
     >
       <FieldGroup>
-        <FormField label="Email">
-          <TextInput type="email" name="email" autoComplete="email" spellCheck={false} autoCapitalize="off" inputSize="lg" required value={email} onValueChange={(value: string) => setEmail(value)} />
-        </FormField>
+        <form.AppField name="email">
+          {(field) => <field.Text label="Email" type="email" name="email" autoComplete="email" spellCheck={false} autoCapitalize="off" inputSize="lg" required />}
+        </form.AppField>
       </FieldGroup>
       <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={sending}>
         Send a new link
@@ -374,7 +383,7 @@ function ResendVerification() {
 }
 
 export function InviteScreen() {
-  const router = useRouter()
+  const navigate = useNavigate()
   const { state } = useSession()
   const { fragment, ready } = useLocationParams()
   const [error, setError] = useState<string | null>(null)
@@ -398,11 +407,11 @@ export function InviteScreen() {
       <div className={styles.form}>
         <AuthHeading title="You’re invited to Kubeify" lead="Create an account with the email address the invite was sent to, or sign in if you already have one." />
         <div className={styles.actions}>
-          <Link href={"/signup?invite=1" as Route} className={buttonClass({ variant: "primary", size: "lg", block: true })}>
+          <Link to="/signup" search={{ invite: "1" }} className={buttonClass({ variant: "primary", size: "lg", block: true })}>
             Create account
             <BarTrail />
           </Link>
-          <Link href={"/login?return_to=%2Finvite" as Route} className={buttonClass({ size: "lg", block: true })}>
+          <Link to="/login" search={{ return_to: "/invite" }} className={buttonClass({ size: "lg", block: true })}>
             Sign in
             <BarTrail />
           </Link>
@@ -423,7 +432,7 @@ export function InviteScreen() {
           try {
             await api.post("/me/invites/accept", { token })
             clearPendingInvite()
-            router.replace(DEFAULT_ROUTE)
+            navigate({ to: DEFAULT_ROUTE, replace: true })
           } catch (caught) {
             if (caught instanceof ApiError && caught.reason === "token_invalid") setInvalid(true)
             setError(errorMessage(caught))

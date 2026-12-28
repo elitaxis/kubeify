@@ -1,7 +1,5 @@
-"use client"
-
-import Link from "next/link"
 import type { ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { BaseCommands } from "@/components/command/base-commands"
 import { CommandPalette, CommandPaletteTrigger } from "@/components/command/command-palette"
 import { CommandRegistryProvider } from "@/components/command/registry"
@@ -42,7 +40,7 @@ export function AppShell({ children, workspace, commands }: { children: ReactNod
                   {workspace ? (
                     <WorkspaceSwitcher org={workspace.org} orgs={orgOptions(workspace)} currentId={workspace.currentOrgId} onSelect={workspace.onSelectOrg} />
                   ) : (
-                    <Link href={HOME_ROUTE} className={styles.org} aria-label="Kubeify" translate="no">
+                    <Link to={HOME_ROUTE} className={styles.org} aria-label="Kubeify" translate="no">
                       <BrandMark />
                       <span className={`${styles.orgName} ${styles.railText}`} aria-hidden="true">
                         Kubeify
@@ -59,11 +57,11 @@ export function AppShell({ children, workspace, commands }: { children: ReactNod
                   </div>
                 </aside>
                 <header className={styles.topbar} data-shell-chrome="">
-                  <Link href={HOME_ROUTE} className={styles.phoneMark} aria-label={workspace?.org ?? "Kubeify"} translate="no">
+                  <Link to={HOME_ROUTE} className={styles.phoneMark} aria-label={workspace?.org ?? "Kubeify"} translate="no">
                     <BrandMark />
                   </Link>
                   <div className={styles.crumbRow}>
-                    <Link href={HOME_ROUTE} className={styles.orgCrumb} translate="no">
+                    <Link to={HOME_ROUTE} className={styles.orgCrumb} translate="no">
                       {workspace?.org ?? "Kubeify"}
                     </Link>
                     <div ref={startSlot} className={styles.slotStart} />

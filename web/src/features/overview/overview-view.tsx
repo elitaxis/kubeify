@@ -1,8 +1,5 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
 import type { ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import type { AttentionEntry } from "@/components/shell/attention"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { Section } from "@/components/ui/section"
@@ -10,10 +7,11 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, StatusDot, type Tone } from "@/components/ui/status"
 import { backupRoutes, backupStatus, type Backup } from "@/features/backups/model"
 import { projectStatus } from "@/features/projects/projects-screen"
-import { serverHref, ServersTable } from "@/features/servers/servers-table"
+import { serverLink, ServersTable } from "@/features/servers/servers-table"
 import { LoadError } from "@/features/shared/load-error"
 import type { Project, Server } from "@/lib/api/types"
 import { formatRelative, plural } from "@/lib/format"
+import { linkTo, type AppLink } from "@/lib/links"
 import { hasApps, NextStep } from "./next-step"
 import styles from "./overview.module.css"
 
@@ -52,14 +50,14 @@ export interface OverviewViewProps {
   nextStepReady?: boolean
   needsServer?: boolean
   onNewProject?: () => void
-  addServerHref?: Route
+  addServerLink?: AppLink
   canAddApps?: boolean
 }
 
 const PROJECT_ROWS = 8
 const LIST_ROWS = 6
 
-function Figure({ value, label, tone, href }: { value: string; label: string; tone?: Tone; href?: Route }) {
+function Figure({ value, label, tone, link }: { value: string; label: string; tone?: Tone; link?: AppLink }) {
   const body = (
     <>
       <span className={styles.figureValue}>
@@ -69,8 +67,8 @@ function Figure({ value, label, tone, href }: { value: string; label: string; to
       <span className={styles.figureLabel}>{label}</span>
     </>
   )
-  return href ? (
-    <Link href={href} className={styles.figure}>
+  return link ? (
+    <Link {...link} className={styles.figure}>
       {body}
     </Link>
   ) : (
@@ -122,7 +120,7 @@ export function AttentionList({ entries, now, loading = false }: { entries: read
     <ul className={styles.list} data-attention-list="">
       {entries.map((entry) => (
         <li key={entry.id}>
-          <Link href={entry.href} className={styles.row} data-tone={entry.tone}>
+          <Link {...entry.link} className={styles.row} data-tone={entry.tone}>
             <StatusDot tone={entry.tone} className={styles.rowDot} />
             <span className={styles.rowText}>
               <span className={styles.rowTitle}>{entry.title}</span>
@@ -137,7 +135,7 @@ export function AttentionList({ entries, now, loading = false }: { entries: read
   )
 }
 
-function Line({ tone, children, href, time }: { tone: Tone; children: ReactNode; href?: Route; time?: string }) {
+function Line({ tone, children, link, time }: { tone: Tone; children: ReactNode; link?: AppLink; time?: string }) {
   const body = (
     <>
       <StatusDot tone={tone} className={styles.rowDot} />
@@ -145,7 +143,7 @@ function Line({ tone, children, href, time }: { tone: Tone; children: ReactNode;
       {time ? <span className={styles.rowTime}>{time}</span> : null}
     </>
   )
-  return <li>{href ? <Link href={href} className={styles.row}>{body}</Link> : <div className={styles.row}>{body}</div>}</li>
+  return <li>{link ? <Link {...link} className={styles.row}>{body}</Link> : <div className={styles.row}>{body}</div>}</li>
 }
 
 // The org at a glance: counts, what needs attention, then each area with a link to its page. Everything links. Until
@@ -164,7 +162,7 @@ export function OverviewView({
   nextStepReady = true,
   needsServer,
   onNewProject,
-  addServerHref,
+  addServerLink,
   canAddApps,
 }: OverviewViewProps) {
   const sum = projects ? totals(projects) : null
@@ -191,20 +189,20 @@ export function OverviewView({
 
   return (
     <div className={styles.page}>
-      <NextStep projects={nextStepReady ? projects : undefined} servers={servers} needsServer={needsServer} onNewProject={onNewProject} addServerHref={addServerHref} canAddApps={canAddApps} />
+      <NextStep projects={nextStepReady ? projects : undefined} servers={servers} needsServer={needsServer} onNewProject={onNewProject} addServerLink={addServerLink} canAddApps={canAddApps} />
 
       {started ? (
         <div className={styles.figures} role="group" aria-label="At a glance">
-          <Figure value={sum ? String(projects?.length ?? 0) : "—"} label={sum ? `${projects?.length === 1 ? "project" : "projects"}, ${plural(sum.resources, "resource")}` : "projects"} href={"/projects" as Route} />
-          <Figure value={sum ? String(sum.running) : "—"} label="running" tone={sum && sum.running > 0 ? "success" : undefined} href={"/projects" as Route} />
+          <Figure value={sum ? String(projects?.length ?? 0) : "—"} label={sum ? `${projects?.length === 1 ? "project" : "projects"}, ${plural(sum.resources, "resource")}` : "projects"} link={linkTo({ to: "/projects" })} />
+          <Figure value={sum ? String(sum.running) : "—"} label="running" tone={sum && sum.running > 0 ? "success" : undefined} link={linkTo({ to: "/projects" })} />
           <Figure
             value={sum ? String(sum.failing + sum.degraded) : "—"}
             label={sum && sum.deploying ? `not working, ${sum.deploying} deploying` : "not working"}
             tone={sum ? (sum.failing ? "danger" : sum.degraded ? "warning" : undefined) : undefined}
-            href={"/projects" as Route}
+            link={linkTo({ to: "/projects" })}
           />
           {servers !== null ? (
-            <Figure value={servers ? `${online}/${servers.length}` : "—"} label="servers online" tone={servers && servers.length > online ? "danger" : undefined} href={"/servers" as Route} />
+            <Figure value={servers ? `${online}/${servers.length}` : "—"} label="servers online" tone={servers && servers.length > online ? "danger" : undefined} link={linkTo({ to: "/servers" })} />
           ) : null}
           <Figure value={attentionKnown ? String(attention.length) : "—"} label={`${attention.length === 1 ? "needs" : "need"} attention${problems ? `, ${problems} failing` : ""}`} tone={problems ? "danger" : attention.length ? "warning" : undefined} />
         </div>
@@ -220,7 +218,7 @@ export function OverviewView({
             id="projects"
             title="Projects"
             actions={
-              <Link href={"/projects" as Route} className="link muted">
+              <Link to="/projects" className="link muted">
                 All projects
               </Link>
             }
@@ -233,7 +231,7 @@ export function OverviewView({
                 columns={projectColumns}
                 rows={[...(projects ?? [])].sort(byAttention).slice(0, PROJECT_ROWS)}
                 rowKey={(row) => row.id}
-                rowHref={(row) => `/projects/${row.id}` as Route}
+                rowLink={(row) => linkTo({ to: "/projects/$projectId", params: { projectId: row.id } })}
                 loading={projects === undefined}
                 empty="Projects will appear here once one is created."
                 dense
@@ -278,7 +276,7 @@ export function OverviewView({
               title="Backups"
               description={backupProblems.length ? `${backupProblems.length} ${backupProblems.length === 1 ? "needs" : "need"} attention` : undefined}
               actions={
-                <Link href={backupRoutes.overview} className="link muted">
+                <Link {...backupRoutes.overview} className="link muted">
                   All backups
                 </Link>
               }
@@ -294,7 +292,7 @@ export function OverviewView({
                   {backups.slice(0, LIST_ROWS).map((backup) => {
                     const status = backupStatus(backup)
                     return (
-                      <Line key={backup.id} tone={status.tone} href={backupRoutes.backup(backup.id)} time={now ? formatRelative(backup.finished_at ?? backup.created_at, now) : undefined}>
+                      <Line key={backup.id} tone={status.tone} link={backupRoutes.backup(backup.id)} time={now ? formatRelative(backup.finished_at ?? backup.created_at, now) : undefined}>
                         <span className={styles.rowTitle}>
                           <span translate="no">{backup.resource_name}</span>
                         </span>
@@ -314,7 +312,7 @@ export function OverviewView({
           id="servers"
           title="Servers"
           actions={
-            <Link href={"/servers" as Route} className="link muted">
+            <Link to="/servers" className="link muted">
               All servers
             </Link>
           }
@@ -322,7 +320,7 @@ export function OverviewView({
           {failures.servers ? (
             <LoadError {...failures.servers} what="servers" />
           ) : (
-            <ServersTable servers={servers ?? []} loading={servers === undefined} now={now} empty="Servers will appear here once one is added." hrefFor={serverHref} />
+            <ServersTable servers={servers ?? []} loading={servers === undefined} now={now} empty="Servers will appear here once one is added." linkFor={serverLink} />
           )}
         </Section>
       ) : null}
@@ -331,7 +329,7 @@ export function OverviewView({
         <Section id="maintenance" title="Updates and HTTPS certificates">
           <ul className={styles.list} aria-label="Updates and HTTPS certificates">
             {version ? (
-              <Line tone={release ? "warning" : attentionKnown ? "success" : "idle"} href={instanceUpdates ? ("/settings/instance/updates" as Route) : undefined}>
+              <Line tone={release ? "warning" : attentionKnown ? "success" : "idle"} link={instanceUpdates ? linkTo({ to: "/settings/instance/updates" }) : undefined}>
                 <span className={styles.rowTitle}>
                   <span translate="no">Kubeify {version}</span>
                 </span>
@@ -339,23 +337,23 @@ export function OverviewView({
               </Line>
             ) : null}
             {showHostsFine ? (
-              <Line tone="success" href={"/servers" as Route}>
+              <Line tone="success" link={linkTo({ to: "/servers" })}>
                 <span className={styles.rowTitle}>No security updates waiting or restarts needed</span>
               </Line>
             ) : null}
             {hostUpdates.map((entry) => (
-              <Line key={entry.id} tone={entry.tone} href={entry.href}>
+              <Line key={entry.id} tone={entry.tone} link={entry.link}>
                 <span className={styles.rowTitle}>{entry.title}</span>
                 {entry.detail ? <span className={styles.rowDetail}>{entry.detail}</span> : null}
               </Line>
             ))}
             {showCertificatesFine ? (
-              <Line tone="success" href={"/settings/certificates" as Route}>
+              <Line tone="success" link={linkTo({ to: "/settings/certificates" })}>
                 <span className={styles.rowTitle}>No HTTPS certificates expiring or failing</span>
               </Line>
             ) : null}
             {certificates.map((entry) => (
-              <Line key={entry.id} tone={entry.tone} href={entry.href} time={entry.at && now ? formatRelative(entry.at, now) : undefined}>
+              <Line key={entry.id} tone={entry.tone} link={entry.link} time={entry.at && now ? formatRelative(entry.at, now) : undefined}>
                 <span className={styles.rowTitle}>{entry.title}</span>
                 {entry.detail ? <span className={styles.rowDetail}>{entry.detail}</span> : null}
               </Line>

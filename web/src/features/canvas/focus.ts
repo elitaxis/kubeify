@@ -1,5 +1,3 @@
-"use client"
-
 import type { RefObject } from "react"
 
 // Focus that has to wait for something to render: the panel heading after opening (the panel loads its

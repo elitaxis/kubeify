@@ -1,6 +1,3 @@
-"use client"
-
-import type { Route } from "next"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/ui/data-table"
@@ -14,9 +11,10 @@ import { SettingsBody } from "@/features/settings/settings-body"
 import { api } from "@/lib/api"
 import type { RotateKeysResponse } from "@/lib/api/types"
 import styles from "@/features/shared/screens.module.css"
+import { linkTo } from "@/lib/links"
 import instanceStyles from "./instance.module.css"
 
-const trail = [{ label: "Settings", href: "/settings" as Route }]
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
 
 export function KeysScreen() {
   const [confirming, setConfirming] = useState(false)

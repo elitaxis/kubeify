@@ -1,14 +1,14 @@
-"use client"
-
-import { useMemo, useState } from "react"
 import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
+import { useSelector } from "@tanstack/react-form"
+import { useMemo, useState } from "react"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { ComboInput } from "@/components/ui/combobox"
 import { Disclosure } from "@/components/ui/disclosure"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
-import { CheckboxField, FormField, NumberField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { CheckboxField, FormField, NumberField, Segmented, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
@@ -250,10 +250,11 @@ interface ScheduleForm {
   scheduled: boolean
   schedule: string
   timezone: string
-  destinationIds: string[]
+  destination_ids: string[]
   retention: Retention
-  restoreTest: boolean
-  missedMinutes: number | null
+  restore_test: boolean
+  // In minutes here.
+  missed_after_seconds: number | null
   enabled: boolean
 }
 
@@ -268,10 +269,10 @@ function initialForm(resource: Resource, policy: Policy | null, destinations: re
       scheduled: policy.schedule !== null && policy.schedule !== undefined,
       schedule: policy.schedule ?? "0 3 * * *",
       timezone: policy.timezone,
-      destinationIds: [...policy.destination_ids],
+      destination_ids: [...policy.destination_ids],
       retention: { ...policy.retention },
-      restoreTest: policy.restore_test,
-      missedMinutes: Math.round(policy.missed_after_seconds / 60),
+      restore_test: policy.restore_test,
+      missed_after_seconds: Math.round(policy.missed_after_seconds / 60),
       enabled: policy.enabled,
     }
   }
@@ -283,10 +284,10 @@ function initialForm(resource: Resource, policy: Policy | null, destinations: re
     scheduled: true,
     schedule: "0 3 * * *",
     timezone: "UTC",
-    destinationIds: destinations.length === 1 ? [destinations[0]!.id] : [],
+    destination_ids: destinations.length === 1 ? [destinations[0]!.id] : [],
     retention: { ...defaultRetention },
-    restoreTest: false,
-    missedMinutes: 60,
+    restore_test: false,
+    missed_after_seconds: 60,
     enabled: true,
   }
 }
@@ -301,11 +302,11 @@ export function scheduleProblems(form: ScheduleForm, resource: Resource): FieldE
   }
   if (!form.timezone) out.timezone = "Choose a time zone."
   if (form.source === "volume" && resource.kind !== "volume" && !form.volume) out.volume = "Choose the storage volume to back up."
-  if (form.method === "archive" && form.destinationIds.length === 0) out.destination_ids = "Choose at least one destination."
-  if (form.destinationIds.length > 10) out.destination_ids = "At most 10 destinations."
+  if (form.method === "archive" && form.destination_ids.length === 0) out.destination_ids = "Choose at least one destination."
+  if (form.destination_ids.length > 10) out.destination_ids = "At most 10 destinations."
   const retention = retentionProblem(form.retention)
   for (const [key, message] of Object.entries(retention)) out[`retention/${key}`] = message
-  if (form.missedMinutes === null || form.missedMinutes < 1 || form.missedMinutes > 1440) out.missed_after_seconds = "Enter 1 to 1440 minutes."
+  if (form.missed_after_seconds === null || form.missed_after_seconds < 1 || form.missed_after_seconds > 1440) out.missed_after_seconds = "Enter 1 to 1440 minutes."
   return out
 }
 
@@ -319,9 +320,9 @@ function requestFrom(form: ScheduleForm, resource: Resource): PolicyRequest {
     timezone: form.timezone,
     enabled: form.enabled,
     retention: form.retention,
-    restore_test: form.method === "archive" ? form.restoreTest : false,
-    missed_after_seconds: (form.missedMinutes ?? 60) * 60,
-    destination_ids: form.method === "archive" ? form.destinationIds : [],
+    restore_test: form.method === "archive" ? form.restore_test : false,
+    missed_after_seconds: (form.missed_after_seconds ?? 60) * 60,
+    destination_ids: form.method === "archive" ? form.destination_ids : [],
   }
 }
 
@@ -338,16 +339,35 @@ export function ScheduleDialog({
   kubernetes: boolean
   onClose: () => void
 }) {
-  const [form, setForm] = useState<ScheduleForm>(() => initialForm(resource, policy, destinations))
-  const [errors, setErrors] = useState<FieldErrors>({})
+  // Kept from when it opened: the schedule and the destinations behind the dialog are polled.
+  const [defaultValues] = useState(() => initialForm(resource, policy, destinations))
+  // The four counts are one field of the form; the server's errors name each.
+  const [retentionErrors, setRetentionErrors] = useState<FieldErrors>({})
+  const form = useAppForm({
+    defaultValues,
+    onSubmit: async ({ value }) => {
+      setRetentionErrors({})
+      try {
+        const body = requestFrom(value, resource)
+        if (policy) await api.patch(`/backup-policies/${policy.id}`, body)
+        else await api.post(`/resources/${resource.id}/backup-policies`, body)
+        announce(policy ? `Saved ${body.name}` : `Created ${body.name}`)
+        await invalidate(`/resources/${resource.id}/backup-policies`)
+      } catch (caught) {
+        setRetentionErrors(pathErrors(caught))
+        throw caught
+      }
+    },
+  })
+  const values = useSelector(form.store, (state) => state.values)
   const [touched, setTouched] = useState(false)
   const timezones = useTimeZones()
   const volumes = volumesOf(resource)
-  const set = <K extends keyof ScheduleForm>(key: K, value: ScheduleForm[K]) => setForm((current) => ({ ...current, [key]: value }))
-  const live = touched ? scheduleProblems(form, resource) : {}
-  const error = (key: string) => live[key] ?? errors[key]
-  const snapshot = form.source === "volume" && form.method === "snapshot"
-  const scheduleHint = form.scheduled && !cronProblem(form.schedule) ? `${describeCron(form.schedule)}, ${form.timezone}` : "Minute, hour, day, month, weekday. 0 3 * * * is every day at 03:00."
+  // Once submitted, what's wrong follows the typing.
+  const live: FieldErrors = touched ? scheduleProblems(values, resource) : {}
+  const missedInvalid = useSelector(form.store, (state) => Boolean(state.fieldMeta.missed_after_seconds?.errors.length))
+  const snapshot = values.source === "volume" && values.method === "snapshot"
+  const scheduleHint = values.scheduled && !cronProblem(values.schedule) ? `${describeCron(values.schedule)}, ${values.timezone}` : "Minute, hour, day, month, weekday. 0 3 * * * is every day at 03:00."
 
   return (
     <TaskDialog
@@ -357,122 +377,134 @@ export function ScheduleDialog({
       title={policy ? `Edit ${policy.name}` : `New schedule for ${resource.name}`}
       description={resource.kind === "database" ? "The database keeps running while it’s exported." : "The app keeps running while its files are copied, so the copy is as it would be after a sudden restart."}
       submitLabel={policy ? "Save schedule" : "Create schedule"}
-      onSubmit={async () => {
+      onSubmit={() => {
         setTouched(true)
-        const problems = scheduleProblems(form, resource)
-        if (Object.keys(problems).length) return false
-        setErrors({})
-        try {
-          const body = requestFrom(form, resource)
-          if (policy) await api.patch(`/backup-policies/${policy.id}`, body)
-          else await api.post(`/resources/${resource.id}/backup-policies`, body)
-          announce(policy ? `Saved ${body.name}` : `Created ${body.name}`)
-          await invalidate(`/resources/${resource.id}/backup-policies`)
-        } catch (caught) {
-          const byPath = pathErrors(caught)
-          setErrors(byPath)
-          if (Object.keys(byPath).length) return { refused: caught }
-          throw caught
-        }
+        if (Object.keys(scheduleProblems(values, resource)).length) return false
+        return submitDialog(form, { errorsFor: pathErrors })
       }}
     >
-      <FormField label="Name" error={error("name")}>
-        <TextInput value={form.name} onValueChange={(value: string) => set("name", value)} name="schedule-name" placeholder="nightly" autoFocus={!policy} />
-      </FormField>
+      <form.AppField name="name">{(field) => <field.Text label="Name" error={live.name} name="schedule-name" placeholder="nightly" autoFocus={!policy} />}</form.AppField>
 
       {resource.kind === "database" ? (
-        <FormField label="What to back up" description={form.source === "database" ? "An export made with the database’s own tool." : "A compressed copy of the database’s data folder."}>
-          <Segmented
-            aria-label="What to back up"
-            value={form.source}
-            disabled={Boolean(policy)}
-            onValueChange={(value) => {
-              set("source", value as SourceKind)
-              if (value === "database") set("method", "archive")
-            }}
-            options={[
-              { value: "database", label: "Database export" },
-              { value: "volume", label: "Copy of the files" },
-            ]}
-          />
-        </FormField>
+        <form.AppField name="source">
+          {(field) => (
+            <field.Box label="What to back up" description={values.source === "database" ? "An export made with the database’s own tool." : "A compressed copy of the database’s data folder."}>
+              <Segmented
+                aria-label="What to back up"
+                value={values.source}
+                disabled={Boolean(policy)}
+                onValueChange={(value) => {
+                  field.handleChange(value as SourceKind)
+                  if (value === "database") form.setFieldValue("method", "archive")
+                }}
+                options={[
+                  { value: "database", label: "Database export" },
+                  { value: "volume", label: "Copy of the files" },
+                ]}
+              />
+            </field.Box>
+          )}
+        </form.AppField>
       ) : resource.kind !== "volume" ? (
-        <FormField label="Storage volume" error={error("volume")} description="One of this app’s own storage volumes. Shared storage is backed up from its own page.">
-          <SelectInput options={volumes.map((name) => ({ value: name, label: name }))} value={form.volume} onValueChange={(value) => set("volume", value)} placeholder="Choose a storage volume" disabled={Boolean(policy)} />
-        </FormField>
+        <form.AppField name="volume">
+          {(field) => (
+            <field.Box label="Storage volume" error={live.volume} description="One of this app’s own storage volumes. Shared storage is backed up from its own page.">
+              <SelectInput options={volumes.map((name) => ({ value: name, label: name }))} value={values.volume} onValueChange={(value) => field.handleChange(value)} placeholder="Choose a storage volume" disabled={Boolean(policy)} />
+            </field.Box>
+          )}
+        </form.AppField>
       ) : null}
 
-      {form.source === "volume" && kubernetes ? (
-        <FormField label="Method" error={error("method")} description={snapshot ? SNAPSHOT_NOTE : "Compressed, encrypted and written to your destinations."}>
-          <Segmented
-            aria-label="Method"
-            value={form.method}
-            onValueChange={(value) => set("method", value as BackupMethod)}
-            options={[
-              { value: "archive", label: "Copy of the files" },
-              { value: "snapshot", label: "Cluster snapshot" },
-            ]}
-          />
-        </FormField>
+      {values.source === "volume" && kubernetes ? (
+        <form.AppField name="method">
+          {(field) => (
+            <field.Segments
+              label="Method"
+              description={snapshot ? SNAPSHOT_NOTE : "Compressed, encrypted and written to your destinations."}
+              options={[
+                { value: "archive", label: "Copy of the files" },
+                { value: "snapshot", label: "Cluster snapshot" },
+              ]}
+            />
+          )}
+        </form.AppField>
       ) : null}
 
-      <SwitchField label="Run on a schedule" description={form.scheduled ? undefined : "Runs only when someone starts it."} checked={form.scheduled} onCheckedChange={(checked: boolean) => set("scheduled", checked)} />
-      {form.scheduled ? (
+      <form.AppField name="scheduled">{(field) => <field.Switch label="Run on a schedule" description={values.scheduled ? undefined : "Runs only when someone starts it."} />}</form.AppField>
+      {values.scheduled ? (
         <div className={styles.formRow}>
-          <FormField label="Schedule" description={scheduleHint} error={error("schedule")}>
-            <TextInput mono value={form.schedule} onValueChange={(value: string) => set("schedule", value)} placeholder="0 3 * * *" spellCheck={false} name="schedule-cron" />
-          </FormField>
-          <FormField label="Time zone" error={error("timezone")}>
-            <ComboInput options={timezones} value={form.timezone} onValueChange={(value) => set("timezone", value ?? "UTC")} placeholder="UTC" />
-          </FormField>
+          <form.AppField name="schedule">
+            {(field) => <field.Text label="Schedule" description={scheduleHint} error={live.schedule} mono placeholder="0 3 * * *" spellCheck={false} name="schedule-cron" />}
+          </form.AppField>
+          <form.AppField name="timezone">
+            {(field) => (
+              <field.Box label="Time zone" error={live.timezone}>
+                <ComboInput options={timezones} value={values.timezone} onValueChange={(value) => field.handleChange(value ?? "UTC")} placeholder="UTC" />
+              </field.Box>
+            )}
+          </form.AppField>
         </div>
       ) : null}
 
       {snapshot ? null : (
-        <fieldset className={styles.fieldset}>
-          <legend className={styles.legend}>Destinations</legend>
-          {destinations.length === 0 ? (
-            <Notice tone="warning" title="No destination yet.">
-              Add one under Backups → Destinations first.
-            </Notice>
-          ) : (
-            <div className={styles.checks}>
-              {destinations.map((destination) => {
-                const test = lastTest(destination)
-                return (
-                  <CheckboxField
-                    key={destination.id}
-                    label={destination.name}
-                    description={`${test.label}${test.detail ? `, ${test.detail.toLowerCase()}` : ""}`}
-                    checked={form.destinationIds.includes(destination.id)}
-                    onCheckedChange={(checked) => set("destinationIds", checked ? [...form.destinationIds, destination.id] : form.destinationIds.filter((id) => id !== destination.id))}
-                  />
-                )
-              })}
-            </div>
-          )}
-          {error("destination_ids") ? (
-            <p className={formStyles.error} role="alert">
-              {error("destination_ids")}
-            </p>
-          ) : null}
-        </fieldset>
+        <form.AppField name="destination_ids">
+          {(field) => {
+            const problem = field.state.meta.errors[0] ?? live.destination_ids
+            return (
+              <fieldset className={styles.fieldset}>
+                <legend className={styles.legend}>Destinations</legend>
+                {destinations.length === 0 ? (
+                  <Notice tone="warning" title="No destination yet.">
+                    Add one under Backups → Destinations first.
+                  </Notice>
+                ) : (
+                  <div className={styles.checks}>
+                    {destinations.map((destination) => {
+                      const test = lastTest(destination)
+                      return (
+                        <CheckboxField
+                          key={destination.id}
+                          label={destination.name}
+                          description={`${test.label}${test.detail ? `, ${test.detail.toLowerCase()}` : ""}`}
+                          checked={field.state.value.includes(destination.id)}
+                          onCheckedChange={(checked) => field.handleChange((ids) => (checked ? [...ids, destination.id] : ids.filter((id) => id !== destination.id)))}
+                        />
+                      )
+                    })}
+                  </div>
+                )}
+                {problem ? (
+                  <p className={formStyles.error} role="alert">
+                    {problem}
+                  </p>
+                ) : null}
+              </fieldset>
+            )
+          }}
+        </form.AppField>
       )}
 
-      <RetentionFields value={form.retention} onChange={(retention) => set("retention", retention)} errors={{ ...errors, ...live }} />
+      <RetentionFields value={values.retention} onChange={(retention) => form.setFieldValue("retention", retention)} errors={{ ...retentionErrors, ...live }} />
 
-      <Disclosure title="More options" summary={form.restoreTest ? "Tests every backup" : undefined} defaultOpen={form.restoreTest} invalid={Boolean(error("missed_after_seconds"))}>
+      <Disclosure title="More options" summary={values.restore_test ? "Tests every backup" : undefined} defaultOpen={values.restore_test} invalid={missedInvalid || Boolean(live.missed_after_seconds)}>
         {snapshot ? null : (
-          <SwitchField
-            label="Test every backup"
-            description="Restores each backup into a temporary copy to check that it opens. Uses extra server resources."
-            checked={form.restoreTest}
-            onCheckedChange={(checked: boolean) => set("restoreTest", checked)}
-          />
+          <form.AppField name="restore_test">
+            {(field) => <field.Switch label="Test every backup" description="Restores each backup into a temporary copy to check that it opens. Uses extra server resources." />}
+          </form.AppField>
         )}
-        <FormField label="Report as missed after" error={error("missed_after_seconds")} description="If a backup hasn’t started by then, it’s recorded as missed.">
-          <NumberField unit="minutes" value={form.missedMinutes} onValueChange={(value: number | null) => set("missedMinutes", value)} min={1} max={1440} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-        </FormField>
+        <form.AppField name="missed_after_seconds">
+          {(field) => (
+            <field.Number
+              label="Report as missed after"
+              error={live.missed_after_seconds}
+              description="If a backup hasn’t started by then, it’s recorded as missed."
+              unit="minutes"
+              min={1}
+              max={1440}
+              format={{ useGrouping: false, maximumFractionDigits: 0 }}
+            />
+          )}
+        </form.AppField>
       </Disclosure>
     </TaskDialog>
   )

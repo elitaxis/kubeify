@@ -1,5 +1,3 @@
-"use client"
-
 import type { DeployOrigin } from "@/lib/api/types"
 import { githubCommitUrl } from "@/features/deploy-controls/model"
 

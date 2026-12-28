@@ -1,5 +1,3 @@
-"use client"
-
 import type { ReactNode } from "react"
 import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"

@@ -1,5 +1,3 @@
-"use client"
-
 import { CheckboxField } from "@/components/ui/forms"
 import type { CatalogueView, EventKindView } from "@/lib/api/types"
 import { groupName, kindName } from "./model"

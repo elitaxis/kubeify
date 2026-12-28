@@ -1,12 +1,9 @@
-"use client"
-
 import { Box, Clock, Cog, Database, FolderOpen, GitBranch, HardDrive, LogOut, Plus, Server as ServerIcon, Settings2, ShieldCheck, UserRound, type LucideIcon } from "lucide-react"
-import type { Route } from "next"
 import { useMemo, useState, type ReactNode } from "react"
 import { CatalogCommands, usePaletteOpen, useRegisterCommands, type PaletteCommand, type PaletteGroup } from "@/components/command/registry"
 import { useAttention } from "@/features/attention/use-attention"
 import { useBackupCommands } from "@/features/backups/commands"
-import { approvalsHref } from "@/features/deploy-controls/model"
+import { approvalsLink } from "@/features/deploy-controls/model"
 import { useActionableCount } from "@/features/deploy-controls/requests"
 import { requestAddServer } from "@/features/servers/add-intent"
 import { accountNav, instanceSettings, orgSettings, visibleItems } from "@/features/settings/nav"
@@ -15,6 +12,7 @@ import { useApi, useApiMany } from "@/lib/data"
 import { initials } from "@/lib/format"
 import { useSession, useSignedInUser } from "@/lib/session"
 import { useWorkspace } from "@/lib/workspace"
+import { linkTo, type AppLink, type StaticPath } from "@/lib/links"
 import { AppShell } from "./app-shell"
 import type { Workspace } from "./workspace"
 
@@ -44,7 +42,7 @@ function useResourceCommands(projects: readonly Project[]): PaletteGroup | null 
         id: `resource:${resource.id}`,
         label: resource.name,
         hint: `${project.name} · ${environment.name}`,
-        href: `/projects/${project.id}?${new URLSearchParams({ environment: environment.slug, resource: resource.slug }).toString()}` as Route,
+        link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id }, search: { environment: environment.slug, resource: resource.slug } }),
         icon: kindIcons[resource.kind],
         keywords: [resource.slug, resource.kind, project.slug],
         // On its own canvas the page registers "open:<id>", which opens the panel in place.
@@ -74,7 +72,7 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
                 kind: "link" as const,
                 id: `server:${server.id}`,
                 label: server.name,
-                href: `/servers/${server.id}` as Route,
+                link: linkTo({ to: "/servers/$serverId", params: { serverId: server.id } }),
                 icon: ServerIcon,
                 keywords: [server.hostname, ...Object.entries(server.labels).map(([key, value]) => `${key}=${value}`)],
               })),
@@ -86,9 +84,9 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
                       label: "Add server",
                       icon: Plus,
                       keywords: ["join", "connect", "new server"],
-                      run: ({ navigate }: { navigate: (href: Route) => void }) => {
+                      run: ({ navigate }: { navigate: (link: AppLink) => void }) => {
                         requestAddServer()
-                        navigate("/servers" as Route)
+                        navigate({ to: "/servers" })
                       },
                     },
                   ]
@@ -110,7 +108,7 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
               kind: "link",
               id: `project:${project.id}`,
               label: project.name,
-              href: `/projects/${project.id}` as Route,
+              link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }),
               icon: FolderOpen,
               keywords: [project.slug],
             })),
@@ -126,9 +124,9 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
       label: "Deploys",
       order: 12,
       commands: [
-        { kind: "link" as const, id: "approvals", label: "Approvals", href: approvalsHref, icon: ShieldCheck, keywords: ["approve", "reject", "inbox", "deploy requests", "protected", "waiting"] },
+        { kind: "link" as const, id: "approvals", label: "Approvals", link: approvalsLink, icon: ShieldCheck, keywords: ["approve", "reject", "inbox", "deploy requests", "protected", "waiting"] },
         ...(permissions.can("provider:manage")
-          ? [{ kind: "link" as const, id: "github:connect", label: "Connect GitHub", href: "/settings/integrations/github" as Route, icon: GitBranch, keywords: ["github app", "integration", "push to deploy"] }]
+          ? [{ kind: "link" as const, id: "github:connect", label: "Connect GitHub", link: linkTo({ to: "/settings/integrations/github" }), icon: GitBranch, keywords: ["github app", "integration", "push to deploy"] }]
           : []),
       ],
     }),
@@ -140,16 +138,16 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
   const settingsGroup = useMemo<PaletteGroup>(() => {
     const org = visibleItems(orgSettings.items, permissions.can).flatMap((item) => item.tabs ?? [item])
     // A page's first tab is the page itself; its other tabs are commands of their own.
-    const instance = instanceAdmin ? instanceSettings.items.flatMap((item) => [item, ...(item.tabs ?? []).filter((tab) => tab.href !== item.href)]) : []
-    const command = (href: Route, label: string, keywords?: string[]) => ({ kind: "link" as const, id: `settings:${href}`, label, href, icon: Settings2, keywords })
+    const instance = instanceAdmin ? instanceSettings.items.flatMap((item) => [item, ...(item.tabs ?? []).filter((tab) => tab.to !== item.to)]) : []
+    const command = (to: StaticPath, label: string, keywords?: string[]) => ({ kind: "link" as const, id: `settings:${to}`, label, link: linkTo({ to }), icon: Settings2, keywords })
     return {
       id: "settings",
       label: "Settings",
       order: 20,
       commands: [
-        ...org.map((item) => command(item.href, item.href === "/settings" ? "Settings overview" : item.label, item.keywords)),
-        command("/settings/org" as Route, "Organization", ["rename", "delete organization", "general", "name", "short name"]),
-        ...instance.map((item) => command(item.href, item.label === "Overview" ? "Kubeify" : `Kubeify: ${item.label}`, item.keywords)),
+        ...org.map((item) => command(item.to, item.to === "/settings" ? "Settings overview" : item.label, item.keywords)),
+        command("/settings/org", "Organization", ["rename", "delete organization", "general", "name", "short name"]),
+        ...instance.map((item) => command(item.to, item.label === "Overview" ? "Kubeify" : `Kubeify: ${item.label}`, item.keywords)),
       ],
     }
   }, [instanceAdmin, permissions])
@@ -162,9 +160,9 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
       commands: [
         ...accountNav.items.map((item) => ({
           kind: "link" as const,
-          id: `account:${item.href}`,
-          label: item.href === "/account" ? "Account profile" : item.label,
-          href: item.href,
+          id: `account:${item.to}`,
+          label: item.to === "/account" ? "Account profile" : item.label,
+          link: linkTo({ to: item.to }),
           icon: UserRound,
           keywords: item.keywords,
         })),
@@ -204,11 +202,11 @@ export function LiveShell({ children }: { children: ReactNode }) {
       projects: projects.map((project) => ({
         id: project.id,
         name: project.name,
-        href: `/projects/${project.id}` as Route,
+        link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }),
         paths: [`/projects/${project.id}`],
       })),
       serverCount: servers.length > 0 ? servers.length : undefined,
-      approvals: { count: approvals, href: approvalsHref },
+      approvals: { count: approvals, link: approvalsLink },
       attention,
       account: { name: user.display_name || user.email, email: user.email, initials: initials(user.display_name, user.email) },
       version: version.data?.version,

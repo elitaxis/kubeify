@@ -40,7 +40,7 @@ and [`spec-coverage.md`](spec-coverage.md).
 | Component | Runs as | Role |
 |---|---|---|
 | `kubeify-server` | container (D5, D9) | REST + WebSocket API, authentication and RBAC, job queue workers, leader-elected schedulers and reconcilers, agent gRPC (enrollment, control, relay), ACME, the internal CA |
-| dashboard (`web/`) | static files in the server image | Next.js app built as a static export (`output: "export"`); pure frontend, calls `/api/v1` on the same origin, no business logic. `kubeify-server` serves it (below, "Dashboard"); releases up to 1.1 ran it as a separate Node.js container, `kubeify-web` |
+| dashboard (`web/`) | static files in the server image | TanStack Start app prerendered to static files; pure frontend, calls `/api/v1` on the same origin, no business logic. `kubeify-server` serves it (below, "Dashboard"); releases up to 1.1 ran it as a separate Node.js container, `kubeify-web` |
 | PostgreSQL 16+ | container (D10) or external | all persistent state, job queue, leader locks, event notifications |
 | Traefik | container | public entry on the control-plane host: dashboard/API routing, bootstrap port, join endpoint, panel domain; every server also runs its own `kubeify-edge` Traefik for app domains and published ports |
 | `kubeify-agent` | systemd, host (D5) | enrolls with a join token, keeps one outbound mTLS gRPC stream, reports host facts and metrics, and executes typed commands: Docker rollouts and builds, the edge router, mesh and host firewall, k3s, backups, host maintenance, its own updates |
@@ -48,8 +48,8 @@ and [`spec-coverage.md`](spec-coverage.md).
 
 ## Dashboard
 
-The web app (`web/`, Next.js) is built as a static export: one HTML page
-per route plus content-hashed assets (`web/out`), baked into the server
+The web app (`web/`, TanStack Start) is prerendered: one HTML page per
+route plus content-hashed assets (`web/out`), baked into the server
 image at `/usr/share/kubeify/web` (`server.web_root`). `kubeify-server`
 serves it for every path outside `/api` (`crates/server/src/http/ui.rs`), so
 no Node.js process runs in production:
@@ -57,18 +57,20 @@ no Node.js process runs in production:
 - **Routes with ids** (`/resources/<id>/logs`) are built once for the
   placeholder id `_`. A path segment with no file or directory of its own
   name falls back to the placeholder's (`/resources/_/logs.html`), static
-  names first, the way Next.js routes; the same mapping serves
-  client-navigation payloads (`.txt`). Pages read the real ids from the
-  address (`web/src/lib/route-params.ts`), not from the build's `params`.
-- `/` redirects to `/overview` ([n66](decisions.md#n66)); unknown paths get the export's `404.html`
+  names first, the way the app's router matches. The router reads the real
+  ids from the address. Pages behind sign-in are prerendered as their
+  loading placeholder, since only the browser knows the session.
+- `/` redirects to `/overview` ([n66](decisions.md#n66)); unknown paths get the build's `404.html`
   with status 404 (HTML, not problem+json); `/api/*` never falls back.
 - **Content-Security-Policy**: every page response gets a fresh nonce, added
   to each `<script>` and script preload as the page is served;
   `script-src 'self' 'nonce-…' 'strict-dynamic'`, no inline script without
   it and no `eval`, plus the rest of the policy (same-origin WebSockets,
   `frame-ancestors 'none'`, …) that the Node.js server used to set.
-- **Caching**: `/_next/static/` is `immutable` for a year, everything else
-  `no-cache`; text assets ship precompressed (`.br`/`.gz`), pages are
+- **Caching**: `/assets/` is `immutable` for a year, everything else
+  `no-cache`; a missing file there, or under `/_next/` (where builds up to
+  1.6 kept theirs, and where the installer's upgrade check asks), is a
+  plain-text 404; text assets ship precompressed (`.br`/`.gz`), pages are
   compressed on the way out.
 - **Upgrades from 1.1** (`kubeify install`/`update`, which run the new
   release's installer): Traefik keeps sending the dashboard to the old

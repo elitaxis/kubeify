@@ -1,5 +1,3 @@
-"use client"
-
 import { useWorkspace } from "@/lib/workspace"
 
 export interface ServerAccess {

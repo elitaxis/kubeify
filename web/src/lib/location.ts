@@ -1,6 +1,4 @@
-"use client"
-
-import { useSyncExternalStore } from "react"
+import { useState, useSyncExternalStore } from "react"
 
 export interface LocationParams {
   query: URLSearchParams
@@ -38,8 +36,21 @@ function subscribe(onChange: () => void) {
   }
 }
 
+// The address changes before the next page is there. A page on its way out keeps reading its own: without its
+// `return_to`, a sign-in would go to the default page after all.
+function ownParams(): () => LocationParams {
+  let page: string | null = null
+  let last = notReady
+  return () => {
+    page ??= window.location.pathname
+    if (window.location.pathname === page) last = snapshot()
+    return last
+  }
+}
+
 export function useLocationParams(): LocationParams {
-  return useSyncExternalStore(subscribe, snapshot, () => notReady)
+  const [read] = useState(ownParams)
+  return useSyncExternalStore(subscribe, read, () => notReady)
 }
 
 // Tokens arrive in the fragment so they never reach server logs; drop them from the address bar once read.
@@ -105,5 +116,31 @@ export function clearPendingReturn(): void {
     sessionStorage.removeItem(PENDING_RETURN)
   } catch {
     // nothing stored
+  }
+}
+
+const TAB_OWNER = "kubeify-tab-owner"
+
+// For another person taking over this tab: drops what the last one kept in it (drafts handed from one page to the next,
+// steps to resume), and keeps what brought the new one here.
+export function forgetTab(): void {
+  try {
+    for (const key of Object.keys(sessionStorage)) {
+      if (key.startsWith("kubeify-") && key !== PENDING_INVITE && key !== PENDING_RETURN) sessionStorage.removeItem(key)
+    }
+  } catch {
+    // nothing stored
+  }
+}
+
+// Says whose tab this is from here on. The tab remembers it across page loads: someone else may have signed in elsewhere
+// before this one was loaded again.
+export function claimTab(userId: string): void {
+  try {
+    const last = sessionStorage.getItem(TAB_OWNER)
+    if (last !== null && last !== userId) forgetTab()
+    sessionStorage.setItem(TAB_OWNER, userId)
+  } catch {
+    // Storage can be blocked; then it holds no drafts either.
   }
 }

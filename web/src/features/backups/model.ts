@@ -1,7 +1,7 @@
-import type { Route } from "next"
 import type { Tone } from "@/components/ui/status"
 import type { components } from "@/lib/api/schema"
 import { formatRelative, plural } from "@/lib/format"
+import { linkTo, type AppLink } from "@/lib/links"
 import { failureReason } from "./failure-reason"
 
 type S = components["schemas"]
@@ -41,13 +41,15 @@ export function destinationsPath(scope: DestinationScope): string {
 }
 
 export const backupRoutes = {
-  overview: "/backups" as Route,
-  destinations: "/backups/destinations" as Route,
-  kubeify: "/backups/kubeify" as Route,
-  privateEndpoints: "/backups/destinations#private-endpoints" as Route,
-  backup: (id: string) => `/backups/${id}` as Route,
-  resource: (id: string) => `/backups/resources/${id}` as Route,
-}
+  overview: { to: "/backups" },
+  destinations: { to: "/backups/destinations" },
+  // Opens the form for a new one.
+  addDestination: linkTo({ to: "/backups/destinations", search: { new: "1" } }),
+  kubeify: { to: "/backups/kubeify" },
+  privateEndpoints: { to: "/backups/destinations", hash: "private-endpoints" },
+  backup: (id: string) => linkTo({ to: "/backups/$backupId", params: { backupId: id } }),
+  resource: (id: string, options?: { new?: "1" }) => linkTo({ to: "/backups/resources/$resourceId", params: { resourceId: id }, search: { ...options } }),
+} satisfies Record<string, AppLink | ((id: string, options?: { new?: "1" }) => AppLink)>
 
 export const kindLabels: Record<DestinationKind, string> = {
   s3: "S3-compatible",
@@ -326,7 +328,7 @@ export interface Problem {
   tone: Tone
   title: string
   detail: string
-  href?: Route
+  link?: AppLink
 }
 
 export function selfStatusLine(settings: SelfBackupSettings, now?: number): { tone: Tone; label: string } {

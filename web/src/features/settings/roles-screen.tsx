@@ -1,9 +1,8 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter } from "next/navigation"
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
 import { useMemo, useState } from "react"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { Button, buttonClass } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm } from "@/components/ui/dialog"
@@ -23,10 +22,11 @@ import { invalidate, useApi } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
 import styles from "@/features/shared/screens.module.css"
+import { linkTo } from "@/lib/links"
 import { PermissionChecklist, PermissionList } from "./permissions"
 import { SettingsBody } from "./settings-body"
 
-const trail = [{ label: "Settings", href: "/settings" as Route }]
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
 
 export function RolesScreen() {
   const { org, permissions } = useWorkspace()
@@ -52,7 +52,7 @@ export function RolesScreen() {
         meta={roles.data ? <span>{plural(roles.data.items.filter((role) => !role.builtin).length, "custom role")}</span> : undefined}
         actions={
           canManage ? (
-            <Link href={"/settings/roles/new" as Route} className={buttonClass({ variant: "primary" })}>
+            <Link to="/settings/roles/new" className={buttonClass({ variant: "primary" })}>
               New role
             </Link>
           ) : undefined
@@ -68,7 +68,7 @@ export function RolesScreen() {
             rows={roles.data?.items ?? []}
             rowKey={(row) => row.id}
             loading={!roles.data}
-            rowHref={(row) => `/settings/roles/${row.id}` as Route}
+            rowLink={(row) => linkTo({ to: "/settings/roles/$roleId", params: { roleId: row.id } })}
             defaultSort={{ key: "name", direction: "ascending" }}
           />
         )}
@@ -90,7 +90,7 @@ export function RoleScreen({ roleId }: { roleId: string | null }) {
     const missing = role.error instanceof ApiError && role.error.status === 404
     return (
       <>
-        <PageHeader title={missing ? "Role not found" : "Role"} trail={[...trail, { label: "Roles", href: "/settings/roles" as Route }]} />
+        <PageHeader title={missing ? "Role not found" : "Role"} trail={[...trail, { label: "Roles", link: linkTo({ to: "/settings/roles" }) }]} />
         <SettingsBody>
           {missing ? <Notice title="This role doesn’t exist or was deleted." /> : <LoadError error={role.error} onRetry={() => role.reload()} what="this role" />}
         </SettingsBody>
@@ -107,7 +107,7 @@ export function RoleScreen({ roleId }: { roleId: string | null }) {
       <>
         <PageHeader
           title={creating ? "New role" : (role.data?.name ?? "Role")}
-          trail={[...trail, { label: "Roles", href: "/settings/roles" as Route }]}
+          trail={[...trail, { label: "Roles", link: linkTo({ to: "/settings/roles" }) }]}
           meta={
             role.data ? (
               <>
@@ -138,44 +138,45 @@ export function RoleScreen({ roleId }: { roleId: string | null }) {
 const inputFields = new Set(["name", "key", "description"])
 
 function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; grantable: PermissionInfo[]; canManage: boolean; orgId: string | null }) {
-  const router = useRouter()
+  const navigate = useNavigate()
   const creating = role === null
   const roleId = role?.id ?? null
-  const [name, setName] = useState(role?.name ?? "")
-  const [description, setDescription] = useState(role?.description ?? "")
-  const [key, setKey] = useState("")
-  const [selected, setSelected] = useState<Set<string>>(() => new Set(role?.permissions ?? []))
-  const [errors, setErrors] = useState<Record<string, string>>({})
   const [error, setError] = useState<string | null>(null)
-  const [saving, setSaving] = useState(false)
-  const editable = canManage
-  const roleData = role
-
-  const save = async () => {
-    if (!orgId) return
-    setSaving(true)
-    setErrors({})
-    setError(null)
-    const body = { name: name.trim(), description: description.trim(), permissions: [...selected].sort(), ...(creating && key.trim() ? { key: key.trim() } : {}) }
-    try {
+  const form = useAppForm({
+    defaultValues: { name: role?.name ?? "", description: role?.description ?? "", key: "", permissions: new Set(role?.permissions ?? []) },
+    onSubmit: async ({ value }) => {
+      const key = value.key.trim()
+      const body = { name: value.name.trim(), description: value.description.trim(), permissions: [...value.permissions].sort(), ...(creating && key ? { key } : {}) }
       if (creating) {
         const created = await api.post<Role>(`/orgs/${orgId}/roles`, body)
         announce(`Created ${created.name}`)
         await invalidate(`/orgs/${orgId}/roles`)
-        router.replace(`/settings/roles/${created.id}` as Route)
+        navigate({ to: "/settings/roles/$roleId", params: { roleId: created.id }, replace: true })
       } else if (roleId) {
         await api.put(`/roles/${roleId}`, body)
         notify.success("Role saved")
         await invalidate(`/roles/${roleId}`, `/orgs/${orgId}/roles`, "/me/permissions")
       }
-    } catch (caught) {
-      const byField = fieldErrors(caught)
-      setErrors(byField)
+    },
+  })
+  const selected = useSelector(form.store, (state) => state.values.permissions)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
+  const keyRefused = useSelector(form.store, (state) => (state.fieldMeta.key?.errors.length ?? 0) > 0)
+  const editable = canManage
+  const roleData = role
+
+  const save = async () => {
+    if (!orgId) return
+    setError(null)
+    try {
+      const result = await submitDialog(form)
+      if (typeof result !== "object") return
       // Errors for fields without an input here (permissions/3, or anything new) go in the block above the list.
+      const byField = fieldErrors(result.refused)
       const unplaced = Object.entries(byField).find(([field]) => !inputFields.has(field))?.[1]
-      setError(Object.keys(byField).length === 0 ? errorMessage(caught) : (byField.permissions ?? unplaced ?? null))
-    } finally {
-      setSaving(false)
+      setError(byField.permissions ?? unplaced ?? null)
+    } catch (caught) {
+      setError(errorMessage(caught))
     }
   }
 
@@ -185,7 +186,7 @@ function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; gr
     <>
       <PageHeader
         title={title}
-        trail={[...trail, { label: "Roles", href: "/settings/roles" as Route }]}
+        trail={[...trail, { label: "Roles", link: linkTo({ to: "/settings/roles" }) }]}
         meta={
           roleData ? (
             <>
@@ -211,19 +212,24 @@ function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; gr
                 void save()
               }}
             >
-              <FormField label="Name" error={errors.name} disabled={!editable}>
-                <TextInput name="role-name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!editable} autoFocus={creating} />
-              </FormField>
-              <FormField label="Description" error={errors.description} disabled={!editable}>
-                <TextInput name="role-description" value={description} onValueChange={(value: string) => setDescription(value)} disabled={!editable} />
-              </FormField>
-              <Disclosure title="Advanced" summary={roleData ? <span className="mono">{roleData.key}</span> : undefined} defaultOpen={Boolean(errors.key)}>
+              <form.AppField name="name">{(field) => <field.Text label="Name" name="role-name" required disabled={!editable} autoFocus={creating} />}</form.AppField>
+              <form.AppField name="description">{(field) => <field.Text label="Description" name="role-description" disabled={!editable} />}</form.AppField>
+              <Disclosure title="Advanced" summary={roleData ? <span className="mono">{roleData.key}</span> : undefined} defaultOpen={keyRefused}>
                 {creating ? (
-                  <FormField label="Short name" description="Used by the API and the audit log. Leave empty to use the name. It can’t be changed later." error={errors.key}>
-                    <TextInput name="role-key" mono spellCheck={false} autoCapitalize="off" value={key} onValueChange={(value: string) => setKey(value)} />
-                  </FormField>
+                  <form.AppField name="key">
+                    {(field) => (
+                      <field.Text
+                        label="Short name"
+                        description="Used by the API and the audit log. Leave empty to use the name. It can’t be changed later."
+                        name="role-key"
+                        mono
+                        spellCheck={false}
+                        autoCapitalize="off"
+                      />
+                    )}
+                  </form.AppField>
                 ) : roleData ? (
-                  <FormField label="Short name" description="Set when the role was created. The API and the audit log refer to the role by it." error={errors.key} disabled>
+                  <FormField label="Short name" description="Set when the role was created. The API and the audit log refer to the role by it." disabled>
                     <TextInput name="role-key" mono value={roleData.key} readOnly disabled />
                   </FormField>
                 ) : null}
@@ -236,7 +242,7 @@ function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; gr
                   {error}
                 </p>
               ) : null}
-              <PermissionChecklist permissions={grantable} selected={selected} onChange={setSelected} disabled={!editable} />
+              <PermissionChecklist permissions={grantable} selected={selected} onChange={(next) => form.setFieldValue("permissions", next)} disabled={!editable} />
             </Section>
             {!creating && canManage && roleData ? (
               <Section id="delete-role" title="Delete role" layout="aside" description="Members who hold it must get another role first.">
@@ -250,7 +256,7 @@ function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; gr
                       await api.delete(`/roles/${roleData!.id}`)
                       announce(`Deleted ${roleData!.name}`)
                       if (orgId) await invalidate(`/orgs/${orgId}/roles`)
-                      router.replace("/settings/roles" as Route)
+                      navigate({ to: "/settings/roles", replace: true })
                     }}
                   />
                 </div>

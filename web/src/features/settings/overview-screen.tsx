@@ -1,6 +1,3 @@
-"use client"
-
-import type { Route } from "next"
 import type { ReactNode } from "react"
 import { pathMark } from "@/components/shell/attention"
 import { useAttentionEntries } from "@/components/shell/attention-context"
@@ -12,6 +9,7 @@ import type { ChannelList, GithubApp, Invite, ItemList, Membership, OrgRegistry,
 import { useApi, type Snapshot } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
+import { linkTo } from "@/lib/links"
 import { instanceHome, orgSettings, visibleItems } from "./nav"
 import { joined, OverviewRows, type OverviewRow } from "./overview"
 import { SettingsBody } from "./settings-body"
@@ -96,17 +94,17 @@ export function SettingsOverviewScreen() {
   }
 
   const rows: OverviewRow[] = [
-    ...(org ? [{ href: "/settings/org" as Route, name: "Organization", summary: <span translate="no">{org.name}</span> }] : []),
+    ...(org ? [{ link: linkTo({ to: "/settings/org" }), name: "Organization", summary: <span translate="no">{org.name}</span> }] : []),
     ...items
-      .filter((item) => item.href !== "/settings")
+      .filter((item) => item.to !== "/settings")
       .map((item) => ({
-        href: item.href,
+        link: linkTo({ to: item.to }),
         name: item.label,
         // Pages grouped under one entry say what they hold.
-        summary: item.href in summaries ? summaries[item.href] : item.tabs ? joined(...item.tabs.map((tab) => tab.label)) : null,
-        attention: pathMark(entries, item.href, { also: [...(item.also ?? []), ...(item.tabs ?? []).map((tab) => tab.href)] }),
+        summary: item.to in summaries ? summaries[item.to] : item.tabs ? joined(...item.tabs.map((tab) => tab.label)) : null,
+        attention: pathMark(entries, item.to, { also: [...(item.also ?? []), ...(item.tabs ?? []).map((tab) => tab.to)] }),
       })),
-    ...(instanceAdmin ? [{ href: instanceHome, name: "Kubeify", summary: instanceSummary(version, updates.error ? null : updates), attention: pathMark(entries, "/settings/instance") }] : []),
+    ...(instanceAdmin ? [{ link: linkTo({ to: instanceHome }), name: "Kubeify", summary: instanceSummary(version, updates.error ? null : updates), attention: pathMark(entries, "/settings/instance") }] : []),
   ]
 
   return (

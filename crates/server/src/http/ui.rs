@@ -1,28 +1,25 @@
-//! The dashboard: the web app's static export (`web/out`, built with
-//! `output: "export"`), served on the API's origin so no Node.js process
-//! runs in production.
+//! The dashboard: the web app's static build (`web/out`, every route
+//! prerendered by TanStack Start), served on the API's origin so no Node.js
+//! process runs in production.
 //!
-//! - **Files**: the export is indexed once at startup (`server.web_root`,
+//! - **Files**: the build is indexed once at startup (`server.web_root`,
 //!   default [`DEFAULT_WEB_ROOT`] in the server image). Only indexed regular
 //!   files are ever opened, so a request path cannot reach anything else.
 //!   A missing directory disables the dashboard (API-only, as in
 //!   development without a build).
-//! - **Routes with ids** (`/resources/<id>/logs`): the export builds each
-//!   such route once, for the placeholder id [`PLACEHOLDER`]. A path segment
-//!   with no file or directory of its own name falls back to the
-//!   placeholder's (`/resources/_/logs.html`), the way Next.js picks a
-//!   static segment before a dynamic one. The same mapping serves the
-//!   route's client-navigation payloads (`.txt`). The page reads the real
-//!   ids from the address.
+//! - **Routes with ids** (`/resources/<id>/logs`): each such route is built
+//!   once, for the placeholder id [`PLACEHOLDER`]. A path segment with no
+//!   file or directory of its own name falls back to the placeholder's
+//!   (`/resources/_/logs.html`), the way the router picks a static segment
+//!   before one with an id. The page reads the real ids from the address.
 //! - **`/`** redirects to `/overview`; anything else unknown gets the
-//!   export's `404.html` with status 404.
-//! - **Content-Security-Policy** (the policy `web/src/proxy.ts` applied
-//!   before this module replaced the Node.js server): every HTML response
-//!   gets a fresh nonce, put on each `<script>` (and script preload) of the
-//!   page as it is served; `script-src` allows that nonce with
-//!   `'strict-dynamic'` and nothing inline otherwise.
-//! - **Caching**: `/_next/static/` (content-hashed names) is immutable for
-//!   a year; everything else is `no-cache`. Files with a precompressed
+//!   build's `404.html` with status 404.
+//! - **Content-Security-Policy**: every HTML response gets a fresh nonce,
+//!   put on each `<script>` (and script preload) of the page as it is
+//!   served; `script-src` allows that nonce with `'strict-dynamic'` and
+//!   nothing inline otherwise.
+//! - **Caching**: `/assets/` (content-hashed names) is immutable for a
+//!   year; everything else is `no-cache`. Files with a precompressed
 //!   `.br`/`.gz` sibling (made at image build) are sent compressed when the
 //!   client accepts it; the router's compression layer handles the rest.
 
@@ -40,12 +37,17 @@ use crate::error::ApiError;
 
 /// Where the server image keeps the dashboard.
 pub const DEFAULT_WEB_ROOT: &str = "/usr/share/kubeify/web";
-/// The id a route with ids is built for (`web/src/lib/static-params.ts`).
+/// The id a route with ids is built for (`web/vite.config.ts`).
 pub const PLACEHOLDER: &str = "_";
 /// Where `/` goes.
 pub const HOME: &str = "/overview";
 /// Content-hashed build output.
-const STATIC_PREFIX: &str = "_next/static/";
+const ASSETS_DIR: &str = "assets";
+/// Where builds up to 1.x (Next.js) kept theirs. Nothing is there any more,
+/// but installers already released ask for a file in it to see that this
+/// server answers for the dashboard (`kubeify_cli::commands::install`), and
+/// pages open since before an update ask for their old files.
+const LEGACY_ASSETS_DIR: &str = "_next";
 /// `Cache-Control` of content-hashed files.
 pub const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 /// `Cache-Control` of pages and everything else: revalidate every time (a
@@ -53,7 +55,7 @@ pub const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 pub const CACHE_REVALIDATE: &str = "no-cache";
 /// The body of a missing build file's 404.
 pub const MISSING_FILE: &str = "Not found (kubeify-server dashboard)";
-/// Upper bound of indexed entries (the export has well under a thousand).
+/// Upper bound of indexed entries (the build has well under a thousand).
 const MAX_ENTRIES: usize = 50_000;
 
 /// Marks a response as the dashboard's own (its 404 page is HTML, not
@@ -61,7 +63,7 @@ const MAX_ENTRIES: usize = 50_000;
 #[derive(Debug, Clone, Copy)]
 pub struct UiResponse;
 
-/// The indexed export.
+/// The indexed build.
 #[derive(Debug)]
 pub struct Ui {
     root: PathBuf,
@@ -69,6 +71,12 @@ pub struct Ui {
     files: HashSet<String>,
     /// Relative paths of directories.
     dirs: HashSet<String>,
+}
+
+/// Whether a path starting with `segment` names a build file: never a page,
+/// so it falls back to nothing.
+fn is_asset_dir(segment: &str) -> bool {
+    segment == ASSETS_DIR || segment == LEGACY_ASSETS_DIR
 }
 
 /// Whether `path` belongs to the API (never answered by the dashboard).
@@ -135,7 +143,7 @@ impl Ui {
     /// file itself, else the page (`<path>.html`, `<path>/index.html`),
     /// with placeholder fallback for segments that don't exist as named.
     fn resolve(&self, segments: &[String]) -> Option<(String, bool)> {
-        if segments.first().is_some_and(|s| s == "_next") {
+        if segments.first().is_some_and(|s| is_asset_dir(s)) {
             let rel = segments.join("/");
             return self.files.contains(&rel).then_some((rel, false));
         }
@@ -156,7 +164,7 @@ impl Ui {
 
     /// Depth-first: each directory segment as named, else the placeholder
     /// directory; the last segment as named, else the placeholder with the
-    /// same extension (`<id>.txt` → `_.txt`).
+    /// same extension (`<id>.html` → `_.html`).
     fn walk(&self, prefix: &str, segments: &[String]) -> Option<String> {
         let join = |name: &str| {
             if prefix.is_empty() {
@@ -209,7 +217,7 @@ impl Ui {
         }
         let found = segments(path).and_then(|s| self.resolve(&s));
         let Some((rel, page)) = found else {
-            if path.starts_with("/_next/") {
+            if path.split('/').nth(1).is_some_and(is_asset_dir) {
                 // A missing asset (an old page asking for a previous
                 // release's chunk): no HTML for a script tag.
                 return marked(
@@ -293,7 +301,7 @@ impl Ui {
         );
         h.insert(
             header::CACHE_CONTROL,
-            HeaderValue::from_static(if rel.starts_with(STATIC_PREFIX) {
+            HeaderValue::from_static(if rel.split('/').next() == Some(ASSETS_DIR) {
                 CACHE_IMMUTABLE
             } else {
                 CACHE_REVALIDATE
@@ -358,7 +366,7 @@ fn new_nonce() -> String {
 
 /// The page with `nonce` on every `<script>` and on script preloads
 /// (`<link rel="modulepreload">`, `<link … as="script">`). Script bodies and
-/// comments are skipped, so only real tags change. The export is our own
+/// comments are skipped, so only real tags change. The page is our own
 /// build output; nothing user-supplied is in it.
 #[must_use]
 pub fn add_nonce(html: &[u8], nonce: &str) -> Vec<u8> {
@@ -434,10 +442,10 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
     find_ci(hay, 0, needle).is_some()
 }
 
-/// The page's Content-Security-Policy (formerly `web/src/proxy.ts`): no
-/// script without this response's nonce (`'strict-dynamic'` lets those
-/// load the rest), no `eval`, same-origin WebSockets for job streams and
-/// terminals. Styles keep `'unsafe-inline'` (React style attributes).
+/// The page's Content-Security-Policy: no script without this response's
+/// nonce (`'strict-dynamic'` lets those load the rest), no `eval`,
+/// same-origin WebSockets for job streams and terminals. Styles keep
+/// `'unsafe-inline'` (React style attributes).
 /// `form-action` allows https targets: registering a GitHub App posts its
 /// manifest to GitHub (or a GitHub Enterprise Server).
 #[must_use]
@@ -532,8 +540,6 @@ fn content_type(rel: &str) -> &'static str {
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
-        // Client-navigation payloads: Next.js accepts text/plain from a
-        // static export.
         "txt" => "text/plain; charset=utf-8",
         "json" | "map" => "application/json",
         "svg" => "image/svg+xml",
@@ -554,32 +560,30 @@ mod tests {
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
-    /// A small export: pages, a route with an id (and one nested under it),
-    /// a static sibling of a dynamic segment, payloads and assets.
-    fn export() -> tempfile::TempDir {
+    /// A small build: pages, a route with an id (and one nested under it), a
+    /// static sibling of a segment with an id, and assets.
+    fn build() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let page = |title: &str| {
             format!(
-                "<!DOCTYPE html><html><head><link rel=\"preload\" as=\"script\" href=\"/_next/static/chunks/a.js\"/>\
-                 <link rel=\"stylesheet\" href=\"/_next/static/chunks/a.css\"/>\
-                 <script src=\"/_next/static/chunks/a.js\" async=\"\"></script></head><body><!-- <script>not a tag</script> -->\
-                 <h1>{title}</h1><script>self.__next_f.push([1,\"\\u003cscript\\u003e\"])</script></body></html>"
+                "<!DOCTYPE html><html><head><link rel=\"modulepreload\" href=\"/assets/a.js\"/>\
+                 <link rel=\"stylesheet\" href=\"/assets/a.css\"/>\
+                 <script src=\"/assets/a.js\" async=\"\"></script></head><body><!-- <script>not a tag</script> -->\
+                 <h1>{title}</h1><script>self.data.push([1,\"\\u003cscript\\u003e\"])</script></body></html>"
             )
         };
         for (rel, body) in [
             ("404.html", page("Not found")),
             ("projects.html", page("Projects")),
-            ("projects.txt", "payload projects".into()),
             ("projects/approvals.html", page("Approvals")),
             ("projects/_.html", page("Project")),
-            ("projects/_.txt", "payload project".into()),
             ("projects/_/activity.html", page("Activity")),
-            ("projects/_/__next.project.txt", "segment".into()),
             ("projects/approvals/_.html", page("Request")),
-            ("_next/static/chunks/a.js", "console.log(1)".into()),
-            ("_next/static/chunks/a.js.br", "brotli".into()),
-            ("_next/static/chunks/a.js.gz", "gzip".into()),
-            ("_next/static/chunks/a.css", "body{}".into()),
+            ("robots.txt", "User-agent: *".into()),
+            ("assets/a.js", "console.log(1)".into()),
+            ("assets/a.js.br", "brotli".into()),
+            ("assets/a.js.gz", "gzip".into()),
+            ("assets/a.css", "body{}".into()),
         ] {
             let path = dir.path().join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -623,7 +627,7 @@ mod tests {
 
     #[tokio::test]
     async fn deep_links_fall_back_to_the_placeholder_page() {
-        let dir = export();
+        let dir = build();
         let d = dir.path();
         for (uri, title) in [
             ("/projects", "Projects"),
@@ -641,19 +645,11 @@ mod tests {
             assert_eq!(h1(&body), title, "{uri}");
             assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
         }
-        // Client navigation payloads take the same fallback.
-        let (status, headers, body) = get(d, "/projects/abc.txt?_rsc=1", &[]).await;
-        assert_eq!((status, body.as_str()), (StatusCode::OK, "payload project"));
-        assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
-        let (status, _, body) = get(d, "/projects/abc/__next.project.txt", &[]).await;
-        assert_eq!((status, body.as_str()), (StatusCode::OK, "segment"));
-        let (_, _, body) = get(d, "/projects.txt", &[]).await;
-        assert_eq!(body, "payload projects");
     }
 
     #[tokio::test]
     async fn unknown_paths_get_the_404_page_not_a_problem() {
-        let dir = export();
+        let dir = build();
         for uri in [
             "/nope",
             "/projects/abc/nope",
@@ -672,16 +668,29 @@ mod tests {
             );
         }
         // Assets never fall back (to a placeholder or to HTML).
-        let (status, headers, _) = get(dir.path(), "/_next/static/chunks/missing.js", &[]).await;
+        let (status, headers, _) = get(dir.path(), "/assets/missing.js", &[]).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
-        let (status, _, _) = get(dir.path(), "/_next/static/chunks/_.js", &[]).await;
+        let (status, _, _) = get(dir.path(), "/assets/_.js", &[]).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// The question released installers ask during an upgrade.
+    #[tokio::test]
+    async fn the_installers_probe_is_answered_as_before() {
+        let dir = build();
+        let (status, headers, body) =
+            get(dir.path(), "/_next/static/kubeify-dashboard-probe", &[]).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::NOT_FOUND, MISSING_FILE)
+        );
+        assert_eq!(headers[header::CACHE_CONTROL], CACHE_REVALIDATE);
     }
 
     #[tokio::test]
     async fn root_redirects_to_overview() {
-        let dir = export();
+        let dir = build();
         let (status, headers, _) = get(dir.path(), "/", &[]).await;
         assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(headers[header::LOCATION], "/overview");
@@ -689,7 +698,7 @@ mod tests {
 
     #[tokio::test]
     async fn pages_get_a_fresh_nonce_on_every_script_matching_the_policy() {
-        let dir = export();
+        let dir = build();
         let headers = [
             ("host", "panel.example.com"),
             ("x-forwarded-proto", "https"),
@@ -727,7 +736,7 @@ mod tests {
         );
         assert!(body.contains(&format!("<script {attr} src=")), "{body}");
         assert!(
-            body.contains(&format!("<link {attr} rel=\"preload\" as=\"script\"")),
+            body.contains(&format!("<link {attr} rel=\"modulepreload\"")),
             "{body}"
         );
         assert!(body.contains("<link rel=\"stylesheet\""), "{body}");
@@ -765,50 +774,35 @@ mod tests {
 
     #[tokio::test]
     async fn hashed_assets_are_immutable_and_precompressed() {
-        let dir = export();
+        let dir = build();
         let d = dir.path();
-        let (status, h, body) = get(
-            d,
-            "/_next/static/chunks/a.js",
-            &[("accept-encoding", "gzip, br")],
-        )
-        .await;
+        let (status, h, body) = get(d, "/assets/a.js", &[("accept-encoding", "gzip, br")]).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, "brotli"));
         assert_eq!(h[header::CONTENT_ENCODING], "br");
         assert_eq!(h[header::CACHE_CONTROL], CACHE_IMMUTABLE);
         assert_eq!(h[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
         assert_eq!(h[header::VARY], "accept-encoding");
-        let (_, h, body) = get(
-            d,
-            "/_next/static/chunks/a.js",
-            &[("accept-encoding", "gzip, br;q=0")],
-        )
-        .await;
+        let (_, h, body) = get(d, "/assets/a.js", &[("accept-encoding", "gzip, br;q=0")]).await;
         assert_eq!(
             (body.as_str(), &h[header::CONTENT_ENCODING]),
             ("gzip", &HeaderValue::from_static("gzip"))
         );
-        let (_, h, body) = get(d, "/_next/static/chunks/a.js", &[]).await;
+        let (_, h, body) = get(d, "/assets/a.js", &[]).await;
         assert_eq!(body, "console.log(1)");
         assert!(!h.contains_key(header::CONTENT_ENCODING));
         // No precompressed copy: as is (the router's compression layer
         // compresses it on the way out).
-        let (_, h, body) = get(
-            d,
-            "/_next/static/chunks/a.css",
-            &[("accept-encoding", "br")],
-        )
-        .await;
+        let (_, h, body) = get(d, "/assets/a.css", &[("accept-encoding", "br")]).await;
         assert_eq!(body, "body{}");
         assert!(!h.contains_key(header::CONTENT_ENCODING));
-        // Payloads are not content-hashed.
-        let (_, h, _) = get(d, "/projects.txt", &[]).await;
+        // Only the assets are content-hashed.
+        let (_, h, _) = get(d, "/robots.txt", &[]).await;
         assert_eq!(h[header::CACHE_CONTROL], CACHE_REVALIDATE);
     }
 
     #[tokio::test]
     async fn only_get_and_head() {
-        let dir = export();
+        let dir = build();
         let res = router(dir.path())
             .oneshot(Request::post("/projects").body(Body::empty()).unwrap())
             .await

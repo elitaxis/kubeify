@@ -1,9 +1,8 @@
-"use client"
-
-import { createStickToBottom, createVirtualizer } from "@ui-sdk/core"
+import { useVirtualizer } from "@tanstack/react-virtual"
+import { createStickToBottom } from "@ui-sdk/core"
 import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import { Check, ChevronDown, ChevronUp, Copy, Download } from "lucide-react"
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
 import { Button } from "./button"
 import { useCopy } from "./copyable"
 import { StatusDot } from "./status"
@@ -31,17 +30,6 @@ const timeFormat = new Intl.DateTimeFormat("en-GB", {
 })
 
 const spokenLevel: Record<LogLevel, string> = { info: "", debug: "", warn: "Warning: ", error: "Error: " }
-
-function logSource() {
-  let lines: readonly LogLine[] = []
-  const virtual = createVirtualizer({
-    count: () => lines.length,
-    estimate: () => LINE_HEIGHT,
-    key: (index) => lines[index]?.id ?? String(index),
-    overscan: 12,
-  })
-  return { virtual, set: (next: readonly LogLine[]) => void (lines = next) }
-}
 
 // Warning and error counts that follow a growing log without rescanning it: when the new array is the old one
 // with lines added at the end (and maybe some dropped from the front, by a viewer's line cap), only those lines
@@ -108,7 +96,17 @@ export interface LogViewerProps {
 // Monospace, virtualized, searchable, and follows new lines until you scroll up to read.
 export function LogViewer({ label, lines, height, status, live = false, fileName = "log", toolbar, highlight: mark }: LogViewerProps) {
   const scroller = useRef<HTMLDivElement>(null)
-  const [{ virtual, set }] = useState(logSource)
+  // The same function while the rows are the same: a new one makes the virtualizer measure every row again.
+  const itemKey = useCallback((index: number) => lines[index]?.id ?? index, [lines])
+  // eslint-disable-next-line react-hooks/incompatible-library -- about the React Compiler, which this app doesn't use
+  const virtual = useVirtualizer({
+    count: lines.length,
+    getScrollElement: () => scroller.current,
+    estimateSize: () => LINE_HEIGHT,
+    getItemKey: itemKey,
+    overscan: 12,
+    useFlushSync: false,
+  })
   const [stick] = useState(() => createStickToBottom({ threshold: 32 }))
   const [query, setQuery] = useState("")
   const [current, setCurrent] = useState(0)
@@ -119,23 +117,8 @@ export function LogViewer({ label, lines, height, status, live = false, fileName
     () => true,
   )
 
-  useLayoutEffect(() => {
-    set(lines)
-    virtual.refresh()
-  }, [lines, set, virtual])
+  useEffect(() => (scroller.current ? stick.connect(scroller.current) : undefined), [stick])
 
-  useEffect(() => {
-    const el = scroller.current
-    if (!el) return
-    const offVirtual = virtual.connect(el)
-    const offStick = stick.connect(el)
-    return () => {
-      offVirtual()
-      offStick()
-    }
-  }, [virtual, stick])
-
-  const items = useSyncExternalStore(virtual.subscribe, () => virtual.items(), () => [])
   const search = !toolbar
   const needle = (search ? query : (mark ?? "")).trim().toLowerCase()
   const matches = useMemo(
@@ -236,8 +219,8 @@ export function LogViewer({ label, lines, height, status, live = false, fileName
         </span>
       </div>
       <div ref={scroller} className={styles.scroller} tabIndex={0} role="region" aria-label={label}>
-        <div className={styles.canvas} style={{ height: virtual.size() }}>
-          {items.map((item) => {
+        <div className={styles.canvas} style={{ height: virtual.getTotalSize() }}>
+          {virtual.getVirtualItems().map((item) => {
             const line = lines[item.index]
             if (!line) return null
             return (

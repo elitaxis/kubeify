@@ -6,7 +6,7 @@ import { installSampleApi, sampleIds } from "./support/sample-api"
 
 // The running app with the sample larchwood API (support/sample-api.ts), into docs/screenshots/railway/:
 // dark and light at 1440×900, plus the canvas and the panel at 390 in dark.
-const dir = `${path.resolve(__dirname, "../../../docs/screenshots/railway")}/`
+const dir = `${path.resolve(import.meta.dirname, "../../../docs/screenshots/railway")}/`
 mkdirSync(dir, { recursive: true })
 
 const canvas = (query = "") => `/projects/${sampleIds.project}?environment=production${query}`

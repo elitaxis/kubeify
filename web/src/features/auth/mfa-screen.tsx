@@ -1,18 +1,19 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
 import { Fingerprint } from "lucide-react"
-import Link from "next/link"
-import { useRouter } from "next/navigation"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
+import { sendForm, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
-import { CodeField, FormField, TextInput, FieldGroup } from "@/components/ui/forms"
+import { CodeField, FieldGroup } from "@/components/ui/forms"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { MfaMethod, PasskeyOptions, SignInResponse } from "@/lib/api/types"
 import { clearFragment, pendingReturn, useLocationParams } from "@/lib/location"
-import { loginRoute, safeReturnTo, useSession } from "@/lib/session"
+import { loginLink, safeReturnTo, useSession } from "@/lib/session"
 import { getPasskey, PasskeyCancelled } from "@/lib/webauthn"
+import { linkFromAddress } from "@/lib/links"
 import { BarTrail } from "./auth-controls"
 import { AuthHeading, FormError, authStyles as styles } from "./auth-frame"
 import { dropMediation } from "./login-screen"
@@ -20,7 +21,7 @@ import { dropMediation } from "./login-screen"
 const methodOrder: MfaMethod[] = ["totp", "passkey", "recovery_code"]
 
 export function MfaScreen() {
-  const router = useRouter()
+  const navigate = useNavigate()
   const { refresh } = useSession()
   const { query, fragment, ready } = useLocationParams()
   // After a provider sign-in the server sends people here without the return path.
@@ -36,10 +37,8 @@ export function MfaScreen() {
   )
   const [chosen, setMethod] = useState<MfaMethod | null>(null)
   const method = chosen ?? methods[0] ?? null
-  const [code, setCode] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [expired, setExpired] = useState(false)
-  const [pending, setPending] = useState(false)
 
   useEffect(() => {
     if (token) clearFragment()
@@ -48,24 +47,31 @@ export function MfaScreen() {
   const done = async (response: SignInResponse) => {
     if ("mfa_token" in response) return
     await refresh()
-    router.replace(returnTo)
+    navigate({ ...linkFromAddress(returnTo), replace: true })
   }
+
+  const form = useAppForm({
+    defaultValues: { code: "" },
+    onSubmit: async ({ value }) => {
+      await done(await api.post<SignInResponse>("/auth/login/mfa", { mfa_token: token, method, code: value.code.trim() }))
+    },
+  })
+  // Signed in, it stays pending until the next page is there.
+  const pending = useSelector(form.store, (state) => state.isSubmitting || state.isSubmitSuccessful)
 
   const fail = (caught: unknown) => {
     if (caught instanceof ApiError && caught.reason === "challenge_invalid") setExpired(true)
     setError(errorMessage(caught))
-    setCode("")
+    form.setFieldValue("code", "")
   }
 
-  const verifyCode = async (value: string) => {
+  const verifyCode = async () => {
     if (!token || !method || method === "passkey" || pending) return
-    setPending(true)
     setError(null)
     try {
-      await done(await api.post<SignInResponse>("/auth/login/mfa", { mfa_token: token, method, code: value.trim() }))
+      await sendForm(form)
     } catch (caught) {
       fail(caught)
-      setPending(false)
     }
   }
 
@@ -87,7 +93,7 @@ export function MfaScreen() {
     return (
       <div className={styles.form}>
         <AuthHeading title="Sign-in expired" lead="This second step is only valid for a few minutes. Sign in again to get a new one." />
-        <Link href={loginRoute(returnTo)} className={`${styles.submit} link`}>
+        <Link {...loginLink(returnTo)} className={`${styles.submit} link`}>
           Back to sign in
         </Link>
       </div>
@@ -96,7 +102,7 @@ export function MfaScreen() {
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
-    void verifyCode(code)
+    void verifyCode()
   }
 
   const others = methods.filter((item) => item !== method)
@@ -127,32 +133,36 @@ export function MfaScreen() {
       ) : (
         <form onSubmit={submit}>
           <FieldGroup>
-            {method === "totp" ? (
-              <CodeField
-                label="Authentication code"
-                value={code}
-                onValueChange={setCode}
-                onComplete={(value) => void verifyCode(value)}
-                autoFocus
-                disabled={pending}
-              />
-            ) : (
-              <FormField label="Recovery code">
-                <TextInput
-                  name="recovery-code"
-                  mono
-                  inputSize="lg"
-                  autoComplete="off"
-                  spellCheck={false}
-                  autoCapitalize="off"
-                  placeholder="xxxx-xxxx-xxxx-xxxx"
-                  required
-                  value={code}
-                  onValueChange={(value: string) => setCode(value)}
-                  autoFocus
-                />
-              </FormField>
-            )}
+            <form.AppField name="code">
+              {(field) =>
+                method === "totp" ? (
+                  <CodeField
+                    label="Authentication code"
+                    value={field.state.value}
+                    onValueChange={(value) => field.handleChange(value)}
+                    onComplete={(value) => {
+                      field.handleChange(value)
+                      void verifyCode()
+                    }}
+                    autoFocus
+                    disabled={pending}
+                  />
+                ) : (
+                  <field.Text
+                    label="Recovery code"
+                    name="recovery-code"
+                    mono
+                    inputSize="lg"
+                    autoComplete="off"
+                    spellCheck={false}
+                    autoCapitalize="off"
+                    placeholder="xxxx-xxxx-xxxx-xxxx"
+                    required
+                    autoFocus
+                  />
+                )
+              }
+            </form.AppField>
           </FieldGroup>
           <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={pending}>
             Verify
@@ -170,7 +180,7 @@ export function MfaScreen() {
               className={styles.textButton}
               onClick={() => {
                 setMethod(item)
-                setCode("")
+                form.setFieldValue("code", "")
                 setError(null)
               }}
             >

@@ -1,12 +1,12 @@
-import type { Route } from "next"
 import type { Tone } from "@/components/ui/status"
+import type { AppLink } from "@/lib/links"
 import type { AttentionEntry } from "./attention"
 
 export interface WorkspaceProject {
   // Stable identity (names can repeat across renames); falls back to `href`.
   id?: string
   name: string
-  href: Route
+  link: AppLink
   // Only projects that need a look carry a dot, with a label for screen readers.
   tone?: Tone
   toneLabel?: string
@@ -29,7 +29,7 @@ export interface Workspace {
   projects: readonly WorkspaceProject[]
   serverCount?: number
   // Deployment requests the person can decide now; listed under Projects while any wait.
-  approvals?: { count: number; href: Route }
+  approvals?: { count: number; link: AppLink }
   account: { name: string; email: string; initials: string }
   // Things to look at, marked in the sidebar and sub-navigation (see attention.ts).
   attention?: readonly AttentionEntry[]

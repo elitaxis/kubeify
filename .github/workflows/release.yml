@@ -166,7 +166,7 @@ jobs:
       fail-fast: true
       matrix:
         # The server image carries the dashboard too (the web app's static
-        # export); there is no separate web image.
+        # build); there is no separate web image.
         component: [server]
         arch: [amd64, arm64]
         include:
@@ -210,7 +210,6 @@ jobs:
             ${{ matrix.component == 'server' && 'BIN_SOURCE=prebuilt' || '' }}
             VERSION=${{ needs.prepare.outputs.version }}
             KUBEIFY_GIT_COMMIT=${{ github.sha }}
-            KUBEIFY_BUILD_ID=${{ github.sha }}
             SOURCE_DATE_EPOCH=${{ needs.prepare.outputs.epoch }}
           build-contexts: ${{ matrix.component == 'server' && 'dist=dist/docker' || '' }}
           labels: org.opencontainers.image.version=${{ needs.prepare.outputs.version }}

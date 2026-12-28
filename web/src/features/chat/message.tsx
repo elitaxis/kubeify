@@ -1,5 +1,3 @@
-"use client"
-
 import { ChevronRight } from "lucide-react"
 import { Component, lazy, memo, type ReactNode, Suspense } from "react"
 import { StatusDot, type Tone } from "@/components/ui/status"

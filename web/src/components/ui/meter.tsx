@@ -1,5 +1,3 @@
-"use client"
-
 import { Meter, MeterIndicator, MeterLabel, MeterTrack, MeterValue } from "@ui-sdk/react/meter"
 import styles from "./meter.module.css"
 

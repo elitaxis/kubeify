@@ -1,5 +1,3 @@
-"use client"
-
 // The Phase 7 backup screens rendered from their real components with sample data, for review and
 // screenshots of populated states (the e2e server has no agent, so it never stores a backup).
 import { useMemo, useState } from "react"
@@ -9,7 +7,6 @@ import { ResourceTabs } from "@/components/ui/resource-tabs"
 import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
 import type { AuditEvent, Resource, Server } from "@/lib/api/types"
-import { useNow } from "@/lib/data"
 import { BackupDetailView, RestoresTable } from "@/features/backups/backup-detail"
 import { DestinationsTable } from "@/features/backups/destinations"
 import { backupsTabs } from "@/features/backups/frame"
@@ -19,6 +16,7 @@ import { BackupsOverviewView } from "@/features/backups/overview"
 import { SchedulesSection } from "@/features/backups/schedules"
 import { SelfBackupView } from "@/features/backups/self-backup"
 import styles from "@/features/backups/backups.module.css"
+import { useNow } from "@/lib/clock"
 import { SampleTag } from "../sample-tag"
 
 export const backupSampleRoutes = {
@@ -187,7 +185,7 @@ export function ResourceBackupsSample() {
     <>
       <PageHeader
         title="postgres"
-        trail={[{ label: "Backups", href: backupRoutes.overview }]}
+        trail={[{ label: "Backups", link: backupRoutes.overview }]}
         status={<Status tone="warning" label="Missing a copy, 2 hours ago" />}
         meta={<span>Database</span>}
         topbarEnd={<SampleTag />}

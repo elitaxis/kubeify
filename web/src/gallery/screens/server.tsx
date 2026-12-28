@@ -1,5 +1,3 @@
-"use client"
-
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
@@ -65,7 +63,7 @@ export function ServerMock() {
     <>
       <PageHeader
         title="fra-1"
-        trail={[{ label: "Servers", href: mockRoutes.servers }]}
+        trail={[{ label: "Servers", link: mockRoutes.servers }]}
         topbarEnd={<SampleTag />}
         status={<Status tone="warning" label="Warning" detail="disk 88% full" />}
         meta={

@@ -1,12 +1,12 @@
-"use client"
-
-import Link from "next/link"
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate, useSearch } from "@tanstack/react-router"
 import { useEffect, useState } from "react"
+import { showFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button, buttonClass } from "@/components/ui/button"
 import { DataTable, type Column } from "@/components/ui/data-table"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
-import { FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -22,9 +22,9 @@ import { errorMessage, fieldErrors, reasonMessage } from "@/lib/api/messages"
 import type { AccountView, IdentityView, PasskeyView, RecoveryCodes, SignInOptions, TotpEnrollment } from "@/lib/api/types"
 import { invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative } from "@/lib/format"
-import { useLocationParams } from "@/lib/location"
 import { DEFAULT_ROUTE, safeReturnTo, useSession } from "@/lib/session"
 import { PasskeyCancelled, passkeysSupported } from "@/lib/webauthn"
+import { linkFromAddress, linkTo } from "@/lib/links"
 import styles from "./account.module.css"
 import screen from "@/features/shared/screens.module.css"
 import { ReauthCancelled, useReauth } from "./reauth"
@@ -43,22 +43,22 @@ function afterClose(fn: () => void) {
 
 export function SecurityScreen() {
   const account = useApi<AccountView>("/me")
-  const { query } = useLocationParams()
+  const { linked, error, required, return_to } = useSearch({ from: "/_app/account/security" })
+  const navigate = useNavigate()
   const { state, refresh } = useSession()
   const reauth = useReauth()
 
   useEffect(() => {
-    const linked = query.get("linked")
-    const error = query.get("error")
     if (linked) notify.success("Account linked")
     if (error) notify.error("Couldn’t link the account", { description: reasonMessage(error) ?? "Try again." })
-    if (linked || error) window.history.replaceState(window.history.state, "", window.location.pathname)
-  }, [query])
+    // Said once: without them a reload is quiet.
+    if (linked || error) navigate({ to: "/account/security", replace: true, resetScroll: false })
+  }, [linked, error, navigate])
 
-  const mustEnroll = (state.status === "signed-in" && state.twoFactorSetupRequired) || query.get("required") === "1"
+  const mustEnroll = (state.status === "signed-in" && state.twoFactorSetupRequired) || required === "1"
 
   // Where the person was going when they were sent here to enroll.
-  const returnTo = safeReturnTo(query.get("return_to"))
+  const returnTo = safeReturnTo(return_to)
 
   const onFactorChange = async () => {
     await refreshAccount()
@@ -67,7 +67,7 @@ export function SecurityScreen() {
 
   return (
     <>
-      <PageHeader title="Security" trail={[{ label: "Account", href: "/account" }]} />
+      <PageHeader title="Security" trail={[{ label: "Account", link: linkTo({ to: "/account" }) }]} />
       <AccountBody>
         {mustEnroll && account.data && !account.data.two_factor.enabled ? (
           <Notice tone="warning" title="Set up two-factor sign-in to continue" live>
@@ -80,7 +80,7 @@ export function SecurityScreen() {
             title="Two-factor sign-in is on"
             live
             action={
-              <Link href={returnTo} className={buttonClass({ variant: "primary", size: "sm" })}>
+              <Link {...linkFromAddress(returnTo)} className={buttonClass({ variant: "primary", size: "sm" })}>
                 Continue
               </Link>
             }
@@ -109,59 +109,65 @@ export function SecurityScreen() {
 // Setting or changing the password is a sensitive change: with a password the current one is the proof;
 // without one (passkey or provider sign-in only) a stale session confirms through the re-auth prompt.
 function PasswordSection({ account, run }: { account: AccountView; run: ReturnType<typeof useReauth>["run"] }) {
-  const [current, setCurrent] = useState("")
-  const [next, setNext] = useState("")
-  const [confirm, setConfirm] = useState("")
-  const [errors, setErrors] = useState<Record<string, string>>({})
   const [failure, setFailure] = useState<string | null>(null)
-  const [saving, setSaving] = useState(false)
+  const form = useAppForm({
+    defaultValues: { current_password: "", new_password: "", confirm: "" },
+    onSubmit: async ({ value }) => {
+      await run((proof) => api.post("/me/password", { ...proof, current_password: account.has_password ? value.current_password : (proof.current_password ?? null), new_password: value.new_password }))
+      // Not `reset()`: that would end the pending state before the account is read again.
+      for (const name of ["current_password", "new_password", "confirm"] as const) form.setFieldValue(name, "")
+      notify.success("Password changed", { description: "Your other sessions were signed out." })
+      await refreshAccount()
+    },
+  })
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
+
+  const errorsFor = (error: unknown) => {
+    const byField = fieldErrors(error)
+    if (account.has_password && error instanceof ApiError && (error.reason === "reauthentication_failed" || error.reason === "invalid_credentials")) byField.current_password = "That isn’t your current password."
+    if (byField.password && !byField.new_password) byField.new_password = byField.password
+    return byField
+  }
+  const failed = (error: unknown, element: HTMLFormElement) => {
+    if (quiet(error)) return
+    const byField = errorsFor(error)
+    const message = Object.values(byField)[0] ?? errorMessage(error)
+    if (!element.isConnected) notify.error("Couldn’t change the password", { description: message })
+    else if (!byField.new_password && !(account.has_password && byField.current_password)) setFailure(message)
+  }
   return (
     <Section id="password" title="Password" description={account.has_password ? "Changing it signs out your other sessions." : "You sign in without a password. Set one as a fallback."} layout="aside">
       <form
         className={styles.form}
         onSubmit={async (event) => {
           event.preventDefault()
-          setErrors({})
           setFailure(null)
-          if (next !== confirm) {
-            setErrors({ confirm: "The passwords don’t match." })
+          const { new_password, confirm } = form.state.values
+          if (new_password !== confirm) {
+            showFieldErrors(form, { confirm: "The passwords don’t match." })
             return
           }
-          const form = event.currentTarget
-          setSaving(true)
+          const element = event.currentTarget
           try {
-            await run((proof) => api.post("/me/password", { ...proof, current_password: account.has_password ? current : (proof.current_password ?? null), new_password: next }))
-            setCurrent("")
-            setNext("")
-            setConfirm("")
-            notify.success("Password changed", { description: "Your other sessions were signed out." })
-            await refreshAccount()
+            const result = await submitDialog(form, { errorsFor })
+            if (typeof result === "object") failed(result.refused, element)
           } catch (caught) {
-            if (quiet(caught)) return
-            const byField = fieldErrors(caught)
-            if (account.has_password && caught instanceof ApiError && (caught.reason === "reauthentication_failed" || caught.reason === "invalid_credentials")) byField.current_password = "That isn’t your current password."
-            if (byField.password && !byField.new_password) byField.new_password = byField.password
-            setErrors(byField)
-            const message = Object.values(byField)[0] ?? errorMessage(caught)
-            if (!form.isConnected) notify.error("Couldn’t change the password", { description: message })
-            else if (!byField.new_password && !(account.has_password && byField.current_password)) setFailure(message)
-          } finally {
-            setSaving(false)
+            failed(caught, element)
           }
         }}
       >
         <input type="text" name="username" autoComplete="username" value={account.user.email} readOnly hidden />
         {account.has_password ? (
-          <FormField label="Current password" error={errors.current_password}>
-            <TextInput type="password" name="current-password" autoComplete="current-password" required value={current} onValueChange={(value: string) => setCurrent(value)} />
-          </FormField>
+          <form.AppField name="current_password">
+            {(field) => <field.Text label="Current password" type="password" name="current-password" autoComplete="current-password" required />}
+          </form.AppField>
         ) : null}
-        <FormField label="New password" description="At least 12 characters." error={errors.new_password}>
-          <TextInput type="password" name="new-password" autoComplete="new-password" required minLength={12} value={next} onValueChange={(value: string) => setNext(value)} />
-        </FormField>
-        <FormField label="Confirm new password" error={errors.confirm}>
-          <TextInput type="password" name="confirm-password" autoComplete="new-password" required value={confirm} onValueChange={(value: string) => setConfirm(value)} />
-        </FormField>
+        <form.AppField name="new_password">
+          {(field) => <field.Text label="New password" description="At least 12 characters." type="password" name="new-password" autoComplete="new-password" required minLength={12} />}
+        </form.AppField>
+        <form.AppField name="confirm">
+          {(field) => <field.Text label="Confirm new password" type="password" name="confirm-password" autoComplete="new-password" required />}
+        </form.AppField>
         <div className={styles.formActions}>
           <Button type="submit" pending={saving}>
             {account.has_password ? "Change password" : "Set password"}
@@ -260,15 +266,22 @@ function TwoFactorSection({ account, run, onChange }: { account: AccountView; ru
 function PasskeysSection({ run, onChange }: { run: Run; onChange: () => Promise<void> }) {
   const passkeys = useApi<PasskeyView[]>("/me/passkeys")
   const [adding, setAdding] = useState(false)
-  const [name, setName] = useState("")
   const [renaming, setRenaming] = useState<PasskeyView | null>(null)
   const [removing, setRemoving] = useState<PasskeyView | null>(null)
   const supported = passkeysSupported()
+  const form = useAppForm({
+    defaultValues: { name: defaultPasskeyName() },
+    onSubmit: async ({ value }) => {
+      await run((proof) => registerPasskey(value.name, proof))
+      announce("Passkey added")
+      await onChange()
+    },
+  })
 
   const remove = async (passkey: PasskeyView) => {
     await run((proof) => api.delete(`/me/passkeys/${passkey.id}`, proof))
     announce(`Removed ${passkey.name}`)
-    await Promise.all([passkeys.reload(), onChange()])
+    await onChange()
   }
 
   const columns: Column<PasskeyView>[] = [
@@ -305,7 +318,7 @@ function PasskeysSection({ run, onChange }: { run: Run; onChange: () => Promise<
             size="sm"
             disabled={!supported}
             onClick={() => {
-              setName(defaultPasskeyName())
+              form.reset()
               setAdding(true)
             }}
           >
@@ -322,16 +335,14 @@ function PasskeysSection({ run, onChange }: { run: Run; onChange: () => Promise<
         submitLabel="Continue"
         onSubmit={async () => {
           try {
-            await run((proof) => registerPasskey(name, proof))
+            return await submitDialog(form)
           } catch (caught) {
             if (quiet(caught)) return false
             throw caught
           }
-          announce("Passkey added")
-          await Promise.all([passkeys.reload(), onChange()])
         }}
       >
-        <PasskeyNameField value={name} onValueChange={setName} />
+        <form.AppField name="name">{(field) => <PasskeyNameField value={field.state.value} onValueChange={(value) => field.handleChange(value)} />}</form.AppField>
       </TaskDialog>
       <RenameDialog key={renaming?.id ?? "closed"} passkey={renaming} onClose={() => setRenaming(null)} onRenamed={() => passkeys.reload()} />
       {removing ? (
@@ -348,7 +359,7 @@ function PasskeysSection({ run, onChange }: { run: Run; onChange: () => Promise<
             try {
               await api.delete(`/me/passkeys/${target.id}`, {})
               announce(`Removed ${target.name}`)
-              await Promise.all([passkeys.reload(), onChange()])
+              await onChange()
             } catch (caught) {
               if (caught instanceof ApiError && caught.reason === "reauthentication_required") {
                 afterClose(() => void remove(target).catch((error: unknown) => (quiet(error) ? undefined : notify.error("Couldn’t remove the passkey", { description: errorMessage(error) }))))
@@ -364,20 +375,23 @@ function PasskeysSection({ run, onChange }: { run: Run; onChange: () => Promise<
 }
 
 function RenameDialog({ passkey, onClose, onRenamed }: { passkey: PasskeyView | null; onClose: () => void; onRenamed: () => Promise<void> }) {
-  const [name, setName] = useState(passkey?.name ?? "")
+  const form = useAppForm({
+    defaultValues: { name: passkey?.name ?? "" },
+    onSubmit: async ({ value }) => {
+      if (!passkey) return
+      await api.patch(`/me/passkeys/${passkey.id}`, { name: value.name.trim() })
+      await onRenamed()
+    },
+  })
   return (
     <TaskDialog
       open={passkey !== null}
       onOpenChange={(open) => (open ? undefined : onClose())}
       title="Rename passkey"
       submitLabel="Save"
-      onSubmit={async () => {
-        if (!passkey) return
-        await api.patch(`/me/passkeys/${passkey.id}`, { name: name.trim() })
-        await onRenamed()
-      }}
+      onSubmit={() => submitDialog(form)}
     >
-      <PasskeyNameField value={name} onValueChange={setName} />
+      <form.AppField name="name">{(field) => <PasskeyNameField value={field.state.value} onValueChange={(value) => field.handleChange(value)} />}</form.AppField>
     </TaskDialog>
   )
 }

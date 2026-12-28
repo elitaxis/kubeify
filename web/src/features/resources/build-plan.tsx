@@ -1,5 +1,3 @@
-"use client"
-
 import { DetailList } from "@/components/ui/detail-list"
 import { Status } from "@/components/ui/status"
 import type { BuildPlan } from "@/lib/api/types"

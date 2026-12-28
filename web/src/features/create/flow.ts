@@ -1,5 +1,3 @@
-"use client"
-
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { controlRefusal, triggerRelease, type Refusal } from "@/features/deploy-controls/model"
 import { pathErrors, type FieldErrors } from "@/features/resources/spec-fields"

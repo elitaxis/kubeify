@@ -1,5 +1,3 @@
-"use client"
-
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
@@ -64,7 +62,7 @@ export function ProjectsMock() {
             />
           </span>
         </div>
-        <DataTable label="Projects" columns={columns} rows={rows} rowKey={(row) => row.name} rowHref={() => mockRoutes.project} empty="No projects match this filter." />
+        <DataTable label="Projects" columns={columns} rows={rows} rowKey={(row) => row.name} rowLink={() => mockRoutes.project} empty="No projects match this filter." />
       </div>
     </>
   )

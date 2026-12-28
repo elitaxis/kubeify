@@ -1,25 +1,23 @@
-"use client"
-
 // The Phase 2 server screens rendered from their real components with sample data, for review and
 // screenshots before any server has joined. Nothing here talks to the API.
-import type { Route } from "next"
 import { useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { PageHeader } from "@/components/ui/page-header"
 import { ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
 import { Status } from "@/components/ui/status"
 import type { HostFacts, Server, ServerEvent, ServerFirewall, ServerMesh, ServerMetrics } from "@/lib/api/types"
-import { useNow } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { serverStatus } from "@/features/servers/model"
 import { ServerOverview } from "@/features/servers/server-overview"
 import { ServerHeader } from "@/features/servers/server-screen"
 import { ServersTable } from "@/features/servers/servers-table"
+import { useNow } from "@/lib/clock"
+import { linkTo } from "@/lib/links"
 import { SampleTag } from "../sample-tag"
 
 export const sampleRoutes = {
-  pool: "/_gallery/screens/server-pool" as Route,
-  host: "/_gallery/screens/server-host" as Route,
+  pool: linkTo({ to: "/_gallery/screens/server-pool" }),
+  host: linkTo({ to: "/_gallery/screens/server-host" }),
 }
 
 const GB = 1e9
@@ -242,7 +240,7 @@ export function ServerPoolSample() {
           <Button variant="primary">Add server</Button>
         }
       />
-      <ServersTable servers={pool} now={now} hrefFor={() => sampleRoutes.host} />
+      <ServersTable servers={pool} now={now} linkFor={() => sampleRoutes.host} />
     </>
   )
 }
@@ -270,7 +268,7 @@ export function ServerHostSample() {
               onPing={() => new Promise((resolve) => setTimeout(() => resolve({ round_trip_ms: 38 }), 300))}
               onRotateKey={() => new Promise((resolve) => setTimeout(resolve, 300))}
               pool={pool}
-              purposeHref={sampleRoutes.host}
+              purposeLink={sampleRoutes.host}
             />
           ) : (
             <p>Apps, updates, the server terminal and settings are shown on a real server.</p>

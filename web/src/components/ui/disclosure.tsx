@@ -1,5 +1,3 @@
-"use client"
-
 import { ChevronRight } from "lucide-react"
 import { useState, type ReactNode } from "react"
 import styles from "./disclosure.module.css"

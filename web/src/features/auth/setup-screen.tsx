@@ -1,11 +1,11 @@
-"use client"
-
-import Link from "next/link"
-import { useRouter } from "next/navigation"
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
 import { useState, type FormEvent } from "react"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { Button, buttonClass } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
-import { FormField, TextInput, FieldGroup } from "@/components/ui/forms"
+import { FieldGroup } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
@@ -42,7 +42,7 @@ export function SetupScreen() {
     return (
       <div className={styles.form}>
         <AuthHeading title="Setup is already done" lead="This Kubeify already has an owner. Sign in to continue." />
-        <Link href="/login" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
+        <Link to="/login" className={buttonClass({ variant: "primary", size: "lg", block: true })}>
           Sign in
           <BarTrail />
         </Link>
@@ -61,40 +61,39 @@ export function SetupScreen() {
   return <OwnerForm onDone={() => setStep("second-factor")} onCompleted={() => setCompletedElsewhere(true)} />
 }
 
+function ownerErrors(error: unknown) {
+  if (error instanceof ApiError && error.reason === "invalid_setup_token") return { token: "The setup token is incorrect. Copy it again from the installer’s output." }
+  return fieldErrors(error)
+}
+
 function OwnerForm({ onDone, onCompleted }: { onDone: () => void; onCompleted: () => void }) {
   const { refresh } = useSession()
-  const [values, setValues] = useState({ token: "", org_name: "", display_name: "", email: "", password: "" })
-  const [errors, setErrors] = useState<Record<string, string>>({})
   const [error, setError] = useState<string | null>(null)
-  const [pending, setPending] = useState(false)
-  const set = (key: keyof typeof values) => (value: string) => setValues((current) => ({ ...current, [key]: value }))
+  const form = useAppForm({
+    defaultValues: { token: "", org_name: "", display_name: "", email: "", password: "" },
+    onSubmit: async ({ value }) => {
+      await api.post("/setup", {
+        token: value.token.trim(),
+        org_name: value.org_name.trim(),
+        display_name: value.display_name.trim(),
+        email: value.email.trim(),
+        password: value.password,
+      })
+      await refresh()
+      onDone()
+    },
+  })
+  const pending = useSelector(form.store, (state) => state.isSubmitting)
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (pending) return
-    setPending(true)
-    setErrors({})
     setError(null)
     try {
-      await api.post("/setup", {
-        token: values.token.trim(),
-        org_name: values.org_name.trim(),
-        display_name: values.display_name.trim(),
-        email: values.email.trim(),
-        password: values.password,
-      })
-      await refresh()
-      onDone()
+      await submitDialog(form, { errorsFor: ownerErrors })
     } catch (caught) {
-      setPending(false)
       if (caught instanceof ApiError && caught.reason === "setup_completed") return onCompleted()
-      if (caught instanceof ApiError && caught.reason === "invalid_setup_token") {
-        setErrors({ token: "The setup token is incorrect. Copy it again from the installer’s output." })
-        return
-      }
-      const byField = fieldErrors(caught)
-      setErrors(byField)
-      if (Object.keys(byField).length === 0) setError(errorMessage(caught))
+      setError(errorMessage(caught))
     }
   }
 
@@ -102,21 +101,45 @@ function OwnerForm({ onDone, onCompleted }: { onDone: () => void; onCompleted: (
     <form className={styles.form} onSubmit={submit}>
       <AuthHeading step="Step 1 of 2" title="Create the owner account" lead="The owner can change every setting." />
       <FieldGroup>
-        <FormField label="Setup token" description="Printed by the installer. Lost it? Run kubeify install --new-setup-token on the server." error={errors.token}>
-          <TextInput name="setup-token" mono inputSize="lg" spellCheck={false} autoCapitalize="off" autoComplete="off" required value={values.token} onValueChange={set("token")} />
-        </FormField>
-        <FormField label="Organization name" error={errors.org_name}>
-          <TextInput name="organization" autoComplete="organization" inputSize="lg" required value={values.org_name} onValueChange={set("org_name")} />
-        </FormField>
-        <FormField label="Your name" error={errors.display_name}>
-          <TextInput name="name" autoComplete="name" inputSize="lg" required value={values.display_name} onValueChange={set("display_name")} />
-        </FormField>
-        <FormField label="Email" description="For sign-in, password resets and alerts." error={errors.email}>
-          <TextInput type="email" name="email" autoComplete="email" spellCheck={false} autoCapitalize="off" inputSize="lg" required value={values.email} onValueChange={set("email")} />
-        </FormField>
-        <FormField label="Password" description="At least 12 characters." error={errors.password}>
-          <PasswordInput name="new-password" autoComplete="new-password" required minLength={12} value={values.password} onValueChange={set("password")} />
-        </FormField>
+        <form.AppField name="token">
+          {(field) => (
+            <field.Text
+              label="Setup token"
+              description="Printed by the installer. Lost it? Run kubeify install --new-setup-token on the server."
+              name="setup-token"
+              mono
+              inputSize="lg"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoComplete="off"
+              required
+            />
+          )}
+        </form.AppField>
+        <form.AppField name="org_name">{(field) => <field.Text label="Organization name" name="organization" autoComplete="organization" inputSize="lg" required />}</form.AppField>
+        <form.AppField name="display_name">{(field) => <field.Text label="Your name" name="name" autoComplete="name" inputSize="lg" required />}</form.AppField>
+        <form.AppField name="email">
+          {(field) => (
+            <field.Text
+              label="Email"
+              description="For sign-in, password resets and alerts."
+              type="email"
+              name="email"
+              autoComplete="email"
+              spellCheck={false}
+              autoCapitalize="off"
+              inputSize="lg"
+              required
+            />
+          )}
+        </form.AppField>
+        <form.AppField name="password">
+          {(field) => (
+            <field.Box label="Password" description="At least 12 characters.">
+              <PasswordInput name="new-password" autoComplete="new-password" required minLength={12} value={field.state.value} onValueChange={(value: string) => field.handleChange(value)} />
+            </field.Box>
+          )}
+        </form.AppField>
       </FieldGroup>
       <Button variant="primary" type="submit" size="lg" block className={styles.submit} pending={pending}>
         Create owner account
@@ -128,12 +151,12 @@ function OwnerForm({ onDone, onCompleted }: { onDone: () => void; onCompleted: (
 }
 
 function SecondFactorStep({ step, setStep }: { step: Step; setStep: (step: Step) => void }) {
-  const router = useRouter()
+  const navigate = useNavigate()
   const [error, setError] = useState<string | null>(null)
   const [added, setAdded] = useState<string | null>(null)
   const [confirmed, setConfirmed] = useState(false)
   const canUsePasskeys = passkeysSupported()
-  const finish = () => router.replace(DEFAULT_ROUTE)
+  const finish = () => navigate({ to: DEFAULT_ROUTE, replace: true })
 
   if (step === "totp") {
     return (

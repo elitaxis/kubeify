@@ -1,5 +1,3 @@
-"use client"
-
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { UsageMeter } from "@/components/ui/meter"
@@ -46,7 +44,7 @@ export function ServersMock() {
           <Button variant="primary">Add server</Button>
         }
       />
-      <DataTable label="Servers" columns={columns} rows={servers} rowKey={(row) => row.id} rowHref={() => mockRoutes.server} />
+      <DataTable label="Servers" columns={columns} rows={servers} rowKey={(row) => row.id} rowLink={() => mockRoutes.server} />
     </>
   )
 }

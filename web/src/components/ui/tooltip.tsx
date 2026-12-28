@@ -1,5 +1,3 @@
-"use client"
-
 import { Tooltip, TooltipContent, TooltipShortcut, TooltipTrigger } from "@ui-sdk/react/tooltip"
 import type { ComponentProps, ReactNode } from "react"
 import styles from "./tooltip.module.css"

@@ -1,5 +1,3 @@
-"use client"
-
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type RefObject } from "react"
 import {
   clampPanelWidth,

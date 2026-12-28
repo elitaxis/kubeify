@@ -8,7 +8,7 @@ import { expect } from "@playwright/test"
 export const stateDir = path.join(tmpdir(), "kubeify-core-flows")
 export const runtimeFile = path.join(stateDir, "runtime.json")
 export const ownerStatePath = path.join(stateDir, "owner-state.json")
-export const repoRoot = path.resolve(__dirname, "../../../..")
+export const repoRoot = path.resolve(import.meta.dirname, "../../../..")
 
 export const owner = {
   name: "Rune Halvorsen",

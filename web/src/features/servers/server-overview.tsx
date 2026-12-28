@@ -1,8 +1,5 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
 import { useId, useState, type ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
@@ -18,6 +15,7 @@ import { Status } from "@/components/ui/status"
 import { errorMessage } from "@/lib/api/messages"
 import type { FirewallReport, MeshPeer, PingResult, Server, ServerEvent, ServerFirewall, ServerMesh, ServerMetrics } from "@/lib/api/types"
 import { formatDate, formatDateTime, formatRelative, formatTimestamp } from "@/lib/format"
+import type { AppLink } from "@/lib/links"
 import { buildsLine, bytes, DISK_WARN, diskRatio, duration, isBuildServer, MEMORY_WARN, memoryRatio, uptime, warnings } from "./model"
 import { MANAGE_REASON } from "./access"
 import { ago, UpdatedAgo } from "./parts"
@@ -52,7 +50,7 @@ export interface ServerOverviewProps {
   // The pool, to say which build server builds this one's apps. Unknown: a hedged line.
   pool?: readonly Server[]
   // The Purpose setting, for people who may change it.
-  purposeHref?: Route
+  purposeLink?: AppLink
 }
 
 const gb = (value: number) => bytes(value)
@@ -512,7 +510,7 @@ function Firewall({ firewall }: { firewall: Loaded<ServerFirewall> }) {
 }
 
 // What the server is for and where its apps build (n54).
-function Purpose({ server, pool, purposeHref }: { server: Server; pool?: readonly Server[]; purposeHref?: Route }) {
+function Purpose({ server, pool, purposeLink }: { server: Server; pool?: readonly Server[]; purposeLink?: AppLink }) {
   const items: DetailItem[] = [
     { term: "Runs", value: isBuildServer(server) ? "Builds only" : "Apps, databases and scheduled jobs" },
     { term: "Builds run", value: buildsLine(server, pool) },
@@ -522,8 +520,8 @@ function Purpose({ server, pool, purposeHref }: { server: Server; pool?: readonl
       id="purpose"
       title="What it’s for"
       actions={
-        purposeHref ? (
-          <Link href={purposeHref} className="link muted">
+        purposeLink ? (
+          <Link {...purposeLink} className="link muted">
             Change
           </Link>
         ) : undefined
@@ -621,7 +619,7 @@ function systemNeedsAttention(server: Server): boolean {
   return docker === "not_responding" || docker === "not_installed" || server.facts?.time_sync === "not_synchronized"
 }
 
-export function ServerOverview({ server, now, metrics, events, mesh, firewall, onPing, onRotateKey, pool, purposeHref }: ServerOverviewProps) {
+export function ServerOverview({ server, now, metrics, events, mesh, firewall, onPing, onRotateKey, pool, purposeLink }: ServerOverviewProps) {
   const list = server.status === "online" ? warnings(server, now) : []
   const pendingNote = server.status === "pending"
   const problems = networkProblems(mesh, firewall)
@@ -650,7 +648,7 @@ export function ServerOverview({ server, now, metrics, events, mesh, firewall, o
       <div className={styles.split}>
         <Usage server={server} history={metrics} />
         <div className={styles.stack}>
-          {server.removed_at ? null : <Purpose server={server} pool={pool} purposeHref={purposeHref} />}
+          {server.removed_at ? null : <Purpose server={server} pool={pool} purposeLink={purposeLink} />}
           <Connection server={server} now={now} onPing={onPing} />
         </div>
       </div>

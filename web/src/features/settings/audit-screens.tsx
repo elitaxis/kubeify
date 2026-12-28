@@ -1,6 +1,3 @@
-"use client"
-
-import type { Route } from "next"
 import { useMemo } from "react"
 import { PageHeader } from "@/components/ui/page-header"
 import { AuditLog } from "@/features/audit/audit-log"
@@ -8,10 +5,11 @@ import type { ItemList, Membership } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { useWorkspace } from "@/lib/workspace"
 import { SkeletonLines } from "@/components/ui/skeleton"
+import { linkTo } from "@/lib/links"
 import { SettingsBody } from "./settings-body"
 import { RequireInstanceAdmin } from "./instance-gate"
 
-const trail = [{ label: "Settings", href: "/settings" as Route }]
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
 
 export function OrgAuditScreen() {
   const { org } = useWorkspace()

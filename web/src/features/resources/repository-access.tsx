@@ -1,19 +1,16 @@
-"use client"
-
-import { SaveBar } from "@/components/ui/save-bar"
-import type { Route } from "next"
-import Link from "next/link"
+import { useSelector } from "@tanstack/react-form"
 import { useState } from "react"
+import { saveForm, useAppForm } from "@/components/ui/app-form"
+import { SaveBar } from "@/components/ui/save-bar"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { ConfirmDialog } from "@/components/ui/dialog"
 import { DetailList } from "@/components/ui/detail-list"
-import { FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { announce } from "@/components/ui/announce"
-import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -43,11 +40,18 @@ export function RepositoryAccess({ canEdit }: { canEdit: boolean }) {
   const [fresh, setFresh] = useState<DeployKey | null>(null)
   const [check, setCheck] = useState<GitCheck | null>(null)
   const [checking, setChecking] = useState(false)
-  const [savingToken, setSavingToken] = useState(false)
   const [rotating, setRotating] = useState(false)
   const [removing, setRemoving] = useState(false)
-  const [token, setToken] = useState("")
-  const [user, setUser] = useState("")
+  const form = useAppForm({
+    defaultValues: { token: "", username: "" },
+    onSubmit: async ({ value }) => {
+      await api.put(`${key}/token`, { token: value.token, username: value.username.trim() || null })
+      form.setFieldValue("token", "")
+      void invalidate(key)
+    },
+  })
+  const token = useSelector(form.store, (state) => state.values.token)
+  const savingToken = useSelector(form.store, (state) => state.isSubmitting)
   const data = status.data
   const repo = data?.repository
   const credentials = data?.credentials
@@ -119,33 +123,25 @@ export function RepositoryAccess({ canEdit }: { canEdit: boolean }) {
               <p className={styles.muted}>No deploy key yet.</p>
             )
           ) : canEdit ? (
-            <form
-              className={styles.form}
-              onSubmit={async (event) => {
-                event.preventDefault()
-                const attempt = startSave(event)
-                setSavingToken(true)
-                try {
-                  await api.put(`${key}/token`, { token, username: user.trim() || null })
-                  setToken("")
-                  attempt.saved()
-                  await invalidate(key)
-                } catch (caught) {
-                  attempt.failed(errorMessage(caught))
-                } finally {
-                  setSavingToken(false)
-                }
-              }}
-            >
+            // What is wrong is said on the row.
+            <form className={styles.form} onSubmit={saveForm(form, { errorsFor: () => ({}) })}>
               <div className={styles.formPair}>
-              <FormField label={credentials?.kind === "https_token" ? "New access token" : "Access token"} description="Stored encrypted and never shown again. Read access to the repository is enough.">
-                <TextInput type="password" value={token} onValueChange={(value: string) => setToken(value)} autoComplete="new-password" name="git-token" />
-              </FormField>
-              <FormField label="Username" description={credentials?.https_user ? `Now ${credentials.https_user}` : "Leave empty to use x-access-token."}>
-                <TextInput value={user} onValueChange={(value: string) => setUser(value)} name="git-user" />
-              </FormField>
+                <form.AppField name="token">
+                  {(field) => (
+                    <field.Text
+                      label={credentials?.kind === "https_token" ? "New access token" : "Access token"}
+                      description="Stored encrypted and never shown again. Read access to the repository is enough."
+                      type="password"
+                      autoComplete="new-password"
+                      name="git-token"
+                    />
+                  )}
+                </form.AppField>
+                <form.AppField name="username">
+                  {(field) => <field.Text label="Username" description={credentials?.https_user ? `Now ${credentials.https_user}` : "Leave empty to use x-access-token."} name="git-user" />}
+                </form.AppField>
               </div>
-              <SaveBar dirty={Boolean(token)} pending={savingToken} saveLabel="Save token" onDiscard={() => setToken("")} />
+              <SaveBar dirty={Boolean(token)} pending={savingToken} saveLabel="Save token" onDiscard={() => form.setFieldValue("token", "")} />
             </form>
           ) : null}
           {canEdit ? (
@@ -177,7 +173,7 @@ export function RepositoryAccess({ canEdit }: { canEdit: boolean }) {
                 tone="danger"
                 title={check.message ?? "Couldn’t reach the repository."}
                 live
-                action={check.code === "git_host_key_changed" ? <Link href={"/settings/registry" as Route} className="link">Git host keys</Link> : undefined}
+                action={check.code === "git_host_key_changed" ? <Link to="/settings/registry" className="link">Git host keys</Link> : undefined}
               >
                 {check.code ? fixes[check.code] : undefined}
               </Notice>

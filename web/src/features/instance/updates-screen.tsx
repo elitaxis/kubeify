@@ -1,7 +1,6 @@
-"use client"
-
-import type { Route } from "next"
+import { useSelector } from "@tanstack/react-form"
 import { useMemo, useState, type ComponentProps } from "react"
+import { saveForm, submitDialog, useAppForm } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
@@ -9,7 +8,7 @@ import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { DeployStages, type DeployStage } from "@/components/ui/deploy-stages"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
 import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
-import { CheckboxField, FieldRow, FormField, NumberField, Segmented, SwitchField, TextInput, CodeEditor } from "@/components/ui/forms"
+import { CheckboxField, FieldRow, Segmented } from "@/components/ui/forms"
 import { Disclosure } from "@/components/ui/disclosure"
 import { SaveBar } from "@/components/ui/save-bar"
 import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
@@ -20,13 +19,12 @@ import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
-import { startSave } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { errorMessage } from "@/lib/api/messages"
 import type {
   AgentVersionView,
   PutUpdateSettings,
@@ -40,9 +38,10 @@ import type {
 import { invalidate, setCached, useApi, usePolling } from "@/lib/data"
 import { formatRelative, formatTimestamp } from "@/lib/format"
 import styles from "@/features/shared/screens.module.css"
+import { linkTo } from "@/lib/links"
 import u from "./updates.module.css"
 
-const trail = [{ label: "Settings", href: "/settings" as Route }]
+const trail = [{ label: "Settings", link: linkTo({ to: "/settings" }) }]
 const OVERVIEW = "/instance/updates"
 const AGENTS = "/instance/updates/agents"
 
@@ -282,9 +281,20 @@ function Available({ o }: { o: UpdatesOverview }) {
 
 function PlanDialog({ version, onClose }: { version: string; onClose: () => void }) {
   const plan = useApi<UpdatePlan>(`/instance/updates/plan?version=${encodeURIComponent(version)}`)
-  const [reason, setReason] = useState("")
   const p = plan.data
   const needsReason = Boolean(p && p.backup.required && !p.backup.fresh)
+  const form = useAppForm({
+    defaultValues: { backup_override_reason: "" },
+    onSubmit: async ({ value }) => {
+      const run = await api.post<UpdateRunView>("/instance/updates/runs", {
+        version,
+        backup_override_reason: needsReason ? value.backup_override_reason.trim() : null,
+      })
+      invalidate(OVERVIEW)
+      announce(`Updating to ${run.to_version}`)
+    },
+  })
+  const reason = useSelector(form.store, (state) => state.values.backup_override_reason)
   const blocked = Boolean(p && p.blockers.length > 0)
   return (
     <TaskDialog
@@ -297,24 +307,20 @@ function PlanDialog({ version, onClose }: { version: string; onClose: () => void
       description="Kubeify updates the main server first, one at a time, then the other servers in batches. The dashboard can be unavailable for a moment while it restarts. If the new version isn’t healthy, Kubeify rolls back by itself."
       submitLabel="Start update"
       submitDisabled={!p || blocked || (needsReason && reason.trim().length === 0)}
-      onSubmit={async () => {
-        const run = await api.post<UpdateRunView>("/instance/updates/runs", {
-          version,
-          backup_override_reason: needsReason ? reason.trim() : null,
-        })
-        invalidate(OVERVIEW)
-        announce(`Updating to ${run.to_version}`)
-      }}
+      onSubmit={() => submitDialog(form, { errorsFor: () => ({}) })}
     >
       {plan.error && !p ? <Notice tone="danger" title="Couldn’t load the update details">{errorMessage(plan.error)}</Notice> : null}
       {!p ? <SkeletonLines lines={6} label="Loading the update details…" /> : <PlanView plan={p} />}
       {needsReason ? (
-        <FormField
-          label="Reason for updating without a recent backup of Kubeify"
-          description={`The settings require a backup from the last ${p?.backup.max_age_hours ?? 24} hours. The reason is recorded in the audit log.`}
-        >
-          <TextInput name="override-reason" value={reason} onValueChange={(value: string) => setReason(value)} />
-        </FormField>
+        <form.AppField name="backup_override_reason">
+          {(field) => (
+            <field.Text
+              label="Reason for updating without a recent backup of Kubeify"
+              description={`The settings require a backup from the last ${p?.backup.max_age_hours ?? 24} hours. The reason is recorded in the audit log.`}
+              name="override-reason"
+            />
+          )}
+        </form.AppField>
       ) : null}
     </TaskDialog>
   )
@@ -550,134 +556,130 @@ function Agents() {
 }
 
 function SettingsForm({ settings }: { settings: UpdateSettingsView }) {
-  const [channel, setChannel] = useState(settings.channel)
-  const [auto, setAuto] = useState(settings.auto_update)
-  const [days, setDays] = useState<number[]>(settings.window.weekdays)
-  const [start, setStart] = useState(settings.window.start)
-  const [minutes, setMinutes] = useState<number | null>(settings.window.minutes)
-  const [timezone, setTimezone] = useState(settings.window.timezone)
-  const [requireBackup, setRequireBackup] = useState(settings.require_backup)
-  const [maxAge, setMaxAge] = useState<number | null>(settings.backup_max_age_hours)
-  const [batch, setBatch] = useState<number | null>(settings.agent_batch_size)
-  const [pause, setPause] = useState<number | null>(settings.agent_batch_pause_seconds)
-  const [threshold, setThreshold] = useState<number | null>(settings.agent_failure_threshold)
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const [saving, setSaving] = useState(false)
-  const w = settings.window
-  const dirty =
-    channel !== settings.channel ||
-    auto !== settings.auto_update ||
-    days.join(",") !== w.weekdays.join(",") ||
-    start !== w.start ||
-    minutes !== w.minutes ||
-    timezone !== w.timezone ||
-    requireBackup !== settings.require_backup ||
-    maxAge !== settings.backup_max_age_hours ||
-    batch !== settings.agent_batch_size ||
-    pause !== settings.agent_batch_pause_seconds ||
-    threshold !== settings.agent_failure_threshold
+  const saved = {
+    channel: settings.channel,
+    auto_update: settings.auto_update,
+    weekdays: settings.window.weekdays,
+    start: settings.window.start,
+    minutes: settings.window.minutes as number | null,
+    timezone: settings.window.timezone,
+    require_backup: settings.require_backup,
+    backup_max_age_hours: settings.backup_max_age_hours as number | null,
+    agent_batch_size: settings.agent_batch_size as number | null,
+    agent_batch_pause_seconds: settings.agent_batch_pause_seconds as number | null,
+    agent_failure_threshold: settings.agent_failure_threshold as number | null,
+  }
+  const form = useAppForm({
+    defaultValues: saved,
+    onSubmit: async ({ value }) => {
+      const body: PutUpdateSettings = {
+        channel: value.channel,
+        auto_update: value.auto_update,
+        window: { weekdays: value.weekdays, start: value.start.trim(), minutes: value.minutes ?? 0, timezone: value.timezone.trim() },
+        require_backup: value.require_backup,
+        backup_max_age_hours: value.backup_max_age_hours ?? 0,
+        agent_batch_size: value.agent_batch_size ?? 0,
+        agent_batch_pause_seconds: value.agent_batch_pause_seconds ?? 0,
+        agent_failure_threshold: value.agent_failure_threshold ?? 0,
+      }
+      await api.put<UpdateSettingsView>("/instance/updates/settings", body)
+      invalidate(OVERVIEW)
+    },
+  })
+  const values = useSelector(form.store, (state) => state.values)
+  const saving = useSelector(form.store, (state) => state.isSubmitting)
+  const dirty = (Object.keys(saved) as (keyof typeof saved)[]).some((name) => String(values[name]) !== String(saved[name]))
   return (
-    <form
-      onSubmit={async (event) => {
-        event.preventDefault()
-        setErrors({})
-        const attempt = startSave(event)
-        setSaving(true)
-        const body: PutUpdateSettings = {
-          channel,
-          auto_update: auto,
-          window: { weekdays: days, start: start.trim(), minutes: minutes ?? 0, timezone: timezone.trim() },
-          require_backup: requireBackup,
-          backup_max_age_hours: maxAge ?? 0,
-          agent_batch_size: batch ?? 0,
-          agent_batch_pause_seconds: pause ?? 0,
-          agent_failure_threshold: threshold ?? 0,
-        }
-        try {
-          await api.put<UpdateSettingsView>("/instance/updates/settings", body)
-          invalidate(OVERVIEW)
-          attempt.saved()
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          setErrors(byField)
-          attempt.failed(errorMessage(caught), byField)
-        } finally {
-          setSaving(false)
-        }
-      }}
-    >
+    <form onSubmit={saveForm(form)}>
       <Section id="channel" title="Channel" description="Beta also gets stable versions." layout="aside">
         <div className={styles.form}>
-          <Segmented
-            aria-label="Update channel"
-            value={channel}
-            onValueChange={(value) => setChannel(value === "beta" ? "beta" : "stable")}
-            options={[
-              { value: "stable", label: "Stable" },
-              { value: "beta", label: "Beta" },
-            ]}
-          />
-          {errors.channel ? <p className={u.error}>{errors.channel}</p> : null}
+          <form.AppField name="channel">
+            {(field) => (
+              <>
+                <Segmented
+                  aria-label="Update channel"
+                  value={field.state.value}
+                  onValueChange={(value) => field.handleChange(value === "beta" ? "beta" : "stable")}
+                  options={[
+                    { value: "stable", label: "Stable" },
+                    { value: "beta", label: "Beta" },
+                  ]}
+                />
+                {field.state.meta.errors[0] ? <p className={u.error}>{field.state.meta.errors[0]}</p> : null}
+              </>
+            )}
+          </form.AppField>
         </div>
       </Section>
       <Section id="schedule" title="Automatic updates" description="Install new versions by themselves, only inside a weekly time window." layout="aside">
         <div className={styles.form}>
-          <SwitchField label="Update automatically in the window" checked={auto} onCheckedChange={(checked: boolean) => setAuto(checked)} />
-          <fieldset className={u.days} aria-describedby="window-days-hint">
-            <legend className={u.legend}>Days</legend>
-            <div className={u.dayList}>
-              {weekdays.map((d) => (
-                <CheckboxField
-                  key={d.value}
-                  label={d.label}
-                  checked={days.includes(d.value)}
-                  onCheckedChange={(checked) =>
-                    setDays((prev) => (checked === true ? [...prev, d.value].sort((a, b) => a - b) : prev.filter((x) => x !== d.value)))
-                  }
-                />
-              ))}
-            </div>
-            <p id="window-days-hint" className={styles.note}>
-              {errors.weekdays ?? "None chosen: every day."}
-            </p>
-          </fieldset>
+          <form.AppField name="auto_update">{(field) => <field.Switch label="Update automatically in the window" />}</form.AppField>
+          <form.AppField name="weekdays">
+            {(field) => (
+              <fieldset className={u.days} aria-describedby="window-days-hint">
+                <legend className={u.legend}>Days</legend>
+                <div className={u.dayList}>
+                  {weekdays.map((d) => (
+                    <CheckboxField
+                      key={d.value}
+                      label={d.label}
+                      checked={field.state.value.includes(d.value)}
+                      onCheckedChange={(checked) =>
+                        field.handleChange((prev) => (checked === true ? [...prev, d.value].sort((a, b) => a - b) : prev.filter((x) => x !== d.value)))
+                      }
+                    />
+                  ))}
+                </div>
+                <p id="window-days-hint" className={styles.note}>
+                  {field.state.meta.errors[0] ?? "None chosen: every day."}
+                </p>
+              </fieldset>
+            )}
+          </form.AppField>
           <FieldRow>
-            <FormField label="Starts at" description="In the time zone below, like 03:00." error={errors.start}>
-              <TextInput name="window-start" mono value={start} onValueChange={(value: string) => setStart(value)} />
-            </FormField>
-            <FormField label="Lasts" error={errors.minutes}>
-              <NumberField name="window-minutes" value={minutes} onValueChange={(value: number | null) => setMinutes(value)} min={15} max={1440} unit="minutes" format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-            </FormField>
+            <form.AppField name="start">{(field) => <field.Text label="Starts at" description="In the time zone below, like 03:00." name="window-start" mono />}</form.AppField>
+            <form.AppField name="minutes">
+              {(field) => <field.Number label="Lasts" name="window-minutes" min={15} max={1440} unit="minutes" format={{ useGrouping: false, maximumFractionDigits: 0 }} />}
+            </form.AppField>
           </FieldRow>
-          <FormField label="Time zone" description="Like UTC or Europe/Berlin." error={errors.timezone}>
-            <TextInput name="window-timezone" value={timezone} onValueChange={(value: string) => setTimezone(value)} />
-          </FormField>
+          <form.AppField name="timezone">{(field) => <field.Text label="Time zone" description="Like UTC or Europe/Berlin." name="window-timezone" />}</form.AppField>
         </div>
       </Section>
       <Section id="preflight" title="Backup before updating" description="Kubeify checks for a recent backup of itself first." layout="aside">
         <div className={styles.form}>
-          <SwitchField
-            label="Require a recent backup of Kubeify"
-            description="Without one, a manual update needs a reason to go ahead. An automatic update takes a backup first."
-            checked={requireBackup}
-            onCheckedChange={(checked: boolean) => setRequireBackup(checked)}
-          />
-          <FormField label="Backup must be newer than" error={errors.backup_max_age_hours}>
-            <NumberField name="backup-max-age" value={maxAge} onValueChange={(value: number | null) => setMaxAge(value)} min={1} max={720} unit="hours" format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-          </FormField>
+          <form.AppField name="require_backup">
+            {(field) => (
+              <field.Switch
+                label="Require a recent backup of Kubeify"
+                description="Without one, a manual update needs a reason to go ahead. An automatic update takes a backup first."
+              />
+            )}
+          </form.AppField>
+          <form.AppField name="backup_max_age_hours">
+            {(field) => <field.Number label="Backup must be newer than" name="backup-max-age" min={1} max={720} unit="hours" format={{ useGrouping: false, maximumFractionDigits: 0 }} />}
+          </form.AppField>
         </div>
       </Section>
       <Section id="batches" title="Update batches" description="One server goes first as a test, then the rest in batches. The update stops once too many fail." layout="aside">
         <div className={styles.form}>
-          <FormField label="Servers per batch" error={errors.agent_batch_size}>
-            <NumberField name="agent-batch" value={batch} onValueChange={(value: number | null) => setBatch(value)} min={1} max={100} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-          </FormField>
-          <FormField label="Pause between batches" error={errors.agent_batch_pause_seconds}>
-            <NumberField name="agent-pause" value={pause} onValueChange={(value: number | null) => setPause(value)} min={0} max={3600} unit="seconds" format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-          </FormField>
-          <FormField label="Failures allowed" description="A server whose update fails keeps its previous version." error={errors.agent_failure_threshold}>
-            <NumberField name="agent-threshold" value={threshold} onValueChange={(value: number | null) => setThreshold(value)} min={0} max={1000} format={{ useGrouping: false, maximumFractionDigits: 0 }} />
-          </FormField>
+          <form.AppField name="agent_batch_size">
+            {(field) => <field.Number label="Servers per batch" name="agent-batch" min={1} max={100} format={{ useGrouping: false, maximumFractionDigits: 0 }} />}
+          </form.AppField>
+          <form.AppField name="agent_batch_pause_seconds">
+            {(field) => <field.Number label="Pause between batches" name="agent-pause" min={0} max={3600} unit="seconds" format={{ useGrouping: false, maximumFractionDigits: 0 }} />}
+          </form.AppField>
+          <form.AppField name="agent_failure_threshold">
+            {(field) => (
+              <field.Number
+                label="Failures allowed"
+                description="A server whose update fails keeps its previous version."
+                name="agent-threshold"
+                min={0}
+                max={1000}
+                format={{ useGrouping: false, maximumFractionDigits: 0 }}
+              />
+            )}
+          </form.AppField>
         </div>
       </Section>
       <SaveBar dirty={dirty} pending={saving} saveLabel="Save update settings" />
@@ -686,8 +688,16 @@ function SettingsForm({ settings }: { settings: UpdateSettingsView }) {
 }
 
 function Upload() {
-  const [manifest, setManifest] = useState("")
-  const [signature, setSignature] = useState("")
+  const form = useAppForm({
+    defaultValues: { manifest: "", signature: "" },
+    onSubmit: async ({ value }) => {
+      const next = await api.post<UpdatesOverview>("/instance/updates/releases", value)
+      setCached(OVERVIEW, next)
+      form.reset()
+      announce("Version verified and added")
+    },
+  })
+  const { manifest, signature } = useSelector(form.store, (state) => state.values)
   return (
     <Section id="upload" title="Offline updates" description="For Kubeify servers without internet access." layout="aside">
       <div className={u.stack}>
@@ -700,20 +710,12 @@ function Upload() {
           description="Both files exactly as published."
           submitLabel="Verify and add"
           submitDisabled={!manifest.trim() || !signature.trim()}
-          onSubmit={async () => {
-            const next = await api.post<UpdatesOverview>("/instance/updates/releases", { manifest, signature })
-            setCached(OVERVIEW, next)
-            setManifest("")
-            setSignature("")
-            announce("Version verified and added")
-          }}
+          onSubmit={() => submitDialog(form, { errorsFor: () => ({}) })}
         >
-          <FormField label="manifest.json">
-            <CodeEditor aria-label="manifest.json" name="manifest" rows={8} spellCheck={false} value={manifest} onChange={(e) => setManifest(e.target.value)} />
-          </FormField>
-          <FormField label="manifest.json.minisig">
-            <CodeEditor aria-label="manifest.json.minisig" name="signature" rows={4} spellCheck={false} value={signature} onChange={(e) => setSignature(e.target.value)} />
-          </FormField>
+          <form.AppField name="manifest">{(field) => <field.Code label="manifest.json" aria-label="manifest.json" name="manifest" rows={8} spellCheck={false} />}</form.AppField>
+          <form.AppField name="signature">
+            {(field) => <field.Code label="manifest.json.minisig" aria-label="manifest.json.minisig" name="signature" rows={4} spellCheck={false} />}
+          </form.AppField>
         </TaskDialog>
       </div>
     </Section>

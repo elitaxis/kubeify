@@ -1,5 +1,3 @@
-"use client"
-
 // Customer domains (Cloudflare for SaaS, decision n79): this app's customers bring their own domains
 // (`store.alice.test CNAME shop.example.com`); Cloudflare issues their certificates and Kubeify routes them here.
 // The section switches it on (one of the app's own domains in a connected zone is the custom origin and CNAME
@@ -7,13 +5,15 @@
 // and mints a token limited to this app so the app can manage them itself.
 
 import { ExternalLink } from "lucide-react"
+import { useSelector } from "@tanstack/react-form"
 import { useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { ConfirmDialog, DialogDone, TaskDialog } from "@/components/ui/dialog"
-import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
+import { FormField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Status, type Tone } from "@/components/ui/status"
@@ -24,7 +24,7 @@ import { notify } from "@/components/ui/toast"
 import { ReauthCancelled, useReauth } from "@/features/account/reauth"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { errorMessage } from "@/lib/api/messages"
 import type { CreatedToken, CustomHostname, CustomHostnameList, CustomHostnameSettings, CustomerRecord } from "@/lib/api/types"
 import { invalidate, useApi, usePolling } from "@/lib/data"
 import { customerInstructions, customerRecords, hostnameNotes, words } from "./customer-domains-model"
@@ -420,9 +420,13 @@ function TurnOn({ settings, canSwitch, onDone }: { settings: CustomHostnameSetti
 }
 
 function AddDialog({ resourceId, onClose, onAdded }: { resourceId: string; onClose: () => void; onAdded: (h: CustomHostname) => void }) {
-  const [hostname, setHostname] = useState("")
-  const [validation, setValidation] = useState<string | null>("http")
-  const [errors, setErrors] = useState<Record<string, string>>({})
+  const form = useAppForm({
+    defaultValues: { hostname: "", certificate_validation: "http" },
+    onSubmit: async ({ value }) => {
+      onAdded(await api.post<CustomHostname>(`/resources/${resourceId}/custom-hostnames`, { hostname: value.hostname.trim(), certificate_validation: value.certificate_validation }))
+    },
+  })
+  const hostname = useSelector(form.store, (state) => state.values.hostname)
   return (
     <TaskDialog
       open
@@ -431,39 +435,22 @@ function AddDialog({ resourceId, onClose, onAdded }: { resourceId: string; onClo
       description="Kubeify creates it at Cloudflare and shows the records to give the customer."
       submitLabel="Add customer domain"
       submitDisabled={!hostname.trim()}
-      onSubmit={async () => {
-        setErrors({})
-        try {
-          const h = await api.post<CustomHostname>(`/resources/${resourceId}/custom-hostnames`, {
-            hostname: hostname.trim(),
-            certificate_validation: validation ?? "http",
-          })
-          onAdded(h)
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          setErrors(byField)
-          if (Object.keys(byField).length > 0) return { refused: caught }
-          throw caught
-        }
-      }}
+      onSubmit={() => submitDialog(form)}
     >
-      <FormField label="Customer’s domain name" error={errors.hostname}>
-        <TextInput value={hostname} onChange={(e) => setHostname(e.target.value)} placeholder="store.customer.com" spellCheck={false} autoComplete="off" />
-      </FormField>
-      <FormField
-        label="HTTPS certificate"
-        error={errors.certificate_validation}
-        description="“Automatic” needs no extra record, but the name has no certificate for a few minutes after the customer switches the CNAME. A TXT record gets it ready first."
-      >
-        <SelectInput
-          value={validation}
-          onValueChange={setValidation}
-          options={[
-            { value: "http", label: "Automatic, once the CNAME points here" },
-            { value: "txt", label: "TXT record, before the switch" },
-          ]}
-        />
-      </FormField>
+      <form.AppField name="hostname">{(field) => <field.Text label="Customer’s domain name" placeholder="store.customer.com" spellCheck={false} autoComplete="off" />}</form.AppField>
+      <form.AppField name="certificate_validation">
+        {(field) => (
+          <field.Select
+            label="HTTPS certificate"
+            description="“Automatic” needs no extra record, but the name has no certificate for a few minutes after the customer switches the CNAME. A TXT record gets it ready first."
+            fallback="http"
+            options={[
+              { value: "http", label: "Automatic, once the CNAME points here" },
+              { value: "txt", label: "TXT record, before the switch" },
+            ]}
+          />
+        )}
+      </form.AppField>
     </TaskDialog>
   )
 }
@@ -520,8 +507,27 @@ function InstructionsDialog({ hostname, onClose }: { hostname: CustomHostname; o
 // A token that acts only on this app's customer domains, for the app itself.
 function AppTokenDialog({ resourceId, resourceName, onClose }: { resourceId: string; resourceName: string; onClose: () => void }) {
   const reauth = useReauth()
-  const [days, setDays] = useState<string | null>("365")
   const [created, setCreated] = useState<CreatedToken | null>(null)
+  const form = useAppForm({
+    defaultValues: { expires_in_days: "365" },
+    onSubmit: async ({ value }) => {
+      try {
+        const result = await reauth.run((proof) =>
+          api.post<CreatedToken>("/me/tokens", {
+            name: `${resourceName} customer domains`,
+            permissions: ["custom_hostname:manage"],
+            resource_id: resourceId,
+            expires_in_days: Number(value.expires_in_days),
+            ...proof,
+          }),
+        )
+        setCreated(result)
+      } catch (caught) {
+        // Giving up on confirming it's them isn't a failure: the form stays as it was.
+        if (!(caught instanceof ReauthCancelled)) throw caught
+      }
+    },
+  })
   const origin = typeof window === "undefined" ? "" : window.location.origin
   return (
     <>
@@ -534,24 +540,7 @@ function AppTokenDialog({ resourceId, resourceName, onClose }: { resourceId: str
         }
         submitLabel="Create token"
         footer={created ? <DialogDone /> : undefined}
-        onSubmit={async () => {
-          try {
-            const result = await reauth.run((proof) =>
-              api.post<CreatedToken>("/me/tokens", {
-                name: `${resourceName} customer domains`,
-                permissions: ["custom_hostname:manage"],
-                resource_id: resourceId,
-                expires_in_days: Number(days ?? "365"),
-                ...proof,
-              }),
-            )
-            setCreated(result)
-            return false
-          } catch (caught) {
-            if (caught instanceof ReauthCancelled) return false
-            throw caught
-          }
-        }}
+        onSubmit={() => submitDialog(form, { keepOpen: true })}
       >
         {created ? (
           <>
@@ -566,17 +555,19 @@ function AppTokenDialog({ resourceId, resourceName, onClose }: { resourceId: str
             </FormField>
           </>
         ) : (
-          <FormField label="Expires after">
-            <SelectInput
-              value={days}
-              onValueChange={setDays}
-              options={[
-                { value: "30", label: "30 days" },
-                { value: "90", label: "90 days" },
-                { value: "365", label: "1 year" },
-              ]}
-            />
-          </FormField>
+          <form.AppField name="expires_in_days">
+            {(field) => (
+              <field.Select
+                label="Expires after"
+                fallback="365"
+                options={[
+                  { value: "30", label: "30 days" },
+                  { value: "90", label: "90 days" },
+                  { value: "365", label: "1 year" },
+                ]}
+              />
+            )}
+          </form.AppField>
         )}
       </TaskDialog>
       {reauth.dialog}

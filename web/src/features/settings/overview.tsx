@@ -1,16 +1,14 @@
-"use client"
-
 import { ChevronRight } from "lucide-react"
-import type { Route } from "next"
-import Link from "next/link"
 import type { ReactNode } from "react"
+import { Link } from "@/components/ui/link"
 import { attentionLabel, type AttentionMark } from "@/components/shell/attention"
 import { AttentionDot } from "@/components/shell/sidebar-nav"
 import { Skeleton } from "@/components/ui/skeleton"
+import type { AppLink } from "@/lib/links"
 import styles from "./settings.module.css"
 
 export interface OverviewRow {
-  href: Route
+  link: AppLink
   name: string
   // What's there now, in a few words. `undefined` while it loads.
   summary: ReactNode | undefined
@@ -24,8 +22,8 @@ export function OverviewRows({ label, rows }: { label: string; rows: readonly Ov
   return (
     <ul className={styles.rows} aria-label={label}>
       {rows.map((row) => (
-        <li key={row.href} className={styles.rowItem}>
-          <Link href={row.href} className={styles.row}>
+        <li key={row.name} className={styles.rowItem}>
+          <Link {...row.link} className={styles.row}>
             <span className={styles.rowName}>
               {row.name}
               <AttentionDot mark={row.attention ?? null} />

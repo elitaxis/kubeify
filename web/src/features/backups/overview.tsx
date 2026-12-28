@@ -1,9 +1,8 @@
-"use client"
-
-import type { Route } from "next"
-import Link from "next/link"
-import { useRouter } from "next/navigation"
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
 import { useMemo, useState } from "react"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { TaskDialog } from "@/components/ui/dialog"
@@ -13,10 +12,11 @@ import { Section } from "@/components/ui/section"
 import { Status } from "@/components/ui/status"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
-import type { AuditEvent, AuditPage, Resource } from "@/lib/api/types"
-import { apiKey, useApi, useNow, usePolling } from "@/lib/data"
+import type { AuditEvent, AuditPage } from "@/lib/api/types"
+import { apiKey, useApi, usePolling } from "@/lib/data"
 import { formatDateTime, formatRelative, plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
+import { useNow } from "@/lib/clock"
 import { useDestinations } from "./destinations"
 import { BackupsFrame } from "./frame"
 import { BackupsTable } from "./history"
@@ -40,7 +40,7 @@ const WEEK = 7 * 86_400_000
 
 export function BackupsOverviewScreen() {
   const { org, permissions } = useWorkspace()
-  const router = useRouter()
+  const navigate = useNavigate()
   const [status, setStatus] = useState("")
   const [pages, setPages] = useState<Backup[][]>([])
   const [picking, setPicking] = useState(false)
@@ -74,7 +74,7 @@ export function BackupsOverviewScreen() {
 
   const primary = noDestinations
     ? canAddDestination
-      ? { label: "Add destination", onAction: () => router.push(`${backupRoutes.destinations}?new=1` as Route) }
+      ? { label: "Add destination", onAction: () => navigate(backupRoutes.addDestination) }
       : { label: "Add destination", unavailableReason: "Ask an organization admin to add one." }
     : canSchedule
       ? { label: "Create schedule", onAction: () => setPicking(true) }
@@ -217,7 +217,7 @@ export function BackupsOverviewView({ backups, loading = false, destinations, mi
           {brokenDestinations.length ? (
             <span>
               <Status tone="warning" label={`${brokenDestinations.map((item) => item.name).join(", ")} failed ${brokenDestinations.length === 1 ? "its" : "their"} last connection test.`} />{" "}
-              <Link className="link" href={backupRoutes.destinations}>
+              <Link className="link" {...backupRoutes.destinations}>
                 Destinations
               </Link>
             </span>
@@ -231,7 +231,7 @@ export function BackupsOverviewView({ backups, loading = false, destinations, mi
           rowKey={(row) => row.key}
           loading={loading || schedulesLoading}
           empty="No backups or schedules yet."
-          rowHref={(row) => (row.resourceId ? backupRoutes.resource(row.resourceId) : backupRoutes.backup(row.health!.latest.id))}
+          rowLink={(row) => (row.resourceId ? backupRoutes.resource(row.resourceId) : backupRoutes.backup(row.health!.latest.id))}
           columns={[
             { key: "resource", header: "Resource", cell: (row) => <StackedCell primary={<span translate="no">{row.resourceName}</span>} secondary={row.resourceId ? undefined : "Deleted"} /> },
             { key: "schedule", header: "Schedule", hideOnNarrow: true, cell: (row) => <ScheduleCell policies={row.policies} /> },
@@ -305,9 +305,14 @@ function Figure({ value, label, tone }: { value: string; label: string; tone?: "
 
 // "Create schedule" from the overview: choose the resource, then its backups page opens with the form.
 function PickResourceDialog({ onClose }: { onClose: () => void }) {
-  const router = useRouter()
-  const [place, setPlace] = useState<Place>({ projectId: null, environmentId: null })
-  const [resource, setResource] = useState<Resource | null>(null)
+  const navigate = useNavigate()
+  const form = useAppForm({
+    defaultValues: { place: { projectId: null, environmentId: null } as Place, resource_id: null as string | null },
+    onSubmit: ({ value }) => {
+      if (value.resource_id) navigate(backupRoutes.resource(value.resource_id, { new: "1" }))
+    },
+  })
+  const { place, resource_id: resourceId } = useSelector(form.store, (state) => state.values)
   return (
     <TaskDialog
       open
@@ -315,14 +320,11 @@ function PickResourceDialog({ onClose }: { onClose: () => void }) {
       title="Create schedule"
       description="Choose what to back up: a database, a storage volume or an app with its own storage."
       submitLabel="Continue"
-      submitDisabled={!resource}
-      onSubmit={() => {
-        if (!resource) return false
-        router.push(`${backupRoutes.resource(resource.id)}?new=1` as Route)
-      }}
+      submitDisabled={!resourceId}
+      onSubmit={() => (resourceId ? submitDialog(form) : false)}
     >
-      <EnvironmentPicker value={place} onChange={(next) => { setPlace(next); setResource(null) }} />
-      <ResourceSelect environmentId={place.environmentId} value={resource?.id ?? null} onChange={setResource} filter={canBackUp} />
+      <EnvironmentPicker value={place} onChange={(next) => { form.setFieldValue("place", next); form.setFieldValue("resource_id", null) }} />
+      <ResourceSelect environmentId={place.environmentId} value={resourceId} onChange={(resource) => form.setFieldValue("resource_id", resource?.id ?? null)} filter={canBackUp} />
     </TaskDialog>
   )
 }

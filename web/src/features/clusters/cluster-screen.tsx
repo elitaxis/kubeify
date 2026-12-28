@@ -1,8 +1,7 @@
-"use client"
-
-import type { Route } from "next"
-import { useRouter } from "next/navigation"
+import { useSelector } from "@tanstack/react-form"
+import { useNavigate } from "@tanstack/react-router"
 import { useEffect, useMemo, useRef, useState } from "react"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
@@ -36,6 +35,7 @@ import type {
 } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { formatRelative, formatTimestamp, plural } from "@/lib/format"
+import { linkTo } from "@/lib/links"
 import { CLUSTERS_KEY, clusterKey, clusterStatus, kindLabel, memory, nodeLabel, nodeTone, operationName, operationTone, POLL_MS, stepsOf, version, eventText } from "./model"
 import styles from "./clusters.module.css"
 
@@ -58,7 +58,7 @@ export interface ClusterActions {
 const BUSY = "Wait until the current change to this cluster is done."
 
 export function ClusterScreen({ clusterId }: { clusterId: string }) {
-  const router = useRouter()
+  const navigate = useNavigate()
   const { canManage } = useServerAccess()
   const key = clusterKey(clusterId)
   const detail = useApi<ClusterDetail>(key)
@@ -110,22 +110,22 @@ export function ClusterScreen({ clusterId }: { clusterId: string }) {
       await api.delete(key, { confirm: name })
       await invalidate(CLUSTERS_KEY)
       notify.success(detail.data?.cluster.kind === "k3s" ? `Removing ${name}` : `Forgot ${name}`)
-      router.push("/servers" as Route)
+      navigate({ to: "/servers" })
     },
   }
 
   if (detail.error && !detail.data) {
     return (
       <>
-        <PageHeader title={isNotFound(detail.error) ? "Cluster not found" : "Cluster"} trail={[{ label: "Servers", href: "/servers" as Route }]} />
-        <LoadError error={detail.error} onRetry={() => detail.reload()} what="the cluster" notFound={{ what: "Cluster", href: "/servers" as Route, label: "Go to Servers" }} />
+        <PageHeader title={isNotFound(detail.error) ? "Cluster not found" : "Cluster"} trail={[{ label: "Servers", link: linkTo({ to: "/servers" }) }]} />
+        <LoadError error={detail.error} onRetry={() => detail.reload()} what="the cluster" notFound={{ what: "Cluster", link: linkTo({ to: "/servers" }), label: "Go to Servers" }} />
       </>
     )
   }
   if (!detail.data) {
     return (
       <>
-        <PageHeader title="Cluster" trail={[{ label: "Servers", href: "/servers" as Route }]} />
+        <PageHeader title="Cluster" trail={[{ label: "Servers", link: linkTo({ to: "/servers" }) }]} />
         <SkeletonLines lines={6} label="Loading the cluster" />
       </>
     )
@@ -239,7 +239,7 @@ export function ClusterView({
     <>
       <PageHeader
         title={cluster.name}
-        trail={[{ label: "Servers", href: "/servers" as Route }]}
+        trail={[{ label: "Servers", link: linkTo({ to: "/servers" }) }]}
         status={<Status tone={status.tone} label={status.label} detail={status.detail} />}
         meta={
           <>
@@ -527,8 +527,22 @@ function DrainDialog({ node, actions, onClose }: { node: ClusterNode; actions: C
 }
 
 function AddNodesDialog({ servers, actions, onClose }: { servers: readonly Server[]; actions: ClusterActions; onClose: () => void }) {
-  const [picks, setPicks] = useState<Record<string, NodeRole | undefined>>({})
+  // They name a server of the list, not a field: all are said under it.
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const form = useAppForm({
+    defaultValues: { nodes: {} as Record<string, NodeRole | undefined> },
+    onSubmit: async () => {
+      setErrors({})
+      try {
+        await actions.addNodes(chosen.map(([id, role]) => ({ server_id: id, role: role ?? "agent" })))
+      } catch (caught) {
+        setErrors(fieldErrors(caught))
+        throw caught
+      }
+      onClose()
+    },
+  })
+  const picks = useSelector(form.store, (state) => state.values.nodes)
   const chosen = Object.entries(picks).filter(([, role]) => role)
   return (
     <TaskDialog
@@ -540,18 +554,7 @@ function AddNodesDialog({ servers, actions, onClose }: { servers: readonly Serve
       description="Each server joins over the private network. Going from one manager to three means adding two at once."
       submitLabel={chosen.length > 0 ? `Add ${plural(chosen.length, "server")}` : "Add servers"}
       submitDisabled={chosen.length === 0}
-      onSubmit={async () => {
-        setErrors({})
-        try {
-          await actions.addNodes(chosen.map(([id, role]) => ({ server_id: id, role: role ?? "agent" })))
-          onClose()
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          if (Object.keys(byField).length === 0) throw caught
-          setErrors(byField)
-          return { refused: caught }
-        }
-      }}
+      onSubmit={() => submitDialog(form)}
     >
       {servers.length === 0 ? (
         <p className={styles.hint}>Every online server is already in this cluster. Add a server first.</p>
@@ -566,7 +569,7 @@ function AddNodesDialog({ servers, actions, onClose }: { servers: readonly Serve
               <Segmented
                 aria-label={`Add ${s.name} as`}
                 value={picks[s.id] ?? "none"}
-                onValueChange={(value) => setPicks({ ...picks, [s.id]: value === "none" ? undefined : value === "server" ? "server" : "agent" })}
+                onValueChange={(value) => form.setFieldValue("nodes", { ...picks, [s.id]: value === "none" ? undefined : value === "server" ? "server" : "agent" })}
                 options={[
                   { value: "none", label: "Skip" },
                   { value: "agent", label: "Worker" },

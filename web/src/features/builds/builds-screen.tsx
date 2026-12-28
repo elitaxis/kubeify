@@ -1,7 +1,5 @@
-"use client"
-
-import Link from "next/link"
 import { useEffect, useMemo, useRef, useState } from "react"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { Ref } from "@/components/ui/copyable"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
@@ -13,7 +11,8 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Sparkline } from "@/components/ui/sparkline"
 import { Status } from "@/components/ui/status"
-import { deploymentHref, shortCommit } from "@/features/resources/model"
+import { shortCommit } from "@/features/resources/model"
+import { deploymentLink } from "@/features/resources/pages"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import type { BuildAnalytics, BuildHistory, BuildHistoryItem, BuildStats } from "@/lib/api/types"
@@ -250,7 +249,7 @@ function History({ orgId, days }: { orgId: string; days: number }) {
                 cell: (row) => (
                   <StackedCell
                     primary={
-                      <Link className="link" href={deploymentHref(row.resource_id, row.deployment_id)}>
+                      <Link className="link" {...deploymentLink(row.resource_id, row.deployment_id)}>
                         {row.resource_name} #{row.deployment_number}
                       </Link>
                     }

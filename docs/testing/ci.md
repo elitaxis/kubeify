@@ -136,7 +136,7 @@ python3 deploy/ci/test_ci_scripts.py       # the scripts' own tests
 
 ## Playwright shards
 
-`web-build` builds the static export once (`KUBEIFY_GALLERY=1`) and
+`web-build` builds the dashboard once (`KUBEIFY_GALLERY=1`) and
 `openapi` builds `kubeify-server` once and checks `openapi/openapi.json`
 drift. Both upload their outputs as short-lived artifacts reused by eight
 parallel `web-e2e` jobs

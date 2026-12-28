@@ -1,10 +1,9 @@
-"use client"
-
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { TaskDialog } from "@/components/ui/dialog"
 import { buttonClass } from "@/components/ui/button-class"
-import { FormField, NumberField, SearchInput, Segmented, SelectInput } from "@/components/ui/forms"
+import { SearchInput, Segmented, SelectInput } from "@/components/ui/forms"
 import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
 import { Notice } from "@/components/ui/notice"
 import { announce } from "@/components/ui/announce"
@@ -266,9 +265,19 @@ function LogSettings() {
   const { resource, perms } = useResource()
   const usage = useApi<LogUsage>(`/resources/${resource.id}/log-settings`)
   const [open, setOpen] = useState(false)
-  const [days, setDays] = useState<number | null>(null)
-  const [mb, setMb] = useState<number | null>(null)
   const data = usage.data
+  const form = useAppForm({
+    defaultValues: {
+      retention_days: data?.settings.retention_days ?? null,
+      // Entered in MB.
+      max_bytes: data?.settings.max_bytes ? Math.round(data.settings.max_bytes / 1024 ** 2) : null,
+    },
+    onSubmit: async ({ value }) => {
+      await api.put(`/resources/${resource.id}/log-settings`, { retention_days: value.retention_days, max_bytes: value.max_bytes ? value.max_bytes * 1024 ** 2 : null })
+      announce("Log settings saved")
+      await usage.reload()
+    },
+  })
   if (!data) return null
   return (
     <>
@@ -282,8 +291,7 @@ function LogSettings() {
             type="button"
             className={`link ${styles.linkButton}`}
             onClick={() => {
-              setDays(data.settings.retention_days ?? null)
-              setMb(data.settings.max_bytes ? Math.round(data.settings.max_bytes / 1024 ** 2) : null)
+              form.reset()
               setOpen(true)
             }}
           >
@@ -298,18 +306,12 @@ function LogSettings() {
             title="How long to keep logs"
             description="Leave a field empty to use this Kubeify’s default."
             submitLabel="Save"
-            onSubmit={async () => {
-              await api.put(`/resources/${resource.id}/log-settings`, { retention_days: days, max_bytes: mb ? mb * 1024 ** 2 : null })
-              announce("Log settings saved")
-              await usage.reload()
-            }}
+            onSubmit={() => submitDialog(form)}
           >
-            <FormField label="Keep logs for" description="From 1 to 90 days, and never longer than this Kubeify keeps logs.">
-              <NumberField unit="days" value={days} onValueChange={(value: number | null) => setDays(value)} min={1} max={90} />
-            </FormField>
-            <FormField label="Size limit">
-              <NumberField unit="MB" value={mb} onValueChange={(value: number | null) => setMb(value)} min={1} />
-            </FormField>
+            <form.AppField name="retention_days">
+              {(field) => <field.Number label="Keep logs for" description="From 1 to 90 days, and never longer than this Kubeify keeps logs." unit="days" min={1} max={90} />}
+            </form.AppField>
+            <form.AppField name="max_bytes">{(field) => <field.Number label="Size limit" unit="MB" min={1} />}</form.AppField>
           </TaskDialog>
     </>
   )

@@ -1,5 +1,3 @@
-"use client"
-
 import { Status, type Tone } from "@/components/ui/status"
 import type { HostCertStatus } from "@/features/certs/types"
 import { useApi } from "@/lib/data"

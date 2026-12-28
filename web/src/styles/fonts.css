@@ -1,0 +1,40 @@
+/* Geist and Geist Mono, self-hosted (Latin). Each has an Arial-based fallback with the same metrics, so nothing
+   moves when the font arrives. src/routes/__root.tsx preloads both files. */
+@font-face {
+  font-family: "geist";
+  src: url("@fontsource-variable/geist/files/geist-latin-wght-normal.woff2") format("woff2");
+  font-display: swap;
+  font-weight: 100 900;
+  font-style: normal;
+}
+
+@font-face {
+  font-family: "geist Fallback";
+  src: local("Arial");
+  ascent-override: 94.56%;
+  descent-override: 27.76%;
+  line-gap-override: 0%;
+  size-adjust: 106.28%;
+}
+
+@font-face {
+  font-family: "geistMono";
+  src: url("@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2") format("woff2");
+  font-display: swap;
+  font-weight: 100 900;
+  font-style: normal;
+}
+
+@font-face {
+  font-family: "geistMono Fallback";
+  src: local("Arial");
+  ascent-override: 76.43%;
+  descent-override: 22.43%;
+  line-gap-override: 0%;
+  size-adjust: 131.49%;
+}
+
+:root {
+  --font-geist: "geist", "geist Fallback", ui-sans-serif, system-ui, sans-serif;
+  --font-geist-mono: "geistMono", "geistMono Fallback", ui-monospace, monospace;
+}

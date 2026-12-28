@@ -1,13 +1,13 @@
-"use client"
-
+import { useSelector } from "@tanstack/react-form"
 import { useEffect, useMemo, useState, type ComponentProps } from "react"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DetailList } from "@/components/ui/detail-list"
 import { Disclosure } from "@/components/ui/disclosure"
 import { ConfirmDialog, DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
-import { CheckboxField, FormField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
+import { CheckboxField, FormField, Segmented } from "@/components/ui/forms"
 import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
@@ -19,7 +19,7 @@ import { notify } from "@/components/ui/toast"
 import { agentConnected, formatBytes } from "@/features/resources/model"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
-import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { errorMessage } from "@/lib/api/messages"
 import type {
   DockerPrunePlan,
   DockerPruneResult,
@@ -336,27 +336,42 @@ function RunPanel({ server, runId, onClose }: { server: Server; runId: string | 
   )
 }
 
+type OsUpdates = ServerUpdates["items"][number] | undefined
+
+const choosesPackages = (items: string[], os: OsUpdates) => (items.includes("all") || items.includes("os")) && os !== undefined && os.packages.length > 0
+const hasAll = (os: OsUpdates, packages: string[]) => (os ? packages.length === os.packages.length && os.packages.every((p) => packages.includes(p.name)) : true)
+
+// What to update, as the API takes it: packages are named only when some are left out.
+function selectionOf(items: string[], os: OsUpdates, packages: string[]) {
+  const some = choosesPackages(items, os)
+  return {
+    items: some && packages.length === 0 ? items.filter((i) => i !== "os") : items,
+    os_packages: some && !hasAll(os, packages) ? packages : undefined,
+  }
+}
+
 function UpdateDialog({ server, updates, items, onClose }: { server: Server; updates: ServerUpdates; items: string[]; onClose: () => void }) {
   const base = `/servers/${server.id}`
   const os = updates.items.find((i) => i.component === "os")
-  const showPackages = (items.includes("all") || items.includes("os")) && os && os.packages.length > 0
-  const [packages, setPackages] = useState<string[]>(() => os?.packages.map((p) => p.name) ?? [])
+  const showPackages = choosesPackages(items, os)
+  // Kept from when it opened: the updates behind the dialog are polled.
+  const [defaultValues] = useState(() => ({ os_packages: os?.packages.map((p) => p.name) ?? [], when: "now" as "now" | "window", confirm: "" }))
+  const form = useAppForm({
+    defaultValues,
+    onSubmit: async ({ value }) => {
+      await api.post<HostUpdateRun>(`${base}/updates/runs`, { ...selectionOf(items, os, value.os_packages), when: value.when, confirm: plan?.plan.confirm_required ? value.confirm.trim() : undefined })
+      announce(value.when === "window" ? "Scheduled for the maintenance window" : "Update started")
+      await invalidate(`${base}/updates`, (k) => k.startsWith(`${base}/updates/runs`))
+    },
+  })
+  const { os_packages: packages, when, confirm: typed } = useSelector(form.store, (state) => state.values)
   // The plan of the current selection (answers for older selections are ignored).
   const [planned, setPlanned] = useState<{ key: string; plan?: HostUpdatePlanView; problem?: string } | null>(null)
   const [submitProblem, setSubmitProblem] = useState<string | null>(null)
-  const [when, setWhen] = useState<"now" | "window">("now")
-  const [typed, setTyped] = useState("")
-  const [errors, setErrors] = useState<Record<string, string>>({})
   const hasWindow = updates.windows.length > 0
-  const allPackages = os ? packages.length === os.packages.length && os.packages.every((p) => packages.includes(p.name)) : true
+  const allPackages = hasAll(os, packages)
   const securityPackages = os?.packages.filter((p) => p.security).map((p) => p.name) ?? []
-  const body = useMemo(
-    () => ({
-      items: showPackages && packages.length === 0 ? items.filter((i) => i !== "os") : items,
-      os_packages: showPackages && !allPackages ? packages : undefined,
-    }),
-    [items, packages, showPackages, allPackages],
-  )
+  const body = useMemo(() => selectionOf(items, os, packages), [items, os, packages])
 
   const bodyKey = JSON.stringify(body)
   useEffect(() => {
@@ -391,20 +406,12 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
       description={`On ${server.name}. Each item is checked before the next one starts, and servers in a cluster or pool update one at a time.`}
       submitLabel={when === "window" ? "Schedule" : "Update now"}
       submitDisabled={!plan || !confirmOk}
-      onSubmit={async () => {
-        setErrors({})
-        try {
-          await api.post<HostUpdateRun>(`${base}/updates/runs`, { ...body, when, confirm: plan?.plan.confirm_required ? typed.trim() : undefined })
-          announce(when === "window" ? "Scheduled for the maintenance window" : "Update started")
-          await invalidate(`${base}/updates`, (k) => k.startsWith(`${base}/updates/runs`))
-          return true
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          setErrors(byField)
-          if (Object.keys(byField).length === 0) setSubmitProblem(errorMessage(caught))
+      onSubmit={() =>
+        submitDialog(form).catch((caught: unknown) => {
+          setSubmitProblem(errorMessage(caught))
           return false
-        }
-      }}
+        })
+      }
     >
       {showPackages && os ? (
         <fieldset className={styles.packages}>
@@ -413,10 +420,10 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
             <CheckboxField
               label="All packages"
               checked={allPackages ? true : packages.length === 0 ? false : "indeterminate"}
-              onCheckedChange={(checked) => setPackages(checked ? os.packages.map((p) => p.name) : [])}
+              onCheckedChange={(checked) => form.setFieldValue("os_packages", checked ? os.packages.map((p) => p.name) : [])}
             />
             {items.length === 1 && items[0] === "os" && securityPackages.length > 0 && securityPackages.length < os.packages.length ? (
-              <Button type="button" size="sm" variant="ghost" onClick={() => setPackages(securityPackages)}>
+              <Button type="button" size="sm" variant="ghost" onClick={() => form.setFieldValue("os_packages", securityPackages)}>
                 Select security fixes only
               </Button>
             ) : null}
@@ -429,7 +436,7 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
                 label={p.name}
                 description={`${p.current} → ${p.latest}${p.security ? " · security fix" : ""}`}
                 checked={packages.includes(p.name)}
-                onCheckedChange={(checked) => setPackages((cur) => (checked ? [...cur, p.name] : cur.filter((n) => n !== p.name)))}
+                onCheckedChange={(checked) => form.setFieldValue("os_packages", (cur) => (checked ? [...cur, p.name] : cur.filter((n) => n !== p.name)))}
               />
             ))}
           </div>
@@ -473,21 +480,20 @@ function UpdateDialog({ server, updates, items, onClose }: { server: Server; upd
               {n}
             </p>
           ))}
-          <FormField label="When" description={hasWindow ? undefined : "To schedule updates, add a maintenance window on the Updates tab."}>
-            <Segmented
-              aria-label="When"
-              value={when}
-              onValueChange={(v: string | null) => setWhen(v === "window" ? "window" : "now")}
-              options={[
-                { value: "now", label: "Now" },
-                { value: "window", label: "In the maintenance window", disabled: !hasWindow },
-              ]}
-            />
-          </FormField>
+          <form.AppField name="when">
+            {(field) => (
+              <field.Segments
+                label="When"
+                description={hasWindow ? undefined : "To schedule updates, add a maintenance window on the Updates tab."}
+                options={[
+                  { value: "now", label: "Now" },
+                  { value: "window", label: "In the maintenance window", disabled: !hasWindow },
+                ]}
+              />
+            )}
+          </form.AppField>
           {plan.plan.confirm_required ? (
-            <FormField label={`Type ${server.name} to confirm`} error={errors.confirm} name="confirm">
-              <TextInput mono value={typed} onValueChange={(v: string) => setTyped(v)} autoComplete="off" spellCheck={false} autoCapitalize="off" />
-            </FormField>
+            <form.AppField name="confirm">{(field) => <field.Text label={`Type ${server.name} to confirm`} name="confirm" mono autoComplete="off" spellCheck={false} autoCapitalize="off" />}</form.AppField>
           ) : null}
         </>
       ) : !problem ? (
@@ -767,11 +773,16 @@ function WindowsSection({ server, updates, canManage }: { server: Server; update
 const DURATIONS = [30, 60, 120, 180, 240, 360, 480].map((m) => ({ value: String(m), label: minutes(m) }))
 
 function WindowDialog({ serverId, onClose }: { serverId: string; onClose: () => void }) {
-  const [days, setDays] = useState<number[]>([7])
-  const [start, setStart] = useState("02:00")
-  const [duration, setDuration] = useState("120")
-  const [tz, setTz] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC")
-  const [errors, setErrors] = useState<Record<string, string>>({})
+  const [timezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC")
+  const form = useAppForm({
+    defaultValues: { weekdays: [7], start_time: "02:00", duration_minutes: "120", timezone },
+    onSubmit: async ({ value }) => {
+      await api.post(`/servers/${serverId}/maintenance-windows`, { weekdays: value.weekdays, start_time: value.start_time, duration_minutes: Number(value.duration_minutes), timezone: value.timezone.trim() })
+      announce("Window added")
+      await invalidate(`/servers/${serverId}/maintenance-windows`, `/servers/${serverId}/updates`)
+    },
+  })
+  const days = useSelector(form.store, (state) => state.values.weekdays)
   return (
     <TaskDialog
       open
@@ -782,39 +793,35 @@ function WindowDialog({ serverId, onClose }: { serverId: string; onClose: () => 
       description="Scheduled updates start inside it. A started update finishes even if the window closes."
       submitLabel="Add window"
       submitDisabled={days.length === 0}
-      onSubmit={async () => {
-        setErrors({})
-        try {
-          await api.post(`/servers/${serverId}/maintenance-windows`, { weekdays: days, start_time: start, duration_minutes: Number(duration), timezone: tz.trim() })
-          announce("Window added")
-          await invalidate(`/servers/${serverId}/maintenance-windows`, `/servers/${serverId}/updates`)
-          return true
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          setErrors(byField)
-          if (Object.keys(byField).length === 0) notify.error("Couldn’t add the window", { description: errorMessage(caught) })
+      onSubmit={() =>
+        submitDialog(form).catch((caught: unknown) => {
+          notify.error("Couldn’t add the window", { description: errorMessage(caught) })
           return false
-        }
-      }}
+        })
+      }
     >
-      <fieldset className={styles.days}>
-        <legend className={styles.legend}>Days</legend>
-        {weekdayOptions().map((d) => (
-          <CheckboxField key={d.value} label={d.label} checked={days.includes(d.value)} onCheckedChange={(checked) => setDays((cur) => (checked ? [...cur, d.value].sort() : cur.filter((x) => x !== d.value)))} />
-        ))}
-      </fieldset>
-      {errors.weekdays ? <p className={styles.error}>{errors.weekdays}</p> : null}
+      <form.AppField name="weekdays">
+        {(field) => (
+          <>
+            <fieldset className={styles.days}>
+              <legend className={styles.legend}>Days</legend>
+              {weekdayOptions().map((d) => (
+                <CheckboxField key={d.value} label={d.label} checked={days.includes(d.value)} onCheckedChange={(checked) => field.handleChange((cur) => (checked ? [...cur, d.value].sort() : cur.filter((x) => x !== d.value)))} />
+              ))}
+            </fieldset>
+            {field.state.meta.errors[0] ? <p className={styles.error}>{field.state.meta.errors[0]}</p> : null}
+          </>
+        )}
+      </form.AppField>
       <div className={styles.row}>
-        <FormField label="Starts at" description="24-hour time in the time zone below, like 02:00" error={errors.start_time} name="start_time">
-          <TextInput mono value={start} onValueChange={(v: string) => setStart(v)} inputMode="numeric" autoComplete="off" />
-        </FormField>
-        <FormField label="Length" error={errors.duration_minutes} name="duration">
-          <SelectInput value={duration} onValueChange={(v: string | null) => setDuration(v ?? "120")} options={DURATIONS} />
-        </FormField>
+        <form.AppField name="start_time">
+          {(field) => <field.Text label="Starts at" description="24-hour time in the time zone below, like 02:00" name="start_time" mono inputMode="numeric" autoComplete="off" />}
+        </form.AppField>
+        <form.AppField name="duration_minutes">{(field) => <field.Select label="Length" name="duration" fallback="120" options={DURATIONS} />}</form.AppField>
       </div>
-      <FormField label="Time zone" description="Like Europe/Berlin" error={errors.timezone} name="timezone">
-        <TextInput mono value={tz} onValueChange={(v: string) => setTz(v)} autoComplete="off" spellCheck={false} autoCapitalize="off" />
-      </FormField>
+      <form.AppField name="timezone">
+        {(field) => <field.Text label="Time zone" description="Like Europe/Berlin" name="timezone" mono autoComplete="off" spellCheck={false} autoCapitalize="off" />}
+      </form.AppField>
     </TaskDialog>
   )
 }
@@ -882,10 +889,23 @@ function PruneDialog({ server, onClose, onDone }: { server: Server; onClose: () 
   const base = `/servers/${server.id}`
   const [plan, setPlan] = useState<DockerPrunePlan | null>(null)
   const [problem, setProblem] = useState<string | null>(null)
-  const [selected, setSelected] = useState<string[]>([])
-  const [volumes, setVolumes] = useState<string[]>([])
-  const [typed, setTyped] = useState("")
-  const [typedVolumes, setTypedVolumes] = useState("")
+  const form = useAppForm({
+    defaultValues: { ids: [] as string[], volumes: [] as string[], confirm: "", confirm_volumes: "" },
+    onSubmit: async ({ value }) => {
+      const r = await api.post<DockerPruneResult>(`${base}/docker/prune`, {
+        plan_id: plan?.id,
+        ids: value.ids,
+        volumes: value.volumes,
+        confirm: value.confirm.trim(),
+        confirm_volumes: value.volumes.length > 0 ? value.confirm_volumes.trim() : undefined,
+      })
+      notify.success(`Deleted ${plural(r.removed.length, "item")} and freed ${formatBytes(r.reclaimed_bytes)}`, {
+        description: r.skipped.length > 0 ? `${plural(r.skipped.length, "item")} skipped: ${r.skipped.map((s) => s.reason).join("; ")}` : undefined,
+      })
+      onDone()
+    },
+  })
+  const { ids: selected, volumes, confirm: typed, confirm_volumes: typedVolumes } = useSelector(form.store, (state) => state.values)
 
   useEffect(() => {
     let live = true
@@ -894,7 +914,7 @@ function PruneDialog({ server, onClose, onDone }: { server: Server; onClose: () 
       .then((p) => {
         if (!live) return
         setPlan(p)
-        setSelected(p.candidates.filter((c) => c.default_selected && c.kind !== "volume").map((c) => c.id))
+        form.setFieldValue("ids", p.candidates.filter((c) => c.default_selected && c.kind !== "volume").map((c) => c.id))
       })
       .catch((caught: unknown) => {
         if (live) setProblem(errorMessage(caught))
@@ -902,7 +922,7 @@ function PruneDialog({ server, onClose, onDone }: { server: Server; onClose: () 
     return () => {
       live = false
     }
-  }, [base])
+  }, [base, form])
 
   const candidates = plan?.candidates ?? []
   const ours = candidates.filter((c) => c.kubeify && c.kind !== "volume" && c.kind !== "build_cache")
@@ -922,7 +942,6 @@ function PruneDialog({ server, onClose, onDone }: { server: Server; onClose: () 
         <div className={styles.packageList}>
           {list.map((c) => {
             const on = isVolume ? volumes.includes(c.id) : selected.includes(c.id)
-            const set = isVolume ? setVolumes : setSelected
             return (
               <CheckboxField
                 key={`${c.kind}-${c.id}`}
@@ -930,7 +949,7 @@ function PruneDialog({ server, onClose, onDone }: { server: Server; onClose: () 
                 label={c.name}
                 description={`${kindLabel(c.kind)} · ${formatBytes(c.size)} · ${c.reason}`}
                 checked={on}
-                onCheckedChange={(checked) => set((cur) => (checked ? [...cur, c.id] : cur.filter((x) => x !== c.id)))}
+                onCheckedChange={(checked) => form.setFieldValue(isVolume ? "volumes" : "ids", (cur) => (checked ? [...cur, c.id] : cur.filter((x) => x !== c.id)))}
               />
             )
           })}
@@ -949,25 +968,13 @@ function PruneDialog({ server, onClose, onDone }: { server: Server; onClose: () 
       description="Only what is checked below is deleted. Images kept for rollback, Kubeify’s own images and the data of existing apps are never listed."
       submitLabel={count > 0 ? `Delete ${plural(count, "item")} (${formatBytes(bytes)})` : "Delete"}
       submitDisabled={!plan || !armed}
-      onSubmit={async () => {
+      onSubmit={() => {
         if (!plan) return false
-        try {
-          const r = await api.post<DockerPruneResult>(`${base}/docker/prune`, {
-            plan_id: plan.id,
-            ids: selected,
-            volumes,
-            confirm: typed.trim(),
-            confirm_volumes: volumes.length > 0 ? typedVolumes.trim() : undefined,
-          })
-          notify.success(`Deleted ${plural(r.removed.length, "item")} and freed ${formatBytes(r.reclaimed_bytes)}`, {
-            description: r.skipped.length > 0 ? `${plural(r.skipped.length, "item")} skipped: ${r.skipped.map((s) => s.reason).join("; ")}` : undefined,
-          })
-          onDone()
-          return true
-        } catch (caught) {
+        // Whatever it's about, the notice at the top says it.
+        return submitDialog(form, { errorsFor: () => ({}) }).catch((caught: unknown) => {
           setProblem(errorMessage(caught))
           return false
-        }
+        })
       }}
     >
       {problem ? (
@@ -997,13 +1004,11 @@ function PruneDialog({ server, onClose, onDone }: { server: Server; onClose: () 
               </Disclosure>
             ) : null}
             {volumes.length > 0 ? (
-              <FormField label={`Type ${volumePhrase(volumes.length)} to delete the volumes`} name="confirm_volumes">
-                <TextInput mono value={typedVolumes} onValueChange={(v: string) => setTypedVolumes(v)} autoComplete="off" spellCheck={false} autoCapitalize="off" />
-              </FormField>
+              <form.AppField name="confirm_volumes">
+                {(field) => <field.Text label={`Type ${volumePhrase(volumes.length)} to delete the volumes`} name="confirm_volumes" mono autoComplete="off" spellCheck={false} autoCapitalize="off" />}
+              </form.AppField>
             ) : null}
-            <FormField label={`Type ${server.name} to confirm`} name="confirm">
-              <TextInput mono value={typed} onValueChange={(v: string) => setTyped(v)} autoComplete="off" spellCheck={false} autoCapitalize="off" />
-            </FormField>
+            <form.AppField name="confirm">{(field) => <field.Text label={`Type ${server.name} to confirm`} name="confirm" mono autoComplete="off" spellCheck={false} autoCapitalize="off" />}</form.AppField>
           </>
         )
       ) : null}

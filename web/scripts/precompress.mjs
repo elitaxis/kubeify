@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Writes .br and .gz copies of the static export's text files (out/), so kubeify-server sends them compressed
+// Writes .br and .gz copies of the build's text files (out/), so kubeify-server sends them compressed
 // without compressing on every request (crates/server/src/http/ui.rs). Pages (.html) are left out: the server
 // adds a per-request nonce to them, so they are compressed on the way out instead.
 //   node scripts/precompress.mjs [dir]   (default: out)

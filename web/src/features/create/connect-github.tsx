@@ -1,5 +1,3 @@
-"use client"
-
 import { Check, ExternalLink, LoaderCircle } from "lucide-react"
 import { useEffect, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"

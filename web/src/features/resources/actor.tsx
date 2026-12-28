@@ -1,5 +1,3 @@
-"use client"
-
 import { useCallback, type ReactNode } from "react"
 import { actorLabel } from "@/features/github/origin"
 import type { ItemList, Membership } from "@/lib/api/types"

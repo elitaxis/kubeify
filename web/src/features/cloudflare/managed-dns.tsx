@@ -1,5 +1,3 @@
-"use client"
-
 // Managed DNS records at Cloudflare (decision n78): the names Kubeify keeps a record for, their state, the zones'
 // per-host SSL rules and Authenticated Origin Pulls, and (instance) the proxy of the dashboard address, the shared
 // address and the generated addresses' wildcard.

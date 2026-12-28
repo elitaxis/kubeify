@@ -1,5 +1,3 @@
-"use client"
-
 import { useMemo, useState } from "react"
 import { FormField, SelectInput } from "@/components/ui/forms"
 import { TerminalSession } from "@/features/operations/terminal-session"

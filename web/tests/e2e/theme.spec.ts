@@ -44,8 +44,8 @@ test.describe("no flash of the wrong theme", () => {
       await page.emulateMedia({ colorScheme: device })
       await useSavedTheme(page, saved)
 
-      // Block every Next.js chunk: only the inline head script can set the theme now.
-      await page.route("**/_next/static/chunks/**/*.js", (route) => route.abort())
+      // Block every script of the build: only the inline head script can set the theme now.
+      await page.route("**/assets/**/*.js", (route) => route.abort())
       await page.goto("/servers", { waitUntil: "domcontentloaded" })
 
       await expect(page.locator("html")).toHaveAttribute("data-color-scheme", saved)

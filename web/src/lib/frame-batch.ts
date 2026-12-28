@@ -1,5 +1,3 @@
-"use client"
-
 import { useCallback, useEffect, useRef } from "react"
 
 // The most log lines a viewer keeps; older ones are dropped from the front (Download keeps what's shown).

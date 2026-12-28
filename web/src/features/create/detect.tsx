@@ -1,5 +1,3 @@
-"use client"
-
 import { CircleAlert, Info } from "lucide-react"
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"

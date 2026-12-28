@@ -1,5 +1,3 @@
-"use client"
-
 import { forwardRef, type CSSProperties, type KeyboardEvent, type ReactNode } from "react"
 import { useReplacingLinks } from "@/lib/navigation"
 import type { PanelKind, PanelResizeState } from "./panel-resize"

@@ -1,5 +1,3 @@
-"use client"
-
 import { Toast, ToastAction, ToastClose, ToastDescription, ToastRegion, ToastTitle, createToaster, type ToastOptions, type ToastType } from "@ui-sdk/react/toast"
 import { CircleAlert, CircleCheck, Info, LoaderCircle, TriangleAlert, X, type LucideIcon } from "lucide-react"
 import { useEffect, type ReactNode } from "react"

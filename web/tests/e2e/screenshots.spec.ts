@@ -3,7 +3,7 @@ import path from "node:path"
 import { expect, test, type Page } from "@playwright/test"
 import { galleryPages, hydrated, palette, sections, settled, useSavedTheme } from "./helpers"
 
-const outDir = `${path.resolve(__dirname, "../../../docs/screenshots/ui")}/`
+const outDir = `${path.resolve(import.meta.dirname, "../../../docs/screenshots/ui")}/`
 mkdirSync(outDir, { recursive: true })
 
 test.describe.configure({ mode: "serial" })

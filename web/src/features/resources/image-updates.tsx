@@ -1,7 +1,7 @@
-"use client"
-
-import Link from "next/link"
+import { useSelector } from "@tanstack/react-form"
 import { useState } from "react"
+import { saveForm, useAppForm } from "@/components/ui/app-form"
+import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
 import { FormField, NumberField, SwitchField } from "@/components/ui/forms"
@@ -10,14 +10,14 @@ import { SaveBar } from "@/components/ui/save-bar"
 import { Section } from "@/components/ui/section"
 import { Status, type Tone } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
-import { startSave, type Save } from "@/components/ui/save-result"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ImageUpdates, Resource } from "@/lib/api/types"
-import { setCached, useApi, useNow } from "@/lib/data"
+import { setCached, useApi } from "@/lib/data"
 import { formatRelative } from "@/lib/format"
 import { LoadError } from "@/features/shared/load-error"
+import { useNow } from "@/lib/clock"
 import { useResourceLinks } from "./links"
 import { useResource } from "./resource-screen"
 import styles from "./resources.module.css"
@@ -79,28 +79,35 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
   const state = useApi<ImageUpdates>(key)
   const now = useNow(30_000)
   const canDeploy = perms.can("deploy:create")
-  const [interval, setIntervalMinutes] = useState<number | null>(null)
-  const [pending, setPending] = useState<"save" | "check" | null>(null)
+  const put = async (enabled: boolean, intervalMinutes: number) => setCached(key, await api.put<ImageUpdates>(key, { enabled, interval_minutes: intervalMinutes }))
+  // How often to check; null while it is as stored. The switch saves it too.
+  const form = useAppForm({
+    defaultValues: { interval_minutes: null as number | null },
+    onSubmit: async ({ value }) => {
+      if (state.data) await put(state.data.enabled, value.interval_minutes ?? state.data.interval_minutes)
+      form.reset()
+    },
+  })
+  const interval = useSelector(form.store, (current) => current.values.interval_minutes)
+  const submitting = useSelector(form.store, (current) => current.isSubmitting)
+  const [running, setRunning] = useState<"save" | "check" | null>(null)
+  const pending = submitting ? "save" : running
   if (state.error) return <LoadError error={state.error} onRetry={() => state.reload()} what="automatic updates" />
   const data = state.data
   if (!data) return <p className={styles.muted}>Loading automatic updates…</p>
   const minutes = interval ?? data.interval_minutes
   const editable = canEdit && canDeploy
 
-  // The form saves how often to check and passes its own save; the switch turns the updates on or off.
-  const save = async (enabled: boolean, intervalMinutes: number, attempt?: Save) => {
-    setPending("save")
+  const turn = async (enabled: boolean) => {
+    setRunning("save")
     try {
-      const next = await api.put<ImageUpdates>(key, { enabled, interval_minutes: intervalMinutes })
-      setCached(key, next)
-      setIntervalMinutes(null)
-      if (attempt) attempt.saved()
-      else announce(enabled ? "Automatic image updates on" : "Automatic image updates off")
+      await put(enabled, minutes)
+      form.reset()
+      announce(enabled ? "Automatic image updates on" : "Automatic image updates off")
     } catch (caught) {
-      if (attempt) attempt.failed(errorMessage(caught))
-      else notify.error("Couldn’t save automatic updates", { description: errorMessage(caught) })
+      notify.error("Couldn’t save automatic updates", { description: errorMessage(caught) })
     } finally {
-      setPending(null)
+      setRunning(null)
     }
   }
 
@@ -135,7 +142,7 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
           {
             term: "Last update",
             value: (
-              <Link href={links.deployment(resource.id, data.last_deployment_id)} className="link">
+              <Link {...links.deployment(resource.id, data.last_deployment_id)} className="link">
                 View deploy
               </Link>
             ),
@@ -156,20 +163,16 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
         }
         checked={data.enabled}
         disabled={!editable || pending !== null || (!data.eligible && !data.enabled)}
-        onCheckedChange={(checked: boolean) => void save(checked, minutes)}
+        onCheckedChange={(checked: boolean) => void turn(checked)}
       />
       {data.enabled || data.eligible ? (
-        <form
-          onSubmit={(event) => {
-            event.preventDefault()
-            void save(data.enabled, minutes, startSave(event))
-          }}
-        >
+        // What is wrong is said on the row.
+        <form onSubmit={saveForm(form, { errorsFor: () => ({}) })}>
           <div className={styles.form}>
             <FormField label="Check every" description="From 5 minutes to 7 days." disabled={!editable}>
-              <NumberField unit="minutes" value={minutes} onValueChange={(value: number | null) => setIntervalMinutes(value)} min={5} max={10080} step={5} format={{ useGrouping: false }} disabled={!editable} />
+              <NumberField unit="minutes" value={minutes} onValueChange={(value: number | null) => form.setFieldValue("interval_minutes", value)} min={5} max={10080} step={5} format={{ useGrouping: false }} disabled={!editable} />
             </FormField>
-            <SaveBar canEdit={editable} dirty={interval !== null && interval !== data.interval_minutes} pending={pending === "save"} onDiscard={() => setIntervalMinutes(null)} />
+            <SaveBar canEdit={editable} dirty={interval !== null && interval !== data.interval_minutes} pending={pending === "save"} onDiscard={() => form.reset()} />
           </div>
         </form>
       ) : null}
@@ -181,14 +184,14 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
             disabled={pending !== null}
             pending={pending === "check"}
             onClick={async () => {
-              setPending("check")
+              setRunning("check")
               try {
                 const next = await api.post<ImageUpdates>(`${key}/check`)
                 setCached(key, next)
               } catch (caught) {
                 notify.error("Couldn’t check the image registry", { description: errorMessage(caught) })
               } finally {
-                setPending(null)
+                setRunning(null)
               }
             }}
           >

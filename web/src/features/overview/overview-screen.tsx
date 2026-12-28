@@ -1,7 +1,4 @@
-"use client"
-
-import type { Route } from "next"
-import { useRouter } from "next/navigation"
+import { useNavigate } from "@tanstack/react-router"
 import { useMemo, useState } from "react"
 import { EmptyState } from "@/components/ui/empty-state"
 import { PageHeader } from "@/components/ui/page-header"
@@ -11,13 +8,14 @@ import { useAttention } from "@/features/attention/use-attention"
 import type { BackupList } from "@/features/backups/model"
 import { CLUSTERS_KEY } from "@/features/clusters/model"
 import { NewProjectDialog } from "@/features/projects/new-project-dialog"
-import { addServerHref } from "@/features/servers/add-intent"
+import { addServerLink } from "@/features/servers/add-intent"
 import { isBuildServer } from "@/features/servers/model"
 import { LoadError } from "@/features/shared/load-error"
 import { ApiError } from "@/lib/api"
 import type { ActivityPage, Cluster, Server, VersionResponse } from "@/lib/api/types"
-import { apiKey, invalidate, useApi, useApiMany, useNow, usePolling } from "@/lib/data"
+import { apiKey, invalidate, useApi, useApiMany, usePolling } from "@/lib/data"
 import { useWorkspace } from "@/lib/workspace"
+import { useNow } from "@/lib/clock"
 import { hasApps } from "./next-step"
 import { OverviewView, type OverviewDeploy } from "./overview-view"
 
@@ -27,7 +25,7 @@ const DEPLOY_PROJECTS = 6
 const DEPLOY_EVENTS = 5
 
 export function OverviewScreen() {
-  const router = useRouter()
+  const navigate = useNavigate()
   const { org, orgsLoading, orgsError, permissions, projects, projectsLoading: projectListLoading, projectsError } = useWorkspace()
   const [creating, setCreating] = useState(false)
   // Until the organization is known there's no project list to load, which isn't the same as having no projects.
@@ -130,10 +128,10 @@ export function OverviewScreen() {
         nextStepReady={Boolean(permissions.data) && (!checkClusters || !clusters.loading)}
         needsServer={checkClusters && clusters.data?.length === 0}
         onNewProject={permissions.can("project:create") ? () => setCreating(true) : undefined}
-        addServerHref={canAddServer ? addServerHref() : undefined}
+        addServerLink={canAddServer ? addServerLink() : undefined}
         canAddApps={permissions.can("resource:create")}
       />
-      {org ? <NewProjectDialog orgId={org.id} open={creating} onOpenChange={setCreating} onCreated={(project) => router.push(`/projects/${project.id}` as Route)} /> : null}
+      {org ? <NewProjectDialog orgId={org.id} open={creating} onOpenChange={setCreating} onCreated={(project) => navigate({ to: "/projects/$projectId", params: { projectId: project.id } })} /> : null}
     </>
   )
 }

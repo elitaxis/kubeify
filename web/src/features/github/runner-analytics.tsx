@@ -1,6 +1,3 @@
-"use client"
-
-import type { Route } from "next"
 import { useState } from "react"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -19,6 +16,7 @@ import type { GithubRunnerAnalytics } from "@/lib/api/types"
 import { apiKey, useApi, usePolling } from "@/lib/data"
 import { formatDateTime, formatRelative, plural } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
+import { linkTo } from "@/lib/links"
 import styles from "./runner-analytics.module.css"
 
 type Job = GithubRunnerAnalytics["recent"][number]
@@ -51,7 +49,7 @@ export function RunnerAnalyticsScreen() {
     <>
       <PageHeader
         title="CI analytics"
-        trail={[{ label: "Settings", href: "/settings" as Route }, { label: "GitHub", href: "/settings/integrations/github" as Route }]}
+        trail={[{ label: "Settings", link: linkTo({ to: "/settings" }) }, { label: "GitHub", link: linkTo({ to: "/settings/integrations/github" }) }]}
         description="GitHub Actions jobs queued for this organization’s Kubeify runners, grouped by day in UTC."
         actions={canView ? (
           <Segmented
@@ -73,7 +71,7 @@ export function RunnerAnalyticsScreen() {
           <EmptyState
             id="no-runner-jobs"
             title={`No jobs in the last ${data.days} days`}
-            action={permissions.data?.instance_permissions.includes("instance:servers") ? { label: "View servers", href: "/servers" as Route } : undefined}
+            action={permissions.data?.instance_permissions.includes("instance:servers") ? { label: "View servers", link: linkTo({ to: "/servers" }) } : undefined}
           >
             Jobs appear here when a workflow targets a Kubeify runner enabled for its repository.
           </EmptyState>

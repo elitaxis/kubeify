@@ -1,12 +1,10 @@
-"use client"
-
-import type { Route } from "next"
 import { createContext, use, useMemo } from "react"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { UsageMeter } from "@/components/ui/meter"
 import { Status } from "@/components/ui/status"
 import type { Server } from "@/lib/api/types"
 import { formatRelative } from "@/lib/format"
+import { linkTo, type AppLink } from "@/lib/links"
 import { bytes, DISK_WARN, diskRatio, dockerVersion, isBuildServer, MEMORY_WARN, memoryRatio, osShort, serverStatus } from "./model"
 import { ago, LabelTags } from "./parts"
 import styles from "./servers.module.css"
@@ -55,14 +53,23 @@ export interface ServersTableProps {
   empty?: string
   // Removed servers: when they were removed instead of usage.
   removed?: boolean
-  hrefFor?: (server: Server) => Route
+  linkFor?: (server: Server) => AppLink
 }
 
-export function serverHref(server: Server): Route {
-  return `/servers/${server.id}` as Route
+// A server's pages, by the name of their tab. Any other name is its overview.
+const TAB_PAGES = {
+  workloads: "/servers/$serverId/workloads",
+  updates: "/servers/$serverId/updates",
+  terminal: "/servers/$serverId/terminal",
+  settings: "/servers/$serverId/settings",
+} as const
+
+export function serverLink(server: Pick<Server, "id">, tab?: string): AppLink {
+  const to = tab && Object.hasOwn(TAB_PAGES, tab) ? TAB_PAGES[tab as keyof typeof TAB_PAGES] : "/servers/$serverId"
+  return linkTo({ to, params: { serverId: server.id } })
 }
 
-export function ServersTable({ servers, loading, now, empty, removed = false, hrefFor = serverHref }: ServersTableProps) {
+export function ServersTable({ servers, loading, now, empty, removed = false, linkFor = serverLink }: ServersTableProps) {
   const columns = useMemo<Column<Server>[]>(() => {
     const name: Column<Server> = {
       key: "name",
@@ -124,7 +131,7 @@ export function ServersTable({ servers, loading, now, empty, removed = false, hr
         rows={servers}
         rowKey={(row) => row.id}
         loading={loading}
-        rowHref={hrefFor}
+        rowLink={linkFor}
         defaultSort={{ key: removed ? "removed" : "status", direction: removed ? "descending" : "ascending" }}
         empty={empty}
       />
