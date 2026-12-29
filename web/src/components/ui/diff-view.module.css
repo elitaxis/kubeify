@@ -106,8 +106,13 @@
   color: var(--color-text-2);
 }
 
+.changeList {
+  container-type: inline-size;
+}
+
 .changes {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-family: var(--font-mono);
   font-size: var(--text-mono);
@@ -117,17 +122,18 @@
   border-top: 1px solid var(--color-border);
 }
 
-.changeKey {
-  width: 15rem;
-  padding: var(--space-2) var(--space-4);
-  color: var(--color-text);
-  font-weight: var(--weight-regular);
-  text-align: start;
+.changeKey,
+.changeValue {
+  padding: var(--space-2) min(var(--space-4), 4cqi);
+  vertical-align: top;
   overflow-wrap: anywhere;
 }
 
-.changeValue {
-  padding: var(--space-2) var(--space-4);
+.changeKey {
+  width: min(15rem, 45cqi);
+  color: var(--color-text);
+  font-weight: var(--weight-regular);
+  text-align: start;
 }
 
 .from {
@@ -145,10 +151,4 @@
   color: var(--color-text);
   font-weight: var(--weight-medium);
   text-decoration: none;
-}
-
-@media (max-width: 56.25rem) {
-  .changeKey {
-    width: 55%;
-  }
 }

@@ -97,41 +97,43 @@ export interface VariableChange {
 // Variable edits as key, old → new. Added and removed keys say so in words.
 export function ChangeList({ label, changes }: { label: string; changes: readonly VariableChange[] }) {
   return (
-    <table className={styles.changes} aria-label={label}>
-      <tbody>
-        {changes.map((change) => (
-          <tr key={change.key}>
-            <th scope="row" className={styles.changeKey} translate="no">
-              {change.key}
-            </th>
-            <td className={styles.changeValue} translate="no">
-              {change.from !== undefined ? (
-                <>
-                  <del className={styles.from}>
-                    <span className="visually-hidden">from </span>
-                    {change.from}
-                  </del>
-                  {change.to !== undefined ? (
-                    <span className={styles.arrow} aria-hidden="true">
-                      →
-                    </span>
-                  ) : null}
-                </>
-              ) : (
-                <span className={styles.added}>added </span>
-              )}
-              {change.to !== undefined ? (
-                <ins className={styles.to}>
-                  <span className="visually-hidden">to </span>
-                  {change.to}
-                </ins>
-              ) : (
-                <span className={styles.added}> removed</span>
-              )}
-            </td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <div className={styles.changeList}>
+      <table className={styles.changes} aria-label={label}>
+        <tbody>
+          {changes.map((change) => (
+            <tr key={change.key}>
+              <th scope="row" className={styles.changeKey} translate="no">
+                {change.key}
+              </th>
+              <td className={styles.changeValue} translate="no">
+                {change.from !== undefined ? (
+                  <>
+                    <del className={styles.from}>
+                      <span className="visually-hidden">from </span>
+                      {change.from}
+                    </del>
+                    {change.to !== undefined ? (
+                      <span className={styles.arrow} aria-hidden="true">
+                        →
+                      </span>
+                    ) : null}
+                  </>
+                ) : (
+                  <span className={styles.added}>added </span>
+                )}
+                {change.to !== undefined ? (
+                  <ins className={styles.to}>
+                    <span className="visually-hidden">to </span>
+                    {change.to}
+                  </ins>
+                ) : (
+                  <span className={styles.added}> removed</span>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   )
 }
