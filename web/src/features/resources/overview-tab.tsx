@@ -1,3 +1,4 @@
+import { useSelector } from "@tanstack/react-form"
 import { useState, type ReactNode } from "react"
 import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
@@ -9,7 +10,8 @@ import { DeployStages } from "@/components/ui/deploy-stages"
 import { RolloutProgress, strategyShort } from "@/components/ui/rollout-progress"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
-import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
+import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { SwitchField } from "@/components/ui/forms"
 import { UsageMeter } from "@/components/ui/meter"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
@@ -489,7 +491,6 @@ function Connection({ database }: { database: DatabaseView }) {
 function PublicAccess({ database }: { database: DatabaseView }) {
   const { perms, reload } = useResource()
   const [confirming, setConfirming] = useState(false)
-  const [typed, setTyped] = useState("")
   const [pending, setPending] = useState(false)
   const allowed = perms.can("resource:update") && perms.can("deploy:create")
   const connection = database.connection
@@ -509,6 +510,8 @@ function PublicAccess({ database }: { database: DatabaseView }) {
     }
   }
 
+  const form = useAppForm({ defaultValues: { confirm: "" }, onSubmit: () => apply(true) })
+  const typed = useSelector(form.store, (state) => state.values.confirm)
   const canRenew = perms.can("resource:operate")
   const [renewing, setRenewing] = useState(false)
   const renew = async () => {
@@ -594,7 +597,7 @@ function PublicAccess({ database }: { database: DatabaseView }) {
         disabled={!allowed || pending}
         onCheckedChange={(checked: boolean) => {
           if (checked) {
-            setTyped("")
+            form.reset()
             setConfirming(true)
           } else {
             void apply(false).catch((caught: unknown) => notify.error("Couldn’t make it private", { description: errorMessage(caught) }))
@@ -610,7 +613,7 @@ function PublicAccess({ database }: { database: DatabaseView }) {
         description="Opens the database port on the server’s public address. Bots find open database ports within minutes, and only a strong password protects your data."
         submitLabel="Publish database"
         submitDisabled={typed.trim() !== database.slug}
-        onSubmit={() => apply(true)}
+        onSubmit={() => submitDialog(form)}
       >
         <Notice tone="danger" title="Keep it off unless something outside this environment must connect." />
         <p className={styles.note}>
@@ -618,9 +621,18 @@ function PublicAccess({ database }: { database: DatabaseView }) {
             ? "The public port accepts only encrypted connections, with a certificate from Kubeify’s own authority (or Let’s Encrypt once you link a domain), renewed automatically."
             : "The database offers encrypted connections with a certificate from Kubeify’s own authority, but can’t refuse unencrypted ones on its public port. Clients must require encryption themselves (the public URL does)."}
         </p>
-        <FormField label="Type the short name to confirm" description={<>Enter <span className="mono">{database.slug}</span> exactly.</>}>
-          <TextInput mono value={typed} onValueChange={(value: string) => setTyped(value)} spellCheck={false} autoCapitalize="off" name="confirm-database" />
-        </FormField>
+        <form.AppField name="confirm">
+          {(field) => (
+            <field.Text
+              label="Type the short name to confirm"
+              description={<>Enter <span className="mono">{database.slug}</span> exactly.</>}
+              mono
+              spellCheck={false}
+              autoCapitalize="off"
+              name="confirm-database"
+            />
+          )}
+        </form.AppField>
       </TaskDialog>
     </Section>
   )

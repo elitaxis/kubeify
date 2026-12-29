@@ -1,5 +1,6 @@
 import { ExternalLink, LoaderCircle } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
+import { useFilters } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { buttonClass } from "@/components/ui/button-class"
 import { Notice } from "@/components/ui/notice"
@@ -22,7 +23,7 @@ export function RepoPicker({ ctx, deployedIn, onChoose }: { ctx: StepContext; de
   const now = useNow(1000)
   const waiting = since !== null && now - since < WAIT_MS
   const github = useGithubRepos(ctx.project.org_id, waiting ? 3000 : 0)
-  const [query, setQuery] = useState("")
+  const [{ query }, setFilter] = useFilters({ query: "" })
   const [syncError, setSyncError] = useState<string | null>(null)
   const empty = github.loaded && !github.reposLoading && github.repos.length === 0
   const loading = !github.loaded || github.reposLoading
@@ -115,7 +116,7 @@ export function RepoPicker({ ctx, deployedIn, onChoose }: { ctx: StepContext; de
       items={items}
       visible={items}
       query={query}
-      onQueryChange={setQuery}
+      onQueryChange={(value) => setFilter("query", value)}
       restore={null}
       onChoose={(item) => item.repo && onChoose(item.repo.full_name)}
       canCreate={ctx.can.create}

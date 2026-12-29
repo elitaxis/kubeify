@@ -1,10 +1,12 @@
+import { useSelector } from "@tanstack/react-form"
 import { useNavigate, useSearch } from "@tanstack/react-router"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { announce } from "@/components/ui/announce"
 import { Button } from "@/components/ui/button"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
 import { Disclosure } from "@/components/ui/disclosure"
-import { FormField, RadioField, SelectInput } from "@/components/ui/forms"
+import { useAppForm } from "@/components/ui/app-form"
+import { RadioField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { ReauthCancelled, useReauth } from "@/features/account/reauth"
@@ -239,10 +241,10 @@ function Address({ children }: { children: string }) {
 function Choices({ request, view, offer, onLeave }: { request: OauthRequest; view: OauthRequestView; offer: Offer; onLeave: (allowed: boolean) => void }) {
   const reauth = useReauth()
   const [start] = useState(() => startingAccess(offer, view))
-  const [access, setAccess] = useState<Access>(start.access)
-  const [selected, setSelected] = useState<Set<string>>(start.selected)
-  const [instance, setInstance] = useState<Set<string>>(new Set())
-  const [days, setDays] = useState("90")
+  const form = useAppForm({
+    defaultValues: { access: start.access, selected: start.selected, instance: new Set<string>(), expires_in_days: "90" },
+  })
+  const { access, selected, instance, expires_in_days: days } = useSelector(form.store, (state) => state.values)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<"allow" | "deny" | null>(null)
   // Set before the first await: two presses in one frame both see the old state.
@@ -296,9 +298,9 @@ function Choices({ request, view, offer, onLeave }: { request: OauthRequest; vie
             disabled={busy !== null}
             onValueChange={(value) => {
               const next: Access = value === "all" || value === "choose" ? value : "view"
-              setAccess(next)
+              form.setFieldValue("access", next)
               setError(null)
-              if (next !== "choose") setInstance(new Set())
+              if (next !== "choose") form.setFieldValue("instance", new Set<string>())
             }}
             options={[
               { value: "view", label: "View only", description: "It can look, but not change anything. Secret values stay hidden.", disabled: viewOnly(offer).length === 0 },
@@ -311,7 +313,7 @@ function Choices({ request, view, offer, onLeave }: { request: OauthRequest; vie
               <p id="consent-permissions" className={screen.legend}>
                 Permissions
               </p>
-              <PermissionChecklist permissions={offer.permissions} selected={selected} onChange={setSelected} disabled={busy !== null} />
+              <PermissionChecklist permissions={offer.permissions} selected={selected} onChange={(permissions) => form.setFieldValue("selected", permissions)} disabled={busy !== null} />
             </div>
           ) : null}
           {unseen ? (
@@ -331,13 +333,22 @@ function Choices({ request, view, offer, onLeave }: { request: OauthRequest; vie
             <Disclosure title="Permissions for all of Kubeify" summary={instance.size > 0 ? `${instance.size} chosen` : "None chosen"} defaultOpen={start.heldBack.length > 0 && view.requested_instance_permissions.length > 0}>
               <div className={styles.instance}>
                 <p className={screen.note}>“Everything I can do” doesn’t include these. Choose them only for an app that should manage Kubeify itself.</p>
-                <PermissionChecklist permissions={offer.instance} selected={instance} onChange={setInstance} disabled={busy !== null} />
+                <PermissionChecklist permissions={offer.instance} selected={instance} onChange={(permissions) => form.setFieldValue("instance", permissions)} disabled={busy !== null} />
               </div>
             </Disclosure>
           ) : null}
-          <FormField label="Expires after" description="You can disconnect the app at any time under Account → API tokens.">
-            <SelectInput options={expiries} value={days} onValueChange={(value) => setDays(value ?? "90")} name="consent-expiry" disabled={busy !== null} />
-          </FormField>
+          <form.AppField name="expires_in_days">
+            {(field) => (
+              <field.Select
+                label="Expires after"
+                description="You can disconnect the app at any time under Account → API tokens."
+                options={expiries}
+                fallback="90"
+                name="consent-expiry"
+                disabled={busy !== null}
+              />
+            )}
+          </form.AppField>
         </>
       )}
       <div className={styles.actions}>

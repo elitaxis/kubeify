@@ -1,7 +1,7 @@
 import { useSelector } from "@tanstack/react-form"
 import { useSearch } from "@tanstack/react-router"
 import { useMemo, useState } from "react"
-import { showFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
+import { showFieldErrors, submitDialog, useAppForm, useFilters } from "@/components/ui/app-form"
 import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -60,8 +60,7 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
   const perms = usePermissions({ orgId: r?.org_id, projectId: r?.project_id, environmentId: r?.environment_id })
   const destinations = useDestinations(r ? { kind: "org", orgId: r.org_id } : null)
   const policies = useApi<PolicyList>(r ? `/resources/${resourceId}/backup-policies` : null)
-  const [status, setStatus] = useState("")
-  const [policyId, setPolicyId] = useState("")
+  const [{ status, policyId }, setFilter] = useFilters({ status: "", policyId: "" })
   const [pages, setPages] = useState<Backup[][]>([])
   const historyKey = r ? apiKey(`/resources/${resourceId}/backups`, { limit: 50, status: status || undefined, policy_id: policyId || undefined }) : null
   const history = useApi<BackupList>(historyKey)
@@ -166,13 +165,13 @@ export function ResourceBackupsScreen({ resourceId }: { resourceId: string }) {
           description="Newest first. Open one to restore it."
           actions={
             <div className={styles.filters}>
-              <SelectInput aria-label="Status" options={statusFilters} value={status} onValueChange={(value) => { setStatus(value ?? ""); setPages([]) }} />
+              <SelectInput aria-label="Status" options={statusFilters} value={status} onValueChange={(value) => { setFilter("status", value ?? ""); setPages([]) }} />
               {policies.data && policies.data.items.length > 0 ? (
                 <SelectInput
                   aria-label="Schedule"
                   options={[{ value: "", label: "Any schedule" }, ...policies.data.items.map((policy) => ({ value: policy.id, label: policy.name }))]}
                   value={policyId}
-                  onValueChange={(value) => { setPolicyId(value ?? ""); setPages([]) }}
+                  onValueChange={(value) => { setFilter("policyId", value ?? ""); setPages([]) }}
                 />
               ) : null}
             </div>

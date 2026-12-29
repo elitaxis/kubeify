@@ -440,3 +440,27 @@ test("a thinking save in flight holds the composer across an organization switch
     await context.close()
   }
 })
+
+test("chat draft survives a failed submission and clears on successful retry", async ({ page }) => {
+  await installSampleApi(page)
+  const chat = { id: "mine", owner_name: "Tomasz", mine: true, title: "sample", updated_at: new Date().toISOString() }
+  await page.route("**/account/ai", (route) => route.fulfill({ json: { provider: "openrouter", model: "provider/model", has_api_key: true } }))
+  const posts: string[] = []
+  await page.route("**/chats", (route) => {
+    if (route.request().method() !== "POST") return route.fulfill({ json: { chats: [] } })
+    posts.push(route.request().postDataJSON().content)
+    if (posts.length === 1) return route.fulfill({ status: 503, json: { title: "Try later", status: 503 } })
+    return route.fulfill({ json: { chat, messages: [] } })
+  })
+  await page.goto("/chat")
+  const draft = page.getByRole("textbox", { name: "Message" })
+  await draft.fill("hello")
+  await draft.press("Enter")
+  await expect.poll(() => posts.length).toBe(1)
+  await expect(draft).toHaveValue("hello")
+  await page.getByRole("button", { name: "Send", exact: true }).click()
+  await expect.poll(() => posts.length).toBe(2)
+  await expect(draft).toBeEditable()
+  await expect(draft).toHaveValue("")
+  expect(posts).toEqual(["hello", "hello"])
+})

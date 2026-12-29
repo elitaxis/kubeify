@@ -2,7 +2,7 @@ import { useSelector } from "@tanstack/react-form"
 import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/ui/data-table"
-import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { submitDialog, useAppForm, useFilters } from "@/components/ui/app-form"
 import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { FormField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
@@ -34,7 +34,7 @@ function mode(bits: number): string {
 export function FileBrowser() {
   const { resource } = useResource()
   const volumes = useApi<VolumeList>(`/resources/${resource.id}/volumes`)
-  const [volume, setVolume] = useState<string | null>(null)
+  const [{ volume }, setFilter] = useFilters<{ volume: string | null }>({ volume: null })
   const items = volumes.data?.items ?? []
   const current = volume ?? items[0]?.name ?? null
 
@@ -49,7 +49,7 @@ export function FileBrowser() {
           {items.length > 1 ? (
             <div className={styles.filterSelect}>
               <FormField label="Storage">
-                <SelectInput options={items.map((item) => ({ value: item.name, label: item.mount_path ? `${item.name} (${item.mount_path})` : item.name }))} value={current} onValueChange={setVolume} />
+                <SelectInput options={items.map((item) => ({ value: item.name, label: item.mount_path ? `${item.name} (${item.mount_path})` : item.name }))} value={current} onValueChange={(value) => setFilter("volume", value)} />
               </FormField>
             </div>
           ) : null}

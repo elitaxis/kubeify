@@ -22,6 +22,7 @@ import {
 import { usePreference } from "@ui-sdk/react/preferences"
 import { Check, ChevronRight, Search } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useFilters } from "@/components/ui/app-form"
 import { colorScheme } from "@/components/theme/color-scheme"
 import { rankScore } from "@/lib/rank"
 import { useGo } from "@/lib/navigation"
@@ -164,7 +165,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   // Controlled so every open starts empty: the content stays mounted through its exit transition, and a
   // Ctrl+K pressed before that ends (right after running a command that re-renders a heavy page) would
   // otherwise reopen it with the last search still in the field.
-  const [query, setQuery] = useState("")
+  const [{ query }, setFilter] = useFilters({ query: "" })
   // The highlighted command, by identity. When the commands change under it (a resize past the phone
   // breakpoint drops "Table view"), the highlight clears instead of jumping to another command.
   const [highlight, setHighlight] = useState<string | null>(null)
@@ -267,7 +268,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       onOpenChange={(next) => {
         setOpen(next)
         if (next) {
-          setQuery("")
+          setFilter("query", "")
           setRecent(readRecent())
           setLost(false)
           setChosen(false)
@@ -296,7 +297,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
           onPagesChange={setPages}
           query={query}
           onQueryChange={(next) => {
-            setQuery(next)
+            setFilter("query", next)
             setLost(false)
             setChosen(false)
             setAuto(null)

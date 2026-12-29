@@ -1,6 +1,6 @@
 import { useSelector } from "@tanstack/react-form"
 import { useState } from "react"
-import { saveForm, useAppForm } from "@/components/ui/app-form"
+import { saveForm, useAppForm, useFilters } from "@/components/ui/app-form"
 import { Link } from "@/components/ui/link"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { Button } from "@/components/ui/button"
@@ -377,7 +377,7 @@ function AddRepository({ orgId, selected, allowPublic, onAdd, disabled }: {
   onAdd: (repo: Repository) => void
   disabled: boolean
 }) {
-  const [choice, setChoice] = useState<string | null>(null)
+  const [{ choice }, setFilter] = useFilters<{ choice: string | null }>({ choice: null })
   const apps = useApi<ItemList<GithubApp>>(`/orgs/${orgId}/github/apps`)
   const installations = useApi<ItemList<GithubInstallation>>(`/orgs/${orgId}/github/installations`)
   const active = installations.data?.items.filter((item) => !item.suspended) ?? []
@@ -395,7 +395,7 @@ function AddRepository({ orgId, selected, allowPublic, onAdd, disabled }: {
         <FormField label="GitHub installation">
           <SelectInput
             value={installation?.id ?? null}
-            onValueChange={setChoice}
+            onValueChange={(value) => setFilter("choice", value)}
             disabled={disabled}
             options={active.map((item) => ({
               value: item.id,

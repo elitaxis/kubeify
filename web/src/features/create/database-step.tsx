@@ -1,5 +1,7 @@
+import { useSelector } from "@tanstack/react-form"
 import { Radio, RadioGroup } from "@ui-sdk/react/radio"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
+import { useAppForm } from "@/components/ui/app-form"
 import { DetailList } from "@/components/ui/detail-list"
 import { Segmented } from "@/components/ui/forms"
 import { SkeletonLines } from "@/components/ui/skeleton"
@@ -29,11 +31,17 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
     if (engines[0] && !engines.some((item) => item.engine === wanted)) onEngine(engines[0].engine)
   }, [engines, wanted, onEngine])
   const defaultVersion = engine?.versions.find((item) => item.default)?.version ?? engine?.versions[0]?.version ?? null
-  const [version, setVersion] = useState<{ engine: string; value: string } | null>(null)
+  // As in ImageStep, the form holds the draft and the creation flow handles submission.
+  // A null name still follows the engine. An intentionally cleared name stays empty.
+  const form = useAppForm({
+    defaultValues: { name: null as string | null, version: null as { engine: string; value: string } | null },
+  })
+  const { name, version } = useSelector(form.store, (state) => state.values)
+  const currentName = name ?? (engine ? freeName(defaultNames[engine.engine] ?? engine.engine, taken) : "")
   const chosenVersion = version && version.engine === engine?.engine ? version.value : defaultVersion
-  const [name, setName] = useState<{ engine: string | null; value: string; touched: boolean }>({ engine: null, value: "", touched: false })
-  // The name follows the engine until it's typed in.
-  const currentName = name.touched || name.engine === (engine?.engine ?? null) ? name.value : engine ? freeName(defaultNames[engine.engine] ?? engine.engine, taken) : ""
+  const changeVersion = (value: string | null) => {
+    if (engine && value) form.setFieldValue("version", { engine: engine.engine, value })
+  }
   const created = Boolean(flow.state.bound)
   // Chosen in the list already (`&engine=`): one line with the version beside it; the cards only to change it.
   const [picking, setPicking] = useState(!wanted)
@@ -89,7 +97,7 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
         <legend className="visually-hidden">New database</legend>
         <StepHead
           name={currentName}
-          onName={(value) => setName({ engine: engine?.engine ?? null, value, touched: true })}
+          onName={(value) => form.setFieldValue("name", value)}
           nameError={errorAt(flow.state.fieldErrors, "name") ?? errorAt(flow.state.fieldErrors, "slug")}
           placeholder="postgres"
         >
@@ -112,7 +120,7 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
                     <Segmented
                       aria-label={`${engine.label} version`}
                       value={chosenVersion}
-                      onValueChange={(next: string | null) => next && setVersion({ engine: engine.engine, value: next })}
+                      onValueChange={changeVersion}
                       options={engine.versions.map((item) => ({ value: item.version, label: item.version }))}
                     />
                   ) : (
@@ -152,7 +160,7 @@ export function DatabaseStep({ ctx, engine: wanted, onEngine }: { ctx: StepConte
                 <Segmented
                   aria-labelledby="version-label"
                   value={chosenVersion}
-                  onValueChange={(next: string | null) => next && setVersion({ engine: engine.engine, value: next })}
+                  onValueChange={changeVersion}
                   options={engine.versions.map((item) => ({ value: item.version, label: item.default ? `${item.version} (default)` : item.version }))}
                 />
               </div>

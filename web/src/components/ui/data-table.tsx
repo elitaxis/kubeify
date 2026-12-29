@@ -1,4 +1,4 @@
-import { createSortedRowModel, rowSortingFeature, tableFeatures, useTable, type ColumnDef, type RowData } from "@tanstack/react-table"
+import { columnFilteringFeature, createFilteredRowModel, createSortedRowModel, rowSortingFeature, tableFeatures, useTable, type ColumnDef, type RowData } from "@tanstack/react-table"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { ArrowDown, ArrowUp, ChevronRight } from "lucide-react"
 import { useCallback, useLayoutEffect, useMemo, useRef, type CSSProperties, type ReactNode } from "react"
@@ -14,6 +14,7 @@ export interface Column<T> {
   cell: (row: T) => ReactNode
   // Only from the row: rows are sorted again when they change, not when this function does.
   sortValue?: (row: T) => string | number
+  filter?: (row: T, value: string) => boolean
   align?: "start" | "end"
   mono?: boolean
   muted?: boolean
@@ -31,6 +32,8 @@ export interface DataTableProps<T> {
   rowKey: (row: T) => string
   loading?: boolean
   empty?: ReactNode
+  // Local filters by column key. Leave this out for lists filtered by the API.
+  filters?: Readonly<Record<string, string>>
   defaultSort?: { key: string; direction: SortDirection }
   // Long lists render only the rows in view. "auto" turns it on past 50 rows.
   virtualize?: boolean | "auto"
@@ -69,15 +72,22 @@ export function StackedCell({
 
 const ROW_HEIGHT = 45
 const DENSE_ROW_HEIGHT = 37
-const features = tableFeatures({ rowSortingFeature, sortedRowModel: createSortedRowModel() })
+const features = tableFeatures({
+  columnFilteringFeature,
+  filteredRowModel: createFilteredRowModel(),
+  rowSortingFeature,
+  sortedRowModel: createSortedRowModel(),
+})
 
 const compare = (x: string | number, y: string | number) => (typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true }))
 
-// TanStack Table sorts the rows; what a column looks like stays in `Column`, which this component draws itself.
-function toColumnDef<T extends RowData>({ key, sortValue }: Column<T>): ColumnDef<typeof features, T> {
+// TanStack Table filters and sorts the rows; what a column looks like stays in `Column`, which this component draws itself.
+function toColumnDef<T extends RowData>({ key, sortValue, filter }: Column<T>): ColumnDef<typeof features, T> {
   return {
     id: key,
     accessorFn: sortValue ?? (() => null),
+    enableColumnFilter: !!filter,
+    filterFn: filter ? (row, _id, value: string) => filter(row.original, value) : undefined,
     enableSorting: sortValue !== undefined,
     sortFn: sortValue ? (a, b) => compare(sortValue(a.original), sortValue(b.original)) : undefined,
   }
@@ -90,6 +100,7 @@ export function DataTable<T extends RowData>({
   rowKey,
   loading = false,
   empty,
+  filters,
   defaultSort,
   virtualize = "auto",
   height,
@@ -99,7 +110,13 @@ export function DataTable<T extends RowData>({
   onRowSelect,
   selectedKey,
 }: DataTableProps<T>) {
+  const columnFilters = useMemo(
+    () => Object.entries(filters ?? {}).flatMap(([id, value]) => value ? [{ id, value }] : []),
+    [filters],
+  )
   const table = useTable({
+    state: { columnFilters },
+    manualFiltering: !filters,
     features,
     columns: useMemo(() => columns.map((column) => toColumnDef(column)), [columns]),
     data: rows,

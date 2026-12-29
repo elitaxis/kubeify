@@ -1,7 +1,7 @@
 import { useSelector } from "@tanstack/react-form"
 import { useNavigate } from "@tanstack/react-router"
 import { useMemo, useState } from "react"
-import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { submitDialog, useAppForm, useFilters } from "@/components/ui/app-form"
 import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
@@ -41,7 +41,7 @@ const WEEK = 7 * 86_400_000
 export function BackupsOverviewScreen() {
   const { org, permissions } = useWorkspace()
   const navigate = useNavigate()
-  const [status, setStatus] = useState("")
+  const [{ status }, setFilter] = useFilters({ status: "" })
   const [pages, setPages] = useState<Backup[][]>([])
   const [picking, setPicking] = useState(false)
   const destinations = useDestinations(org ? { kind: "org", orgId: org.id } : null)
@@ -112,7 +112,7 @@ export function BackupsOverviewScreen() {
             <Section
               id="history"
               title="History"
-              actions={<SelectInput aria-label="Status" options={statusFilters} value={status} onValueChange={(value) => { setStatus(value ?? ""); setPages([]) }} />}
+              actions={<SelectInput aria-label="Status" options={statusFilters} value={status} onValueChange={(value) => { setFilter("status", value ?? ""); setPages([]) }} />}
             >
               {history.error ? (
                 <LoadError error={history.error} onRetry={() => history.reload()} what="backups" />

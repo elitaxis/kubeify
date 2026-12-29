@@ -48,6 +48,7 @@ function meter(label: string, ratio: number | undefined, warnAt?: number) {
 
 export interface ServersTableProps {
   servers: readonly Server[]
+  query?: string
   loading?: boolean
   now: number
   empty?: string
@@ -69,7 +70,8 @@ export function serverLink(server: Pick<Server, "id">, tab?: string): AppLink {
   return linkTo({ to, params: { serverId: server.id } })
 }
 
-export function ServersTable({ servers, loading, now, empty, removed = false, linkFor = serverLink }: ServersTableProps) {
+export function ServersTable({ servers, query = "", loading, now, empty, removed = false, linkFor = serverLink }: ServersTableProps) {
+  const filters = useMemo(() => ({ name: query.trim().toLowerCase() }), [query])
   const columns = useMemo<Column<Server>[]>(() => {
     const name: Column<Server> = {
       key: "name",
@@ -82,6 +84,8 @@ export function ServersTable({ servers, loading, now, empty, removed = false, li
         />
       ),
       sortValue: (row) => row.name,
+      filter: (row, query) =>
+        [row.name, row.hostname, row.os_id, ...Object.entries(row.labels).map(([key, value]) => `${key}=${value}`)].join(" ").toLowerCase().includes(query),
     }
     const status: Column<Server> = {
       key: "status",
@@ -129,6 +133,7 @@ export function ServersTable({ servers, loading, now, empty, removed = false, li
         label={removed ? "Removed servers" : "Servers"}
         columns={columns}
         rows={servers}
+        filters={filters}
         rowKey={(row) => row.id}
         loading={loading}
         rowLink={linkFor}

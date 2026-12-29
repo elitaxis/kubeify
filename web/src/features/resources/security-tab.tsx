@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react"
+import { useState } from "react"
+import { useFilters } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { Copyable } from "@/components/ui/copyable"
@@ -247,8 +248,7 @@ function Counts({ counts, fixable }: { counts: SeverityCounts; fixable: Severity
 
 function ImageFindings({ image, heading = false }: { image: ImageVulnerabilities; heading?: boolean }) {
   const fixableCount = image.fixable.critical + image.fixable.high + image.fixable.medium + image.fixable.low + image.fixable.unknown
-  const [show, setShow] = useState<"fixable" | "all">(fixableCount > 0 ? "fixable" : "all")
-  const rows = useMemo(() => (show === "fixable" ? image.findings.filter((f) => f.fixed) : image.findings), [image.findings, show])
+  const [{ show }, setFilter] = useFilters({ show: fixableCount > 0 ? "fixable" : "all" })
   const columns: Column<VulnerabilityFinding>[] = [
     {
       key: "severity",
@@ -286,6 +286,7 @@ function ImageFindings({ image, heading = false }: { image: ImageVulnerabilities
     {
       key: "fixed",
       header: "Fixed in",
+      filter: (row) => Boolean(row.fixed),
       cell: (row) => (row.fixed ? <span className={`mono ${styles.version}`}>{row.fixed}</span> : <span className={styles.muted}>No fix yet</span>),
     },
   ]
@@ -308,7 +309,7 @@ function ImageFindings({ image, heading = false }: { image: ImageVulnerabilities
         <Segmented
           aria-label={`Show ${image.component ?? "image"} findings`}
           value={show}
-          onValueChange={(v: string | null) => setShow(v === "all" ? "all" : "fixable")}
+          onValueChange={(v: string | null) => setFilter("show", v === "all" ? "all" : "fixable")}
           options={[
             { value: "fixable", label: "Fixable" },
             { value: "all", label: "All" },
@@ -318,7 +319,8 @@ function ImageFindings({ image, heading = false }: { image: ImageVulnerabilities
       <DataTable
         label={label}
         columns={columns}
-        rows={rows}
+        rows={image.findings}
+        filters={{ fixed: show === "fixable" ? show : "" }}
         rowKey={(row) => `${row.id}:${row.package}:${row.installed}`}
         empty={show === "fixable" ? "Nothing fixable among the most severe findings." : "No vulnerabilities found."}
         dense

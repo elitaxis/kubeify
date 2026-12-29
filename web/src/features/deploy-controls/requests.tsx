@@ -14,7 +14,7 @@ import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { announce } from "@/components/ui/announce"
-import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { submitDialog, useAppForm, useFilters } from "@/components/ui/app-form"
 import { notify } from "@/components/ui/toast"
 import { ConfigDiff, countChanges } from "@/features/resources/config-diff"
 import { shortCommit, shortDigest } from "@/features/resources/model"
@@ -266,7 +266,7 @@ export function useActionableCount(): number {
 export function ApprovalsInboxScreen() {
   const { org } = useWorkspace()
   const navigate = useNavigate()
-  const [view, setView] = useState<"mine" | "open" | "recent">("mine")
+  const [{ view }, setFilter] = useFilters({ view: "mine" })
   const key = org
     ? view === "mine"
       ? actionableKey(org.id)
@@ -282,7 +282,7 @@ export function ApprovalsInboxScreen() {
         <Segmented
           aria-label="Show"
           value={view}
-          onValueChange={(value) => setView(value as typeof view)}
+          onValueChange={(value) => setFilter("view", value === "open" || value === "recent" ? value : "mine")}
           options={[
             { value: "mine", label: "Needs your decision" },
             { value: "open", label: "All open" },

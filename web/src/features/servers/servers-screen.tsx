@@ -1,5 +1,6 @@
 import { useNavigate, useSearch } from "@tanstack/react-router"
 import { useCallback, useEffect, useMemo, useState } from "react"
+import { useFilters } from "@/components/ui/app-form"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -37,8 +38,7 @@ export function ServersScreen() {
   const permissionsLoaded = Boolean(useWorkspace().permissions.data)
   const navigate = useNavigate()
   const linkedPurpose = addServerPurpose(useSearch({ from: "/_app/servers/" }).add)
-  const [view, setView] = useState<"current" | "removed">("current")
-  const [query, setQuery] = useState("")
+  const [{ query, view }, setFilter] = useFilters({ query: "", view: "current" })
   const [adding, setAdding] = useState(false)
   const [addPurpose, setAddPurpose] = useState<ServerPurpose>("apps")
   const [clusterDialog, setClusterDialog] = useState<ClusterDialog | null>(null)
@@ -69,15 +69,6 @@ export function ServersScreen() {
 
   const servers = useMemo(() => list.data ?? [], [list.data])
   const removed = useMemo(() => (removedList.data ?? []).filter((server) => server.removed_at), [removedList.data])
-
-  const rows = useMemo(() => {
-    const source = view === "removed" ? removed : servers
-    const needle = query.trim().toLowerCase()
-    if (!needle) return source
-    return source.filter((server) =>
-      [server.name, server.hostname, server.os_id, ...Object.entries(server.labels).map(([key, value]) => `${key}=${value}`)].join(" ").toLowerCase().includes(needle),
-    )
-  }, [servers, removed, view, query])
 
   const needsLook = servers.filter((server) => serverStatus(server, now).rank <= 1).length
   const loading = list.loading && !list.data
@@ -141,11 +132,11 @@ export function ServersScreen() {
           ) : (
             <div>
               <div className={shared.toolbar}>
-                <SearchInput className={shared.filter} aria-label="Filter servers" placeholder="Filter servers" value={query} onValueChange={(value: string) => setQuery(value)} name="filter" />
+                <SearchInput className={shared.filter} aria-label="Filter servers" placeholder="Filter servers" value={query} onValueChange={(value: string) => setFilter("query", value)} name="filter" />
                 <Segmented
                   aria-label="Show"
                   value={view}
-                  onValueChange={(value) => setView(value === "removed" ? "removed" : "current")}
+                  onValueChange={(value) => setFilter("view", value === "removed" ? "removed" : "current")}
                   options={[
                     { value: "current", label: "Current" },
                     { value: "removed", label: "Removed" },
@@ -156,7 +147,8 @@ export function ServersScreen() {
                 <LoadError error={removedList.error} onRetry={() => removedList.reload()} what="removed servers" />
               ) : (
                 <ServersTable
-                  servers={rows}
+                  servers={view === "removed" ? removed : servers}
+                  query={query}
                   now={now}
                   removed={view === "removed"}
                   loading={view === "removed" ? removedList.loading && !removedList.data : loading}

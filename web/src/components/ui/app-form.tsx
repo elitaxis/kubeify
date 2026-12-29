@@ -120,6 +120,13 @@ export const { useAppForm, withForm } = createFormHook({
   formComponents: {},
 })
 
+// Toolbar values apply immediately. Keep them separate from any editable form on the same screen.
+export function useFilters<T extends object>(defaultValues: T) {
+  const form = useAppForm({ defaultValues })
+  const values = useSelector(form.store, (state) => state.values)
+  return [values, form.setFieldValue] as const
+}
+
 type FieldMessages = Readonly<Record<string, string | undefined>>
 
 // Shows what the server said at the form's fields. Names the form doesn't have are left to the caller to say.

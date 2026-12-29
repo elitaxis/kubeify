@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
-import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { submitDialog, useAppForm, useFilters } from "@/components/ui/app-form"
 import { TaskDialog } from "@/components/ui/dialog"
 import { buttonClass } from "@/components/ui/button-class"
 import { SearchInput, Segmented, SelectInput } from "@/components/ui/forms"
@@ -76,10 +76,9 @@ function LogsPanel() {
   const connected = agentConnected(servers.find((server) => server.id === resource.server_id))
   const containers = useApi<ContainerList>(resource.current_deployment_id && connected ? `/resources/${resource.id}/containers` : null)
   const replicas = useMemo(() => [...new Set((containers.data?.status?.containers ?? []).map((item) => item.replica))].sort((a, b) => a - b), [containers.data])
-  const [filters, setFilters] = useState<Filters>({ q: "", regex: false, stream: "all", level: "all", replica: "all", range: "live" })
+  const [filters, setFilter] = useFilters<Filters>({ q: "", regex: false, stream: "all", level: "all", replica: "all", range: "live" })
   const q = useDebounced(filters.q, 400)
   const applied = useMemo(() => ({ ...filters, q }), [filters, q])
-  const set = (patch: Partial<Filters>) => setFilters((current) => ({ ...current, ...patch }))
   const [feed, setFeed] = useState<Feed>({ lines: [], status: "Connecting…" })
 
   // The server-side filters live in the viewer's toolbar, in place of its own search: one search box. The box
@@ -91,7 +90,7 @@ function LogsPanel() {
           aria-label="Show only lines matching"
           placeholder={filters.regex ? "Show lines that match this pattern" : "Show lines containing"}
           value={filters.q}
-          onValueChange={(value: string) => set({ q: value })}
+          onValueChange={(value: string) => setFilter("q", value)}
           spellCheck={false}
         />
         <Hint
@@ -99,7 +98,7 @@ function LogsPanel() {
           aria-label="Use pattern matching (regular expression)"
           aria-pressed={filters.regex}
           className={`${buttonClass({ variant: "ghost", size: "sm" })} ${styles.regexToggle}`}
-          onClick={() => set({ regex: !filters.regex })}
+          onClick={() => setFilter("regex", !filters.regex)}
         >
           <span aria-hidden="true">.*</span>
         </Hint>
@@ -108,7 +107,7 @@ function LogsPanel() {
         <Segmented
           aria-label="Kind of output"
           value={filters.stream}
-          onValueChange={(value) => set({ stream: String(value) })}
+          onValueChange={(value) => setFilter("stream", String(value))}
           options={[
             { value: "all", label: "All" },
             { value: "stdout", label: "Output" },
@@ -116,7 +115,7 @@ function LogsPanel() {
           ]}
         />
         <div className={styles.filterSelect}>
-          <SelectInput aria-label="Log level" options={levels} value={filters.level} onValueChange={(value) => set({ level: value ?? "all" })} />
+          <SelectInput aria-label="Log level" options={levels} value={filters.level} onValueChange={(value) => setFilter("level", value ?? "all")} />
         </div>
         {replicas.length > 1 ? (
           <div className={styles.filterSelect}>
@@ -124,12 +123,12 @@ function LogsPanel() {
               aria-label="Copy"
               options={[{ value: "all", label: "All copies" }, ...replicas.map((replica) => ({ value: String(replica), label: `Copy ${replica}` }))]}
               value={filters.replica}
-              onValueChange={(value) => set({ replica: value ?? "all" })}
+              onValueChange={(value) => setFilter("replica", value ?? "all")}
             />
           </div>
         ) : null}
         <div className={styles.filterSelect}>
-          <SelectInput aria-label="Time range" options={ranges} value={filters.range} onValueChange={(value) => set({ range: value ?? "live" })} />
+          <SelectInput aria-label="Time range" options={ranges} value={filters.range} onValueChange={(value) => setFilter("range", value ?? "live")} />
         </div>
       </div>
     </>

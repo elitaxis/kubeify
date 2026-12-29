@@ -3,6 +3,7 @@ import { createStickToBottom } from "@ui-sdk/core"
 import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import { Check, ChevronDown, ChevronUp, Copy, Download } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
+import { useFilters } from "./app-form"
 import { Button } from "./button"
 import { useCopy } from "./copyable"
 import { StatusDot } from "./status"
@@ -108,7 +109,7 @@ export function LogViewer({ label, lines, height, status, live = false, fileName
     useFlushSync: false,
   })
   const [stick] = useState(() => createStickToBottom({ threshold: 32 }))
-  const [query, setQuery] = useState("")
+  const [{ query }, setFilter] = useFilters({ query: "" })
   const [current, setCurrent] = useState(0)
   const { copied, copy } = useCopy()
   const following = useSyncExternalStore(
@@ -168,7 +169,7 @@ export function LogViewer({ label, lines, height, status, live = false, fileName
               aria-label={`Search ${label}`}
               value={query}
               onValueChange={(value: string) => {
-                setQuery(value)
+                setFilter("query", value)
                 setCurrent(0)
               }}
               onKeyDown={(event) => {
