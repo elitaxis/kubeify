@@ -1,0 +1,73 @@
+import { expect, test } from "@playwright/test"
+import { Api, defaultOrg, unique } from "./support/backend"
+
+test("a project without environments still has settings and reports short name conflicts", async ({ page }) => {
+  const api = Api.forPage(page)
+  const org = await defaultOrg(api)
+  const path = `/orgs/${org.id}/projects`
+  const taken = unique("taken")
+  await api.send("POST", path, { name: taken })
+  const { project } = await api.send<{ project: { id: string } }>("POST", path, { name: unique("empty"), environments: [] })
+  await page.goto(`/projects/${project.id}`)
+  await page.getByRole("link", { name: "Project settings" }).click()
+  const details = page.getByRole("region", { name: "Project details" })
+  await details.getByLabel("Short name").fill(taken)
+  await details.getByRole("button", { name: "Save" }).click()
+  await expect(details.getByText("A project with this short name already exists.")).toBeVisible()
+  await details.getByLabel("Short name").fill(unique("free"))
+  await details.getByRole("button", { name: "Save" }).click()
+  await expect(details.getByText("Saved", { exact: true })).toBeVisible()
+})
+
+test("edit and delete the whole project from its toolbar", async ({ page }) => {
+  const api = Api.forPage(page)
+  const org = await defaultOrg(api)
+  const original = unique("orchard")
+  const { project } = await api.send<{ project: { id: string } }>("POST", `/orgs/${org.id}/projects`, {
+    name: original,
+    environments: ["production", "staging"],
+  })
+  await page.goto(`/projects/${project.id}?environment=staging`)
+  const settings = page.getByRole("link", { name: "Project settings" })
+  await expect(settings).toHaveText("Project settings")
+  await settings.click()
+
+  const details = page.getByRole("region", { name: "Project details" })
+  const name = details.getByLabel("Name", { exact: true })
+  const slug = unique("grove")
+  const renamed = `Grove ${slug}`
+  await expect(name).toBeInViewport()
+  await name.fill("Discard this")
+  await details.getByRole("button", { name: "Discard" }).click()
+  await expect(name).toHaveValue(original)
+  await name.fill(renamed)
+  await details.getByLabel("Short name").fill(slug)
+  await details.getByLabel("Description").fill("Both environments")
+  await details.getByRole("button", { name: "Save" }).click()
+  await expect(details.getByText("Saved", { exact: true })).toBeVisible()
+  await page.getByRole("link", { name: renamed }).click()
+  await expect(page.getByRole("button", { name: `Project: ${renamed}. Switch project` })).toBeVisible()
+
+  await page.setViewportSize({ width: 375, height: 812 })
+  await settings.click()
+  await expect(details.getByLabel("Description")).toHaveValue("Both environments")
+  await page.getByRole("button", { name: "Delete project" }).click()
+  const dialog = page.getByRole("alertdialog", { name: `Delete project ${renamed}?` })
+  await expect(dialog).toContainText("2 environments")
+  const remove = dialog.getByRole("button", { name: "Delete project" })
+  await dialog.getByRole("textbox").fill(original)
+  await expect(remove).toBeDisabled()
+  await dialog.getByRole("textbox").fill(slug)
+  await remove.click()
+  await expect(page).toHaveURL(/\/projects$/)
+  await page.goBack()
+  await expect(page.getByRole("heading", { name: "Project not found" })).toBeVisible()
+  await page.getByRole("link", { name: "Go to Projects" }).click()
+  await page.getByRole("radio", { name: "Recently deleted" }).click()
+  const row = page.getByRole("row", { name: new RegExp(renamed) })
+  await row.getByRole("button", { name: "Restore" }).click()
+  await expect(row).toHaveCount(0)
+  await page.getByRole("radio", { name: "Active" }).click()
+  await row.getByRole("link").first().click()
+  await expect(page.getByRole("heading", { name: `${renamed}, production` })).toBeAttached()
+})

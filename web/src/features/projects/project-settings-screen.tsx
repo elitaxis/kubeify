@@ -26,12 +26,13 @@ import { repeatsName } from "@/features/shared/short-name"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { Environment, ItemList, Membership, Project, ProjectDetail, Resource, Role } from "@/lib/api/types"
-import { apiKey, invalidate, useApi } from "@/lib/data"
+import { apiKey, invalidate, removeCached, useApi } from "@/lib/data"
 import { formatDate, formatRelative, plural } from "@/lib/format"
 import { usePermissions } from "@/lib/workspace"
 import { restoreResource } from "@/features/resources/restore"
 import { linkTo } from "@/lib/links"
 import { environmentErrors, NewEnvironmentDialog } from "./new-environment"
+import { projectErrors } from "./new-project-dialog"
 import styles from "@/features/shared/screens.module.css"
 
 type EnvAction = { kind: "rename" | "delete"; env: Environment } | { kind: "create" } | null
@@ -137,8 +138,11 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
             <span className="hide-narrow">Created {formatDate(project.created_at)}</span>
           </>
         }
-        description={project.description || undefined}
       />
+      <div>
+        <KeepDraft version={project.updated_at}><ProjectDetails project={project} canUpdate={perms.can("project:update")} /></KeepDraft>
+        {perms.can("project:delete") ? <DeleteProject project={project} environmentCount={environments.length} onDeleted={() => navigate({ to: "/projects" })} /> : null}
+      </div>
       <Section
         id="environments"
         title="Environments"
@@ -224,10 +228,6 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
       ) : null}
       <DeletedResources project={project} environments={environments} />
       <ProjectMembers project={project} />
-      <div>
-        <KeepDraft version={project.updated_at}><ProjectDetails project={project} canUpdate={perms.can("project:update")} /></KeepDraft>
-        {perms.can("project:delete") ? <DeleteProject project={project} environmentCount={environments.length} onDeleted={() => navigate({ to: "/projects" })} /> : null}
-      </div>
       <EnvironmentDialogs
         key={action ? (action.kind === "create" ? "create" : `${action.kind}-${action.env.id}`) : "none"}
         projectId={projectId}
@@ -299,7 +299,7 @@ function ProjectDetails({ project, canUpdate }: { project: Project; canUpdate: b
     defaultValues: { name: project.name, slug: project.slug, description: project.description },
     onSubmit: async ({ value }) => {
       await api.patch(`/projects/${project.id}`, { name: value.name.trim(), slug: value.slug.trim(), description: value.description.trim() })
-      void invalidate(`/projects/${project.id}`, (key) => key.startsWith(`/orgs/${project.org_id}/projects`))
+      await invalidate((key) => key === `/projects/${project.id}`, `/orgs/${project.org_id}/projects`)
     },
   })
   const { name, slug, description } = useSelector(form.store, (state) => state.values)
@@ -309,7 +309,7 @@ function ProjectDetails({ project, canUpdate }: { project: Project; canUpdate: b
 
   return (
     <Section id="project-details" title="Project details" description={canUpdate ? undefined : "Ask a project maintainer or an organization admin to change these."} layout="aside">
-      <form className={styles.form} onSubmit={saveForm(form)}>
+      <form className={styles.form} onSubmit={saveForm(form, { errorsFor: projectErrors })}>
         <form.AppField name="name">{(field) => <field.Text label="Name" name="name" required disabled={!canUpdate} />}</form.AppField>
         <form.AppField name="slug">
           {(field) => (
@@ -326,7 +326,7 @@ function ProjectDetails({ project, canUpdate }: { project: Project; canUpdate: b
           )}
         </form.AppField>
         <form.AppField name="description">{(field) => <field.Text label="Description" name="description" disabled={!canUpdate} />}</form.AppField>
-        <SaveBar canEdit={canUpdate} dirty={dirty} pending={saving} />
+        <SaveBar canEdit={canUpdate} dirty={dirty} pending={saving} onDiscard={() => form.reset()} />
       </form>
     </Section>
   )
@@ -340,6 +340,8 @@ function DeleteProject({ project, environmentCount, onDeleted }: { project: Proj
           resourceName={project.slug}
           resourceKind="project"
           actionLabel="Delete project"
+          title={<>Delete project <span translate="no">{project.name}</span>?</>}
+          confirmLabel="Type the project’s short name to confirm"
           description="You can restore it during the recovery period. After that it’s removed for good."
           consequences={[
             `The project and its ${plural(environmentCount, "environment")} disappear from Projects right away.`,
@@ -347,13 +349,15 @@ function DeleteProject({ project, environmentCount, onDeleted }: { project: Proj
           ]}
           onConfirm={async () => {
             await api.delete(`/projects/${project.id}`, { confirm: project.slug })
+            // Back must load the project again instead of showing the deleted project's settings or canvas.
+            removeCached(`/projects/${project.id}`)
             notify.success(`Deleted ${project.name}`, {
               action: {
                 label: "Undo",
                 onAction: async () => {
                   try {
                     await api.post(`/projects/${project.id}/restore`)
-                    await invalidate((key) => key.startsWith(`/orgs/${project.org_id}/projects`))
+                    await invalidate(`/projects/${project.id}`, `/orgs/${project.org_id}/projects`)
                     // Said where Undo was: the person may have gone to another page since.
                     notify.success(`Restored ${project.name}`)
                   } catch (caught) {
@@ -362,7 +366,7 @@ function DeleteProject({ project, environmentCount, onDeleted }: { project: Proj
                 },
               },
             })
-            await invalidate((key) => key.startsWith(`/orgs/${project.org_id}/projects`))
+            await invalidate(`/orgs/${project.org_id}/projects`)
             onDeleted()
           }}
         />

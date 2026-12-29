@@ -60,7 +60,7 @@ test("a Viewer can see projects but not create or change them", async ({ browser
   await page.keyboard.press("Escape")
   await expect(page.locator("[data-canvas-panel]")).toHaveCount(0)
 
-  await page.goto(`/projects/${projectId}/settings`)
+  await page.getByRole("link", { name: "Project settings" }).click()
   await settledPage(page)
   await expect(page.getByRole("heading", { level: 1, name: "Project settings" })).toBeVisible()
   await expect(page.getByRole("button", { name: "New environment" })).toHaveCount(0)

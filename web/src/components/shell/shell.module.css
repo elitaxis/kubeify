@@ -861,6 +861,13 @@ button.accountButton:hover,
   }
 }
 
+/* Leave the project and environment names room beside the gear. Overview stays in the tab bar. */
+@media (max-width: 27rem) {
+  .topbar:has([data-project-settings]) .phoneMark {
+    display: none;
+  }
+}
+
 .placeholder {
   min-height: 100dvh;
   background: var(--color-bg);

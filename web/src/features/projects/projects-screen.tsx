@@ -129,7 +129,7 @@ export function ProjectsScreen() {
               try {
                 await api.post(`/projects/${row.id}/restore`)
                 announce(`Restored ${row.name}`)
-                await invalidate(`/orgs/${row.org_id}/projects`)
+                await invalidate(`/projects/${row.id}`, `/orgs/${row.org_id}/projects`)
               } catch (caught) {
                 notify.error(`Couldn’t restore ${row.name}`, { description: errorMessage(caught) })
               }
