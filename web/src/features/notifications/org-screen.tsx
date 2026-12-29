@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react"
-import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { submitDialog, useAppForm, useFilters } from "@/components/ui/app-form"
 import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
@@ -359,10 +359,10 @@ export function DeliveryLog({
   description?: string
   showChannel?: boolean
 }) {
-  const [filter, setFilter] = useState<"all" | "failed">("all")
+  const [{ status }, setFilter] = useFilters({ status: "all" })
   const [pages, setPages] = useState<NotificationDelivery[][]>([])
   const [next, setNext] = useState<string | null>(null)
-  const first = useApi<NotificationDeliveryList>(apiKey(path, { limit: 25, status: filter === "failed" ? "failed" : undefined }))
+  const first = useApi<NotificationDeliveryList>(apiKey(path, { limit: 25, status: status === "failed" ? "failed" : undefined }))
   const rows = [...(first.data?.deliveries ?? []), ...pages.flat()]
   const cursor = pages.length > 0 ? next : (first.data?.next_before ?? null)
 
@@ -387,9 +387,9 @@ export function DeliveryLog({
       <div className={styles.toolbar}>
         <Segmented
           aria-label="Show"
-          value={filter}
+          value={status}
           onValueChange={(value) => {
-            setFilter(value === "failed" ? "failed" : "all")
+            setFilter("status", value === "failed" ? "failed" : "all")
             setPages([])
             setNext(null)
           }}
@@ -408,7 +408,7 @@ export function DeliveryLog({
           rows={rows}
           rowKey={(d) => d.id}
           loading={!first.data}
-          empty={filter === "failed" ? "No failed messages." : "Nothing sent yet."}
+          empty={status === "failed" ? "No failed messages." : "Nothing sent yet."}
           defaultSort={{ key: "time", direction: "descending" }}
           dense
         />
@@ -419,7 +419,7 @@ export function DeliveryLog({
             size="sm"
             onClick={async () => {
               try {
-                const page = await api.get<NotificationDeliveryList>(apiKey(path, { limit: 25, before: cursor, status: filter === "failed" ? "failed" : undefined }))
+                const page = await api.get<NotificationDeliveryList>(apiKey(path, { limit: 25, before: cursor, status: status === "failed" ? "failed" : undefined }))
                 setPages((p) => [...p, page.deliveries])
                 setNext(page.next_before ?? null)
               } catch (caught) {

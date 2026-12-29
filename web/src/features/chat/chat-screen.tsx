@@ -1,4 +1,6 @@
+import { useSelector } from "@tanstack/react-form"
 import { type ComponentProps, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
+import { sendForm, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { SelectInput } from "@/components/ui/forms"
@@ -77,8 +79,6 @@ function OrganizationChat({ org }: { org: Org }) {
   const mine = tab === "mine"
   const [selected, setSelected] = useState<string | null>()
   const [other, setOther] = useState<string>()
-  const [draft, setDraft] = useState("")
-  const [sending, setSending] = useState(false)
   const savingThinking = useThinkingSave() !== null
   // Whether this organization's chat is still open (a switch remounts it under another key).
   const open = useRef(true)
@@ -94,6 +94,19 @@ function OrganizationChat({ org }: { org: Org }) {
   const shared = chats.find((chat) => chat.id === other) ?? chats[0]
   if (!mine && shared && shared.id !== other) setOther(shared.id)
   const id = mine ? (selected === undefined ? chats[0]?.id : selected) : shared?.id
+  const form = useAppForm({
+    defaultValues: { content: "" },
+    onSubmit: async ({ value }) => {
+      const body: SendChatMessage = { chat_id: id, content: value.content.trim() }
+      const result = await api.post<ChatThread>(path, body)
+      setCached(`${path}/${result.chat.id}`, result)
+      setSelected(result.chat.id)
+      form.setFieldValue("content", "")
+      await list.reload()
+    },
+  })
+  const draft = useSelector(form.store, (state) => state.values.content)
+  const sending = useSelector(form.store, (state) => state.isSubmitting)
   const threadPath = id ? `${path}/${id}` : null
   const thread = useApi<ChatThread>(threadPath)
   usePolling(!mine ? path : null, 15_000)
@@ -124,7 +137,7 @@ function OrganizationChat({ org }: { org: Org }) {
     }
     if (sending) return
     setSelected(next)
-    setDraft("")
+    form.reset()
     setError(undefined)
     if (!next) composer.current?.focus()
   }
@@ -149,20 +162,12 @@ function OrganizationChat({ org }: { org: Org }) {
   }
 
   async function send() {
-    if (!ready || !draft.trim() || sending || savingThinking) return
-    setSending(true)
+    if (!ready || !draft.trim() || form.state.isSubmitting || savingThinking) return
     setError(undefined)
     try {
-      const body: SendChatMessage = { chat_id: id, content: draft.trim() }
-      const result = await api.post<ChatThread>(path, body)
-      setCached(`${path}/${result.chat.id}`, result)
-      setSelected(result.chat.id)
-      setDraft("")
-      await list.reload()
+      await sendForm(form)
     } catch (caught) {
       setError(errorMessage(caught))
-    } finally {
-      setSending(false)
     }
   }
 
@@ -216,7 +221,7 @@ function OrganizationChat({ org }: { org: Org }) {
                     maxLength={8000}
                     readOnly={sending}
                     value={sending ? "" : draft}
-                    onChange={(event) => setDraft(event.target.value)}
+                    onChange={(event) => form.setFieldValue("content", event.target.value)}
                     onKeyDown={(event) => {
                       if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return
                       event.preventDefault()

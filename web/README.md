@@ -6,6 +6,7 @@ The Kubeify dashboard: a [TanStack Start](https://tanstack.com/start/latest) fro
 - **Routes with ids** (`/resources/$resourceId`) are built once for the placeholder id `_` (`vite.config.ts`); the server serves that page for every id, and the router reads the real one from the address.
 - **Signed-in pages** (`src/routes/_app.tsx`) render only in the browser: their static page is the loading placeholder. The route checks the session and sends people to sign-in, setup or 2FA enrollment. The API authorizes every request itself.
 - **Data** comes through TanStack Query, keyed by API path (`src/lib/data.ts`); forms use TanStack Form (`src/components/ui/app-form.tsx`), tables TanStack Table and long lists TanStack Virtual, inside the kit.
+- **Filters** that apply immediately use `useFilters` from the same TanStack Form kit. Keep URL filters in TanStack Router. For local tables, pass `filters` by column key and define each column’s `filter` function. For API lists, include filters in the query key so the server filters the whole result.
 - **No server features**: no server functions, server routes or middleware. The Content-Security-Policy nonce is added by the server to every `<script>` as it serves a page (`crates/server/src/http/ui.rs`).
 
 Requires Node 22.12+ and pnpm 11.

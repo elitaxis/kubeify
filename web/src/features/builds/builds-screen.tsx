@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
+import { useFilters } from "@/components/ui/app-form"
 import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { Ref } from "@/components/ui/copyable"
@@ -38,7 +39,7 @@ const seconds = (value?: number | null) => formatMs(value === null || value === 
 // the viewer may read.
 export function BuildsScreen() {
   const { org, permissions, orgsLoading } = useWorkspace()
-  const [days, setDays] = useState("7")
+  const [{ days }, setRange] = useFilters({ days: "7" })
   // Any member: rows only cover resources they may read.
   const canView = Boolean(org)
   const analyticsKey = canView && org ? apiKey(`/orgs/${org.id}/builds/analytics`, { days }) : null
@@ -53,7 +54,7 @@ export function BuildsScreen() {
             <Segmented
               aria-label="Time range"
               value={days}
-              onValueChange={(value) => setDays(String(value))}
+              onValueChange={(value) => setRange("days", String(value))}
               options={[
                 { value: "7", label: "7 days" },
                 { value: "30", label: "30 days" },
@@ -157,9 +158,7 @@ function Activity({ data }: { data: BuildAnalytics }) {
 }
 
 function History({ orgId, days }: { orgId: string; days: number }) {
-  const [state, setState] = useState("")
-  const [branch, setBranch] = useState("")
-  const [resourceId, setResourceId] = useState("")
+  const [{ state, branch, resourceId }, setFilter] = useFilters({ state: "", branch: "", resourceId: "" })
   // Further pages belong to the query (org, days, filters) they were loaded for: another query starts from its
   // first page, and an answer that arrives after the query changed is dropped.
   const [more, setMore] = useState<MorePages<BuildHistoryItem> | null>(null)
@@ -182,7 +181,10 @@ function History({ orgId, days }: { orgId: string; days: number }) {
     for (const row of rows) seen.set(row.resource_id, row.resource_name)
     return [...seen.entries()].sort((a, b) => a[1].localeCompare(b[1]))
   }, [rows])
-  const reset = () => setMore(null)
+  const change = (name: "state" | "branch" | "resourceId", value: string | null) => {
+    setFilter(name, value ?? "")
+    setMore(null)
+  }
   const loadMore = async (before: string) => {
     const asked = key
     setLoadingMore(true)
@@ -205,28 +207,19 @@ function History({ orgId, days }: { orgId: string; days: number }) {
             aria-label="Outcome"
             options={states}
             value={state}
-            onValueChange={(value) => {
-              setState(value ?? "")
-              reset()
-            }}
+            onValueChange={(value) => change("state", value)}
           />
           <SelectInput
             aria-label="App"
             options={[{ value: "", label: "Any app" }, ...resources.map(([id, name]) => ({ value: id, label: name }))]}
             value={resourceId}
-            onValueChange={(value) => {
-              setResourceId(value ?? "")
-              reset()
-            }}
+            onValueChange={(value) => change("resourceId", value)}
           />
           <SearchInput
             aria-label="Branch"
             placeholder="Exact branch name"
             value={branch}
-            onValueChange={(value: string) => {
-              setBranch(value)
-              reset()
-            }}
+            onValueChange={(value: string) => change("branch", value)}
           />
         </div>
       }

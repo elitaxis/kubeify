@@ -6,7 +6,7 @@ import { useSelector } from "@tanstack/react-form"
 import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react"
 import { SaveBar } from "@/components/ui/save-bar"
 import { ActionMenu } from "@/components/ui/action-menu"
-import { saveForm, useAppForm } from "@/components/ui/app-form"
+import { saveForm, sendForm, useAppForm, useFilters } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
@@ -261,7 +261,7 @@ export function PodsView({ pods, error, loading, canOperate, canReadLogs }: { po
 
 function PodLogDialog({ pod, onClose }: { pod: PodSummary; onClose: () => void }) {
   const { resource } = useResource()
-  const [previous, setPrevious] = useState(false)
+  const [{ previous }, setFilter] = useFilters({ previous: false })
   const log = useApi<{ lines: string[] }>(`/resources/${resource.id}/kubernetes/pods/${encodeURIComponent(pod.name)}/logs?tail=500${previous ? "&previous=true" : ""}`)
   // A log cached from an earlier look is old by now: fetch it again whenever the dialog opens or switches.
   const { reload } = log
@@ -280,7 +280,7 @@ function PodLogDialog({ pod, onClose }: { pod: PodSummary; onClose: () => void }
   return (
     <TaskDialog open onOpenChange={(open) => (open ? undefined : onClose())} title={`Log of ${pod.name}`} description="The last 500 lines from the cluster. For search and older logs, open Troubleshoot → Logs." submitLabel="Close" onSubmit={() => true} size="lg">
       <div className={styles.form}>
-        <SwitchField label="Before the last restart" description="Shows the run before the last restart, to see why it crashed." checked={previous} onCheckedChange={setPrevious} disabled={pod.restarts === 0} />
+        <SwitchField label="Before the last restart" description="Shows the run before the last restart, to see why it crashed." checked={previous} onCheckedChange={(checked) => setFilter("previous", checked)} disabled={pod.restarts === 0} />
         {log.error ? (
           <Notice tone="warning" title="Couldn’t read the log">
             {errorMessage(log.error)}
@@ -671,7 +671,7 @@ function YamlFrame({ label, yaml, footer }: { label: string; yaml: string; foote
 export function GeneratedYaml() {
   const { resource } = useResource()
   const manifests = useApi<{ namespace: string; objects: Manifest[] }>(`/resources/${resource.id}/kubernetes/manifests`)
-  const [target, setTarget] = useState<string | null>(null)
+  const [{ target }, setFilter] = useFilters<{ target: string | null }>({ target: null })
   const objects = manifests.data?.objects ?? []
   const shown = objects.find((o) => o.target === target) ?? objects.find((o) => o.scope === "resource" && (o.kind === "Deployment" || o.kind === "StatefulSet")) ?? objects[0]
   return (
@@ -689,7 +689,7 @@ export function GeneratedYaml() {
               aria-label="Object"
               options={objects.map((o) => ({ value: o.target, label: `${o.target}${o.scope === "environment" ? " (environment)" : ""}` }))}
               value={shown?.target ?? null}
-              onValueChange={(value) => setTarget(value)}
+              onValueChange={(value) => setFilter("target", value)}
             />
           </FormField>
           {shown ? <YamlFrame label={`YAML of ${shown.target}`} yaml={shown.yaml} footer={<Copyable value={shown.yaml} label={`YAML of ${shown.target}`} display={`${shown.yaml.split("\n").length} lines`} />} /> : null}
@@ -715,40 +715,47 @@ export function OverridePatches({ canEdit }: { canEdit: boolean }) {
   const { resource } = useResource()
   const key = `/resources/${resource.id}/kubernetes/overrides`
   const stored = useApi<{ patches: OverridePatch[]; revision: number }>(key)
-  const [text, setText] = useState<string | null>(null)
   const [problems, setProblems] = useState<string[]>([])
   const [checked, setChecked] = useState<Manifest[] | null>(null)
-  const [pending, setPending] = useState<"validate" | "save" | null>(null)
-  const current = text ?? (stored.data ? JSON.stringify(stored.data.patches, null, 2) : "")
-  const parse = (): OverridePatch[] | null => {
-    try {
-      const value: unknown = JSON.parse(current.trim() || "[]")
-      if (!Array.isArray(value)) throw new Error("A list of patches: [ { target, type, patch } ]")
-      return value as OverridePatch[]
-    } catch (caught) {
-      setProblems([caught instanceof Error ? `Not valid JSON: ${caught.message}` : "Not valid JSON"])
-      return null
-    }
-  }
-  const run = async (mode: "validate" | "save") => {
-    const patches = parse()
-    if (!patches) return
-    setPending(mode)
-    setProblems([])
-    setChecked(null)
-    try {
-      if (mode === "validate") {
+  type Mode = "validate" | "save"
+  const [pending, setPending] = useState<Mode | null>(null)
+  const saved = stored.data ? JSON.stringify(stored.data.patches, null, 2) : ""
+  const form = useAppForm({
+    defaultValues: { patches: null as string | null },
+    onSubmitMeta: { mode: "validate" as Mode },
+    onSubmit: async ({ value, meta, formApi }) => {
+      const patches: unknown = JSON.parse((value.patches ?? saved).trim() || "[]")
+      if (!Array.isArray(patches)) throw new SyntaxError("A list of patches: [ { target, type, patch } ]")
+      if (meta.mode === "validate") {
         const result = await api.post<{ objects: Manifest[]; server_validated: boolean }>(`${key}/validate`, { patches })
+        if (formApi.state.values.patches !== value.patches) return
         setChecked(result.objects)
         notify.success(result.server_validated ? "The cluster accepts these patches" : "Valid", { description: result.server_validated ? undefined : "Checked by Kubeify; the cluster checks them once the namespace exists." })
       } else {
         await api.put(key, { patches })
         notify.success("Patches saved", { description: "They apply with the next deploy." })
-        setText(null)
         await Promise.all([stored.reload(), invalidate(`/resources/${resource.id}/kubernetes/manifests`)])
+        // The editor stays usable during a save. Never replace a newer draft with the saved copy.
+        if (formApi.state.values.patches === value.patches) formApi.reset()
       }
+    },
+  })
+  const text = useSelector(form.store, (state) => state.values.patches)
+  const run = async (mode: Mode) => {
+    if (form.state.isSubmitting) return
+    setPending(mode)
+    setProblems([])
+    setChecked(null)
+    try {
+      await sendForm(form, { mode })
     } catch (caught) {
-      if (caught instanceof ApiError && caught.fieldErrors.length) setProblems(caught.fieldErrors.map((f) => `${f.field.replace(/^patches\//, "Patch ")}: ${plainer(f.message)}`))
+      if (form.state.values.patches !== text) {
+        // A failed save still matters, but its field errors describe the previous draft.
+        if (mode === "save") notify.error("Couldn’t save patches", { description: "The earlier changes weren’t saved. Your current edits are still here." })
+        return
+      }
+      if (caught instanceof SyntaxError) setProblems([`Not valid JSON: ${caught.message}`])
+      else if (caught instanceof ApiError && caught.fieldErrors.length) setProblems(caught.fieldErrors.map((f) => `${f.field.replace(/^patches\//, "Patch ")}: ${plainer(f.message)}`))
       else setProblems([errorMessage(caught)])
     } finally {
       setPending(null)
@@ -760,8 +767,12 @@ export function OverridePatches({ canEdit }: { canEdit: boolean }) {
         <FormField label="Patches (JSON)" description={`Name each object as Kind/name, as in the YAML above. ${PATCHABLE} Example: ${EXAMPLE.replace(/\s+/g, " ").replace("<slug>", resource.slug)}`} disabled={!canEdit}>
           <CodeEditor
             rows={10}
-            value={current}
-            onChange={(event) => setText(event.target.value)}
+            value={text ?? saved}
+            onChange={(event) => {
+              form.setFieldValue("patches", event.target.value)
+              setChecked(null)
+              setProblems([])
+            }}
             disabled={!canEdit}
           />
         </FormField>

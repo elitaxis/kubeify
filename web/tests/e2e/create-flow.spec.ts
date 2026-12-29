@@ -354,6 +354,22 @@ test.describe("add a resource", () => {
     await expect(page.locator("[data-node-id]").filter({ hasText: "redis" })).toContainText("Waiting")
   })
 
+  test("database keeps a typed name and applies the selected version only to its engine", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=database&engine=postgres"))
+    const name = panel(page).getByRole("textbox", { name: "Name" })
+    await name.fill("ledger")
+    await panel(page).getByRole("radio", { name: "16", exact: true }).click()
+    await panel(page).getByRole("button", { name: "Change engine" }).click()
+    await panel(page).getByRole("radio", { name: /Redis/ }).click()
+    await expect(name).toHaveValue("ledger")
+    await expect(panel(page).getByRole("radio", { name: "8 (default)" })).toBeChecked()
+    await panel(page).getByRole("radio", { name: /PostgreSQL/ }).click()
+    await expect(panel(page).getByRole("radio", { name: "16", exact: true })).toBeChecked()
+    await submit(page).click()
+    await expect(page).toHaveURL(/resource=ledger/)
+    expect(sample.made.creates[0]).toMatchObject({ engine: "postgres", version: "16", name: "ledger" })
+  })
+
   test("compose: the server checks it, problems point at lines, unset variables block Deploy until set", async ({ page }) => {
     const sample = await open(page, canvas("staging", "&new=compose"))
     const editor = panel(page).getByRole("textbox", { name: "compose.yaml" })

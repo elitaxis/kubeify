@@ -6,7 +6,7 @@ import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { ConfirmDialog, DestructiveConfirm, DialogDone, TaskDialog } from "@/components/ui/dialog"
 import { Tag } from "@/components/ui/tag"
 import { EmptyState } from "@/components/ui/empty-state"
-import { CheckboxField, FormField } from "@/components/ui/forms"
+import { FormField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -42,7 +42,7 @@ export function SessionsScreen() {
   const sessions = useApi<SessionInfo[]>("/me/sessions")
   const { signOut } = useSession()
   const [confirm, setConfirm] = useState<"others" | "all" | null>(null)
-  const [revokeTokens, setRevokeTokens] = useState(true)
+  const form = useAppForm({ defaultValues: { revoke_tokens: true } })
   const list = sessions.data ?? []
   const others = list.filter((item) => !item.current).length
 
@@ -118,7 +118,7 @@ export function SessionsScreen() {
             <Button
               variant="danger-secondary"
               onClick={() => {
-                setRevokeTokens(true)
+                form.reset()
                 setConfirm("all")
               }}
             >
@@ -142,7 +142,7 @@ export function SessionsScreen() {
           const all = confirm === "all"
           const result = await api.post<{ revoked: number; tokens_revoked: number }>("/me/sessions/revoke-all", {
             keep_current: !all,
-            revoke_tokens: all && revokeTokens,
+            revoke_tokens: all && form.state.values.revoke_tokens,
           })
           if (all) {
             await signOut().catch(() => undefined)
@@ -153,12 +153,14 @@ export function SessionsScreen() {
         }}
       >
         {confirm === "all" ? (
-          <CheckboxField
-            label="Also revoke all API tokens and disconnect all apps"
-            description="Scripts, the command line and connected apps like AI assistants stop working. Recommended if you think someone else had access."
-            checked={revokeTokens}
-            onCheckedChange={setRevokeTokens}
-          />
+          <form.AppField name="revoke_tokens">
+            {(field) => (
+              <field.Checkbox
+                label="Also revoke all API tokens and disconnect all apps"
+                description="Scripts, the command line and connected apps like AI assistants stop working. Recommended if you think someone else had access."
+              />
+            )}
+          </form.AppField>
         ) : null}
       </ConfirmDialog>
     </>

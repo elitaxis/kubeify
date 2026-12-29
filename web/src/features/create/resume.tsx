@@ -1,4 +1,6 @@
+import { useSelector } from "@tanstack/react-form"
 import { useMemo, useState } from "react"
+import { useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { FormField, CodeEditor } from "@/components/ui/forms"
 import type { Refusal } from "@/features/deploy-controls/model"
@@ -24,7 +26,8 @@ export function ResumeStrip() {
   const requestsKey = apiKey(`/orgs/${resource.org_id}/deployment-requests`, { resource_id: resource.id, state: "pending,approved", limit: 10 })
   const requests = useApi<DeploymentRequestList>(requestsKey)
   const [state, setState] = useState<{ running: boolean; error: string | null; refusal: Refusal | null }>({ running: false, error: null, refusal: null })
-  const [pasted, setPasted] = useState<string | null>(null)
+  const form = useAppForm({ defaultValues: { variables: null as string | null } })
+  const pasted = useSelector(form.store, (state) => state.values.variables)
   const neverDeployed = !resource.current_deployment_id && !resource.release?.latest
   const bound = useMemo<Bound>(
     () => ({ id: resource.id, slug: resource.slug, name: resource.name, orgId: resource.org_id, environmentId: resource.environment_id, environmentName: environment?.name ?? "" }),
@@ -76,7 +79,7 @@ export function ResumeStrip() {
           </p>
           {canWrite ? (
             <FormField label="Paste them again, one NAME=value per line">
-              <CodeEditor value={text} onChange={(event) => setPasted(event.target.value)} spellCheck={false} name="resume-variables" rows={3} placeholder={variablesLeft.map((name) => `${name}=`).join("\n")} />
+              <CodeEditor value={text} onChange={(event) => form.setFieldValue("variables", event.target.value)} spellCheck={false} name="resume-variables" rows={3} placeholder={variablesLeft.map((name) => `${name}=`).join("\n")} />
             </FormField>
           ) : null}
           <div className={styles.resumeActions}>

@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useFilters } from "@/components/ui/app-form"
 import { DataTable, StackedCell } from "@/components/ui/data-table"
 import { EmptyState } from "@/components/ui/empty-state"
 import { SearchInput, Segmented } from "@/components/ui/forms"
@@ -40,7 +40,7 @@ function duration(seconds?: number | null) {
 
 export function RunnerAnalyticsScreen() {
   const { org, permissions, orgsLoading } = useWorkspace()
-  const [days, setDays] = useState("7")
+  const [{ days }, setRange] = useFilters({ days: "7" })
   const canView = org && permissions.can("org:read")
   const key = canView ? apiKey(`/orgs/${org.id}/github/runners/analytics`, { days }) : null
   const { data, error, reload } = useApi<GithubRunnerAnalytics>(key)
@@ -55,7 +55,7 @@ export function RunnerAnalyticsScreen() {
           <Segmented
             aria-label="Time range"
             value={days}
-            onValueChange={(value) => setDays(String(value))}
+            onValueChange={(value) => setRange("days", String(value))}
             options={[{ value: "7", label: "7 days" }, { value: "30", label: "30 days" }]}
           />
         ) : undefined}
@@ -168,9 +168,7 @@ function JobStatus({ job }: { job: Job }) {
 }
 
 function RecentJobs({ jobs }: { jobs: Job[] }) {
-  const [filter, setFilter] = useState("")
-  const query = filter.trim().toLowerCase()
-  const rows = jobs.filter((job) => [job.name, repositoryName(job), job.label].some((text) => text.toLowerCase().includes(query)))
+  const [{ query }, setFilter] = useFilters({ query: "" })
   return (
     <Section
       id="recent-jobs"
@@ -182,21 +180,23 @@ function RecentJobs({ jobs }: { jobs: Job[] }) {
           className={styles.search}
           aria-label="Filter recent jobs"
           placeholder="Job, repository or label"
-          value={filter}
-          onValueChange={setFilter}
+          value={query}
+          onValueChange={(value: string) => setFilter("query", value)}
         />
       }
     >
       <DataTable
         label="Recent jobs"
         dense
-        rows={rows}
+        rows={jobs}
+        filters={{ name: query.trim().toLowerCase() }}
         rowKey={(job) => `${job.github_host}/${job.repository_id}/${job.job_id}`}
         empty="No recent jobs match this filter."
         columns={[
           {
             key: "name",
             header: "Job",
+            filter: (job, query) => [job.name, repositoryName(job), job.label].some((text) => text.toLowerCase().includes(query)),
             cell: (job) => (
               <StackedCell
                 primary={job.url ? <a className="link" href={job.url} target="_blank" rel="noreferrer">{job.name}</a> : job.name}

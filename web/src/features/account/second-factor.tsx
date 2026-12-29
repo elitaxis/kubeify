@@ -4,7 +4,7 @@ import { encode } from "uqr"
 import { sendForm, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { Copyable, useCopy } from "@/components/ui/copyable"
-import { CheckboxField, CodeField, FormField, TextInput } from "@/components/ui/forms"
+import { CodeField, FormField, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { api } from "@/lib/api"
@@ -73,11 +73,12 @@ export function RecoveryCodesView({ codes }: { codes: readonly string[] }) {
 // The codes with an explicit acknowledgement: closing stays off until they're confirmed saved,
 // because nothing shows them again.
 export function RecoveryCodesStep({ codes, onDone, doneLabel = "Done", size }: { codes: readonly string[]; onDone: () => void; doneLabel?: string; size?: "sm" }) {
-  const [saved, setSaved] = useState(false)
+  const form = useAppForm({ defaultValues: { saved: false } })
+  const saved = useSelector(form.store, (state) => state.values.saved)
   return (
     <div className={styles.codesStep}>
       <RecoveryCodesView codes={codes} />
-      <CheckboxField label="I’ve saved these codes somewhere safe" checked={saved} onCheckedChange={setSaved} />
+      <form.AppField name="saved">{(field) => <field.Checkbox label="I’ve saved these codes somewhere safe" />}</form.AppField>
       <div>
         <Button variant="primary" size={size} disabled={!saved} onClick={onDone}>
           {doneLabel}

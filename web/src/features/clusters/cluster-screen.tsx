@@ -8,7 +8,7 @@ import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { ConfirmDialog, DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { DetailList } from "@/components/ui/detail-list"
 import { Tag } from "@/components/ui/tag"
-import { CheckboxField, FormField, Segmented, SelectInput } from "@/components/ui/forms"
+import { Segmented } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -457,7 +457,8 @@ function OperationNotice({ op, canManage, onCancel }: { op: ClusterOperation; ca
 function DrainDialog({ node, actions, onClose }: { node: ClusterNode; actions: ClusterActions; onClose: () => void }) {
   const [plan, setPlan] = useState<DrainPlan | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [force, setForce] = useState(false)
+  const form = useAppForm({ defaultValues: { force: false }, onSubmit: ({ value }) => actions.drain(node, value.force) })
+  const force = useSelector(form.store, (state) => state.values.force)
   // The page polls and rebuilds its actions; the plan is read once per node.
   const planOf = useRef(actions.drainPlan)
   useEffect(() => {
@@ -485,10 +486,7 @@ function DrainDialog({ node, actions, onClose }: { node: ClusterNode; actions: C
       description="Stops new apps from starting on this server and moves its running copies elsewhere, respecting each app’s limit on how many may be down at once. New apps stay paused afterwards."
       submitLabel="Move apps off"
       submitDisabled={!plan || blocked}
-      onSubmit={async () => {
-        await actions.drain(node, force)
-        onClose()
-      }}
+      onSubmit={() => submitDialog(form)}
     >
       {error ? <Notice tone="danger" title="Couldn’t check what runs on this server">{error}</Notice> : null}
       {!plan && !error ? <SkeletonLines lines={3} label="Checking what runs on this server" /> : null}
@@ -518,7 +516,7 @@ function DrainDialog({ node, actions, onClose }: { node: ClusterNode; actions: C
             </ul>
           ) : null}
           {plan.blockers.length > 0 ? (
-            <CheckboxField label="Delete these copies too. They are lost for good." checked={force} onCheckedChange={(checked: boolean) => setForce(checked)} />
+            <form.AppField name="force">{(field) => <field.Checkbox label="Delete these copies too. They are lost for good." />}</form.AppField>
           ) : null}
         </>
       ) : null}
@@ -591,19 +589,25 @@ function AddNodesDialog({ servers, actions, onClose }: { servers: readonly Serve
 
 function UpgradeDialog({ current, actions, onClose }: { current?: string; actions: ClusterActions; onClose: () => void }) {
   const versions = useApi<K3sVersions>("/k3s-versions")
-  const [target, setTarget] = useState<string | null>(null)
+  const form = useAppForm({ defaultValues: { version: "" } })
   const [plan, setPlan] = useState<UpgradePlan | null>(null)
   const [problem, setProblem] = useState<string | null>(null)
   const [confirming, setConfirming] = useState(false)
-  const choose = (value: string | null) => {
-    setTarget(value)
+  // A version can be selected again while its first request is still in flight.
+  const latestRequest = useRef(0)
+  const choose = (value: string) => {
+    const request = ++latestRequest.current
     setPlan(null)
     setProblem(null)
     if (value) {
       actions
         .upgradePlan(value)
-        .then(setPlan)
-        .catch((caught: unknown) => setProblem(errorMessage(caught)))
+        .then((result) => {
+          if (request === latestRequest.current) setPlan(result)
+        })
+        .catch((caught: unknown) => {
+          if (request === latestRequest.current) setProblem(errorMessage(caught))
+        })
     }
   }
   const options = (versions.data?.versions ?? []).filter((v) => v !== current).map((v) => ({ value: v, label: v }))
@@ -623,9 +627,9 @@ function UpgradeDialog({ current, actions, onClose }: { current?: string; action
           return false
         }}
       >
-        <FormField label="Version" name="version">
-          <SelectInput value={target} onValueChange={choose} options={options} placeholder="Choose a version" />
-        </FormField>
+        <form.AppField name="version" listeners={{ onChange: ({ value }) => choose(value) }}>
+          {(field) => <field.Select label="Version" name="version" options={options} placeholder="Choose a version" />}
+        </form.AppField>
         {problem ? <Notice tone="warning" title="This upgrade isn’t possible now">{problem}</Notice> : null}
         {plan ? (
           <ol className={styles.plan} aria-label="Upgrade order">

@@ -1,5 +1,6 @@
 import { ArrowLeft, Lock, Maximize2, Minimize2, X } from "lucide-react"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
+import { useFilters } from "@/components/ui/app-form"
 import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { buttonClass } from "@/components/ui/button-class"
@@ -60,9 +61,8 @@ function sourceTag(resource: Resource): string | null {
 
 export function AddPanel(props: AddPanelProps) {
   const { query, project, environment, environments, resources, perms, phone, setStep, close } = props
-  const [listQuery, setListQuery] = useState("")
+  const [{ listQuery, showAll }, setFilter] = useFilters({ listQuery: "", showAll: false })
   const [restore, setRestore] = useState<string | null>(null)
-  const [showAll, setShowAll] = useState(false)
   // Once a step created its resource, the panel says where that resource is, whatever the top bar shows.
   const [boundEnv, setBoundEnv] = useState<string | null>(null)
   const panel = useRef<HTMLDivElement>(null)
@@ -108,7 +108,7 @@ export function AddPanel(props: AddPanelProps) {
   const choose = (item: AddItem) => {
     if (item.step === "loading") return
     if (item.step === "all-repos") {
-      setShowAll(true)
+      setFilter("showAll", true)
       setRestore(null)
       return
     }
@@ -150,7 +150,7 @@ export function AddPanel(props: AddPanelProps) {
     if (target.getAttribute("aria-expanded") === "true" && !target.hasAttribute("data-add-search")) return
     if (target.hasAttribute("data-add-search") && (target as HTMLInputElement).value) {
       event.preventDefault()
-      setListQuery("")
+      setFilter("listQuery", "")
       return
     }
     event.preventDefault()
@@ -251,7 +251,7 @@ export function AddPanel(props: AddPanelProps) {
           items={all}
           visible={visible}
           query={listQuery}
-          onQueryChange={setListQuery}
+          onQueryChange={(value) => setFilter("listQuery", value)}
           restore={restore}
           onChoose={choose}
           canCreate={can.create || perms.loading}

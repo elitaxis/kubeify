@@ -1,5 +1,6 @@
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@ui-sdk/react/menu"
 import { useEffect, useMemo, useState } from "react"
+import { useFilters } from "@/components/ui/app-form"
 import { Button, buttonClass } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, type Column } from "@/components/ui/data-table"
@@ -75,7 +76,7 @@ function download(href: string) {
 
 // The audit log of an org (`/orgs/{id}/audit`) or of the instance (`/instance/audit`).
 export function AuditLog({ basePath, actors }: { basePath: string; actors?: readonly AuditActor[] }) {
-  const [filters, setFilters] = useState<Filters>({ actor: null, action: "", targetType: "", range: "7d" })
+  const [filters, setFilter] = useFilters<Filters>({ actor: null, action: "", targetType: "", range: "7d" })
   const [page, setPage] = useState<{ key: string; items: AuditEvent[]; cursor: string | null; error: unknown }>({ key: "", items: [], cursor: null, error: null })
   const [loadingMore, setLoadingMore] = useState(false)
   const [selected, setSelected] = useState<AuditEvent | null>(null)
@@ -143,7 +144,7 @@ export function AuditLog({ basePath, actors }: { basePath: string; actors?: read
             aria-label="Filter by what happened"
             options={actionOptions}
             value={filters.action || ANYTHING}
-            onValueChange={(value) => setFilters((current) => ({ ...current, action: !value || value === ANYTHING ? "" : value }))}
+            onValueChange={(value) => setFilter("action", !value || value === ANYTHING ? "" : value)}
             placeholder="What happened"
             empty="Nothing by that name."
           />
@@ -153,7 +154,7 @@ export function AuditLog({ basePath, actors }: { basePath: string; actors?: read
             <SelectInput
               options={[{ value: "", label: "Anyone" }, ...actors.map((actor) => ({ value: actor.id, label: actor.label }))]}
               value={filters.actor ?? ""}
-              onValueChange={(value) => setFilters((current) => ({ ...current, actor: value || null }))}
+              onValueChange={(value) => setFilter("actor", value || null)}
               name="audit-actor"
               aria-label="Filter by who did it"
             />
@@ -163,7 +164,7 @@ export function AuditLog({ basePath, actors }: { basePath: string; actors?: read
           <SelectInput
             options={aboutOptions}
             value={filters.targetType}
-            onValueChange={(value) => setFilters((current) => ({ ...current, targetType: value ?? "" }))}
+            onValueChange={(value) => setFilter("targetType", value ?? "")}
             name="audit-target"
             aria-label="Filter by what it’s about"
           />
@@ -171,7 +172,7 @@ export function AuditLog({ basePath, actors }: { basePath: string; actors?: read
         <Segmented
           aria-label="Time range"
           value={filters.range}
-          onValueChange={(value) => setFilters((current) => ({ ...current, range: (ranges.find((item) => item.value === value)?.value ?? "7d") as Range }))}
+          onValueChange={(value) => setFilter("range", ranges.find((item) => item.value === value)?.value ?? "7d")}
           options={ranges.map((item) => ({ value: item.value, label: item.label }))}
         />
         <Menu onAction={(value) => (value === "csv" || value === "ndjson" ? download(exportHref(value)) : undefined)}>

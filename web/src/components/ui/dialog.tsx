@@ -1,3 +1,4 @@
+import { useSelector } from "@tanstack/react-form"
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -19,7 +20,7 @@ import {
 import { useId, useRef, useState, type ReactNode } from "react"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import { Button, buttonClass, type ButtonVariant } from "./button"
-import { FormField, TextInput } from "./forms"
+import { useAppForm } from "./app-form"
 import styles from "./dialog.module.css"
 
 // What had focus when a dialog opened, for it to go back to. The first field of a dialog can take focus before ui-sdk
@@ -213,8 +214,8 @@ export function DestructiveConfirm({
   open,
   onOpenChange,
 }: DestructiveConfirmProps) {
-  const [typed, setTyped] = useState("")
-  const armed = typed.trim() === resourceName
+  const form = useAppForm({ defaultValues: { confirm: "" } })
+  const armed = useSelector(form.store, (state) => state.values.confirm.trim() === resourceName)
   // Enter in the name field is the button, once the name is right.
   const confirmRef = useRef<HTMLButtonElement | null>(null)
   const hintId = useId()
@@ -225,7 +226,7 @@ export function DestructiveConfirm({
     <AlertDialog
       {...controlled}
       onOpenChange={(next) => {
-        if (!next) setTyped("")
+        if (!next) form.reset()
         onOpenChange?.(next)
       }}
     >
@@ -260,28 +261,27 @@ export function DestructiveConfirm({
             <li key={item}>{item}</li>
           ))}
         </ul>
-        <FormField
-          label={confirmLabel ?? `Type the ${resourceKind} name to confirm`}
-          description={
-            <span id={hintId}>
-              Enter <span className={styles.name}>{resourceName}</span> exactly.
-            </span>
-          }
-        >
-          <TextInput
-            mono
-            value={typed}
-            onValueChange={(value: string) => setTyped(value)}
-            onKeyDown={(event) => {
-              if (event.key !== "Enter" || event.nativeEvent.isComposing) return
-              event.preventDefault()
-              if (armed) confirmRef.current?.click()
-            }}
-            spellCheck={false}
-            autoCapitalize="off"
-            name="confirm-name"
-          />
-        </FormField>
+        <form.AppField name="confirm">
+          {(field) => (
+            <field.Text
+              label={confirmLabel ?? `Type the ${resourceKind} name to confirm`}
+              description={
+                <span id={hintId}>
+                  Enter <span className={styles.name}>{resourceName}</span> exactly.
+                </span>
+              }
+              mono
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" || event.nativeEvent.isComposing) return
+                event.preventDefault()
+                if (armed) confirmRef.current?.click()
+              }}
+              spellCheck={false}
+              autoCapitalize="off"
+              name="confirm-name"
+            />
+          )}
+        </form.AppField>
         <AlertDialogClose
           ref={confirmRef}
           value="confirm"

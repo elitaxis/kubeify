@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react"
+import { useMemo } from "react"
+import { useFilters } from "@/components/ui/app-form"
 import { FormField, SelectInput } from "@/components/ui/forms"
 import { TerminalSession } from "@/features/operations/terminal-session"
 import type { ContainerList } from "@/lib/api/types"
@@ -13,7 +14,7 @@ export function TerminalTab() {
   const connected = agentConnected(servers.find((server) => server.id === resource.server_id))
   const containers = useApi<ContainerList>(resource.kind === "volume" || !resource.current_deployment_id || !connected ? null : `/resources/${resource.id}/containers`)
   const running = useMemo(() => (containers.data?.status?.containers ?? []).filter((item) => item.state === "running"), [containers.data])
-  const [picked, setPicked] = useState<string | null>(null)
+  const [{ picked }, setFilter] = useFilters<{ picked: string | null }>({ picked: null })
   const container = picked ?? running[0]?.name ?? null
 
   if (resource.kind === "volume") return <p className={styles.later}>Storage has no terminal. Browse its files under Settings.</p>
@@ -36,7 +37,7 @@ export function TerminalTab() {
         <div className={styles.toolbar}>
           <div className={styles.filterSelect}>
             <FormField label="Copy">
-              <SelectInput options={running.map((item) => ({ value: item.name, label: `Copy ${item.replica} (${item.name})` }))} value={container} onValueChange={setPicked} />
+              <SelectInput options={running.map((item) => ({ value: item.name, label: `Copy ${item.replica} (${item.name})` }))} value={container} onValueChange={(value) => setFilter("picked", value)} />
             </FormField>
           </div>
         </div>

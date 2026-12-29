@@ -1,5 +1,6 @@
 import { useNavigate } from "@tanstack/react-router"
 import { useEffect, useMemo, useState } from "react"
+import { useFilters } from "@/components/ui/app-form"
 import { Link } from "@/components/ui/link"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
@@ -63,6 +64,7 @@ const columns: Column<Project>[] = [
     header: "Name",
     cell: (row) => <StackedCell primary={<span translate="no">{row.name}</span>} secondary={row.description || (repeatsName(row.name, row.slug) ? undefined : row.slug)} mono={!row.description} />,
     sortValue: (row) => row.name,
+    filter: (row, query) => `${row.name} ${row.slug} ${row.description}`.toLowerCase().includes(query),
   },
   {
     key: "status",
@@ -87,8 +89,8 @@ const columns: Column<Project>[] = [
 export function ProjectsScreen() {
   const navigate = useNavigate()
   const { org, orgsLoading, orgsError, permissions, projects, projectsLoading, projectsError } = useWorkspace()
-  const [query, setQuery] = useState("")
-  const [view, setView] = useState<"active" | "deleted">("active")
+  const [{ query, view }, setFilter] = useFilters({ query: "", view: "active" })
+  const filters = useMemo(() => ({ name: query.trim().toLowerCase() }), [query])
   const [creating, setCreating] = useState(false)
   const canCreate = permissions.can("project:create")
   const canRestore = permissions.can("project:delete")
@@ -96,7 +98,7 @@ export function ProjectsScreen() {
   // With no active projects, the recently deleted ones decide whether there's anything to switch to.
   const needDeleted = view === "deleted" || (canRestore && !loading && projects.length === 0)
   const deleted = useApi<ItemList<Project>>(org && needDeleted ? apiKey(`/orgs/${org.id}/projects`, { deleted: true }) : null)
-  const deletedCount = (deleted.data?.items ?? []).filter((item) => item.deleted_at).length
+  const deletedRows = useMemo(() => (deleted.data?.items ?? []).filter((item) => item.deleted_at), [deleted.data])
   const orgId = org?.id
 
   // The list carries each project's status: fetch it fresh on arrival (the workspace may hold an older copy), then
@@ -110,12 +112,6 @@ export function ProjectsScreen() {
     }, 30_000)
     return () => window.clearInterval(timer)
   }, [orgId])
-
-  const rows = useMemo(() => {
-    const source = view === "deleted" ? (deleted.data?.items ?? []).filter((item) => item.deleted_at) : projects
-    const needle = query.trim().toLowerCase()
-    return needle ? source.filter((project) => `${project.name} ${project.slug} ${project.description}`.toLowerCase().includes(needle)) : source
-  }, [projects, deleted.data, view, query])
 
   const deletedColumns = useMemo<Column<Project>[]>(
     () => [
@@ -188,7 +184,7 @@ export function ProjectsScreen() {
 
   const showEmpty = !loading && !projectsError && projects.length === 0 && view === "active"
   // Filter and Active / Recently deleted only once there's a project to filter or one to bring back.
-  const toolbar = projects.length > 0 || deletedCount > 0 || view === "deleted"
+  const toolbar = projects.length > 0 || deletedRows.length > 0 || view === "deleted"
 
   return (
     <>
@@ -215,13 +211,13 @@ export function ProjectsScreen() {
         <div>
           <div className={styles.toolbar}>
             {showEmpty ? null : (
-              <SearchInput className={styles.filter} aria-label="Filter projects" placeholder="Filter projects" value={query} onValueChange={(value: string) => setQuery(value)} name="filter" />
+              <SearchInput className={styles.filter} aria-label="Filter projects" placeholder="Filter projects" value={query} onValueChange={(value: string) => setFilter("query", value)} name="filter" />
             )}
             {canRestore ? (
               <Segmented
                 aria-label="Show"
                 value={view}
-                onValueChange={(value) => setView(value === "deleted" ? "deleted" : "active")}
+                onValueChange={(value) => setFilter("view", value === "deleted" ? "deleted" : "active")}
                 options={[
                   { value: "active", label: "Active" },
                   { value: "deleted", label: "Recently deleted" },
@@ -244,7 +240,8 @@ export function ProjectsScreen() {
               <DataTable
                 label="Recently deleted projects"
                 columns={deletedColumns}
-                rows={rows}
+                rows={deletedRows}
+                filters={filters}
                 rowKey={(row) => row.id}
                 loading={deleted.loading && !deleted.data}
                 empty={query ? "No deleted projects match this filter." : "Nothing deleted recently."}
@@ -254,7 +251,8 @@ export function ProjectsScreen() {
             <DataTable
               label="Projects"
               columns={columns}
-              rows={rows}
+              rows={projects}
+              filters={filters}
               rowKey={(row) => row.id}
               loading={loading}
               rowLink={(row) => linkTo({ to: "/projects/$projectId", params: { projectId: row.id } })}

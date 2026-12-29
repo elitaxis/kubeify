@@ -8,12 +8,12 @@ import { ExternalLink } from "lucide-react"
 import { useSelector } from "@tanstack/react-form"
 import { useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
-import { submitDialog, useAppForm } from "@/components/ui/app-form"
+import { sendForm, submitDialog, useAppForm } from "@/components/ui/app-form"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { ConfirmDialog, DialogDone, TaskDialog } from "@/components/ui/dialog"
-import { FormField, SelectInput } from "@/components/ui/forms"
+import { FormField } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Status, type Tone } from "@/components/ui/status"
@@ -369,9 +369,18 @@ function TurnOn({ settings, canSwitch, onDone }: { settings: CustomHostnameSetti
     value: `${c.connection_id}|${c.origin_hostname}`,
     label: `${c.origin_hostname} · ${c.zone_name} (${c.connection_name})${c.custom_hostnames === "unavailable" ? " · Cloudflare for SaaS not enabled yet" : ""}`,
   }))
-  const [choice, setChoice] = useState<string | null>(options[0]?.value ?? null)
+  const form = useAppForm({
+    defaultValues: { choice: options[0]?.value ?? "" },
+    onSubmit: async ({ value }) => {
+      const [connection_id, origin_hostname] = value.choice.split("|")
+      await api.put(`/resources/${resource.id}/custom-hostnames/settings`, { connection_id, origin_hostname })
+      announce("Customer domains turned on")
+      await onDone()
+    },
+  })
+  const choice = useSelector(form.store, (state) => state.values.choice)
+  const busy = useSelector(form.store, (state) => state.isSubmitting)
   const chosen = settings.candidates.find((c) => `${c.connection_id}|${c.origin_hostname}` === choice)
-  const [busy, setBusy] = useState(false)
   const intro = "Let your own customers use their domain name for this app. They add a CNAME record, Cloudflare issues the HTTPS certificate, and Kubeify sends the requests here."
   if (!canSwitch) return <p className={styles.later}>{intro} Ask someone who manages this app’s domains to turn it on.</p>
   if (options.length === 0) {
@@ -385,9 +394,9 @@ function TurnOn({ settings, canSwitch, onDone }: { settings: CustomHostnameSetti
   return (
     <div className={styles.usage}>
       <p className={styles.later}>{intro}</p>
-      <FormField label="Customers point their CNAME record at" description="Cloudflare sends their traffic to this domain, so its certificate keeps working.">
-        <SelectInput options={options} value={choice} onValueChange={setChoice} />
-      </FormField>
+      <form.AppField name="choice">
+        {(field) => <field.Select label="Customers point their CNAME record at" description="Cloudflare sends their traffic to this domain, so its certificate keeps working." options={options} />}
+      </form.AppField>
       {chosen?.ip_restricted ? (
         <Notice tone="warning" title="This domain has allowed IP addresses or a request limit">
           {chosen.ip_restriction_warning}
@@ -396,19 +405,12 @@ function TurnOn({ settings, canSwitch, onDone }: { settings: CustomHostnameSetti
       <span className={styles.inline}>
         <Button
           size="sm"
-          disabled={!choice} pending={busy}
+          disabled={!chosen} pending={busy}
           onClick={async () => {
-            if (!choice) return
-            const [connection_id, origin_hostname] = choice.split("|")
-            setBusy(true)
             try {
-              await api.put(`/resources/${resource.id}/custom-hostnames/settings`, { connection_id, origin_hostname })
-              announce("Customer domains turned on")
-              await onDone()
+              await sendForm(form)
             } catch (caught) {
               notify.error("Couldn’t turn customer domains on", { description: errorMessage(caught) })
-            } finally {
-              setBusy(false)
             }
           }}
         >

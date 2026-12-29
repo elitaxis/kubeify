@@ -1,8 +1,9 @@
+import { useSelector } from "@tanstack/react-form"
 import { Check, ExternalLink, LoaderCircle } from "lucide-react"
 import { useEffect, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { buttonClass } from "@/components/ui/button-class"
-import { FormField, TextInput } from "@/components/ui/forms"
+import { sendForm, useAppForm } from "@/components/ui/app-form"
 import { Notice } from "@/components/ui/notice"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
@@ -39,9 +40,16 @@ function postManifest(flow: ManifestFlow) {
 export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnected: () => void }) {
   const [waiting, setWaiting] = useState(false)
   const github = useGithubRepos(ctx.project.org_id, waiting ? 3000 : 0)
-  const [organization, setOrganization] = useState("")
+  const form = useAppForm({
+    defaultValues: { organization: "" },
+    onSubmit: async ({ value }) => {
+      const flow = await api.post<ManifestFlow>(`/orgs/${ctx.project.org_id}/github/apps/manifest`, { organization: value.organization.trim() || null })
+      postManifest(flow)
+      setWaiting(true)
+    },
+  })
   const [error, setError] = useState<ReactNode>(null)
-  const [starting, setStarting] = useState(false)
+  const starting = useSelector(form.store, (state) => state.isSubmitting)
   const [syncing, setSyncing] = useState(false)
   const app = github.apps.find((item) => item.state === "active") ?? null
   // Installed: the repository picker takes over (it asks GitHub again when nothing is listed yet).
@@ -71,11 +79,8 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
       return
     }
     tab.opener = null
-    setStarting(true)
     try {
-      const flow = await api.post<ManifestFlow>(`/orgs/${ctx.project.org_id}/github/apps/manifest`, { organization: organization.trim() || null })
-      postManifest(flow)
-      setWaiting(true)
+      await sendForm(form)
     } catch (caught) {
       tab.close()
       setError(
@@ -87,8 +92,6 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
           errorMessage(caught)
         ),
       )
-    } finally {
-      setStarting(false)
     }
   }
 
@@ -120,9 +123,11 @@ export function ConnectGithub({ ctx, onConnected }: { ctx: StepContext; onConnec
               <>
                 <p className={styles.quiet}>Opens github.com in a new tab. The app’s keys are stored encrypted.</p>
                 <div className={styles.narrow}>
-                  <FormField label="Create it under" description="A GitHub organization. Leave empty for your own account.">
-                    <TextInput mono value={organization} onValueChange={(value: string) => setOrganization(value)} placeholder="acme" spellCheck={false} autoCapitalize="off" name="github-organization" />
-                  </FormField>
+                  <form.AppField name="organization">
+                    {(field) => (
+                      <field.Text label="Create it under" description="A GitHub organization. Leave empty for your own account." mono placeholder="acme" spellCheck={false} autoCapitalize="off" name="github-organization" />
+                    )}
+                  </form.AppField>
                 </div>
                 <Button variant="primary" onClick={createApp} pending={starting}>
                   Create GitHub App
