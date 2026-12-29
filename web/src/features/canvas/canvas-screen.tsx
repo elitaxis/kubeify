@@ -1,6 +1,6 @@
 import { useNavigate, useRouter, useSearch } from "@tanstack/react-router"
 import { useShortcut } from "@ui-sdk/react/shortcuts"
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Box, ChevronRight, CornerDownLeft, Database, FileText, FolderGit2, GitBranch, HardDrive, History, Layers, Maximize2, Minimize2, Plus, Rocket, RotateCw, Settings2, ShieldCheck, SquareTerminal, Table2, X } from "lucide-react"
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Box, ChevronRight, CornerDownLeft, Database, FileText, FolderGit2, GitBranch, HardDrive, History, Layers, Maximize2, Minimize2, Plus, Rocket, RotateCw, Settings, ShieldCheck, SquareTerminal, Table2, X } from "lucide-react"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import { Link } from "@/components/ui/link"
 import { useRegisterCommands, type PaletteCommand, type PaletteGroup } from "@/components/command/registry"
@@ -135,7 +135,7 @@ export function ProjectCanvasScreen({ projectId }: { projectId: string }) {
         <ProjectCrumbs project={project} />
         <div className={styles.pageNotice}>
           <h1 className="visually-hidden">{project.name}</h1>
-          <EmptyState id="environments-empty" title="No environments yet" action={{ label: "Add an environment", onAction: () => navigate({ to: "/projects/$projectId/settings", params: { projectId: project.id }, hash: "environments" }) }}>
+          <EmptyState id="environments-empty" title="No environments yet" action={{ label: "Add an environment", onAction: () => navigate({ to: "/projects/$projectId/settings", params: { projectId: project.id }, hash: "environments-title" }) }}>
             Apps and databases live in an environment, like production or staging.
           </EmptyState>
         </div>
@@ -148,15 +148,25 @@ export function ProjectCanvasScreen({ projectId }: { projectId: string }) {
 
 function ProjectCrumbs({ project, children }: { project: Project; children?: ReactNode }) {
   const { projects } = useWorkspace()
+  const phone = useIsPhone()
+  const settingsLink = linkTo({ to: "/projects/$projectId/settings", params: { projectId: project.id } })
   const choices = useMemo(() => {
     const list = projects.map((item) => ({ id: item.id, name: item.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: item.id } }) }))
     return list.some((item) => item.id === project.id) ? list : [{ id: project.id, name: project.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }) }, ...list]
   }, [projects, project.id, project.name])
   return (
-    <TopbarPortal slot="start">
-      <ProjectSwitcher projects={choices} current={{ id: project.id, name: project.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }) }} settingsLink={linkTo({ to: "/projects/$projectId/settings", params: { projectId: project.id } })} />
-      {children}
-    </TopbarPortal>
+    <>
+      <TopbarPortal slot="start">
+        <ProjectSwitcher projects={choices} current={{ id: project.id, name: project.name, link: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }) }} settingsLink={settingsLink} />
+        {children}
+      </TopbarPortal>
+      <TopbarPortal slot="end">
+        <Link {...settingsLink} className={buttonClass({ variant: "ghost", size: "sm", iconOnly: phone })} aria-label="Project settings" data-project-settings="">
+          <Settings aria-hidden="true" />
+          {phone ? null : "Project settings"}
+        </Link>
+      </TopbarPortal>
+    </>
   )
 }
 
@@ -983,7 +993,7 @@ function useCanvasCommands({
         { kind: "link", id: "previews", label: `Pull request previews for ${selected.name}`, link: environmentSettingsLink(project.id, selected.id, "previews"), keywords: ["github", "preview", "pull request"] },
         { kind: "link", id: "project-activity", label: `Activity in ${project.name}`, link: activityLink(project.id), keywords: ["history", "events", "changes", "who"] },
         { kind: "link", id: "project-policy", label: `Safety rules and limits for ${project.name}`, link: projectPolicyLink(project.id), icon: ShieldCheck, keywords: ["policy", "runtime policy", "quota", "limits", "rules"] },
-        { kind: "link", id: "project-settings", label: `Settings for ${project.name}`, link: linkTo({ to: "/projects/$projectId/settings", params: { projectId: project.id } }), icon: Settings2, keywords: ["environments", "members", "rename", "delete"] },
+        { kind: "link", id: "project-settings", label: `Settings for ${project.name}`, link: linkTo({ to: "/projects/$projectId/settings", params: { projectId: project.id } }), icon: Settings, keywords: ["environments", "members", "rename", "edit project", "delete"] },
       ],
     }
   }, [resources, perms, project, environments, selected, view, phone, keys, openResource, switchEnvironment, setView, toggleActivity])

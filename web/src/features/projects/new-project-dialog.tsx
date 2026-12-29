@@ -11,7 +11,7 @@ import { slugify } from "@/lib/format"
 const defaultValues = { name: "", slug: "", description: "", environments: "production" }
 
 // A taken name comes without a field: it's the short name that has to differ.
-function errorsFor(error: unknown) {
+export function projectErrors(error: unknown) {
   const byField = fieldErrors(error)
   if (error instanceof ApiError && error.code === "already_exists") byField.slug ??= "A project with this short name already exists."
   return byField
@@ -57,7 +57,7 @@ export function NewProjectDialog({
       }}
       title="New project"
       submitLabel="Create project"
-      onSubmit={() => submitDialog(form, { errorsFor })}
+      onSubmit={() => submitDialog(form, { errorsFor: projectErrors })}
     >
       <form.AppField name="name">{(field) => <field.Text label="Name" name="project-name" required autoFocus />}</form.AppField>
       <form.AppField name="slug">

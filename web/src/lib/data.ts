@@ -202,6 +202,11 @@ export function setCached<T>(key: string, data: T): void {
   getQueryClient().setQueryData([API, key], data)
 }
 
+// Forget a deleted object so revisiting its page can't render the old answer.
+export function removeCached(key: string): void {
+  getQueryClient().removeQueries({ queryKey: [API, key], exact: true })
+}
+
 // Drops everything read so far: it belongs to whoever just signed out.
 export function clearCache(): void {
   getQueryClient().removeQueries({ queryKey: [API] })
