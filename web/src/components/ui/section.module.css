@@ -51,7 +51,7 @@
 
 .section[data-layout="aside"] {
   display: grid;
-  grid-template-columns: min(32%, 15rem) minmax(0, 1fr);
+  grid-template-columns: var(--section-label-width, min(32%, 15rem)) minmax(0, 1fr);
   column-gap: var(--space-6);
   padding: var(--space-5) 0;
   border-top: 1px solid var(--color-border);

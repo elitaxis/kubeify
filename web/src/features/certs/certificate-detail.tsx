@@ -79,11 +79,11 @@ export function CertificateScreen({ id }: { id: string }) {
         ) : !c ? (
           <SkeletonLines lines={6} label="Loading the certificate…" />
         ) : (
-          <div className={styles.page}>
+          <>
             {c.state === "failed" && c.last_error ? (
               <Notice tone="danger" title="The last order failed" live>
                 {c.last_error}
-                {c.next_attempt_at ? <span className={styles.note}> Next attempt {formatDateTime(c.next_attempt_at)}.</span> : null}
+                {c.next_attempt_at ? <span className={styles.note}>Next attempt {formatDateTime(c.next_attempt_at)}.</span> : null}
               </Notice>
             ) : null}
             {c.state === "expiring" && c.source === "custom" ? (
@@ -117,7 +117,7 @@ export function CertificateScreen({ id }: { id: string }) {
               </Section>
             ) : null}
             {canManage ? (
-              <Section id="danger" title="Delete" layout="aside">
+              <Section id="danger" title="Delete" layout="aside" className={styles.deleteSection}>
                 <DestructiveConfirm
                   resourceName={c.name}
                   resourceKind="certificate"
@@ -140,7 +140,7 @@ export function CertificateScreen({ id }: { id: string }) {
                 />
               </Section>
             ) : null}
-          </div>
+          </>
         )}
       </SettingsBody>
     </>

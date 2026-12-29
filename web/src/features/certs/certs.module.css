@@ -31,11 +31,18 @@
 }
 
 .note {
+  display: block;
   margin: 0;
   color: var(--color-text-3);
   font-size: var(--text-xs);
   line-height: var(--leading-xs);
   overflow-wrap: anywhere;
+}
+
+.deleteSection {
+  /* Start the button at the same 11rem as the values in Details. */
+  --section-label-width: calc(11rem - var(--space-6));
+  align-items: center;
 }
 
 .pem {
