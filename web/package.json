@@ -30,7 +30,7 @@
     "@tanstack/react-start": "1.170.3",
     "@tanstack/react-table": "9.3.8",
     "@tanstack/react-virtual": "3.15.4",
-    "@ui-sdk/core": "0.1.0-beta.23",
+    "@ui-sdk/core": "0.1.0-beta.26",
     "@ui-sdk/react": "0.1.0-beta.23",
     "@xterm/addon-fit": "0.10.0",
     "@xterm/xterm": "5.5.0",
