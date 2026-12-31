@@ -1,5 +1,5 @@
 import { Plus, X } from "lucide-react"
-import { useState, type ComponentProps, type CSSProperties } from "react"
+import { useState, type ComponentProps, type CSSProperties, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { ApiError } from "@/lib/api"
 import { CheckboxField, FormField, NumberField, Segmented, SelectInput, TextInput, CodeEditor } from "@/components/ui/forms"
@@ -20,7 +20,20 @@ function num(value: number | null): number | undefined {
   return value === null || Number.isNaN(value) ? undefined : value
 }
 
-export function PortsEditor({ value, onChange, errors = {}, allocated = [] }: { value: PortConfig[]; onChange: (next: PortConfig[]) => void; errors?: FieldErrors; allocated?: { container_port: number; host_port: number }[] }) {
+// `publishBlocked`: why no port can be opened to the internet here. One that is open already can still be closed.
+export function PortsEditor({
+  value,
+  onChange,
+  errors = {},
+  allocated = [],
+  publishBlocked,
+}: {
+  value: PortConfig[]
+  onChange: (next: PortConfig[]) => void
+  errors?: FieldErrors
+  allocated?: { container_port: number; host_port: number }[]
+  publishBlocked?: ReactNode
+}) {
   // Ports go back exactly as read until edited; an edited port is the person's own, so Kubeify's `defaulted` mark goes.
   const update = (index: number, patch: Partial<PortConfig>) =>
     onChange(
@@ -70,8 +83,9 @@ export function PortsEditor({ value, onChange, errors = {}, allocated = [] }: { 
             <div className={styles.fullRow}>
               <CheckboxField
                 label="Open to the internet"
-                description="Anyone can connect on the server’s address. Turning this on or off, or changing the port, briefly interrupts websites on that server."
+                description={publishBlocked && !port.publish ? publishBlocked : "Anyone can connect on the server’s address. Turning this on or off, or changing the port, briefly interrupts websites on that server."}
                 checked={Boolean(port.publish)}
+                disabled={Boolean(publishBlocked) && !port.publish}
                 onCheckedChange={(checked) => update(index, { publish: checked ? { host_port: null } : null })}
               />
             </div>

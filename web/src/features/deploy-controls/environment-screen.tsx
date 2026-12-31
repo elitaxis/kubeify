@@ -73,7 +73,7 @@ export function EnvironmentSettingsScreen({ projectId, environmentId }: { projec
       >
         {(value) =>
           value !== tab ? null : value === "domains" ? (
-            <EnvironmentDomains environment={environment} canEdit={perms.can("domain:manage")} />
+            <EnvironmentDomains environment={environment} canEdit={perms.can("domain:manage")} tailscaleOnly={project?.tailscale_only} />
           ) : value === "previews" ? (
             <PreviewSettingsSection environment={environment} canEdit={perms.can("settings:manage")} canReadSecrets={perms.can("env:read_secret")} />
           ) : (

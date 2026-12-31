@@ -25,7 +25,8 @@ import type { DatabaseView, Deployment, DeploymentList, DeployPreview, DomainLis
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, type Permissions } from "@/lib/workspace"
 import { addressOf, linkTo, type AppLink } from "@/lib/links"
-import { domainsKey, exposure, exposureLabel, isWildcard, needsDomainsForExposure, routed, shownDomain, useGenerateDomain } from "./address"
+import { domainsKey, exposure, exposureLabel, isTailscaleOnly, isWildcard, needsDomainsForExposure, routed, shownDomain, useGenerateDomain } from "./address"
+import { accessState, mayStillBePublic } from "./tailscale"
 import { ConfigDiff, countChanges } from "./config-diff"
 import { canRollBackTo, inFlight, kindLabel, resourceStatus, shortCommit, sourceSummary } from "./model"
 import { resourceLink } from "./pages"
@@ -586,7 +587,8 @@ function DeployCommands() {
 
 // Where the app answers: its first own domain, else its generated name (opens in a new tab). Without one it is
 // private (decision n56), and publishing it is one click away for people who manage domains; a published port or
-// the host's network makes it public at the server's address, which the header says instead.
+// the host's network makes it public at the server's address, which the header says instead. A name only the tailnet
+// opens says so, and when nobody can open it now; the Domains tab says what to do about it.
 function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
   const placed = routed(resource) && Boolean(resource.server_id)
   // The domain list is only needed for "Generate domain" (whether a name can be made) and, from an older control
@@ -594,11 +596,13 @@ function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
   const fallback = needsDomainsForExposure(resource)
   // A custom name also needs the list: one whose Cloudflare record isn't Kubeify's (yet) isn't shown as the address.
   const ownName = resource.exposure?.kind === "public-domain" && resource.exposure.domain?.kind === "custom"
-  const list = useApi<DomainList>(placed && (fallback || ownName || (canManage && resource.exposure?.kind === "private")) ? domainsKey(resource.id) : null)
+  const tailnet = resource.exposure?.kind === "tailscale-domain"
+  const list = useApi<DomainList>(placed && (fallback || ownName || tailnet || (canManage && resource.exposure?.kind === "private")) ? domainsKey(resource.id) : null)
+  usePolling(tailnet && mayStillBePublic(list.data?.domains ?? []) ? domainsKey(resource.id) : null, 10_000)
   const { generate, generating } = useGenerateDomain(resource)
   if (!routed(resource) || (placed && fallback && !list.data)) return null
   const reach = exposure(resource, list.data)
-  if (reach.kind !== "public-domain") {
+  if (!("domain" in reach)) {
     return (
       <span className={styles.address}>
         {exposureLabel(reach)}
@@ -614,23 +618,33 @@ function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
     )
   }
   const { domain, answers } = shownDomain(reach.domain, list.data)
+  const tailscaleOnly = reach.kind === "tailscale-domain"
+  const problem = tailscaleOnly ? list.data?.domains.find((item) => item.id === domain.id && isTailscaleOnly(item))?.access_problem : null
+  const state = problem ? accessState(problem) : null
+  const who = tailscaleOnly ? (
+    <>
+      {" "}
+      · Tailscale only{state ? (state.mayBePublic ? <strong>, may still be open to the internet</strong> : ", can’t be reached now") : ""}
+    </>
+  ) : null
   if (!answers) {
     return (
       <span className={styles.address}>
         <span className="mono" translate="no">
           {domain.hostname}
         </span>{" "}
-        (not live yet)
+        (not live yet){who}
       </span>
     )
   }
   if (isWildcard(domain)) {
     return (
       <span className={styles.address}>
-        Public on{" "}
+        {tailscaleOnly ? null : "Public on "}
         <span className="mono" translate="no">
           {domain.hostname}
         </span>
+        {who}
       </span>
     )
   }
@@ -641,6 +655,7 @@ function usePublicAddress(resource: Resource, canManage: boolean): ReactNode {
         {domain.path_prefix === "/" ? "" : domain.path_prefix}
         <span className="visually-hidden"> (opens in a new tab)</span>
       </a>
+      {who}
     </span>
   )
 }

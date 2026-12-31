@@ -1,6 +1,6 @@
 import { useSelector } from "@tanstack/react-form"
 import { ArrowDown, ArrowUp, X } from "lucide-react"
-import { useState, type ReactNode } from "react"
+import { useRef, useState, type ReactNode } from "react"
 import { Link } from "@/components/ui/link"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { showFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
@@ -13,6 +13,7 @@ import { SelectInput, FieldRow } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Status, type Tone } from "@/components/ui/status"
+import { Tag } from "@/components/ui/tag"
 import { CertStatusView } from "@/components/certs/cert-status"
 import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
@@ -33,16 +34,19 @@ import { LoadError } from "@/features/shared/load-error"
 import { PublishConfirm, publishesNow } from "@/features/shared/would-publish"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { AttachedMiddleware, DnsCheck, Domain, DomainList, MiddlewareList, RoutingSettings, WouldPublish } from "@/lib/api/types"
+import type { AttachedMiddleware, DnsCheck, Domain, DomainAccess, DomainList, MiddlewareList, RoutingSettings, WouldPublish } from "@/lib/api/types"
 import { dnsInstruction, kindLabel, move, upstreamLabel } from "@/features/certs/middleware-model"
 import { middlewaresPath } from "@/features/certs/middlewares"
 import { invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
-import { domainsKey, exposure, exposureLabel, privateAddress, refreshDomains, routed, servicesPhrase, useGenerateDomain } from "./address"
+import { domainsKey, exposure, exposureLabel, isTailscaleOnly, privateAddress, refreshDomains, routed, servicesPhrase, useGenerateDomain } from "./address"
 import { CustomerDomains } from "./customer-domains"
+import { useKubernetes } from "./kubernetes"
 import { PasswordUsers, type UserDraft } from "./password-users"
 import { useResourceLinks } from "./links"
 import { serverName, useResource } from "./resource-screen"
+import { accessState, mayStillBePublic, tailscaleInstruction, tailscaleRefusal, unreachable } from "./tailscale"
+import { AccessProblemNotice, projectAccessLink, TailscaleSetup } from "./tailscale-parts"
 import styles from "./resources.module.css"
 
 type WwwRedirect = "none" | "www_to_apex" | "apex_to_www"
@@ -130,7 +134,7 @@ export function DomainsTab() {
 }
 
 function DomainsPanel() {
-  const { resource, perms } = useResource()
+  const { resource, perms, servers } = useResource()
   const key = `/resources/${resource.id}/domains`
   const list = useApi<DomainList>(key)
   const [editing, setEditing] = useState<Domain | "new" | null>(null)
@@ -146,18 +150,22 @@ function DomainsPanel() {
   // The edge's state concerns this resource's names: with none, there's nothing for it to apply here.
   const applying = Boolean(count > 0 && routing && !routing.in_sync && !routing.last_error)
 
-  // While the edge catches up, look again every few seconds (only while the page is visible).
-  usePolling(applying ? key : null, 3000)
+  // While the edge catches up, look again every few seconds (only while the page is visible); slower for a name that
+  // may still be public, which can wait for a server that is offline.
+  usePolling(applying || mayStillBePublic(list.data?.domains ?? []) ? key : null, applying ? 3000 : 10_000)
 
+  // A check answers for the name and who could open it when it was asked: after a change it no longer shows.
+  const dnsOf = (d: Domain) => `${d.id} ${d.hostname} ${d.effective_access}`
   const checkDns = async (d: Domain) => {
-    setDns((current) => ({ ...current, [d.id]: "checking" }))
+    const asked = dnsOf(d)
+    setDns((current) => ({ ...current, [asked]: "checking" }))
     try {
       const result = await api.get<DnsCheck>(`/domains/${d.id}/dns`)
-      setDns((current) => ({ ...current, [d.id]: result }))
+      setDns((current) => ({ ...current, [asked]: result }))
     } catch (caught) {
       setDns((current) => {
         const next = { ...current }
-        delete next[d.id]
+        delete next[asked]
         return next
       })
       notify.error("Couldn’t check the DNS record", { description: errorMessage(caught) })
@@ -172,25 +180,33 @@ function DomainsPanel() {
       cell: (row) => (
         <StackedCell
           primary={
-            row.hostname.startsWith("*.") ? (
-              <span className="mono" translate="no">
-                {row.hostname}
-                {row.path_prefix === "/" ? "" : row.path_prefix}
-              </span>
-            ) : (
-              <a className="mono" href={row.url} target="_blank" rel="noreferrer" translate="no">
-                {row.hostname}
-                {row.path_prefix === "/" ? "" : row.path_prefix}
-              </a>
-            )
+            <span className={styles.inline}>
+              {row.hostname.startsWith("*.") ? (
+                <span className="mono" translate="no">
+                  {row.hostname}
+                  {row.path_prefix === "/" ? "" : row.path_prefix}
+                </span>
+              ) : (
+                <a className="mono" href={row.url} target="_blank" rel="noreferrer" translate="no">
+                  {row.hostname}
+                  {row.path_prefix === "/" ? "" : row.path_prefix}
+                </a>
+              )}
+              {isTailscaleOnly(row) ? <Tag>Tailscale only</Tag> : null}
+            </span>
           }
           secondary={
             <>
               {row.kind === "custom" ? summary(row) : `${row.kind === "preview" ? "Preview name" : "Generated name"} · ${summary(row)}`}
+              {row.access_problem ? (
+                <span className={styles.rowProblem}>
+                  <Status tone={accessState(row.access_problem).tone} label={accessState(row.access_problem).label} />
+                </span>
+              ) : null}
               {/* Phones drop the Certificate and DNS columns: their states move under the name. */}
               <span className={styles.narrowStates}>
                 <NarrowCert status={certFor(row.hostname)} />
-                <DnsState domain={row} check={dns[row.id]} brief />
+                <DnsState domain={row} check={dns[dnsOf(row)]} brief />
               </span>
             </>
           }
@@ -225,8 +241,8 @@ function DomainsPanel() {
       header: "DNS",
       hideOnNarrow: true,
       cell: (row) => {
-        const state = <DnsState domain={row} check={dns[row.id]} />
-        if (row.cloudflare.some((n) => n.hostname === row.hostname) || dns[row.id]) return state
+        const state = <DnsState domain={row} check={dns[dnsOf(row)]} />
+        if (row.cloudflare.some((n) => n.hostname === row.hostname) || dns[dnsOf(row)]) return state
         return (
           <Button variant="ghost" size="sm" onClick={() => void checkDns(row)}>
             Check
@@ -264,6 +280,9 @@ function DomainsPanel() {
           {routing.last_error} Kubeify retries on its own.
         </Notice>
       ) : null}
+      {unreachable(list.data?.domains ?? []).map((group) => (
+        <AccessProblemNotice key={group.code} group={group} server={serverName(servers, resource.server_id)} />
+      ))}
       {routing?.warnings.length ? <Notice tone="warning" title="Warnings about web traffic">{routing.warnings.join(" ")}</Notice> : null}
       <Section
         id="domains"
@@ -300,7 +319,10 @@ function DomainsPanel() {
           />
         )}
         {list.data?.domains?.length ? (
-          <p className={styles.tableNote}>Changes apply within seconds, without a deploy. A certificate is issued once the name points to the server.</p>
+          <p className={styles.tableNote}>
+            Changes apply within seconds, without a deploy. A certificate is issued once the name points to the server.
+            {list.data.domains.some(isTailscaleOnly) ? " Tailscale-only names need a DNS provider or your own certificate for HTTPS." : ""}
+          </p>
         ) : null}
       </Section>
       {resource.kind === "app" || resource.kind === "service" ? <CustomerDomains /> : null}
@@ -312,6 +334,8 @@ function DomainsPanel() {
           compose={list.data?.compose ?? false}
           ingress={list.data?.ingress_hostname ?? null}
           anyServer={list.data?.route_from_any_server ?? false}
+          tailscale={list.data?.tailscale}
+          siblings={(list.data?.domains ?? []).filter((d) => editing === "new" || d.id !== editing.id)}
           managedZones={[...new Set((list.data?.domains ?? []).flatMap((d) => d.cloudflare.map((n) => n.zone)))]}
           onClose={() => setEditing(null)}
           onSaved={refresh}
@@ -349,6 +373,9 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
   const links = useResourceLinks()
   const { generate, generating } = useGenerateDomain(resource)
   const reason = list.generated_available ? null : (list.generated_unavailable ?? null)
+  const tailscaleOnly = project?.tailscale_only ?? false
+  // Instant addresses (sslip.io) are always public: a Tailscale-only project names apps under a domain of its own.
+  const needsBase = tailscaleOnly && !list.generated_available && !["no_port", "not_placed", "compose"].includes(reason ?? "")
   const canGenerate = perms.can("domain:manage") && list.generated_available
   const placed = Boolean(resource.server_id)
   const portless = reason === "no_port"
@@ -359,10 +386,28 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
   // The name sslip.io would give this app: the same `<resource>-<environment>-<project>` label as every generated
   // name, under an example address.
   const sslipExample = `${generatedLabel([resource.slug, environment?.slug, project?.slug])}.203-0-113-7.sslip.io`
-  const sslip = useSslipNames(resource.id, reason === "no_generated_base" && instanceAdmin)
+  const sslip = useSslipNames(resource.id, reason === "no_generated_base" && instanceAdmin && !tailscaleOnly)
 
   const why =
-    reason === "no_generated_base" ? (
+    needsBase ? (
+      instanceAdmin || orgPerms.can("settings:manage") ? (
+        <>
+          Generated addresses in a Tailscale-only project need a domain of your own; instant addresses (sslip.io) are always public.{" "}
+          {instanceAdmin ? (
+            <Link className="link" to="/settings/instance/domains">
+              Set a domain for generated addresses
+            </Link>
+          ) : (
+            <Link className="link" to="/settings/certificates" hash="generated-domains">
+              Set a domain for generated addresses
+            </Link>
+          )}
+          .
+        </>
+      ) : (
+        "Generated addresses in a Tailscale-only project need a domain that an organization admin or a Kubeify admin sets up. Ask one of them."
+      )
+    ) : reason === "no_generated_base" ? (
       instanceAdmin ? (
         <>
           Generated addresses aren’t set up yet. Instant addresses (sslip.io) such as <span className="mono">{sslipExample}</span> need no DNS setup, but turning them on{" "}
@@ -446,9 +491,22 @@ function NoDomains({ list, onAdd }: { list: DomainList; onAdd?: () => void }) {
           )}
         </p>
       )}
-      {why ? (
+      {tailscaleOnly || why ? (
         <div className={styles.reason}>
-          <p>{why}</p>
+          {tailscaleOnly ? (
+            <p>
+              This project is Tailscale only: a domain here opens only from devices on your Tailscale network.
+              {project ? (
+                <>
+                  {" "}
+                  <Link className="link" {...projectAccessLink(project.id)}>
+                    Project settings
+                  </Link>
+                </>
+              ) : null}
+            </p>
+          ) : null}
+          {why ? <p>{why}</p> : null}
         </div>
       ) : null}
       {placed && !portless && (primary || onAdd) ? (
@@ -535,6 +593,7 @@ function useSslipNames(resourceId: string, enabled: boolean): { enabled: boolean
 // Named like the request's fields; the texts and the limit's switch become what it takes when it is sent.
 interface DomainDraft {
   hostname: string
+  access: DomainAccess
   path_prefix: string
   strip_prefix: boolean
   target_port: number | null
@@ -563,6 +622,8 @@ function DomainDialog({
   compose,
   ingress,
   anyServer,
+  tailscale,
+  siblings,
   managedZones,
   onClose,
   onSaved,
@@ -572,17 +633,24 @@ function DomainDialog({
   compose: boolean
   ingress: string | null
   anyServer: boolean
+  tailscale: DomainList["tailscale"] | undefined
+  // The resource's other domains: every path of one name opens for the same people.
+  siblings: readonly Domain[]
   // Zones a Cloudflare connection keeps this org's records in (from the names it manages already).
   managedZones: readonly string[]
   onClose: () => void
   onSaved: () => Promise<void>
 }) {
-  const { resource } = useResource()
+  const { resource, project, servers } = useResource()
+  const { kubernetes } = useKubernetes(resource.id)
+  // The project's switch decides for every name in it; the name's own choice is kept for when it is off again.
+  const forced = Boolean(project?.tailscale_only) || domain?.access_source === "project"
   const available = useApi<MiddlewareList>(middlewaresPath(resource.org_id))
   const isDatabase = resource.kind === "database"
   const [dns, setDns] = useState<DnsCheck | "checking" | null>(null)
   const defaultValues: DomainDraft = {
     hostname: domain?.hostname ?? "",
+    access: domain?.access ?? "public",
     path_prefix: domain?.path_prefix ?? "/",
     strip_prefix: domain?.strip_prefix ?? false,
     target_port: domain?.target_port ?? ports[0] ?? null,
@@ -625,7 +693,14 @@ function DomainDialog({
           .map((user) => ({ username: user.username.trim(), ...(user.password ? { password: user.password } : {}) })),
         upstream_scheme: value.upstream_scheme,
         upstream_insecure_skip_verify: value.upstream_scheme === "https" && value.upstream_insecure_skip_verify,
-        ...(isDatabase ? {} : { middlewares: value.middlewares.map((m) => m.id), cloudflare_proxy: value.cloudflare_proxy }),
+        ...(isDatabase
+          ? {}
+          : {
+              middlewares: value.middlewares.map((m) => m.id),
+              // What the project decides stays out: both choices are kept for when its switch is off again. Cloudflare
+              // can't reach a Tailscale-only name, so its own choice never comes with "through Cloudflare".
+              ...(forced ? {} : { access: value.access, cloudflare_proxy: value.access === "tailscale" && value.cloudflare_proxy === "on" ? ("auto" as const) : value.cloudflare_proxy }),
+            }),
       }
       if (domain) await api.put(`/domains/${domain.id}`, body)
       else await api.post(`/resources/${resource.id}/domains`, body)
@@ -633,7 +708,7 @@ function DomainDialog({
       await onSaved()
     },
   })
-  const { hostname, path_prefix: pathPrefix, target_port: port, limited, upstream_scheme: scheme } = useSelector(form.store, (state) => state.values)
+  const { hostname, access, path_prefix: pathPrefix, target_port: port, limited, upstream_scheme: scheme } = useSelector(form.store, (state) => state.values)
   const fieldMeta = useSelector(form.store, (state) => state.fieldMeta)
   const errorOf = (name: keyof DomainDraft): string | undefined => {
     const message: unknown = fieldMeta[name]?.errors[0]
@@ -641,6 +716,10 @@ function DomainDialog({
   }
 
   const host = hostOf(hostname)
+  const tailscaleOnly = !isDatabase && (forced || access === "tailscale")
+  const refusal = tailscaleRefusal(domain, kubernetes)
+  const managedZone = domain?.cloudflare[0]?.zone ?? zoneOf(host, managedZones)
+  const server = serverName(servers, resource.server_id)
   const apex = host.startsWith("www.") ? host.slice(4) : host
   const wwwOptions = [
     { value: "none", label: "No redirect" },
@@ -656,11 +735,20 @@ function DomainDialog({
   const accessWrong = (["middlewares", "basic_auth", "ip_allowlist", "rate_limit"] as const).some(errorOf)
   const headersWrong = (["request_headers", "response_headers"] as const).some(errorOf)
 
+  // The latest check: its answer is for this name and access, so a change of either drops it, a late one included.
+  const asked = useRef(0)
+  const clearDns = () => {
+    asked.current += 1
+    setDns(null)
+  }
   const checkDns = async () => {
+    const mine = ++asked.current
     setDns("checking")
     try {
-      setDns(await api.post<DnsCheck>(`/resources/${resource.id}/domains/dns-check`, { hostname: host }))
+      const result = await api.post<DnsCheck>(`/resources/${resource.id}/domains/dns-check`, { hostname: host, ...(isDatabase || forced ? {} : { access }) })
+      if (asked.current === mine) setDns(result)
     } catch (caught) {
+      if (asked.current !== mine) return
       setDns(null)
       showFieldErrors(form, domainErrors(caught))
     }
@@ -672,13 +760,22 @@ function DomainDialog({
       onOpenChange={(open) => (open ? undefined : onClose())}
       size="lg"
       title={domain ? `Edit ${domain.hostname}` : "Add domain"}
-      description={dnsAdvice(domain?.cloudflare[0]?.zone ?? zoneOf(host, managedZones), dnsInstruction(ingress, anyServer))}
+      description={dnsAdvice(managedZone, tailscaleOnly ? tailscaleInstruction(tailscale, server) : dnsInstruction(ingress, anyServer))}
       submitLabel={domain ? "Save domain" : "Add domain"}
       submitDisabled={!host || port === null}
       onSubmit={() => submitDialog(form, { errorsFor: domainSaveErrors })}
     >
       <FieldRow>
-        <form.AppField name="hostname" listeners={{ onChange: () => setDns(null) }}>
+        <form.AppField
+          name="hostname"
+          listeners={{
+            onChange: ({ value }) => {
+              clearDns()
+              const same = siblings.find((d) => d.hostname === hostOf(value))
+              if (same) form.setFieldValue("access", same.access)
+            },
+          }}
+        >
           {(field) => (
             <field.Text
               label="Domain"
@@ -725,10 +822,47 @@ function DomainDialog({
       {pathPrefix.trim() !== "/" && pathPrefix.trim() !== "" ? (
         <form.AppField name="strip_prefix">{(field) => <field.Switch label="Remove the prefix" description={`The app sees /x instead of ${pathPrefix.trim()}/x.`} />}</form.AppField>
       ) : null}
+      {isDatabase ? null : (
+        <div className={styles.accessChoice}>
+          {forced ? (
+            <Notice
+              dot={false}
+              title="Tailscale only, set by the project"
+              action={
+                <Link className="link" {...projectAccessLink(resource.project_id)}>
+                  Project settings
+                </Link>
+              }
+            >
+              Only devices on your Tailscale network can open it, like every domain in {project?.name ?? "this project"}.
+            </Notice>
+          ) : (
+            <form.AppField name="access" listeners={{ onChange: clearDns }}>
+              {(field) => (
+                <field.Radio
+                  label="Who can open it"
+                  name="domain-access"
+                  options={[
+                    { value: "public", label: "Public", description: "Anyone on the internet." },
+                    {
+                      value: "tailscale",
+                      label: "Tailscale only",
+                      description: refusal ?? "Only devices signed in to your Tailscale network (tailnet). The internet gets no answer.",
+                      disabled: Boolean(refusal) && access !== "tailscale",
+                    },
+                  ]}
+                />
+              )}
+            </form.AppField>
+          )}
+          {!forced && siblings.some((d) => d.hostname === host) ? <p className={styles.note}>Every path of {host} opens for the same people.</p> : null}
+          {tailscaleOnly ? <TailscaleSetup tailscale={tailscale} server={server} managed={Boolean(managedZone)} /> : null}
+        </div>
+      )}
       <div className={styles.folds}>
-        <Disclosure title="HTTPS and Cloudflare" defaultOpen={httpsOpen} invalid={httpsWrong}>
+        <Disclosure title={tailscaleOnly ? "HTTPS" : "HTTPS and Cloudflare"} defaultOpen={httpsOpen} invalid={httpsWrong}>
           <div className={styles.form}>
-            {isDatabase ? null : (
+            {isDatabase || tailscaleOnly ? null : (
               <form.AppField name="cloudflare_proxy">
                 {(field) => (
                   <field.Select
@@ -749,11 +883,14 @@ function DomainDialog({
               n.state === "conflict" ? (
                 <Notice key={n.hostname} tone="warning" title={`${n.hostname} has records Kubeify didn’t create`}>
                   <p>
-                    {recordsText(n.conflicts)}. Kubeify leaves them alone until you take them over; then it points them at your servers{n.proxied ? " through Cloudflare" : ""}.
+                    {recordsText(n.conflicts)}. Kubeify leaves them alone until you take them over; then it points them at {tailscaleOnly ? "the server’s Tailscale addresses" : `your servers${n.proxied ? " through Cloudflare" : ""}`}.
                     {n.ssl_strict_rule && n.proxied_live ? " Kubeify keeps its strict encryption rule for this live name meanwhile." : ""}
                   </p>
                   <TakeOverButton name={n} onDone={onSaved} />
                 </Notice>
+              ) : tailscaleOnly ? (
+                // The rest is about going through Cloudflare, which a Tailscale-only name never does.
+                n.state !== "ok" ? <ManagedNameStatus key={n.hostname} name={n} /> : null
               ) : unapprovedOverlap(n).length > 0 ? (
                 <Notice
                   key={n.hostname}
@@ -816,7 +953,7 @@ function DomainDialog({
             ) : null}
           </div>
         </Disclosure>
-        <Disclosure title="Who can visit" defaultOpen={accessOpen} invalid={accessWrong}>
+        <Disclosure title="Passwords, IP addresses and limits" defaultOpen={accessOpen} invalid={accessWrong}>
           <div className={styles.form}>
             {isDatabase ? null : (
               <form.AppField name="middlewares">

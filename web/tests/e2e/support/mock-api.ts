@@ -52,6 +52,7 @@ export const server = (id: string, name: string): Server => ({
   enrolled_from: "192.0.2.10",
   last_seen_at: at,
   removed_at: null,
+  tailscale: { state: "not_installed", version: null, addresses: [], dns_name: null, message: null },
 })
 
 const user = (person: Person): AccountView["user"] => ({

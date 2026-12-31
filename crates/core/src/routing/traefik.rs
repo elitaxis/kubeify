@@ -46,6 +46,17 @@
 //! before the request crosses the mesh; on `meshweb` the excluded sources
 //! are the peers and Cloudflare.
 //!
+//! # Behind Tailscale (decision n94)
+//!
+//! With [`ServerRouting::tailscale`], the edge has two more entrypoints,
+//! `tailweb` and `tailsecure`, which `tailscale serve` on the host forwards
+//! the tailnet address's ports 80 and 443 to. A Tailscale-only route has
+//! routers (`t-…`) on those two and nowhere else, and they also require the
+//! client to have a tailnet address (`ClientIP`). Because the tailnet
+//! address's ports now lead there, everything that answered on them before
+//! listens there too: the public routes, the forwards of other servers'
+//! names, the control plane's names and the page of unknown names.
+//!
 //! # Go templates
 //!
 //! Traefik's file provider renders every dynamic file as a Go template
@@ -91,6 +102,11 @@ pub const HTTPS_REDIRECT: &str = "kubeify-https-redirect";
 pub const MESH_WEB: &str = "meshweb";
 /// The edge's TLS mesh entrypoint (PROXY protocol from peers).
 pub const MESH_WEBSECURE: &str = "meshsecure";
+/// The edge's plain-HTTP Tailscale entrypoint (decision n94).
+pub const TAIL_WEB: &str = "tailweb";
+/// The edge's TLS Tailscale entrypoint (PROXY protocol from the host's
+/// `tailscale serve`).
+pub const TAIL_WEBSECURE: &str = "tailsecure";
 /// TCP serversTransport of TLS passthrough to peers (PROXY v2, short dial
 /// timeout so an unreachable owner fails fast instead of hanging).
 pub const MESH_TCP_TRANSPORT: &str = "kubeify-mesh-tcp";
@@ -576,11 +592,19 @@ pub fn edge_routing_guarded(
     // Local routers listen on the public entrypoints and, with a mesh
     // address, on the mesh ones (what peers forward); forwarding routers
     // only ever on the public ones (no loops, decision n60).
-    let tls_eps: Vec<&str> = if mesh.is_some() {
+    let tail = spec.tailscale.is_some();
+    let mut tls_eps: Vec<&str> = if mesh.is_some() {
         vec!["websecure", MESH_WEBSECURE]
     } else {
         vec!["websecure"]
     };
+    // The tailnet address's ports lead to the Tailscale entrypoints: what
+    // is public answers there too (decision n94).
+    let mut web_eps: Vec<&str> = vec!["web"];
+    if tail {
+        tls_eps.push(TAIL_WEBSECURE);
+        web_eps.push(TAIL_WEB);
+    }
     let acme_urls: Vec<String> = match &spec.acme {
         AcmeTarget::None => Vec::new(),
         AcmeTarget::Local => local_acme.map(str::to_owned).into_iter().collect(),
@@ -590,7 +614,7 @@ pub fn edge_routing_guarded(
     // names (so the same TLS options) under the check's path, to the
     // challenge route's upstreams, before anything of the app's.
     let origin_check = |hostname: &str, customers: &[String]| {
-        json!({"entryPoints": ["websecure", MESH_WEBSECURE],
+        json!({"entryPoints": tls_eps,
                "rule": format!("{} && PathPrefix(`{ORIGIN_CHECK_PREFIX}`)",
                                route_rule(hostname, customers, "/")),
                "priority": PRIORITY_ACME, "middlewares": ["kubeify-acme-rl"],
@@ -605,9 +629,10 @@ pub fn edge_routing_guarded(
         let plain = route_rule(&r.hostname, &r.customer_hosts, &r.path_prefix);
         let prio = priority(&r.hostname, &r.path_prefix);
         if !r.customer_hosts.is_empty() && !acme_urls.is_empty() {
-            let mut check = origin_check(&r.hostname, &r.customer_hosts);
-            check["entryPoints"] = json!(tls_eps);
-            routers.insert(format!("d-{id}-origin-check"), check);
+            routers.insert(
+                format!("d-{id}-origin-check"),
+                origin_check(&r.hostname, &r.customer_hosts),
+            );
         }
         // Allowlisted: this server's own containers never pass.
         let guard = internal_match
@@ -641,7 +666,7 @@ pub fn edge_routing_guarded(
             if !r.https_redirect {
                 routers.insert(
                     format!("d-{id}-web-local"),
-                    json!({"entryPoints": ["web"], "rule": deny, "priority": prio,
+                    json!({"entryPoints": web_eps, "rule": deny, "priority": prio,
                            "middlewares": [DENY_ALL], "service": "noop@internal"}),
                 );
             }
@@ -659,17 +684,17 @@ pub fn edge_routing_guarded(
             );
         }
         let web = if r.https_redirect {
-            json!({"entryPoints": ["web"], "rule": plain, "priority": prio,
+            json!({"entryPoints": web_eps, "rule": plain, "priority": prio,
                    "middlewares": [HTTPS_REDIRECT], "service": "noop@internal"})
         } else {
             if let Some((crule, cchain)) = &cf_router {
                 routers.insert(
                     format!("d-{id}-web-cf"),
-                    json!({"entryPoints": ["web"], "rule": crule, "priority": prio,
+                    json!({"entryPoints": web_eps, "rule": crule, "priority": prio,
                            "middlewares": cchain, "service": svc}),
                 );
             }
-            json!({"entryPoints": ["web"], "rule": rl, "priority": prio,
+            json!({"entryPoints": web_eps, "rule": rl, "priority": prio,
                    "middlewares": direct_chain, "service": svc})
         };
         routers.insert(format!("d-{id}-web"), web);
@@ -692,11 +717,10 @@ pub fn edge_routing_guarded(
                 format!("d-{id}-www-web"),
                 redirect_to(&r.hostname, r.https_redirect),
             );
-            let web_eps: Vec<&str> = if mesh.is_some() {
-                vec!["web", MESH_WEB]
-            } else {
-                vec!["web"]
-            };
+            let mut alias_eps = web_eps.clone();
+            if mesh.is_some() {
+                alias_eps.insert(1, MESH_WEB);
+            }
             routers.insert(
                 format!("d-{id}-alias-tls"),
                 json!({"entryPoints": tls_eps, "rule": arule, "priority": aprio,
@@ -705,10 +729,19 @@ pub fn edge_routing_guarded(
             );
             routers.insert(
                 format!("d-{id}-alias-web"),
-                json!({"entryPoints": web_eps, "rule": arule, "priority": aprio,
+                json!({"entryPoints": alias_eps, "rule": arule, "priority": aprio,
                        "middlewares": [format!("d-{id}-www-web")], "service": "noop@internal"}),
             );
         }
+    }
+    if let Some(t) = &spec.tailscale {
+        insecure |= tailscale_routers(
+            t,
+            &spec.middlewares,
+            internal_match.as_deref(),
+            &mut routers,
+            &mut mw,
+        );
     }
     if !acme_urls.is_empty() {
         mw.insert(
@@ -717,7 +750,7 @@ pub fn edge_routing_guarded(
         );
         routers.insert(
             ACME_ROUTER.into(),
-            json!({"entryPoints": ["web"], "rule": format!("PathPrefix(`{ACME_PREFIX}`)"),
+            json!({"entryPoints": web_eps, "rule": format!("PathPrefix(`{ACME_PREFIX}`)"),
                    "priority": PRIORITY_ACME, "middlewares": ["kubeify-acme-rl"],
                    "service": "kubeify-acme"}),
         );
@@ -765,7 +798,7 @@ pub fn edge_routing_guarded(
         };
         routers.insert(
             name,
-            json!({"entryPoints": ["web"], "rule": host_rule(panel),
+            json!({"entryPoints": web_eps, "rule": host_rule(panel),
                    "priority": PRIORITY_PANEL,
                    "middlewares": [HTTPS_REDIRECT], "service": "noop@internal"}),
         );
@@ -817,6 +850,68 @@ pub fn edge_routing_guarded(
         out["tls"] = json!({ "options": Value::Object(tls_options) });
     }
     out
+}
+
+/// The routers of the Tailscale-only routes (decision n94): on
+/// [`TAIL_WEB`] and [`TAIL_WEBSECURE`] only, for clients with a tailnet
+/// address that are not this server's own containers. Everyone else falls
+/// through to the page of unknown names. Without a usable client range no
+/// router is rendered. Returns whether a backend skips certificate checks.
+fn tailscale_routers(
+    t: &super::model::TailscaleIngress,
+    named: &std::collections::BTreeMap<String, MiddlewareConfig>,
+    internal: Option<&str>,
+    routers: &mut Map<String, Value>,
+    mw: &mut Map<String, Value>,
+) -> bool {
+    let Some(clients) = client_ip_matcher(&t.clients) else {
+        return false;
+    };
+    let mut conds = vec![clients];
+    conds.extend(internal.map(|m| format!("!{m}")));
+    let mut insecure = false;
+    for r in &t.routes {
+        let id = compact(&r.id);
+        let chain = middlewares(r, named, None, None, mw).direct;
+        let svc = upstream_service_name(&r.key, r.target_port, r.upstream);
+        insecure |= r.upstream.insecure_skip_verify;
+        let only = and_rule(&rule(&r.hostname, &r.path_prefix), &conds);
+        let prio = priority(&r.hostname, &r.path_prefix);
+        routers.insert(
+            format!("t-{id}-tls"),
+            json!({"entryPoints": [TAIL_WEBSECURE], "rule": only, "priority": prio,
+                   "middlewares": chain, "service": svc, "tls": {}}),
+        );
+        let web = if r.https_redirect {
+            json!({"entryPoints": [TAIL_WEB], "rule": only, "priority": prio,
+                   "middlewares": [HTTPS_REDIRECT], "service": "noop@internal"})
+        } else {
+            json!({"entryPoints": [TAIL_WEB], "rule": only, "priority": prio,
+                   "middlewares": chain, "service": svc})
+        };
+        routers.insert(format!("t-{id}-web"), web);
+        if let Some(alias) = www_alias(&r.hostname, r.www_redirect) {
+            let arule = and_rule(&rule(&alias, &r.path_prefix), &conds);
+            let aprio = priority(&alias, &r.path_prefix);
+            mw.insert(format!("d-{id}-www"), redirect_to(&r.hostname, true));
+            mw.insert(
+                format!("d-{id}-www-web"),
+                redirect_to(&r.hostname, r.https_redirect),
+            );
+            routers.insert(
+                format!("t-{id}-alias-tls"),
+                json!({"entryPoints": [TAIL_WEBSECURE], "rule": arule, "priority": aprio,
+                       "middlewares": [format!("d-{id}-www")], "service": "noop@internal",
+                       "tls": {}}),
+            );
+            routers.insert(
+                format!("t-{id}-alias-web"),
+                json!({"entryPoints": [TAIL_WEB], "rule": arule, "priority": aprio,
+                       "middlewares": [format!("d-{id}-www-web")], "service": "noop@internal"}),
+            );
+        }
+    }
+    insecure
 }
 
 /// TLS options of the names whose requests must carry Cloudflare's client
@@ -952,6 +1047,14 @@ fn forwarding_routers(
     tcp: &mut Map<String, Value>,
 ) {
     let f: &Forwarding = &spec.forwarding;
+    // Also for people using the tailnet address (decision n94).
+    let (mut tcp_eps, mut web_eps) = (vec!["websecure"], vec!["web"]);
+    let mut relay_eps = vec!["websecure", MESH_WEBSECURE];
+    if spec.tailscale.is_some() {
+        tcp_eps.push(TAIL_WEBSECURE);
+        web_eps.push(TAIL_WEB);
+        relay_eps.push(TAIL_WEBSECURE);
+    }
     let addr = |key: &str| f.peers.iter().find(|p| p.key == key).map(|p| p.address);
     let mut tcp_routers = Map::new();
     let mut tcp_services = Map::new();
@@ -980,8 +1083,7 @@ fn forwarding_routers(
     let forwarded: std::collections::BTreeSet<&str> =
         f.tls.iter().map(|t| t.hostname.as_str()).collect();
     let mut local: Vec<String> = spec
-        .routes
-        .iter()
+        .all_routes()
         .flat_map(HttpRoute::tls_names)
         .filter(|n| !forwarded.contains(n.as_str()))
         .collect();
@@ -1015,7 +1117,7 @@ fn forwarding_routers(
         }
         tcp_routers.insert(
             format!("x-{}", tag(&[&t.hostname])),
-            json!({"entryPoints": ["websecure"], "rule": r, "priority": prio,
+            json!({"entryPoints": tcp_eps, "rule": r, "priority": prio,
                    "service": svc, "tls": {"passthrough": true}}),
         );
     }
@@ -1049,7 +1151,7 @@ fn forwarding_routers(
         if h.https_redirect {
             routers.insert(
                 name,
-                json!({"entryPoints": ["web"],
+                json!({"entryPoints": web_eps,
                        "rule": route_rule(&h.hostname, &h.customer_hosts, &h.path_prefix),
                        "priority": prio, "middlewares": [HTTPS_REDIRECT],
                        "service": "noop@internal"}),
@@ -1062,11 +1164,11 @@ fn forwarding_routers(
         if let Some(crule) = cf_rule(h) {
             routers.insert(
                 format!("{name}-cf"),
-                json!({"entryPoints": ["web"], "rule": crule, "priority": prio,
+                json!({"entryPoints": web_eps, "rule": crule, "priority": prio,
                        "middlewares": [CLOUDFLARE_SANITIZE], "service": svc}),
             );
         }
-        let mut r = json!({"entryPoints": ["web"], "rule": fwd_rule(h), "priority": prio,
+        let mut r = json!({"entryPoints": web_eps, "rule": fwd_rule(h), "priority": prio,
                            "service": svc});
         if !direct_mw.is_empty() {
             r["middlewares"] = json!(direct_mw);
@@ -1082,12 +1184,12 @@ fn forwarding_routers(
         if let Some(crule) = cf_rule(h) {
             routers.insert(
                 format!("{name}-cf"),
-                json!({"entryPoints": ["websecure", MESH_WEBSECURE], "rule": crule,
+                json!({"entryPoints": relay_eps, "rule": crule,
                        "priority": prio, "middlewares": [CLOUDFLARE_SANITIZE],
                        "service": svc, "tls": {}}),
             );
         }
-        let mut r = json!({"entryPoints": ["websecure", MESH_WEBSECURE], "rule": fwd_rule(h),
+        let mut r = json!({"entryPoints": relay_eps, "rule": fwd_rule(h),
                            "priority": prio, "service": svc, "tls": {}});
         if !direct_mw.is_empty() {
             r["middlewares"] = json!(direct_mw);
@@ -1110,7 +1212,7 @@ fn forwarding_routers(
                 .join(" || ");
             tcp_routers.insert(
                 PANEL_FORWARD.into(),
-                json!({"entryPoints": ["websecure"], "rule": r, "priority": TCP_PRIORITY_PANEL,
+                json!({"entryPoints": tcp_eps, "rule": r, "priority": TCP_PRIORITY_PANEL,
                        "service": PANEL_FORWARD, "tls": {"passthrough": true}}),
             );
             tcp_services.insert(
@@ -1178,6 +1280,9 @@ pub fn backend_url(backend: &str, port: u16, up: Upstream) -> String {
 
 /// Router and service of the control-plane names on an edge that owns 443.
 pub const EDGE_CP_PASSTHROUGH: &str = "kubeify-control-plane-tls";
+/// Router of the agents' SNI names (`*.kubeify.internal`) on an edge's
+/// Tailscale entrypoint (decision n94).
+pub const EDGE_CP_AGENTS: &str = "kubeify-control-plane-agents";
 
 /// TCP section of an edge on a control-plane host whose installer Traefik
 /// does not publish `websecure` (`--join-port 0` or another join port), so
@@ -1187,17 +1292,19 @@ pub const EDGE_CP_PASSTHROUGH: &str = "kubeify-control-plane-tls";
 /// entrypoint `upstream` on the stack network, which holds their routers
 /// and certificates. `proxy`: send PROXY protocol v2 so the installer
 /// Traefik (which trusts it from the stack's edge network) sees the client
-/// address. `None` when there is nothing to pass through.
+/// address. `agents`: the entrypoints that also pass the agents' own names
+/// (`*.kubeify.internal`: join, control, relay) through, for a host whose
+/// installer Traefik answers them on 443: on the tailnet address,
+/// `tailscale serve` sends that port to the edge instead (decision n94).
+/// `None` when there is nothing to pass through.
 #[must_use]
 pub fn edge_control_plane_passthrough(
     cp: &ControlPlaneRouting,
     upstream: &str,
     proxy: bool,
     entrypoints: &[&str],
+    agents: &[&str],
 ) -> Option<Value> {
-    if entrypoints.is_empty() {
-        return None;
-    }
     let mut names: Vec<&String> = cp
         .panel_domain
         .iter()
@@ -1206,21 +1313,34 @@ pub fn edge_control_plane_passthrough(
         .collect();
     names.sort();
     names.dedup();
-    if names.is_empty() {
+    let mut routers = Map::new();
+    let mut add = |name: &str, eps: &[&str], rule: String| {
+        routers.insert(
+            name.to_owned(),
+            json!({"entryPoints": eps, "rule": rule, "priority": TCP_PRIORITY_PANEL,
+                   "service": EDGE_CP_PASSTHROUGH, "tls": {"passthrough": true}}),
+        );
+    };
+    if !names.is_empty() && !entrypoints.is_empty() {
+        let rule = names
+            .iter()
+            .map(|n| format!("HostSNI(`{n}`)"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        add(EDGE_CP_PASSTHROUGH, entrypoints, rule);
+    }
+    if !agents.is_empty() {
+        add(
+            EDGE_CP_AGENTS,
+            agents,
+            "HostSNIRegexp(`^.+\\.kubeify\\.internal$`)".to_owned(),
+        );
+    }
+    if routers.is_empty() {
         return None;
     }
-    let rule = names
-        .iter()
-        .map(|n| format!("HostSNI(`{n}`)"))
-        .collect::<Vec<_>>()
-        .join(" || ");
     let mut lb = json!({"servers": [{"address": upstream}]});
-    let mut tcp = json!({
-        "routers": {EDGE_CP_PASSTHROUGH: {"entryPoints": entrypoints, "rule": rule,
-                                          "priority": TCP_PRIORITY_PANEL,
-                                          "service": EDGE_CP_PASSTHROUGH,
-                                          "tls": {"passthrough": true}}},
-    });
+    let mut tcp = json!({ "routers": routers });
     if proxy {
         lb["serversTransport"] = json!("kubeify-control-plane-proxy");
         tcp["serversTransports"] =
@@ -1370,7 +1490,8 @@ pub const NOT_FOUND_RULE: &str = "PathPrefix(`/`) && !HostRegexp(`^[0-9.]+$|:`)"
 
 /// The catch-all of an edge (decision n65): unknown host names on `web`
 /// and `websecure` (and, with `mesh`, `meshweb`/`meshsecure`, where a peer
-/// may still forward a name this server stopped serving) go to the agent's
+/// may still forward a name this server stopped serving, and with `tail`
+/// the Tailscale entrypoints, n94) go to the agent's
 /// responder at `upstream` (`127.0.0.1:9181` in production), which answers
 /// 404 with a small page. Lowest priority, so it never shadows a route,
 /// the ACME challenge route, a redirect or a forward; TCP routers (TLS
@@ -1378,12 +1499,16 @@ pub const NOT_FOUND_RULE: &str = "PathPrefix(`/`) && !HostRegexp(`^[0-9.]+$|:`)"
 /// matched before any HTTP router anyway. HTTPS for a name without a
 /// certificate here is served with Traefik's default certificate.
 #[must_use]
-pub fn not_found_routing(upstream: &str, mesh: bool) -> Value {
-    let (web, tls): (Vec<&str>, Vec<&str>) = if mesh {
+pub fn not_found_routing(upstream: &str, mesh: bool, tail: bool) -> Value {
+    let (mut web, mut tls): (Vec<&str>, Vec<&str>) = if mesh {
         (vec!["web", MESH_WEB], vec!["websecure", MESH_WEBSECURE])
     } else {
         (vec!["web"], vec!["websecure"])
     };
+    if tail {
+        web.push(TAIL_WEB);
+        tls.push(TAIL_WEBSECURE);
+    }
     json!({"http": {
         "routers": {
             format!("{NOT_FOUND}-web"): {"entryPoints": web, "rule": NOT_FOUND_RULE,
@@ -1841,8 +1966,9 @@ mod tests {
             bootstrap_disabled: false,
             keep_sni: vec!["kubeify.example.com".into(), "panel.example.com".into()],
         };
-        let t = edge_control_plane_passthrough(&cp, "kubeify-traefik:443", true, &["websecure"])
-            .unwrap();
+        let t =
+            edge_control_plane_passthrough(&cp, "kubeify-traefik:443", true, &["websecure"], &[])
+                .unwrap();
         let r = &t["routers"][EDGE_CP_PASSTHROUGH];
         assert_eq!(
             r["rule"],
@@ -1858,7 +1984,7 @@ mod tests {
             2
         );
         let plain =
-            edge_control_plane_passthrough(&cp, "kubeify-traefik:443", false, &["websecure"])
+            edge_control_plane_passthrough(&cp, "kubeify-traefik:443", false, &["websecure"], &[])
                 .unwrap();
         assert!(plain.get("serversTransports").is_none());
         assert!(
@@ -1871,9 +1997,35 @@ mod tests {
                 &ControlPlaneRouting::default(),
                 "x:443",
                 true,
-                &["websecure"]
+                &["websecure"],
+                &[],
             )
             .is_none()
+        );
+        // The tailnet address of a host whose installer Traefik owns 443
+        // (n94): the agents' names pass too, on the Tailscale entrypoint
+        // only; without panel names there is still that router.
+        let t = edge_control_plane_passthrough(
+            &ControlPlaneRouting::default(),
+            "x:443",
+            true,
+            &[TAIL_WEBSECURE],
+            &[TAIL_WEBSECURE],
+        )
+        .unwrap();
+        let routers = t["routers"].as_object().unwrap();
+        assert_eq!(routers.len(), 1);
+        assert_eq!(
+            routers[EDGE_CP_AGENTS]["rule"],
+            "HostSNIRegexp(`^.+\\.kubeify\\.internal$`)"
+        );
+        assert_eq!(
+            routers[EDGE_CP_AGENTS]["entryPoints"],
+            json!([TAIL_WEBSECURE])
+        );
+        assert_eq!(
+            t["services"][EDGE_CP_PASSTHROUGH]["loadBalancer"]["servers"][0]["address"],
+            "x:443"
         );
     }
 
@@ -2242,7 +2394,7 @@ mod tests {
     }
     #[test]
     fn the_not_found_catch_all_is_the_lowest_router() {
-        let c = not_found_routing(NOT_FOUND_ADDR, false);
+        let c = not_found_routing(NOT_FOUND_ADDR, false, false);
         let r = &c["http"]["routers"];
         assert_eq!(r["kubeify-not-found-web"]["entryPoints"], json!(["web"]));
         assert_eq!(
@@ -2271,7 +2423,7 @@ mod tests {
         const { assert!(PRIORITY_NOT_FOUND < PRIORITY_WILDCARD) };
         const { assert!(PRIORITY_NOT_FOUND > 0, "0 means the rule's length") };
         // Peers forwarding a name this server no longer serves get the page.
-        let m = not_found_routing("10.0.0.1:9181", true);
+        let m = not_found_routing("10.0.0.1:9181", true, false);
         assert_eq!(
             m["http"]["routers"]["kubeify-not-found-web"]["entryPoints"],
             json!(["web", MESH_WEB])
@@ -2793,5 +2945,139 @@ mod tests {
                 .keys()
                 .any(|k| k.ends_with("-origin-check"))
         );
+    }
+
+    fn private(routes: Vec<HttpRoute>) -> crate::routing::model::TailscaleIngress {
+        crate::routing::model::TailscaleIngress {
+            routes,
+            clients: crate::routing::model::TAILNET_RANGES
+                .iter()
+                .map(|r| (*r).to_owned())
+                .collect(),
+        }
+    }
+
+    /// Decision n94: a Tailscale-only route's routers exist on the
+    /// Tailscale entrypoints only and ask for a tailnet address, whatever
+    /// else the document has; nothing about it reaches a forward.
+    #[test]
+    fn tailscale_only_routes_never_reach_another_entrypoint() {
+        use crate::routing::model::HttpForward;
+        let mut plain_http = route("priv-1", "wiki.example.com", "/docs");
+        plain_http.https_redirect = false;
+        plain_http.www_redirect = WwwRedirect::WwwToApex;
+        plain_http.ip_allowlist = vec!["100.64.0.9/32".into()];
+        let mut spec = mesh_spec(vec![
+            route("pub-1", "app.example.com", "/"),
+            route("pub-2", "*.example.com", "/"),
+        ]);
+        spec.tailscale = Some(private(vec![
+            plain_http,
+            route("priv-2", "*.int.example.com", "/"),
+        ]));
+        spec.acme = AcmeTarget::Mesh {
+            urls: vec!["http://10.0.0.1:8445".into()],
+        };
+        spec.cloudflare = Some(crate::routing::origin::CloudflareOrigin {
+            ranges: vec!["173.245.48.0/20".into(), "2400:cb00::/32".into()],
+            ..crate::routing::origin::CloudflareOrigin::default()
+        });
+        spec.forwarding.http.push(HttpForward {
+            hostname: "other.example.com".into(),
+            path_prefix: "/".into(),
+            https_redirect: false,
+            peer: "srv-a".into(),
+            restricted: false,
+            customer_hosts: Vec::new(),
+        });
+        assert_eq!(spec.validate(), Ok(()));
+        let internal = vec!["172.18.0.0/16".to_owned()];
+        let c = edge_routing_guarded(&spec, None, &internal);
+        let routers = c["http"]["routers"].as_object().unwrap();
+        let mut found = 0;
+        for (name, r) in routers {
+            let rule = r["rule"].as_str().unwrap();
+            let eps: Vec<&str> = r["entryPoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e.as_str().unwrap())
+                .collect();
+            if rule.contains("wiki.example.com") || rule.contains("int\\.example") {
+                found += 1;
+                assert!(
+                    eps == [TAIL_WEB] || eps == [TAIL_WEBSECURE],
+                    "{name}: {eps:?}"
+                );
+                assert!(rule.contains("&& (ClientIP(`100.64.0.0/10`)"), "{rule}");
+                assert!(rule.contains("ClientIP(`fd7a:115c:a1e0::/48`)"), "{rule}");
+                assert!(rule.contains("!(ClientIP(`172.18.0.0/16`))"), "{rule}");
+            } else {
+                // Everything public answers on the tailnet address too.
+                assert!(
+                    eps.contains(&TAIL_WEB) || eps.contains(&TAIL_WEBSECURE) || eps == [MESH_WEB],
+                    "{name}: {eps:?}"
+                );
+            }
+        }
+        // Two routes with two routers each, and one www alias.
+        assert_eq!(found, 6);
+        assert_eq!(
+            routers["t-priv1-web"]["middlewares"],
+            json!(["d-priv1-allow"])
+        );
+        let tcp = c["tcp"].to_string();
+        assert!(!tcp.contains("int.example"), "{tcp}");
+        // Without a usable range nothing private is rendered.
+        if let Some(t) = spec.tailscale.as_mut() {
+            t.clients = vec!["bad`)".into()];
+        }
+        assert!(spec.validate().is_err());
+        let c = edge_routing(&spec, None).to_string();
+        assert!(!c.contains("wiki.example.com"), "{c}");
+    }
+
+    /// A wildcard another server owns must not swallow a private name on
+    /// the Tailscale entrypoint (TCP routers are matched first).
+    #[test]
+    fn a_forwarded_wildcard_leaves_private_names_alone() {
+        use crate::routing::model::TlsForward;
+        let mut spec = mesh_spec(Vec::new());
+        spec.forwarding.tls = vec![TlsForward {
+            hostname: "*.example.com".into(),
+            peer: "srv-a".into(),
+            restricted: false,
+        }];
+        spec.tailscale = Some(private(vec![route("p", "wiki.example.com", "/")]));
+        let c = edge_routing(&spec, None);
+        let r = c["tcp"]["routers"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|r| r["rule"].as_str().unwrap().contains("HostSNIRegexp"))
+            .unwrap();
+        assert!(
+            r["rule"]
+                .as_str()
+                .unwrap()
+                .contains("!HostSNI(`wiki.example.com`)"),
+            "{r}"
+        );
+        assert_eq!(r["entryPoints"], json!(["websecure", TAIL_WEBSECURE]));
+    }
+
+    /// Without the section the rendered configuration names no Tailscale
+    /// entrypoint (the edge has none).
+    #[test]
+    fn without_the_section_nothing_names_the_tailscale_entrypoints() {
+        let spec = mesh_spec(vec![route("a", "app.example.com", "/")]);
+        assert!(!edge_routing(&spec, None).to_string().contains("tail"));
+        assert!(
+            !not_found_routing(NOT_FOUND_ADDR, true, false)
+                .to_string()
+                .contains("tail")
+        );
+        let with = not_found_routing(NOT_FOUND_ADDR, false, true).to_string();
+        assert!(with.contains(TAIL_WEB) && with.contains(TAIL_WEBSECURE));
     }
 }

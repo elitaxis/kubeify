@@ -139,7 +139,7 @@ const COMMON: &[(&str, &str, &str)] = &[
     (
         "create_domain",
         "createDomain",
-        "Route a domain name to a resource.",
+        "Route a domain name to a resource. access: tailscale serves it only to devices on the server's tailnet.",
     ),
     (
         "list_databases",

@@ -2874,6 +2874,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ipnet",
  "k8s-openapi",
  "kube",
  "kubeify-backup",

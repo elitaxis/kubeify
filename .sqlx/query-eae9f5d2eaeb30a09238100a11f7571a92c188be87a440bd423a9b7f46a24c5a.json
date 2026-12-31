@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE servers SET declared_gone_at = now(), declared_gone_reason = $2,\n                  declared_gone_by = $3, updated_at = now()\n           WHERE id = $1 AND is_control_plane AND removed_at IS NULL AND status <> 'online'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eae9f5d2eaeb30a09238100a11f7571a92c188be87a440bd423a9b7f46a24c5a"
+}

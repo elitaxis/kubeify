@@ -58,20 +58,17 @@
   background: var(--color-bg-sunken);
 }
 
+/* The cube has room around it in its viewBox: at 28px it draws about 24 wide and 25 high. */
 .mark {
   display: inline-grid;
   flex: none;
-  place-items: center;
-  width: 1.5rem;
-  height: 1.5rem;
-  border-radius: 0;
-  background: var(--color-ink);
-  color: var(--color-ink-text);
+  width: 1.75rem;
+  height: 1.75rem;
 }
 
 .mark svg {
-  width: 0.8125rem;
-  height: 0.8125rem;
+  width: 100%;
+  height: 100%;
 }
 
 .brand {
@@ -785,6 +782,7 @@ button.accountButton:hover,
     width: var(--control-height);
     height: var(--control-height);
     margin-left: calc(var(--space-2) * -1);
+    color: var(--color-text);
   }
 
   .phoneAccount {

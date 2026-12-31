@@ -132,6 +132,13 @@ async fn enqueue(
                 l.holder, l.expires_at
             )));
         }
+        // Under the lock that making something Tailscale only takes
+        // (`tailscale::check_no_replacement`): none slips in after the check.
+        if run.kind == "rollback"
+            && let Some(why) = crate::tailscale::refuses_rollback(&mut tx, run.to_version).await?
+        {
+            return Err(Error::PreconditionFailed(why));
+        }
     }
     if !db::insert_run(&mut tx, run).await? {
         let active = db::active_run(&mut *tx).await?;
@@ -237,6 +244,10 @@ pub async fn rollback_target(state: &AppState) -> Result<Result<String, String>,
             "Version {} changed the database at {at}. It no longer supports version {}, so you can’t roll back. Restore a backup of Kubeify instead.",
             last.to_version, last.from_version
         )));
+    }
+    let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
+    if let Some(why) = crate::tailscale::refuses_rollback(&mut conn, &last.from_version).await? {
+        return Ok(Err(why));
     }
     Ok(Ok(last.from_version))
 }
@@ -984,7 +995,8 @@ pub fn ignored_hosts(run: &db::Run) -> Vec<IgnoredHost> {
 /// see [`contract_instances`]) on another release, and
 /// any control-plane host whose agent (replaced with the control plane by
 /// a host update) reports another release, unless an admin declared it
-/// gone (`ignored`).
+/// gone (`Server::gone`, until it reports in again; `ignored`: on the run,
+/// by a release that records it nowhere else).
 #[must_use]
 pub fn contract_blockers(
     instances: &[db::LiveInstance],
@@ -1000,7 +1012,7 @@ pub fn contract_blockers(
     out.extend(
         servers
             .iter()
-            .filter(|s| s.is_control_plane && s.removed_at.is_none())
+            .filter(|s| s.is_control_plane && s.removed_at.is_none() && !s.gone)
             .filter(|s| s.agent_version != to && !ignored.contains(&s.id.as_uuid()))
             .map(|s| {
                 format!(
@@ -1038,15 +1050,22 @@ async fn contract(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<O
     let deadline = Instant::now() + CONTRACT_WAIT;
     loop {
         let now = db::run(&state.pool, run.id).await?;
+        let instances = contract_instances(&state.pool).await?;
+        let servers = servers_db::list_servers(&state.pool, false).await?;
         let ignored: Vec<Uuid> = now
             .as_ref()
             .map(ignored_hosts)
             .unwrap_or_default()
             .iter()
+            .filter(|h| {
+                // Not one that reported in since.
+                servers.iter().any(|s| {
+                    s.id.as_uuid() == h.server_id
+                        && s.last_seen_at.is_none_or(|t| t.unix_timestamp() <= h.at)
+                })
+            })
             .map(|h| h.server_id)
             .collect();
-        let instances = contract_instances(&state.pool).await?;
-        let servers = servers_db::list_servers(&state.pool, false).await?;
         let blockers = contract_blockers(&instances, &servers, &ignored, &run.to_version);
         if blockers.is_empty() {
             break;
@@ -1056,7 +1075,7 @@ async fn contract(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<O
             return Ok(Outcome::Done(
                 "skipped",
                 format!(
-                    "Kubeify postponed the final database changes. {why}. You can still roll back to {}. The changes will run with the next update once all main Kubeify servers have updated. Remove any permanently retired server or mark it as gone in this update.",
+                    "Kubeify postponed the final database changes. {why}. You can still roll back to {}. The changes will run with the next update once all main Kubeify servers have updated. Mark a main server that is gone for good as gone in its settings (Servers).",
                     run.from_version
                 ),
             ));
@@ -1131,46 +1150,66 @@ async fn contract(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<O
     ))
 }
 
-/// Declares a control-plane host permanently gone for an active update
-/// run's contract step, in `conn`'s transaction (the caller audits it with
-/// the returned metadata). The host must be a control-plane host that is
-/// offline.
-pub async fn ignore_contract_host(
-    state: &AppState,
+/// Declares a control-plane host permanently gone, in `conn`'s transaction
+/// (the caller audits it with the returned metadata): nothing waits for it
+/// any more, neither contract migrations nor Tailscale-only domains (n94),
+/// until its agent reports in again. It must be offline.
+pub async fn declare_host_gone(
     conn: &mut sqlx::PgConnection,
-    run_id: Uuid,
     server: ServerId,
     reason: &str,
     by: Option<Uuid>,
 ) -> Result<serde_json::Value, Error> {
     let reason = reason.trim();
-    if reason.is_empty() || reason.len() > 500 {
+    if reason.is_empty() || reason.chars().count() > 500 {
         return Err(Error::InvalidInput(vec![kubeify_core::FieldError {
             field: "reason".into(),
             code: "required".into(),
             message: "Explain why this server won’t return in 1 to 500 characters.".into(),
         }]));
     }
-    let s = servers_db::get_server(&state.pool, server)
+    let s = servers_db::lock_server(&mut *conn, server)
         .await?
+        .filter(|s| s.removed_at.is_none())
         .ok_or_else(|| Error::NotFound {
             kind: "server",
             id: server.as_uuid().to_string(),
         })?;
     if !s.is_control_plane {
         return Err(Error::PreconditionFailed(
-            "Only main Kubeify servers can delay the final database changes.".into(),
+            "Only a main Kubeify server can be marked as gone. Remove any other server instead."
+                .into(),
         ));
     }
-    if s.status == ServerStatus::Online {
+    if s.status == ServerStatus::Online
+        || !servers_db::declare_gone(&mut *conn, server, reason, by).await?
+    {
         return Err(Error::PreconditionFailed(format!(
-            "{} is online. Let it update instead of marking it as gone.",
+            "{} is online. Update it instead of marking it as gone.",
             s.name
         )));
     }
+    Ok(serde_json::json!({
+        "server_id": server.as_uuid(),
+        "server_name": s.name,
+        "agent_version": s.agent_version,
+        "reason": reason,
+    }))
+}
+
+/// [`declare_host_gone`] for an active update run waiting for its contract
+/// step, recorded on the run too.
+pub async fn ignore_contract_host(
+    conn: &mut sqlx::PgConnection,
+    run_id: Uuid,
+    server: ServerId,
+    reason: &str,
+    by: Option<Uuid>,
+) -> Result<serde_json::Value, Error> {
+    let mut meta = declare_host_gone(&mut *conn, server, reason, by).await?;
     let entry = serde_json::to_value(IgnoredHost {
         server_id: server.as_uuid(),
-        reason: reason.to_owned(),
+        reason: reason.trim().to_owned(),
         by,
         at: OffsetDateTime::now_utc().unix_timestamp(),
     })
@@ -1180,18 +1219,10 @@ pub async fn ignore_contract_host(
             "This update isn’t waiting for final database changes.".into(),
         ));
     }
-    Ok(serde_json::json!({
-        "run_id": run_id,
-        "server_id": server.as_uuid(),
-        "server_name": s.name,
-        "agent_version": s.agent_version,
-        "reason": reason,
-    }))
+    meta["run_id"] = serde_json::json!(run_id);
+    Ok(meta)
 }
 
-// --------------------------------------------------------------- agents
-
-#[allow(clippy::too_many_lines)]
 async fn agents(state: &AppState, run: &db::Run, ctx: &JobContext) -> Result<Outcome, JobError> {
     let to: Version = match run.to_version.parse() {
         Ok(v) => v,

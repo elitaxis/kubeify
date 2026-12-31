@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM control_plane_replacement_lease WHERE reason = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "474c44b39ebebb5f48f5d9e379fef49adc0b9af5714054c861643b2a93ee5ec2"
+}

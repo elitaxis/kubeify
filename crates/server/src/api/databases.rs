@@ -727,6 +727,10 @@ fn exposed_spec(
     Ok(spec)
 }
 
+/// Why a database in a Tailscale-only project cannot be made public.
+const DATABASE_STAYS_PRIVATE: &str =
+    "A database can’t be public here. Connect to it from the project’s own apps.";
+
 /// Applies an exposure change to a database in `conn`'s transaction (the
 /// resource row locked by the caller): the spec, the host port, the
 /// `public` flag and the public connection string. Called with the
@@ -738,6 +742,17 @@ pub(crate) async fn apply_exposure(
     r: &Resource,
     e: deploy_ops::Exposure,
 ) -> Result<(), ApiError> {
+    if e.public {
+        // Checked again here, where it is stored (n94): the project may
+        // have become Tailscale only while the change waited for approval.
+        crate::tailscale::guard(
+            &mut *conn,
+            r.project_id,
+            crate::tailscale::OpeningKind::Database,
+            DATABASE_STAYS_PRIVATE,
+        )
+        .await?;
+    }
     let (s, engine) = dbs::settings(state, r).await?.ok_or_else(|| {
         ApiError::from(CoreError::NotFound {
             kind: "database",
@@ -822,7 +837,7 @@ pub(crate) fn exposure_audit(
     responses(
         (status = 200, description = "Applied (deploying).", body = ExposureResult),
         (status = 403, description = "Missing permissions.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "A deployment is in progress or the port is taken.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "A deployment is in progress, the port is taken, or the project is Tailscale only (`project_tailscale_only`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Missing confirmation.", body = Problem, content_type = "application/problem+json"),
         (status = 412, description = "Refused by a deploy control (`reason`: `frozen`, …); nothing changed.", body = Problem, content_type = "application/problem+json"),
     ),
@@ -837,6 +852,18 @@ pub async fn set_exposure(
     caller.authorize(Permission::DeployCreate, &resource_target(&r))?;
     if req.public {
         check_confirm(req.confirm.as_deref().unwrap_or(""), &r.slug)?;
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        crate::tailscale::guard(
+            &mut conn,
+            r.project_id,
+            crate::tailscale::OpeningKind::Database,
+            DATABASE_STAYS_PRIVATE,
+        )
+        .await?;
     }
     let (s, engine) = dbs::settings(&state, &r).await?.ok_or_else(|| {
         ApiError::from(CoreError::NotFound {

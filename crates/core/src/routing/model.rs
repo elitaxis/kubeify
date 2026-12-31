@@ -17,7 +17,7 @@
 //! every file is escaped once more when it is written
 //! ([`super::traefik::to_file`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,39 @@ impl WwwRedirect {
             "www_to_apex" => Self::WwwToApex,
             "apex_to_www" => Self::ApexToWww,
             _ => Self::None,
+        }
+    }
+}
+
+/// Who can reach a domain (decision n94).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DomainAccess {
+    /// Everyone (the default).
+    #[default]
+    Public,
+    /// Only devices on the server's tailnet.
+    Tailscale,
+}
+
+impl DomainAccess {
+    /// Stored form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Tailscale => "tailscale",
+        }
+    }
+    /// Parses the stored form. Anything that is not `public` is private: a
+    /// value this release does not know never makes a domain public.
+    #[must_use]
+    pub fn parse(s: &str) -> Self {
+        if s == "public" {
+            Self::Public
+        } else {
+            Self::Tailscale
         }
     }
 }
@@ -766,6 +799,63 @@ pub const MESH_WEB_PORT: u16 = 8450;
 /// from other edges with PROXY protocol v2), mesh address only.
 pub const MESH_WEBSECURE_PORT: u16 = 8451;
 
+/// What an agent able to apply a routing document's Tailscale section
+/// announces (decision n94). Earlier agents ignore the section, so its
+/// routes are served nowhere; the control plane leaves it out for them.
+pub const TAILSCALE_INGRESS_CAPABILITY: &str = "routing_tailscale_ingress";
+
+/// Port of the edge's plain-HTTP Tailscale entrypoint (`tailweb`),
+/// published on the host's `127.0.0.1` only: `tailscale serve` forwards the
+/// tailnet address's port 80 there (decision n94).
+pub const TAIL_WEB_PORT: u16 = 8452;
+/// Port of the edge's TLS Tailscale entrypoint (`tailsecure`), `127.0.0.1`
+/// only: `tailscale serve` forwards the tailnet address's port 443 there,
+/// still encrypted, with PROXY protocol v2.
+pub const TAIL_WEBSECURE_PORT: u16 = 8453;
+
+/// The address ranges Tailscale gives its devices (IPv4 out of the CGNAT
+/// range, IPv6 out of its own ULA prefix).
+pub const TAILNET_RANGES: &[&str] = &["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
+
+/// Domains only devices on the server's tailnet reach (decision n94). They
+/// travel apart from [`ServerRouting::routes`], so an agent that does not
+/// know the section never serves them (and never publicly).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleIngress {
+    /// The private routes. They exist on the Tailscale entrypoints only.
+    pub routes: Vec<HttpRoute>,
+    /// Client addresses the private routes answer: the tailnet's ranges.
+    /// Anyone else on those entrypoints (a container next to the edge, a
+    /// Funnel visitor) gets the page of unknown names.
+    pub clients: Vec<String>,
+}
+
+impl TailscaleIngress {
+    fn validate(&self, public: &[HttpRoute]) -> Result<(), String> {
+        for r in &self.routes {
+            r.validate()?;
+            if !r.customer_hosts.is_empty() {
+                return Err(format!(
+                    "route {:?}: a Tailscale-only domain cannot carry customer domains",
+                    r.id
+                ));
+            }
+            if public.iter().any(|p| p.id == r.id) {
+                return Err(format!("route {:?}: both public and Tailscale-only", r.id));
+            }
+        }
+        if self.clients.is_empty()
+            || !self
+                .clients
+                .iter()
+                .all(|c| parse_cidr(c).as_deref() == Some(c.as_str()))
+        {
+            return Err("Check the Tailscale address ranges.".into());
+        }
+        Ok(())
+    }
+}
+
 /// This server's mesh entrypoints: other edges forward the domains this
 /// server owns to `address` (decision n60).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -928,6 +1018,11 @@ pub struct ServerRouting {
     /// as they were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloudflare: Option<super::origin::CloudflareOrigin>,
+    /// Domains only the server's tailnet reaches (decision n94). Left out
+    /// of the JSON when unset, so documents (and their hashes) without one
+    /// stay as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<TailscaleIngress>,
 }
 
 impl ServerRouting {
@@ -935,7 +1030,10 @@ impl ServerRouting {
     /// writes anything): every route, the challenge upstreams and the
     /// control-plane names.
     pub fn validate(&self) -> Result<(), String> {
-        for r in &self.routes {
+        if let Some(t) = &self.tailscale {
+            t.validate(&self.routes)?;
+        }
+        for r in self.all_routes() {
             r.validate()?;
             if let Some(m) = r
                 .middlewares
@@ -986,10 +1084,68 @@ impl ServerRouting {
         Ok(())
     }
 
+    /// The public routes, then the Tailscale-only ones: for what does not
+    /// depend on who may reach them (services, networks, certificates).
+    /// Routers are never rendered from this.
+    pub fn all_routes(&self) -> impl Iterator<Item = &HttpRoute> {
+        self.routes
+            .iter()
+            .chain(self.tailscale.iter().flat_map(|t| &t.routes))
+    }
+
+    /// Every name this document has the server answer on its public
+    /// entrypoints: its public routes (www aliases and customer domains
+    /// included) and what it forwards to other servers.
+    #[must_use]
+    pub fn public_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .routes
+            .iter()
+            .flat_map(|r| r.tls_names().into_iter().chain(r.customer_hosts.clone()))
+            .chain(self.forwarding.tls.iter().map(|t| t.hostname.clone()))
+            .chain(
+                self.forwarding
+                    .http
+                    .iter()
+                    .chain(&self.forwarding.relay)
+                    .flat_map(|h| {
+                        std::iter::once(h.hostname.clone()).chain(h.customer_hosts.clone())
+                    }),
+            )
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Takes out of this document everything public that is Tailscale only
+    /// in `next` (decision n94), by route and by host name: the edge returns
+    /// to an earlier document when `next` cannot be applied, and must not
+    /// put a name back on the internet that was just taken off it. A route
+    /// or forward with any of the names goes as a whole.
+    pub fn withdraw_private(&mut self, next: &Self) {
+        let Some(private) = &next.tailscale else {
+            return;
+        };
+        let ids: BTreeSet<&str> = private.routes.iter().map(|r| r.id.as_str()).collect();
+        let names: BTreeSet<String> = private
+            .routes
+            .iter()
+            .flat_map(HttpRoute::tls_names)
+            .collect();
+        self.routes.retain(|r| {
+            !ids.contains(r.id.as_str()) && !r.tls_names().iter().any(|n| names.contains(n))
+        });
+        let f = &mut self.forwarding;
+        f.tls.retain(|t| !names.contains(&t.hostname));
+        f.http.retain(|h| !names.contains(&h.hostname));
+        f.relay.retain(|h| !names.contains(&h.hostname));
+    }
+
     /// Whether the edge must serve `web`/`websecure` (80/443).
     #[must_use]
     pub fn http_enabled(&self) -> bool {
-        !self.routes.is_empty()
+        self.all_routes().next().is_some()
             || !self.forwarding.is_empty()
             || self
                 .control_plane
@@ -1002,7 +1158,7 @@ impl ServerRouting {
     #[must_use]
     pub fn ports_by_key(&self) -> BTreeMap<String, Vec<(u16, Upstream)>> {
         let mut out: BTreeMap<String, Vec<(u16, Upstream)>> = BTreeMap::new();
-        for r in &self.routes {
+        for r in self.all_routes() {
             let v = out.entry(r.key.clone()).or_default();
             let want = (r.target_port, r.upstream);
             if !v.contains(&want) {
@@ -1019,8 +1175,7 @@ impl ServerRouting {
     #[must_use]
     pub fn tls_names(&self) -> Vec<String> {
         let mut out: Vec<String> = self
-            .routes
-            .iter()
+            .all_routes()
             .flat_map(|r| {
                 std::iter::once(r.hostname.clone()).chain(www_alias(&r.hostname, r.www_redirect))
             })
@@ -1322,5 +1477,114 @@ mod tests {
             cp.keep_sni = vec!["a.example.com`) || HostSNI(`b".into()];
         }
         assert!(ok.validate().is_err());
+    }
+
+    /// Decision n94: documents without the section serialize exactly as
+    /// earlier releases wrote them (their hash, and so their revision, does
+    /// not change), and an earlier agent reads a document with the section
+    /// without its private routes.
+    #[test]
+    fn the_tailscale_section_is_optional_and_apart() {
+        let plain = ServerRouting::default();
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"revision":0,"routes":[],"acme":{"kind":"none"},"control_plane":null,"middlewares":{},"mesh":null,"forwarding":{"peers":[],"tls":[],"http":[],"relay":[],"panel":null}}"#
+        );
+        let clients: Vec<String> = TAILNET_RANGES.iter().map(|r| (*r).to_owned()).collect();
+        let mut doc = ServerRouting {
+            tailscale: Some(TailscaleIngress {
+                routes: vec![http_route()],
+                clients,
+            }),
+            ..ServerRouting::default()
+        };
+        assert_eq!(doc.validate(), Ok(()));
+        assert!(doc.http_enabled());
+        assert_eq!(doc.tls_names(), ["app.example.com"]);
+        assert_eq!(doc.ports_by_key().len(), 1);
+        let v = serde_json::to_value(&doc).unwrap();
+        // What an agent without the field sees: no route at all.
+        assert_eq!(v["routes"], serde_json::json!([]));
+        // The same route in both lists, or a route with customer domains,
+        // is refused.
+        doc.routes = vec![http_route()];
+        assert!(doc.validate().is_err());
+        doc.routes = Vec::new();
+        if let Some(t) = doc.tailscale.as_mut() {
+            t.routes[0].customer_hosts = vec!["shop.customer.net".into()];
+        }
+        assert!(doc.validate().is_err());
+        assert_eq!(DomainAccess::parse("public"), DomainAccess::Public);
+        assert_eq!(DomainAccess::parse("tailscale"), DomainAccess::Tailscale);
+        // An unknown value is private.
+        assert_eq!(DomainAccess::parse("members"), DomainAccess::Tailscale);
+    }
+
+    fn route(id: &str, host: &str, www: WwwRedirect) -> HttpRoute {
+        let mut r: HttpRoute = serde_json::from_value(serde_json::json!({
+            "id": id, "key": "app", "network": "n", "hostname": host, "path_prefix": "/",
+            "strip_prefix": false, "target_port": 80, "https_redirect": true,
+            "www_redirect": "none", "request_headers": {}, "response_headers": {},
+            "basic_auth": [], "ip_allowlist": [], "rate_limit": null,
+        }))
+        .unwrap();
+        r.www_redirect = www;
+        r
+    }
+
+    /// What was public in the document the edge returns to and is Tailscale
+    /// only in the one that failed is in no public part of it any more.
+    #[test]
+    fn a_restored_document_has_no_name_that_became_private() {
+        let http = |host: &str| HttpForward {
+            hostname: host.into(),
+            path_prefix: "/".into(),
+            https_redirect: true,
+            peer: "p".into(),
+            restricted: false,
+            customer_hosts: Vec::new(),
+        };
+        let tls = |host: &str| TlsForward {
+            hostname: host.into(),
+            peer: "p".into(),
+            restricted: false,
+        };
+        let mut old = ServerRouting {
+            routes: vec![
+                route("1", "wiki.example.com", WwwRedirect::WwwToApex),
+                // The same route under its earlier name.
+                route("2", "before.example.com", WwwRedirect::None),
+                // Its www alias is the private name.
+                route("3", "example.com", WwwRedirect::WwwToApex),
+                route("4", "shop.example.com", WwwRedirect::None),
+            ],
+            forwarding: Forwarding {
+                tls: vec![tls("wiki.example.com"), tls("other.example.com")],
+                http: vec![http("www.wiki.example.com"), http("other.example.com")],
+                relay: vec![http("wiki.example.com")],
+                ..Forwarding::default()
+            },
+            ..ServerRouting::default()
+        };
+        let next = ServerRouting {
+            routes: vec![route("4", "shop.example.com", WwwRedirect::None)],
+            tailscale: Some(TailscaleIngress {
+                routes: vec![
+                    route("1", "wiki.example.com", WwwRedirect::WwwToApex),
+                    route("2", "after.example.com", WwwRedirect::None),
+                    route("5", "www.example.com", WwwRedirect::None),
+                ],
+                clients: vec!["100.64.0.0/10".into()],
+            }),
+            ..ServerRouting::default()
+        };
+        let mut same = old.clone();
+        same.withdraw_private(&ServerRouting::default());
+        assert_eq!(same, old, "nothing is private: nothing is taken out");
+        old.withdraw_private(&next);
+        assert_eq!(
+            old.public_names(),
+            ["other.example.com", "shop.example.com"]
+        );
     }
 }

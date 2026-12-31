@@ -243,7 +243,7 @@ pub(super) fn definitions(actor: &Actor) -> Value {
         ),
         function(
             "list_domains",
-            "List visible domains with their resource, generated or custom kind, URL and certificate state. With resource_id, only that resource's domains, also checking where DNS points.",
+            "List visible domains with their resource, generated or custom kind, who can reach them (public or only the tailnet), URL and certificate state. With resource_id, only that resource's domains, also checking where DNS points.",
             json!({"resource_id": id_param("Resource")}),
             &[],
         ),
@@ -1132,6 +1132,7 @@ async fn list_domains(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
             .await
             .map_err(kubeify_db::DbError::from)?;
         crate::routing::domains::with_cloudflare(&mut conn, &mut views).await?;
+        crate::tailscale::with_problems(&mut conn, &mut views).await?;
     }
     let mut items = Vec::new();
     for ((r, _), view) in shown.iter().zip(&views) {
@@ -1151,6 +1152,9 @@ async fn list_domains(c: &Call<'_>, scope: &mut ReadScope, args: Value) -> Answe
                 "www_redirect",
                 "www_alias",
                 "cloudflare_proxy",
+                "effective_access",
+                "access_source",
+                "access_problem",
             ],
         );
         item["resource"] = json!(r.resource_name);

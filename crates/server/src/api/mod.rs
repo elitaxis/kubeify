@@ -372,6 +372,7 @@ fn server_routes() -> OpenApiRouter<AppState> {
             servers::remove_server
         ))
         .routes(routes!(servers::set_server_dedication))
+        .routes(routes!(servers::declare_gone))
         .routes(routes!(
             github_runners::get_server_github_runners,
             github_runners::set_server_github_runners

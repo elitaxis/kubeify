@@ -5424,3 +5424,117 @@ Approved by the project owner on 2026-12-01, before Phase 0.
     return to is kept, and so is what the browser remembers for everyone who
     uses it (organization, recent commands, panel sizes). The same person
     signing in again keeps the page.
+
+- <a id="n94"></a>**2026-12-30, spec §6 (routing), beyond the spec: domains
+  and projects behind Tailscale.** A domain is *Public* or *Tailscale only*:
+  only devices on the tailnet of the server that runs the app reach it. A
+  project has the same switch: every domain in it (existing, new, generated,
+  preview) is Tailscale only, and nothing in it can be opened to the internet
+  another way while it is on. It works with every mesh (WireGuard, Tailscale,
+  none). The administrator installs Tailscale and runs `tailscale up`;
+  Kubeify detects it and never asks for credentials.
+  - **How traffic gets in.** `tailscale serve` on the server passes the
+    tailnet address's ports 80 and 443 on as raw TCP, with a PROXY protocol
+    header naming the device (Tailscale 1.92 or newer), to two entrypoints
+    of the edge, `tailweb` (8452) and `tailsecure` (8453), published on
+    `127.0.0.1` only. A private route's routers exist on those two and
+    nowhere else, and also require a tailnet address (`100.64.0.0/10`,
+    `fd7a:115c:a1e0::/48`, `agent.mesh.tailscale_prefixes`) that is not one
+    of the server's own containers. No other server's edge forwards the name
+    ([n60](#n60)). TLS ends at the edge as for every domain.
+  - **Whom the edge believes.** The PROXY header counts only from the
+    gateways of the edge's Docker networks, where connections made on the
+    host itself come from. That list is static configuration, so a running
+    edge keeps its own while it still fits: it is recreated only when Docker
+    moves the published ports to a network that is not in it, or when an
+    address in it could now belong to a container.
+  - **What moves with the ports.** `tailscaled` answers the tailnet
+    address's 80 and 443 before Docker sees them, so everything that
+    answered there also listens on the new entrypoints: public domains,
+    other servers' names, the page of unknown names, the panel, and on a host
+    whose installer Traefik owns 443 the agents' names
+    (`*.kubeify.internal`).
+  - **Fails closed.** Private routes travel in a section of their own
+    (`ServerRouting.tailscale`), only to agents that announce
+    `routing_tailscale_ingress`. An older agent would ignore the section, not
+    serve its routes publicly. Documents without one are unchanged, hash
+    included. Without a working Tailscale the domain is unreachable, with the
+    reason (`access_problem`); it never falls back to public. Nothing can be
+    made Tailscale only while a main server or a recent control-plane
+    instance runs another release, offline ones included, nor while the
+    control plane is being replaced (`tailscale_needs_upgrade`); and it
+    cannot be rolled back to a release that does not know the feature while
+    anything is Tailscale only. Such a release would publish it.
+  - **`tailscale serve` is shared.** Kubeify adds and removes only handlers
+    that lead to its two entrypoints. Another handler on 80 or 443, or Funnel
+    on them, is left alone and reported as `conflict`; a port that is free is
+    still used. With Funnel on, a visitor from the internet has a public
+    address and gets the page of unknown names.
+  - **One access per host name.** Every path of a name has the same access;
+    changing it on one changes the others the caller may manage, else it is
+    refused. All paths of a private name live on one server, because nothing
+    forwards it.
+  - **Not possible:** Kubernetes environments, Cloudflare's proxy, the origin
+    of customer domains ([n79](#n79)), a public database's domain,
+    sslip.io-style names (they lead to the public address).
+  - **The project switch** is refused while something in the project publishes
+    a host port, uses the host network, is a public database, has customer
+    domains or has domains on Kubernetes; the answer lists them. The running
+    release counts too, not only the settings. While it is on, every write
+    and every deploy that would open something is refused, with the compose
+    file as the build read it, and older releases that still published a port.
+    These writes hold the project's row (`FOR SHARE`), the switch locks it
+    (`FOR UPDATE`), so neither misses the other.
+  - **Certificates.** HTTP-01 cannot work. A name uses DNS-01 (its own or a
+    wildcard's) or an uploaded certificate; without either no order is
+    placed and the status says what is missing. Renewals of a certificate
+    issued while the name was public move to DNS-01, and back when it is
+    public again.
+  - **DNS.** Managed Cloudflare records name the server's tailnet addresses,
+    DNS only, and a private name under a wildcard base gets a record of its
+    own. They do not count as revealing the server ([n77](#n77)).
+  - Rejected: **an IP allowlist on 80/443.** `tailscaled` masquerades what
+    Docker then forwards, so the edge sees the bridge's gateway instead of
+    the device, and `100.64.0.0/10` is also ordinary carrier-grade NAT space
+    on public interfaces. **Publishing the edge on the tailnet address:** the
+    same masquerading, and Docker fails to start the edge while Tailscale is
+    down. **`tailscale serve` in HTTPS mode:** it serves the machine's
+    `*.ts.net` name only. **Tailscale inside the edge container:** another
+    device per server, with a key Kubeify would have to hold. **Joining the
+    tailnet for the user:** Kubeify would need their credentials.
+  - **Limits.** The first private domain on a server and removing the last
+    one recreate its edge once (about a second, as in [n60](#n60)). The edge
+    still opens 80 and 443 publicly on a server that has private domains only;
+    they answer the page of unknown names. A public certificate's name is
+    published in Certificate Transparency logs, and the edge shows a private
+    name's certificate to anyone who asks for the name on the public port. A
+    public wildcard domain that covers a private name answers for it on the
+    public ports, with the wildcard's own app. Who is on the tailnet, and
+    which device may open port 443 of the server, is Tailscale's access
+    control, not Kubeify's.
+  - Council review (2026-12-30, two reviewers): before it, a main server that
+    was off during the update, or a rollback, could bring an old release back
+    that published private names. A change the edge could not apply put the
+    name back on the public ports with the document it returned to, and
+    nothing said so: private names are now taken out of that document, and
+    `access_problem` is `not_applied` until every server that answered the
+    name confirmed one without it (`server_routing.public_names`). An app
+    being stopped or deleted, and a database being closed, stopped counting
+    for the project switch before the server had done it. Removing a server
+    could race the reconciler, which then put its `tailscale serve` handlers
+    back. Certificates moved to DNS-01 stayed there when their name was
+    public again and could not renew without a DNS provider. A busy 8453 kept
+    private names down after it was free, and a daemon older than its
+    package, or one that dropped the PROXY setting, counted as ready.
+  - Council review, round 2 (2026-12-30): a main server that burned down kept
+    the feature refused for ever, since it can neither update nor be removed.
+    An admin can declare it gone, during an update or at any time
+    (`servers.gone`, until it reports in again). Should it come back on an
+    old release all the same, or a rollback be forced, a trigger on
+    `server_routing` refuses its documents while anything is Tailscale only:
+    a released version cannot be changed, but everything it pushes is stored
+    first. The price: it changes no domain at all then. A teardown that never
+    finished blocked the project switch; housekeeping now queues it again
+    when the server is back. An update without a lease (`--force`) is covered
+    by one the new release takes before it starts. After `network down` a
+    server no longer counts as ready.

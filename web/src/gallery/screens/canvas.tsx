@@ -35,12 +35,13 @@ import styles from "@/features/canvas/canvas.module.css"
 function sampleNodes(now: number, deploying: boolean): CanvasNode[] {
   const base = (id: string, kind: CanvasNode["kind"], kindLabel: string, meta: string, ago: string, tone: CanvasNode["tone"], status: string): CanvasNode => ({ id, slug: id, name: id, kind, kindLabel, meta, ago, tone, status })
   return [
-    base("web", "app", "App", "web:2.8.0", "3 hours ago", "success", "Running, 2 of 2 healthy"),
+    { ...base("web", "app", "App", "web:2.8.0", "3 hours ago", "success", "Running, 2 of 2 healthy"), address: { kind: "public", host: "larchwood.example" } },
     {
       ...base("api", "app", "App", "api:4.12.1", "42 minutes ago", "success", "Running, 3 of 3 healthy"),
+      address: { kind: "tailscale", host: "api.larchwood.example" },
       ...(deploying ? { progress: { number: 1483, stage: 1, done: [true, false, false, false, false], startedAt: now - 72_000 } } : { pending: { age: "7 min" } }),
     },
-    base("worker", "app", "App", "worker:4.12.1", "42 minutes ago", "warning", "Degraded, 1 of 2 healthy"),
+    { ...base("worker", "app", "App", "worker:4.12.1", "42 minutes ago", "warning", "Degraded, 1 of 2 healthy"), address: { kind: "private" } },
     base("postgres", "database", "Database", "postgres:17.2", "14 days ago", "success", "Running, main copy + 1 standby"),
     base("nightly-report", "cron", "Scheduled job", "report:1.4.0", "9 hours ago", "idle", "Idle, next run 02:00 UTC"),
   ]

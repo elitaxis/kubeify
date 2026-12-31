@@ -71,6 +71,11 @@ pub struct HostStatus {
     pub active_run: Option<String>,
     /// Who holds the control-plane replacement lease, if anyone.
     pub replacement_lease: Option<String>,
+    /// Something is Tailscale only (decision n94): why a release that does
+    /// not know it cannot be rolled back to ("doesn’t know …").
+    pub tailscale_only: Option<String>,
+    /// The releases that ran here and know Tailscale-only domains.
+    pub tailscale_releases: Vec<String>,
 }
 
 /// `kubeify-server update status`.
@@ -88,7 +93,7 @@ pub async fn status(pool: &PgPool) -> Result<HostStatus, Error> {
     let servers = servers_db::list_servers(pool, false).await?;
     let agents = servers
         .iter()
-        .filter(|s| s.is_control_plane)
+        .filter(|s| s.is_control_plane && !s.gone)
         .map(|s| AgentRow {
             id: s.id.to_string(),
             version: s.agent_version.clone(),
@@ -97,7 +102,7 @@ pub async fn status(pool: &PgPool) -> Result<HostStatus, Error> {
         .collect();
     let control_plane_hosts = servers
         .iter()
-        .filter(|s| s.is_control_plane && s.removed_at.is_none())
+        .filter(|s| s.is_control_plane && s.removed_at.is_none() && !s.gone)
         .count();
     let contract_blockers = super::run::contract_blockers(
         &super::run::contract_instances(pool).await?,
@@ -130,6 +135,15 @@ pub async fn status(pool: &PgPool) -> Result<HostStatus, Error> {
         control_plane_hosts,
         active_run,
         replacement_lease,
+        tailscale_only: crate::tailscale::blocks_rollback(
+            &mut *pool.acquire().await.map_err(kubeify_db::DbError::from)?,
+        )
+        .await?,
+        tailscale_releases: servers_db::releases_with(
+            pool,
+            crate::tailscale::CONTROL_PLANE_FEATURE,
+        )
+        .await?,
     })
 }
 
@@ -172,7 +186,7 @@ pub async fn acquire_lease(
         let hosts = servers_db::list_servers(&mut *tx, false)
             .await?
             .iter()
-            .filter(|s| s.is_control_plane && s.removed_at.is_none())
+            .filter(|s| s.is_control_plane && s.removed_at.is_none() && !s.gone)
             .count();
         let since = OffsetDateTime::now_utc() - time::Duration::seconds(30);
         let live = db::live_instances(&mut *tx, since).await?.len();
@@ -211,6 +225,35 @@ pub async fn acquire_lease(
     Ok(serde_json::json!({ "acquired": true }))
 }
 
+/// Whether the control plane's hosts are being replaced: by an update or
+/// rollback run (not in its last step, the other servers' agents), or under
+/// a lease. None starts before the caller's transaction ends.
+pub async fn replacing(conn: &mut sqlx::PgConnection) -> Result<bool, kubeify_db::DbError> {
+    db::lock_replacement(&mut *conn).await?;
+    let run = db::active_run(&mut *conn).await?.is_some_and(|r| {
+        r.kind != "agents"
+            && r.current_step.as_deref() != Some(kubeify_release::update::Step::Agents.key())
+    });
+    Ok(run || db::replacement_lease(&mut *conn).await?.is_some())
+}
+
+/// `kubeify-server update lease reserve`: the new release, right before it
+/// replaces the old one, when that one could not be asked for a lease
+/// (`kubeify update --force`, or a server too old to give one). While it is
+/// held nothing can become Tailscale only (n94), so an update that fails its
+/// checks finds nothing the old release would open to the internet. A lease
+/// or an update run that is there already does the same: nothing changes.
+/// Given back by [`record_cli_update`], once the update is confirmed.
+pub async fn reserve_lease(pool: &PgPool, holder: &str) -> Result<serde_json::Value, Error> {
+    let mut tx = pool.begin().await.map_err(kubeify_db::DbError::from)?;
+    let held = replacing(&mut tx).await?;
+    if !held {
+        db::reserve_replacement(&mut tx, holder.trim(), LEASE_TTL_SECS).await?;
+    }
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    Ok(serde_json::json!({ "reserved": !held }))
+}
+
 /// `kubeify-server update lease release`.
 pub async fn release_lease(pool: &PgPool, holder: &str) -> Result<serde_json::Value, Error> {
     let released = db::release_replacement_lease(pool, holder.trim()).await?;
@@ -226,6 +269,8 @@ pub async fn record_cli_update(
     manifest_b64: &str,
     signature_b64: &str,
 ) -> Result<serde_json::Value, Error> {
+    // The update passed its checks: no automatic rollback comes any more.
+    db::release_reserved(pool).await?;
     let b64 = base64::engine::general_purpose::STANDARD;
     let bad = |what: &str| {
         Error::InvalidInput(vec![kubeify_core::FieldError {

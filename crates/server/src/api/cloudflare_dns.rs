@@ -428,12 +428,7 @@ pub async fn take_over_domain(
     crate::cloudflare::dns::changed(&state);
     let mut view = crate::routing::domains::DomainView::from(&d);
     crate::routing::domains::with_middlewares(&state.pool, std::slice::from_mut(&mut view)).await?;
-    let mut conn = state
-        .pool
-        .acquire()
-        .await
-        .map_err(kubeify_db::DbError::from)?;
-    crate::routing::domains::with_cloudflare(&mut conn, std::slice::from_mut(&mut view)).await?;
+    super::routing::fill_details(&state, std::slice::from_mut(&mut view)).await?;
     Ok(Json(view))
 }
 
@@ -687,12 +682,7 @@ pub async fn approve_wildcard_rule(
     crate::cloudflare::dns::changed(&state);
     let mut view = crate::routing::domains::DomainView::from(&d);
     crate::routing::domains::with_middlewares(&state.pool, std::slice::from_mut(&mut view)).await?;
-    let mut conn = state
-        .pool
-        .acquire()
-        .await
-        .map_err(kubeify_db::DbError::from)?;
-    crate::routing::domains::with_cloudflare(&mut conn, std::slice::from_mut(&mut view)).await?;
+    super::routing::fill_details(&state, std::slice::from_mut(&mut view)).await?;
     Ok(Json(view))
 }
 
@@ -769,12 +759,7 @@ pub async fn take_over_origin_pull(
     crate::cloudflare::dns::changed(&state);
     let mut view = crate::routing::domains::DomainView::from(&d);
     crate::routing::domains::with_middlewares(&state.pool, std::slice::from_mut(&mut view)).await?;
-    let mut conn = state
-        .pool
-        .acquire()
-        .await
-        .map_err(kubeify_db::DbError::from)?;
-    crate::routing::domains::with_cloudflare(&mut conn, std::slice::from_mut(&mut view)).await?;
+    super::routing::fill_details(&state, std::slice::from_mut(&mut view)).await?;
     Ok(Json(view))
 }
 

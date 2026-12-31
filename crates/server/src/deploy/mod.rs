@@ -317,8 +317,49 @@ pub async fn queue_teardown(
     resource: &Resource,
     remove_volumes: bool,
 ) -> Result<(), DbError> {
+    // Volumes removal happens once (the rows go away afterwards); stopping
+    // may happen again after a restore, so its key changes with the row.
+    let key = if remove_volumes {
+        format!("{}:volumes", resource.id)
+    } else {
+        format!(
+            "{}:{}",
+            resource.id,
+            resource.updated_at.unix_timestamp_nanos()
+        )
+    };
+    enqueue_teardown(state, conn, resource, remove_volumes, &key).await
+}
+
+/// Queues the teardowns of deleted resources that were never recorded as
+/// done ([`kubeify_db::deploy::missing_teardowns`]): what they published may
+/// still answer, and keeps their project from being Tailscale only (n94).
+/// Never more than one at a time for a resource, nor more than one an hour
+/// unless its server reconnected. Returns how many.
+pub async fn requeue_teardowns(state: &AppState) -> Result<usize, DbError> {
+    let mut n = 0;
+    for id in kubeify_db::deploy::missing_teardowns(&state.pool, 50).await? {
+        let mut tx = state.pool.begin().await?;
+        let Some(r) = kubeify_db::deploy::lock_resource(&mut tx, id).await? else {
+            continue;
+        };
+        let key = format!("{id}:again:{}", uuid::Uuid::now_v7());
+        enqueue_teardown(state, &mut tx, &r, false, &key).await?;
+        tx.commit().await?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+async fn enqueue_teardown(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    resource: &Resource,
+    remove_volumes: bool,
+    key: &str,
+) -> Result<(), DbError> {
     let Some(server) = resource.server_id else {
-        return crate::k8s::queue_teardown(state, conn, resource, remove_volumes).await;
+        return crate::k8s::queue_teardown(state, conn, resource, remove_volumes, key).await;
     };
     let job = TeardownJob {
         resource_id: resource.id,
@@ -327,24 +368,13 @@ pub async fn queue_teardown(
         volumes: owned_volumes(resource),
         network: naming::environment_network(resource.environment_id.as_uuid()),
     };
-    // Volumes removal happens once (the rows go away afterwards); stopping
-    // may happen again after a restore, so its key changes with the row.
-    let key = if remove_volumes {
-        format!("teardown:{}:volumes", resource.id)
-    } else {
-        format!(
-            "teardown:{}:{}",
-            resource.id,
-            resource.updated_at.unix_timestamp_nanos()
-        )
-    };
     state
         .queue
         .enqueue_in(
             conn,
             &job,
             EnqueueOptions::new()
-                .idempotency_key(key)
+                .idempotency_key(format!("teardown:{key}"))
                 .fairness_key(crate::jobs::org_key(resource.org_id.as_uuid())),
         )
         .await?;
@@ -574,6 +604,14 @@ pub async fn housekeeping_fast(state: &AppState) -> Result<(), DbError> {
         queue_teardown(state, &mut tx, &full, purging).await?;
         db::set_desired_state(&mut *tx, full.id, "stopped").await?;
         tx.commit().await?;
+    }
+    match requeue_teardowns(state).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            resources = n,
+            "removing deleted resources' containers again"
+        ),
+        Err(e) => tracing::warn!(error = %e, "cannot queue missing teardowns"),
     }
     // Volume file contents left in finished commands (a crash or a dropped
     // request before the API cleared them).

@@ -1020,6 +1020,53 @@ async fn on_edge_status(hub: &AgentHub, server: ServerId, s: &pb::EdgeRoutingSta
     }
 }
 
+/// The agent says what Tailscale can do on its server (decision n94):
+/// recorded, and passed on when it changed (managed DNS records name the
+/// tailnet addresses). The state is taken as the agent's word: it only
+/// explains why a domain cannot be reached and never opens anything.
+async fn on_tailscale_status(hub: &AgentHub, server: ServerId, s: &pb::TailscaleStatus) {
+    let clip = |t: &str, n: usize| -> String { t.chars().take(n).collect() };
+    let state = match s.state.as_str() {
+        k @ ("not_installed" | "logged_out" | "too_old" | "conflict" | "ready") => k,
+        other => {
+            tracing::debug!(server = %server, state = %clip(other, 40), "unknown Tailscale state");
+            return;
+        }
+    };
+    let row = kubeify_db::tailscale::ServerTailscale {
+        server_id: server,
+        state: state.to_owned(),
+        version: clip(&s.version, 64),
+        // They become DNS records: addresses only, and none that is not a
+        // tailnet's.
+        addresses: s
+            .addresses
+            .iter()
+            .filter_map(|a| a.parse::<std::net::IpAddr>().ok())
+            .filter(|a| tailnet_address(hub, *a))
+            .take(8)
+            .map(|a| a.to_string())
+            .collect(),
+        dns_name: clip(&s.dns_name, 253),
+        message: clip(&s.message, 1000),
+    };
+    match kubeify_db::tailscale::put_status(hub.pool(), &row).await {
+        Ok(true) => hub.routing_changed(super::RoutingEvent::Tailscale),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(server = %server, error = %e, "cannot record the Tailscale state"),
+    }
+}
+
+/// Whether `ip` is an address Tailscale (or a Headscale with
+/// `agent.mesh.tailscale_prefixes`) gives its devices.
+fn tailnet_address(hub: &AgentHub, ip: std::net::IpAddr) -> bool {
+    kubeify_core::routing::model::TAILNET_RANGES
+        .iter()
+        .filter_map(|r| r.parse::<ipnet::IpNet>().ok())
+        .chain(hub.config().mesh.tailscale_prefixes.iter().copied())
+        .any(|n| n.contains(&ip))
+}
+
 /// Visitors asked the server for names nothing is linked to: the
 /// certificates leader checks them and orders certificates for the page
 /// they got (decision n92).
@@ -1350,6 +1397,9 @@ async fn run(
                         }
                         Some(Payload::EdgeStatus(s)) => {
                             on_edge_status(&hub, handle.server_id, &s).await;
+                        }
+                        Some(Payload::TailscaleStatus(s)) => {
+                            on_tailscale_status(&hub, handle.server_id, &s).await;
                         }
                         Some(Payload::UnlinkedHosts(u)) => {
                             on_unlinked_hosts(&hub, handle.server_id, &u.hostnames).await;

@@ -336,6 +336,13 @@ pub struct Server {
     pub dedicated_org_id: Option<OrgId>,
     /// What the server is for (apps, or builds only).
     pub purpose: ServerPurpose,
+    /// A main server declared gone for good ([`declare_gone`]) that has not
+    /// reported in since.
+    pub gone: bool,
+    /// When it was last declared gone.
+    pub declared_gone_at: Option<OffsetDateTime>,
+    /// Why.
+    pub declared_gone_reason: String,
 }
 
 struct ServerRow {
@@ -369,6 +376,9 @@ struct ServerRow {
     removed_by: Option<UserId>,
     dedicated_org_id: Option<OrgId>,
     purpose: String,
+    gone: bool,
+    declared_gone_at: Option<OffsetDateTime>,
+    declared_gone_reason: String,
 }
 
 impl TryFrom<ServerRow> for Server {
@@ -405,6 +415,9 @@ impl TryFrom<ServerRow> for Server {
             removed_by: r.removed_by,
             dedicated_org_id: r.dedicated_org_id,
             purpose: parse_purpose(&r.purpose)?,
+            gone: r.gone,
+            declared_gone_at: r.declared_gone_at,
+            declared_gone_reason: r.declared_gone_reason,
         })
     }
 }
@@ -501,7 +514,8 @@ pub async fn get_server<'e>(
            session_id, session_started_at, last_seen_at,
            join_token_id AS "join_token_id: JoinTokenId", created_by AS "created_by: UserId",
            enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId",
-           dedicated_org_id AS "dedicated_org_id: OrgId", purpose FROM servers WHERE id = $1"#,
+           dedicated_org_id AS "dedicated_org_id: OrgId", purpose,
+           gone AS "gone!", declared_gone_at, declared_gone_reason FROM servers WHERE id = $1"#,
         id as ServerId,
     )
     .fetch_optional(e)
@@ -520,7 +534,8 @@ pub async fn lock_server(conn: &mut PgConnection, id: ServerId) -> Result<Option
            session_id, session_started_at, last_seen_at,
            join_token_id AS "join_token_id: JoinTokenId", created_by AS "created_by: UserId",
            enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId",
-           dedicated_org_id AS "dedicated_org_id: OrgId", purpose FROM servers WHERE id = $1 FOR UPDATE"#,
+           dedicated_org_id AS "dedicated_org_id: OrgId", purpose,
+           gone AS "gone!", declared_gone_at, declared_gone_reason FROM servers WHERE id = $1 FOR UPDATE"#,
         id as ServerId,
     )
     .fetch_optional(conn)
@@ -545,7 +560,8 @@ pub async fn share_lock_server(
            session_id, session_started_at, last_seen_at,
            join_token_id AS "join_token_id: JoinTokenId", created_by AS "created_by: UserId",
            enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId",
-           dedicated_org_id AS "dedicated_org_id: OrgId", purpose FROM servers WHERE id = $1 FOR SHARE"#,
+           dedicated_org_id AS "dedicated_org_id: OrgId", purpose,
+           gone AS "gone!", declared_gone_at, declared_gone_reason FROM servers WHERE id = $1 FOR SHARE"#,
         id as ServerId,
     )
     .fetch_optional(conn)
@@ -568,7 +584,8 @@ pub async fn list_servers<'e>(
            session_id, session_started_at, last_seen_at,
            join_token_id AS "join_token_id: JoinTokenId", created_by AS "created_by: UserId",
            enrolled_at, created_at, updated_at, removed_at, removed_by AS "removed_by: UserId",
-           dedicated_org_id AS "dedicated_org_id: OrgId", purpose FROM servers WHERE ($1 OR removed_at IS NULL)
+           dedicated_org_id AS "dedicated_org_id: OrgId", purpose,
+           gone AS "gone!", declared_gone_at, declared_gone_reason FROM servers WHERE ($1 OR removed_at IS NULL)
          ORDER BY is_control_plane DESC, lower(name), id"#,
         include_removed,
     )
@@ -919,6 +936,28 @@ pub async fn open_session(
         previous: ServerStatus::parse(&row.status)?,
         previous_capabilities: row.agent_capabilities,
     }))
+}
+
+/// Declares an offline main server gone for good (`servers.gone`, until its
+/// agent reports in again). False when it is no such server.
+pub async fn declare_gone<'e>(
+    e: impl PgExecutor<'e>,
+    id: ServerId,
+    reason: &str,
+    by: Option<Uuid>,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE servers SET declared_gone_at = now(), declared_gone_reason = $2,
+                  declared_gone_by = $3, updated_at = now()
+           WHERE id = $1 AND is_control_plane AND removed_at IS NULL AND status <> 'online'"#,
+        id as ServerId,
+        reason,
+        by,
+    )
+    .execute(e)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 /// Servers whose agent announced `capability` when it last connected.
@@ -1357,6 +1396,38 @@ pub async fn instance_heartbeat<'e>(
     .execute(e)
     .await?;
     Ok(())
+}
+
+/// Remembers what this release understands (`control_plane_releases`), for
+/// a later rollback to it.
+pub async fn record_release<'e>(
+    e: impl PgExecutor<'e>,
+    version: &str,
+    features: &[&str],
+) -> Result<(), DbError> {
+    let features: Vec<String> = features.iter().map(|f| (*f).to_owned()).collect();
+    sqlx::query!(
+        r#"INSERT INTO control_plane_releases (version, features) VALUES ($1, $2)
+           ON CONFLICT (version) DO UPDATE SET features = EXCLUDED.features, seen_at = now()"#,
+        version,
+        &features,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// The releases that ran here and announced `feature`.
+pub async fn releases_with<'e>(
+    e: impl PgExecutor<'e>,
+    feature: &str,
+) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT version FROM control_plane_releases WHERE $1 = ANY(features) ORDER BY version",
+        feature,
+    )
+    .fetch_all(e)
+    .await?)
 }
 
 /// Live instances (heartbeat at or after `since`) whose release does not

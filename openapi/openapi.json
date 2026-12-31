@@ -4481,7 +4481,7 @@
             }
           },
           "409": {
-            "description": "A deployment is in progress or the port is taken.",
+            "description": "A deployment is in progress, the port is taken, or the project is Tailscale only (`project_tailscale_only`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5574,7 +5574,7 @@
             }
           },
           "422": {
-            "description": "Invalid input.",
+            "description": "Invalid input. On `access`: `tailscale_kubernetes`, `tailscale_database`, `tailscale_customer_domains`, `tailscale_instant_address`, `tailscale_mixed_access`, `tailscale_split_servers`; on `cloudflare_proxy`: `tailscale_only`.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -7246,7 +7246,7 @@
             }
           },
           "409": {
-            "description": "Slug taken, no server available, or a host port conflict.",
+            "description": "Slug taken, no server available, a host port conflict, or it would open a Tailscale-only project to the internet (`project_tailscale_only`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -12183,7 +12183,7 @@
         "tags": [
           "updates"
         ],
-        "summary": "Declares an offline control-plane host permanently gone for an active\nupdate's contract step (`instance:update`; audited with the reason).\nContract migrations otherwise wait until every control-plane host runs\nthe new release; a declared host must not come back on the old release\n(remove it from the pool, or reinstall it).",
+        "summary": "Declares an offline control-plane host permanently gone for an active\nupdate's contract step (`instance:update`; audited with the reason).\nContract migrations otherwise wait until every control-plane host runs\nthe new release; a declared host must not come back on the old release\n(reinstall it first). The same declaration as `POST\n/servers/{id}/declare-gone`, also recorded on the run.",
         "operationId": "ignoreContractHost",
         "parameters": [
           {
@@ -18662,7 +18662,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Updates a project (`project:update`).",
+        "summary": "Updates a project (`project:update`; changing `tailscale_only` also\nneeds `domain:manage`).",
         "operationId": "updateProject",
         "parameters": [
           {
@@ -18698,7 +18698,7 @@
             }
           },
           "403": {
-            "description": "Missing project:update.",
+            "description": "Missing project:update (or domain:manage for `tailscale_only`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -18708,7 +18708,7 @@
             }
           },
           "409": {
-            "description": "Slug taken.",
+            "description": "Slug taken; or `tailscale_only` cannot change: `project_has_public_access` (with `blockers`: `resource_id`, `resource_name`, `kind`, `detail`), `project_shared_names` (with `hostnames`) or `tailscale_needs_upgrade`.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -19542,7 +19542,7 @@
             }
           },
           "409": {
-            "description": "Slug taken, port conflict, or moving a running resource.",
+            "description": "Slug taken, port conflict, moving a running resource, or it would open a Tailscale-only project to the internet (`project_tailscale_only`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -20631,7 +20631,7 @@
             }
           },
           "409": {
-            "description": "Customer domains exist in another zone, the resource cannot have them (database, Kubernetes), or the origin domain's Cloudflare proxy is switched off.",
+            "description": "Customer domains exist in another zone, the resource cannot have them (database, Kubernetes, a Tailscale-only project: `project_tailscale_only`), or the origin domain's Cloudflare proxy is switched off.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -21059,7 +21059,7 @@
             }
           },
           "409": {
-            "description": "The name (and path) is already in use, or it is the panel domain.",
+            "description": "The name (and path) is already in use, it is the panel domain, or a control-plane instance is too old for `access: tailscale` (`tailscale_needs_upgrade`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -21069,7 +21069,7 @@
             }
           },
           "422": {
-            "description": "Invalid input.",
+            "description": "Invalid input. On `access`: `tailscale_kubernetes`, `tailscale_database`, `tailscale_customer_domains`, `tailscale_instant_address`, `tailscale_mixed_access`, `tailscale_split_servers`; on `cloudflare_proxy`: `tailscale_only`.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -21204,7 +21204,7 @@
             }
           },
           "409": {
-            "description": "No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_public_address` (sslip.io-style names, but the resource's server has no usable public IP address), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`.",
+            "description": "No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_public_address` (sslip.io-style names, but the resource's server has no usable public IP address), `no_port`, `not_placed`, `compose`, `kind_not_routed`, `tailscale_instant_address` (a Tailscale-only project and only sslip.io-style names), or `name_taken`.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -25063,7 +25063,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Removes a server from the pool (`instance:servers`): its certificate is\nrevoked immediately (rejected at the next TLS handshake on every\ncontrol-plane instance), a connected agent is told to delete its\nidentity and stop. Type the server's name to confirm. Workloads on the\nserver are not touched. A control-plane host cannot be removed (409,\n`reason: control_plane_server`): every agent reaches the control plane\nthrough it; uninstall the control plane there instead.",
+        "summary": "Removes a server from the pool (`instance:servers`): its certificate is\nrevoked immediately (rejected at the next TLS handshake on every\ncontrol-plane instance), a connected agent is told to delete its\nidentity and stop. Type the server's name to confirm. Workloads on the\nserver are not touched. A control-plane host cannot be removed (409,\n`reason: control_plane_server`): every agent reaches the control plane\nthrough it; uninstall the control plane there instead, or declare one\nthat is gone for good (`POST /servers/{id}/declare-gone`).",
         "operationId": "removeServer",
         "parameters": [
           {
@@ -25237,6 +25237,90 @@
           },
           "503": {
             "description": "The server's agent is not reachable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/declare-gone": {
+      "post": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Declares an offline main server gone for good (`instance:update`;\naudited): Kubeify stops waiting for it. Updates finish without it, and\ndomains can become Tailscale only, which every main server's release has\nto know (n94). It counts again as soon as its agent reports in. A main\nserver cannot be removed, so this is what to do about one that burned\ndown.",
+        "description": "If it comes back on a release that does not know Tailscale-only domains,\nthe database refuses its web traffic settings while there are any, so it\npublishes none of them. Its API and dashboard work, though, and could\nopen a port or a database of a Tailscale-only project: reinstall the\nmachine before starting it again.",
+        "operationId": "declareServerGone",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeclareGoneRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Recorded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Server"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:update.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or removed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Not an offline main server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Reason missing, or the confirmation does not match the name.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -35618,6 +35702,25 @@
         },
         "additionalProperties": false
       },
+      "DeclareGoneRequest": {
+        "type": "object",
+        "description": "Declares a main server gone.",
+        "required": [
+          "confirm",
+          "reason"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "string",
+            "description": "The server's name, typed to confirm."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why it won't return (audited; 1–500 characters)."
+          }
+        },
+        "additionalProperties": false
+      },
       "DedicationRequest": {
         "type": "object",
         "description": "Dedicates a server or cluster to an org, or returns it to the shared\npool.",
@@ -37210,6 +37313,17 @@
           "hostname"
         ],
         "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DomainAccess",
+                "description": "Who it will be for (decision n94): a `tailscale` name is compared\nwith the server's tailnet addresses. Omitted: public, or Tailscale\nonly when the project is."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "hostname": {
             "type": "string",
             "description": "Host name (`app.example.com` or `*.example.com`)."
@@ -37661,6 +37775,40 @@
         },
         "additionalProperties": false
       },
+      "DomainAccess": {
+        "type": "string",
+        "description": "Who can reach a domain (decision n94).",
+        "enum": [
+          "public",
+          "tailscale"
+        ]
+      },
+      "DomainAccessProblem": {
+        "type": "object",
+        "description": "What is wrong with a Tailscale-only domain now: it may still be public\n(`not_applied`), or nobody can reach it (every other code).",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`not_applied`: a server has not confirmed yet that it stopped\nanswering the name on the internet, so the name may still be public.\nIt comes before every other: `tailscale_not_installed`,\n`tailscale_logged_out`, `tailscale_too_old`, `tailscale_conflict`,\n`agent_too_old` or `server_unknown`."
+          },
+          "message": {
+            "type": "string",
+            "description": "What to do, in plain words."
+          }
+        }
+      },
+      "DomainAccessSource": {
+        "type": "string",
+        "description": "Where a domain's effective access comes from.",
+        "enum": [
+          "domain",
+          "project"
+        ]
+      },
       "DomainConfig": {
         "type": "object",
         "description": "The user-editable part of a domain (API input; stored as columns).",
@@ -37761,7 +37909,8 @@
           "compose",
           "generated_available",
           "auto_domains",
-          "route_from_any_server"
+          "route_from_any_server",
+          "tailscale"
         ],
         "properties": {
           "auto_domains": {
@@ -37788,7 +37937,7 @@
               "string",
               "null"
             ],
-            "description": "Why a generated name cannot be made now, when it cannot: the\n`reason` the generate endpoint would answer with (`no_generated_base`,\n`no_public_address`, `no_port`, `not_placed`, `compose`,\n`kind_not_routed`). `null` when `generated_available`."
+            "description": "Why a generated name cannot be made now, when it cannot: the\n`reason` the generate endpoint would answer with (`no_generated_base`,\n`no_public_address`, `no_port`, `not_placed`, `compose`,\n`kind_not_routed`, `tailscale_instant_address`). `null` when\n`generated_available`."
           },
           "ingress_hostname": {
             "type": [
@@ -37820,6 +37969,10 @@
                 "type": "null"
               }
             ]
+          },
+          "tailscale": {
+            "$ref": "#/components/schemas/DomainTailscale",
+            "description": "Tailscale on the resource's server: what a Tailscale-only domain\npoints at (decision n94)."
           }
         }
       },
@@ -37849,6 +38002,17 @@
           {
             "type": "object",
             "properties": {
+              "access": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/DomainAccess",
+                    "description": "Who can reach it (decision n94): `public` (default) or `tailscale`,\nonly devices on the tailnet of the server that runs the app. Omit on\nupdate to keep it. Every path of one host name has the same access:\nchanging it on one changes the others."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "basic_auth": {
                 "type": "array",
                 "items": {
@@ -37883,6 +38047,41 @@
         ],
         "description": "Create or replace a domain."
       },
+      "DomainTailscale": {
+        "type": "object",
+        "description": "Tailscale on the server a resource runs on: what a Tailscale-only domain\nof it points at.",
+        "required": [
+          "state",
+          "addresses"
+        ],
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The server's tailnet addresses (IPv4 first): the DNS records of a\nTailscale-only domain."
+          },
+          "dns_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its MagicDNS name."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What is wrong and what to do, in plain words (null when ready)."
+          },
+          "state": {
+            "$ref": "#/components/schemas/TailscaleState",
+            "description": "Whether the server can answer Tailscale-only domains."
+          }
+        }
+      },
       "DomainView": {
         "type": "object",
         "description": "A domain as the API shows it (no password hashes).",
@@ -37906,10 +38105,32 @@
           "url",
           "cloudflare_proxy",
           "cloudflare",
+          "access",
+          "effective_access",
+          "access_source",
           "created_at",
           "updated_at"
         ],
         "properties": {
+          "access": {
+            "$ref": "#/components/schemas/DomainAccess",
+            "description": "Who can reach it, as chosen on the domain."
+          },
+          "access_problem": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DomainAccessProblem",
+                "description": "Tailscale only: that it may still be public, or why nobody can reach\nit now (null: neither)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "access_source": {
+            "$ref": "#/components/schemas/DomainAccessSource",
+            "description": "Whether that is the domain's own choice or its project's."
+          },
           "basic_auth_users": {
             "type": "array",
             "items": {
@@ -37939,6 +38160,10 @@
             "type": "string",
             "format": "date-time",
             "description": "Created."
+          },
+          "effective_access": {
+            "$ref": "#/components/schemas/DomainAccess",
+            "description": "Who can reach it: Tailscale only when its project is."
           },
           "hostname": {
             "type": "string",
@@ -38427,7 +38652,8 @@
           "hostname",
           "path_prefix",
           "kind",
-          "url"
+          "url",
+          "may_be_public"
         ],
         "properties": {
           "hostname": {
@@ -38442,6 +38668,10 @@
           "kind": {
             "type": "string",
             "description": "`custom`, `generated` or `preview`."
+          },
+          "may_be_public": {
+            "type": "boolean",
+            "description": "Tailscale only, but a server has not confirmed yet that it stopped\nanswering it on the internet (`access_problem: not_applied` of the\ndomain, n94)."
           },
           "path_prefix": {
             "type": "string",
@@ -38458,6 +38688,7 @@
         "description": "How a resource is reachable.",
         "enum": [
           "public-domain",
+          "tailscale-domain",
           "public-port",
           "public-host-network",
           "private"
@@ -46845,6 +47076,7 @@
           "slug",
           "name",
           "description",
+          "tailscale_only",
           "created_at",
           "updated_at"
         ],
@@ -46902,6 +47134,10 @@
                 "type": "null"
               }
             ]
+          },
+          "tailscale_only": {
+            "type": "boolean",
+            "description": "Every domain in it is Tailscale only and nothing in it can be open\nto the internet another way (decision n94)."
           },
           "updated_at": {
             "type": "string",
@@ -48796,7 +49032,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ExposedDomainView",
-                "description": "The name shown as its public address (`public-domain`): its first\nown name, else its generated one, else (when it has only wildcard\nnames) its first wildcard, as `*.example.com`."
+                "description": "The name shown as its address (`public-domain`, `tailscale-domain`;\na public one before a Tailscale-only one): its first\nown name, else its generated one, else (when it has only wildcard\nnames) its first wildcard, as `*.example.com`."
               },
               {
                 "type": "null"
@@ -48805,7 +49041,7 @@
           },
           "kind": {
             "$ref": "#/components/schemas/ExposureKind",
-            "description": "`public-domain` (at `domain`), `public-port` (at the server's\naddress on `ports`), `public-host-network` (on the host's network:\nevery port it listens on) or `private` (only the resources of its\nenvironment reach it)."
+            "description": "`public-domain` (at `domain`), `tailscale-domain` (at `domain`, only\nfor the server's tailnet), `public-port` (at the server's\naddress on `ports`), `public-host-network` (on the host's network:\nevery port it listens on) or `private` (only the resources of its\nenvironment reach it)."
           },
           "ports": {
             "type": "array",
@@ -50793,7 +51029,8 @@
           "arch",
           "enrolled_from",
           "enrolled_at",
-          "build"
+          "build",
+          "tailscale"
         ],
         "properties": {
           "agent_version": {
@@ -50879,6 +51116,17 @@
             "format": "date-time",
             "description": "When the facts were collected."
           },
+          "gone": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ServerGone",
+                "description": "A main server declared gone for good (null: not, or its agent has\nreported in since)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "hostname": {
             "type": "string",
             "description": "Host name reported by the agent."
@@ -50948,6 +51196,10 @@
           "status": {
             "$ref": "#/components/schemas/ServerState",
             "description": "State."
+          },
+          "tailscale": {
+            "$ref": "#/components/schemas/ServerTailscale",
+            "description": "Tailscale on the server: whether it can answer Tailscale-only\ndomains (decision n94)."
           }
         }
       },
@@ -51285,6 +51537,25 @@
             ],
             "format": "date-time",
             "description": "When the agent last reported."
+          }
+        }
+      },
+      "ServerGone": {
+        "type": "object",
+        "description": "A main server's declaration as gone for good.",
+        "required": [
+          "declared_at",
+          "reason"
+        ],
+        "properties": {
+          "declared_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why, as the admin gave it."
           }
         }
       },
@@ -51723,6 +51994,48 @@
           "offline",
           "removed"
         ]
+      },
+      "ServerTailscale": {
+        "type": "object",
+        "description": "Tailscale on a server.",
+        "required": [
+          "state",
+          "addresses"
+        ],
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The server's tailnet addresses (IPv4 first)."
+          },
+          "dns_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its MagicDNS name."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What is wrong and what to do, in plain words (null when ready)."
+          },
+          "state": {
+            "$ref": "#/components/schemas/TailscaleState",
+            "description": "Whether it can answer Tailscale-only domains."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Installed version (null: none, or unknown)."
+          }
+        }
       },
       "ServerUpdates": {
         "type": "object",
@@ -52680,6 +52993,18 @@
             "description": "ACL tags nodes advertise."
           }
         }
+      },
+      "TailscaleState": {
+        "type": "string",
+        "description": "Whether a server can answer Tailscale-only domains.",
+        "enum": [
+          "not_installed",
+          "logged_out",
+          "too_old",
+          "conflict",
+          "ready",
+          "unknown"
+        ]
       },
       "TaintEffect": {
         "type": "string",
@@ -54107,6 +54432,13 @@
               "null"
             ],
             "description": "Slug."
+          },
+          "tailscale_only": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Makes every domain in the project Tailscale only, whatever its own\n`access` says, and keeps everything in it from being opened to the\ninternet another way (decision n94). Needs `domain:manage` too.\nTurning it off gives each domain its own `access` back."
           }
         },
         "additionalProperties": false

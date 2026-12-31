@@ -103,8 +103,8 @@ function Checkbox(props: Omit<CheckboxFieldProps, "checked" | "onCheckedChange">
 }
 
 function Radio(props: Omit<RadioFieldProps, "value" | "onValueChange">) {
-  const { value, change } = useBound<string>()
-  return <RadioField {...props} value={value} onValueChange={change} />
+  const { value, error, change } = useBound<string>()
+  return <RadioField {...props} error={error ?? props.error} value={value} onValueChange={change} />
 }
 
 // The cell and its error around a control of the form's own (a label list, a picker).

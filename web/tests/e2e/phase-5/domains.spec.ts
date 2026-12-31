@@ -69,7 +69,7 @@ test("Domains tab: list, add with options, field errors, edit and remove", async
   await dialog.getByRole("switch", { name: "Remove the prefix" }).click()
   await dialog.getByLabel("Port in the app").click()
   await page.getByRole("option", { name: "9090" }).click()
-  await dialog.getByText("Who can visit", { exact: true }).click()
+  await dialog.getByText("Passwords, IP addresses and limits", { exact: true }).click()
   await dialog.getByLabel("Allowed IP addresses").fill("not-an-address")
   await review(page, "domains-add-dialog", shots)
   await dialog.getByRole("button", { name: "Add domain" }).click()

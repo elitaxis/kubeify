@@ -43,7 +43,7 @@ use kubeify_core::deploy::spec::ResourceSpec;
 use kubeify_core::routing::middleware::MiddlewareConfig;
 use kubeify_core::routing::model::{
     AcmeTarget, Forwarding, MESH_INGRESS_CAPABILITY, MeshIngress, PanelForward, Peer,
-    UpstreamScheme, WwwRedirect, parse_cidr,
+    TAILSCALE_INGRESS_CAPABILITY, TailscaleIngress, UpstreamScheme, WwwRedirect, parse_cidr,
 };
 use kubeify_core::routing::names::{self, Base};
 use kubeify_core::routing::{
@@ -437,8 +437,35 @@ pub async fn document(
             });
         }
     }
-    let middlewares = served.middlewares;
-    let routes: Vec<HttpRoute> = served.routes.into_iter().map(|(_, _, r)| r).collect();
+    let mut middlewares = served.middlewares;
+    // Tailscale-only domains (decision n94) travel in their own section,
+    // which an agent that does not know it ignores; without the capability
+    // they are left out altogether. Never among the public routes.
+    let (private, public): (Vec<_>, Vec<_>) = served
+        .routes
+        .into_iter()
+        .partition(|(_, d, _)| d.tailscale());
+    let routes: Vec<HttpRoute> = public.into_iter().map(|(_, _, r)| r).collect();
+    let mut private: Vec<HttpRoute> = private.into_iter().map(|(_, _, r)| r).collect();
+    if !private.is_empty()
+        && !kubeify_db::servers::with_capability(&mut *conn, TAILSCALE_INGRESS_CAPABILITY)
+            .await?
+            .contains(&server)
+    {
+        tracing::warn!(server = %server, domains = private.len(),
+            "not routing Tailscale-only domains: the server's agent is too old");
+        private.clear();
+    }
+    middlewares.retain(|k, _| {
+        routes
+            .iter()
+            .chain(&private)
+            .any(|r| r.middlewares.contains(k))
+    });
+    let tailscale = (!private.is_empty()).then(|| TailscaleIngress {
+        routes: private,
+        clients: crate::tailscale::clients(state),
+    });
     // Public databases' domains: no HTTP route (the edge forwards their
     // public port as TCP), but a TLS name, so the certificates leader
     // orders and renews their certificate (HTTP-01 reaches the challenge
@@ -502,6 +529,7 @@ pub async fn document(
         mesh,
         forwarding,
         cloudflare: None,
+        tailscale,
     };
     // Behind Cloudflare: from every name the edge answers (decision n77).
     let origin = origin::server_origin(state, conn, &srv, &settings, &spec).await?;
@@ -564,8 +592,11 @@ async fn served_routes(
     for (owner, d) in rows {
         let mut r = http_route(state, &d).await?;
         r.middlewares = by_domain.remove(&d.id).unwrap_or_default();
-        // Customer domains ride on every path of their origin domain.
-        if let Some(c) = customers.get(&(d.resource_id, d.hostname.clone())) {
+        // Customer domains ride on every path of their origin domain (which
+        // is public: visitors reach them from everywhere).
+        if !d.tailscale()
+            && let Some(c) = customers.get(&(d.resource_id, d.hostname.clone()))
+        {
             r.customer_hosts.clone_from(c);
         }
         if r.middlewares.iter().any(|m| broken.contains(m)) {
@@ -617,6 +648,9 @@ async fn forwarding(
         .await?
         .into_iter()
         .filter(|(owner, d)| srv.dedicated_org_id.is_none_or(|o| o == d.org_id) || *owner == srv.id)
+        // Only the owner's own tailnet address serves a Tailscale-only name
+        // (decision n94): no other edge ever forwards it.
+        .filter(|(_, d)| !d.tailscale())
         .collect();
     let attached = kubeify_db::middlewares::for_server(&mut *conn, None).await?;
     let customers = customer_hosts(&mut *conn).await?;
@@ -740,6 +774,10 @@ pub async fn record_document(
     } else {
         row.revision
     };
+    // Until the server confirms this document, it may still answer the
+    // names of the ones before it (`tailscale::with_problems`). First: the
+    // database refuses a revision without them (`refuse_unaware_routing`).
+    db::set_public_names(&mut tx, &row, revision, &doc.spec.public_names()).await?;
     if changed {
         db::set_revision(&mut tx, server, revision, &h).await?;
         crate::certs::hosts::set_routed_hosts(&mut tx, server, EdgeTarget::Edge, &doc.edge_hosts)
@@ -1125,7 +1163,9 @@ pub async fn would_publish(
         let Ok(spec) = serde_json::from_value::<ResourceSpec>(c.spec.clone()) else {
             continue;
         };
-        if generated_port(&spec).is_none()
+        // Names in a Tailscale-only project are not public (n94).
+        if c.tailscale_only
+            || generated_port(&spec).is_none()
             || generated_base(state, c.org_id, c.server_id)
                 .await?
                 .is_some()
@@ -1191,6 +1231,12 @@ pub async fn insert_generated(
     port: u16,
 ) -> Result<Option<Generated>, CoreError> {
     let sslip = matches!(base, Base::Sslip { .. });
+    // The project first (the same order as every domain write). An
+    // sslip.io-style name always leads to the public address, so it cannot
+    // exist in a Tailscale-only project (decision n94).
+    if kubeify_db::tailscale::share_project(&mut *tx, c.project_id).await? && sslip {
+        return Ok(None);
+    }
     let mut label = names::label(&[&c.resource_slug, &c.environment_slug, &c.project_slug]);
     let mut host = names::hostname(&label, base);
     db::lock_hostname(&mut *tx, &host).await?;
@@ -1250,6 +1296,7 @@ pub async fn insert_generated(
             basic_auth_sealed: None,
             upstream_scheme: "http".into(),
             upstream_insecure: false,
+            access: "public".into(),
         },
         None,
     )
@@ -1343,6 +1390,31 @@ pub async fn open_bootstrap(pool: &kubeify_db::PgPool) -> Result<bool, CoreError
     Ok(true)
 }
 
+/// An offline server whose document an earlier release wrote: which names it
+/// may still answer is not recorded, so every Tailscale-only name would say
+/// that it may still be public there. When the document is still the same one
+/// they are known (it is pushed when the server is back).
+async fn learn_public_names(state: &AppState, server: ServerId) -> Result<(), CoreError> {
+    let Some(row) = db::server_routing(&state.pool, server).await? else {
+        return Ok(());
+    };
+    if row.revision == 0 || row.names_revision == Some(row.revision) {
+        return Ok(());
+    }
+    let doc = {
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        document(state, &mut conn, server).await?
+    };
+    if hash(&doc.spec) == row.spec_hash {
+        record_document(&state.pool, server, row.revision, &doc).await?;
+    }
+    Ok(())
+}
+
 /// Syncs every online server that routes (or may need routing).
 async fn sync_all(state: &AppState) {
     match db::servers_to_sync(&state.pool).await {
@@ -1355,6 +1427,9 @@ async fn sync_all(state: &AppState) {
                     .flatten()
                     .is_some_and(|s| s.status == kubeify_db::servers::ServerStatus::Online);
                 if !online {
+                    if let Err(e) = learn_public_names(state, server).await {
+                        tracing::warn!(server = %server, error = %e, "reading the routing document");
+                    }
                     continue;
                 }
                 let s = state.clone();
@@ -1421,6 +1496,11 @@ async fn on_events(state: AppState, stop: CancellationToken) {
         match ev {
             Ok(crate::agents::RoutingEvent::Connected(server)) => {
                 sync_in_background(&state, server);
+            }
+            // The addresses managed DNS records of Tailscale-only domains
+            // name may have changed (decision n94).
+            Ok(crate::agents::RoutingEvent::Tailscale) => {
+                crate::cloudflare::dns::changed(&state);
             }
             Ok(crate::agents::RoutingEvent::Changed)
             | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {

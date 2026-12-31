@@ -316,6 +316,17 @@ async fn wanted_with(
     ids.extend(routed.iter().map(|r| r.server_id));
     let ids: Vec<ServerId> = ids.into_iter().collect();
     let addr = addresses(state, &ids).await;
+    // What Tailscale-only names point at (decision n94): the tailnet
+    // addresses of the server that runs the app, no other server's.
+    let tailnet: BTreeMap<ServerId, Vec<IpAddr>> =
+        kubeify_db::tailscale::statuses(&state.pool, Some(&ids))
+            .await?
+            .into_iter()
+            .map(|t| {
+                let list = t.addresses.iter().filter_map(|a| a.parse().ok()).collect();
+                (t.server_id, list)
+            })
+            .collect();
     // Online servers' addresses; all known ones when none is online (a
     // record is never left without an address because everything is
     // briefly offline).
@@ -382,6 +393,7 @@ async fn wanted_with(
             adopted_grey: grey(i),
             covers: Vec::new(),
             may_create: true,
+            tailscale: false,
         });
     }
     let cp_addrs = pick(&control_planes);
@@ -406,6 +418,7 @@ async fn wanted_with(
                 target: target(None, cp_addrs.clone()),
                 covers: Vec::new(),
                 may_create: true,
+                tailscale: false,
             });
         }
     }
@@ -424,7 +437,7 @@ async fn wanted_with(
         let wild = format!("*.{b}");
         let covers: Vec<String> = routed
             .iter()
-            .filter(|r| !r.database && directly_under(&r.hostname))
+            .filter(|r| !r.database && !r.tailscale && directly_under(&r.hostname))
             .map(|r| r.hostname.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -442,17 +455,26 @@ async fn wanted_with(
             target: target(cname.clone(), ingress_addrs.clone()),
             covers,
             may_create: true,
+            tailscale: false,
         });
     }
     for r in &routed {
         let under_base = base
             .as_ref()
             .is_some_and(|b| crate::certs::acme::under_base(&r.hostname, b));
-        if base_managed && directly_under(&r.hostname) && !r.database {
+        // A Tailscale-only name under the base needs a record of its own:
+        // the wildcard leads to the public addresses.
+        if base_managed && directly_under(&r.hostname) && !r.database && !r.tailscale {
             continue;
         }
         let own: Vec<IpAddr> = addr.get(&r.server_id).copied().into_iter().collect();
-        let t = if r.database || !ingress_on {
+        let t = if r.tailscale && !r.database {
+            Target {
+                cname: None,
+                addresses: tailnet.get(&r.server_id).cloned().unwrap_or_default(),
+                ingress: None,
+            }
+        } else if r.database || !ingress_on {
             target(None, own)
         } else {
             target(cname.clone(), ingress_addrs.clone())
@@ -468,7 +490,9 @@ async fn wanted_with(
         // The origin of customer domains (n79) must be proxied: Cloudflare
         // only sends custom hostnames to a proxied origin. `auto` means on
         // for it (the API refuses `off` while customer domains use it).
-        let pref = if !r.database && origins.contains(&r.hostname) {
+        let pref = if r.tailscale {
+            Some(false)
+        } else if !r.database && origins.contains(&r.hostname) {
             r.proxied.or(Some(true))
         } else {
             r.proxied
@@ -486,6 +510,7 @@ async fn wanted_with(
             adopted_grey: grey(&r.hostname),
             covers: Vec::new(),
             may_create: true,
+            tailscale: r.tailscale,
         });
         if let Some(a) = alias {
             push(Want {
@@ -495,12 +520,13 @@ async fn wanted_with(
                 kind: NameKind::Alias,
                 org_id: Some(r.org_id),
                 domain_id: Some(r.domain_id),
-                pref: r.proxied,
+                pref: if r.tailscale { Some(false) } else { r.proxied },
                 instance_ok: under_base || single,
                 connection: None,
                 target: t,
                 covers: Vec::new(),
                 may_create: true,
+                tailscale: r.tailscale,
             });
         }
     }
@@ -560,6 +586,7 @@ async fn wanted_with(
             adopted_grey: false,
             covers: Vec::new(),
             may_create,
+            tailscale: false,
         });
     }
     Ok(out)
@@ -2873,7 +2900,9 @@ async fn sync_name(
     // Cloudflare's client certificate first.
     let mut waiting: Option<String> = None;
     let mut blocked = false;
-    let ordered = want.kind != NameKind::Fallback;
+    // A name that became Tailscale only leaves the proxy at once: Cloudflare
+    // reaches nothing of it any more (n94).
+    let ordered = want.kind != NameKind::Fallback && !want.tailscale;
     let mut hold: Option<NotReady> = None;
     if proxied && (!orange || first_cutover) {
         if ctx.paused {
@@ -3032,7 +3061,11 @@ async fn sync_name(
             host,
             &Synced {
                 state: "error",
-                detail: Some("Kubeify doesn’t know a public address for this domain. Set one in the server’s web traffic settings. Existing records stay in place."),
+                detail: Some(if want.tailscale {
+                    "Kubeify doesn’t know this server’s Tailscale address yet. Connect the server to your tailnet. Existing records stay in place."
+                } else {
+                    "Kubeify doesn’t know a public address for this domain. Set one in the server’s web traffic settings. Existing records stay in place."
+                }),
                 records: &plan::stored(&sorted.ours),
                 proxied_live: live,
                 conflicts: &json!([]),
@@ -3369,6 +3402,7 @@ pub async fn org_names_notices(
             adopted_grey: false,
             covers: Vec::new(),
             may_create: true,
+            tailscale: false,
         };
         if plan::pick_zone(&want, &zones).is_some() {
             continue;

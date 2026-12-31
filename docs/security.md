@@ -2840,6 +2840,70 @@ What changes in exposure:
   entrypoints (keep Kubeify's tailnet ACLs tight), but only as itself: its
   address is the client address. Agents that do not announce the
   capability get none of it.
+- **Tailscale-only domains and projects (n94).** What is protected: a
+  private name's app answers only connections that came in through
+  `tailscale serve` on the server, from a device with a tailnet address (two
+  exceptions on the server itself are below). Its routers are on
+  no public or mesh entrypoint, no other server forwards the name, an agent
+  that does not know the feature never gets the route, and without a working
+  Tailscale nobody reaches it. The entrypoints (8452, 8453) are published on
+  the host's `127.0.0.1`, are never in the firewall's list of public ports,
+  and believe a PROXY protocol header only from the gateways of the edge's
+  Docker networks. A container on one of those networks reaches them with its
+  own address, whatever header it sends, and gets the page of unknown names;
+  so does a visitor through Tailscale Funnel. While a project is Tailscale
+  only, no write and no deploy in it can publish a port, use the host
+  network, make a database public or add customer domains (all checked under
+  the project's row lock). What the server has not carried out yet counts as
+  open: an app being stopped or deleted, a database being closed.
+  A name that was public stays marked `not_applied` ("may still be open to
+  the internet") until every server that answered it confirmed a routing
+  document without it. An edge that cannot apply the change returns to its
+  earlier document without the name. A server that is offline goes on
+  answering the name publicly, if its edge still runs, until it is back in
+  touch: stop it, or close 80 and 443 in front of it, when that matters.
+  Releases before this feature would publish private names, so it cannot be
+  used while a main server might run one, and the control plane cannot be
+  rolled back to one while anything is private. A main server an admin
+  declared gone for good does not count until it reports in again. Should an
+  older release run all the same (such a server started again, a forced
+  rollback), the database refuses its routing documents while anything is
+  Tailscale only (`server_routing_unaware` trigger): it publishes no private
+  name, and changes no other domain either. It does not know the project
+  switch, so its API lets people publish ports and databases of a
+  Tailscale-only project.
+  What is **not** protected:
+  - *The name.* A certificate from a public CA is listed in Certificate
+    Transparency logs. The edge also presents a private name's certificate to
+    anyone who asks for that name (SNI) on the server's public port 443,
+    before answering the page of unknown names, and plain HTTP there may
+    redirect to HTTPS because a certificate exists. Use a wildcard
+    certificate or a private CA's for names that must stay secret. DNS
+    records with tailnet addresses are public as well.
+  - *Other apps of the server.* A public wildcard domain covering the name
+    answers it on the public ports with its own app.
+  - *Who is on the tailnet.* Every device your Tailscale access rules let
+    reach the server's ports 80 and 443 is let in, shared and tagged devices
+    included. Use basic auth or a forward-auth on top where that is too many.
+  - *Containers on the server.* An app that joins the tailnet itself, or a
+    container with the right to forge its bridge gateway's address on its own
+    network, is not kept out by this.
+  - *Containers on the tailnet's other servers.* A container's connection to
+    a tailnet address leaves through its server's own Tailscale, so it
+    arrives with that server's tailnet address and is let in like the server.
+    This holds for every app on every server of the same tailnet, other
+    organizations' included. Your Tailscale access rules decide it: do not let
+    servers reach each other's ports 80 and 443 where that is too much.
+    Kubeify does not block apps from using `tailscale0`.
+  - *Processes on the host, and containers on the host's network.* Anyone who
+    can open connections on the server itself, without any privilege, can
+    connect to `127.0.0.1:8452` or `127.0.0.1:8453` and send a PROXY header
+    with any tailnet address: the edge cannot tell it from `tailscaled`. That
+    includes every container with `host_network` (also through compose),
+    whichever project or organization it belongs to. Only the project's own
+    are refused by its switch. Keep host networking blocked (deploy policy
+    `block_host_network`) on servers with private names whose apps you do not
+    all trust.
 - **Behind Cloudflare (n77).** With the instance marked as behind
   Cloudflare, `web`, `websecure` and `meshsecure` trust `X-Forwarded-*`
   from Cloudflare's ranges only (the document's validation refuses any
@@ -4144,9 +4208,10 @@ agent too old to sign) fails, is removed, and never satisfies the
 **Contract migrations** wait until every control-plane host (by its
 recorded agent version, offline hosts included) and every instance row
 (stale heartbeats included, until purged) runs the new release; a host that
-is gone for good is either removed from the pool or declared gone on the
-run by an `instance:update` admin with a reason (audited
-`self_update.contract_host_ignored`; only offline control-plane hosts).
+is gone for good is declared gone by an `instance:update` admin with a
+reason (audited `server.declare_gone`, or `self_update.contract_host_ignored`
+on a run; only offline control-plane hosts, which cannot be removed from the
+pool), and counts again once its agent reports in.
 After they ran, each control-plane host's agent records it in the host's
 `update.json`, and `kubeify rollback` refuses; it also asks the control
 plane and fails closed (unless `--force`) when it cannot. A multi-host
@@ -4311,8 +4376,9 @@ you apply on your installation.
   trusts `tailscale0`: any tailnet device the ACLs let through reaches
   every node's mesh services (still behind mTLS or tokens). *Operator*:
   restrict `tag:kubeify` to `tag:kubeify` in tailnet ACLs
-  ([`install.md`](install.md#private-mesh-and-firewall)). Tailscale mode
-  was tested with a fake `tailscale` binary only.
+  ([`install.md`](install.md#private-mesh-and-firewall)). The Tailscale
+  *mesh* was tested with a fake `tailscale` binary only; Tailscale-only
+  domains with a real one ([n94](decisions.md#n94)).
 - **Managed registry token realm over plain HTTP on the mesh.** Encrypted
   and peer-authenticated by WireGuard/Tailscale; pods and workload
   containers never reach that port. Anyone with root on a provisioned

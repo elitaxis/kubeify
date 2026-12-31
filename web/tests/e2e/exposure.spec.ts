@@ -7,7 +7,7 @@ import type { Domain, Resource, ResourceExposure } from "../../src/lib/api/types
 // included); the page reads that, and falls back to the resource's own fields and its domain list when a control
 // plane older than the page left it out. Pure, so no page is opened.
 
-type NoDomain = Exclude<Exposure, { kind: "public-domain" }>
+type NoDomain = Exclude<Exposure, { domain: unknown }>
 
 const app = (spec: Partial<Resource["spec"]> = {}, ports: Resource["ports"] = [], resolved?: ResourceExposure): Reachable => ({
   spec: { ports: [{ container_port: 8080 }], ...spec } as Resource["spec"],
@@ -35,7 +35,7 @@ test("the server's answer wins, compose services included", () => {
   const named = exposure(
     app({}, [], {
       kind: "public-domain",
-      domain: { id: "d1", hostname: "shop.example", path_prefix: "/", kind: "custom", url: "https://shop.example" },
+      domain: { id: "d1", hostname: "shop.example", path_prefix: "/", kind: "custom", may_be_public: false, url: "https://shop.example" },
       ports: [],
       services: [],
     }),

@@ -195,3 +195,18 @@
 .joinDetails dl > div:last-child {
   border-bottom: 0;
 }
+
+/* What marking a main server as gone means, one per ruled row (like a destructive confirmation). */
+.goneList {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--color-border);
+  color: var(--color-text-2);
+  list-style: none;
+}
+
+.goneList li {
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--color-border);
+}

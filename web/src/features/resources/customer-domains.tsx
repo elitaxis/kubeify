@@ -29,6 +29,7 @@ import type { CreatedToken, CustomHostname, CustomHostnameList, CustomHostnameSe
 import { invalidate, useApi, usePolling } from "@/lib/data"
 import { customerInstructions, customerRecords, hostnameNotes, words } from "./customer-domains-model"
 import { useResource } from "./resource-screen"
+import { ProjectTailscaleOnly } from "./tailscale-parts"
 import styles from "./resources.module.css"
 
 const stateTone: Record<string, Tone> = { pending: "progress", active: "success", failed: "danger", deleting: "idle", conflict: "danger" }
@@ -68,7 +69,7 @@ function listKey(resourceId: string) {
 }
 
 export function CustomerDomains() {
-  const { resource, perms } = useResource()
+  const { resource, project, perms } = useResource()
   const settings = useApi<CustomHostnameSettings>(settingsKey(resource.id))
   const list = useApi<CustomHostnameList>(settings.data?.enabled ? listKey(resource.id) : null)
   const canSwitch = perms.can("domain:manage")
@@ -204,7 +205,11 @@ export function CustomerDomains() {
     >
       {settings.error ? (
         <LoadError error={settings.error} onRetry={() => settings.reload()} what="customer domains" />
-      ) : !s ? null : !s.enabled ? (
+      ) : !s ? null : !s.enabled && project?.tailscale_only ? (
+        <p className={styles.later}>
+          <ProjectTailscaleOnly project={project} what="Customers’ own domains go through Cloudflare, so they can’t be used" />
+        </p>
+      ) : !s.enabled ? (
         <TurnOn settings={s} canSwitch={canSwitch} onDone={refresh} />
       ) : (
         <>

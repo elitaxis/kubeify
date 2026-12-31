@@ -1177,3 +1177,29 @@
 }
 
 
+
+/* What a Tailscale-only name needs, under the choice in the domain dialog. */
+.tailscaleSetup {
+  display: grid;
+  min-width: 0;
+  max-width: 40rem;
+  gap: var(--space-3);
+}
+
+/* The folds under it start with a rule of their own. */
+.tailscaleSetup dl > :last-child {
+  border-bottom: 0;
+}
+
+/* "Who can open it" and what the choice needs, set off from the fields around it. */
+.accessChoice {
+  display: grid;
+  min-width: 0;
+  max-width: 40rem;
+  gap: var(--space-4);
+}
+
+.rowProblem {
+  display: block;
+  margin-top: var(--space-1);
+}

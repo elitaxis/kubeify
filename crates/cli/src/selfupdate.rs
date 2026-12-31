@@ -680,16 +680,40 @@ async fn unmanaged_gate(
     }
 }
 
-/// Runs `kubeify-server migrate --phase <phase>` from `image` in a one-off
-/// container that copies the running server container's configuration
-/// (environment, mounts, networks, user): the new release's migrations
-/// against the same database while the current release keeps serving.
-/// Returns the container's output.
+/// Runs `kubeify-server migrate --phase <phase>` from `image`
+/// ([`run_server_container`]): the new release's migrations against the
+/// same database while the current release keeps serving. Returns the
+/// container's output.
 pub async fn run_migrate_container(
     engine: &crate::docker::Engine,
     prefix: &str,
     image: &str,
     phase: &str,
+) -> Result<String> {
+    run_server_container(engine, prefix, image, &["migrate", "--phase", phase])
+        .await
+        .map_err(|e| {
+            Error::Invalid(format!(
+                "the {phase} migrations of {image} failed; the running release is untouched. {e}"
+            ))
+        })
+}
+
+/// The arguments with which the new release keeps anything from becoming
+/// Tailscale only until this update is confirmed.
+#[must_use]
+pub fn reserve_args(holder: &str) -> [&str; 6] {
+    ["update", "lease", "reserve", "--holder", holder, "--json"]
+}
+
+/// Runs `kubeify-server <args>` from `image` in a one-off container that
+/// copies the server container's configuration (environment, mounts,
+/// networks, user), whether that one runs or not. Returns its output.
+pub async fn run_server_container(
+    engine: &crate::docker::Engine,
+    prefix: &str,
+    image: &str,
+    args: &[&str],
 ) -> Result<String> {
     use bollard::models::{
         ContainerCreateBody, EndpointSettings, HealthConfig, HostConfig, NetworkConnectRequest,
@@ -739,7 +763,7 @@ pub async fn run_migrate_container(
     ]);
     let body = ContainerCreateBody {
         image: Some(image.to_owned()),
-        cmd: Some(vec!["migrate".into(), "--phase".into(), phase.to_owned()]),
+        cmd: Some(args.iter().map(|a| (*a).to_owned()).collect()),
         env: config.env,
         user: config.user,
         labels: Some(labels),
@@ -831,8 +855,8 @@ pub async fn run_migrate_container(
         Ok(logs)
     } else {
         Err(Error::Invalid(format!(
-            "the {phase} migrations of {image} failed (exit {code}); the running release is \
-             untouched. Output:\n{}",
+            "`{}` failed (exit {code}). Output:\n{}",
+            args.join(" "),
             logs.trim()
         )))
     }

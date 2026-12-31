@@ -405,6 +405,21 @@ impl Executor {
         }
     }
 
+    /// Reports what Tailscale can do on this host (decision n94). Not while
+    /// disconnected: every new stream starts with the last one.
+    pub fn report_tailscale(&self, status: pb::TailscaleStatus) {
+        if self.connected() {
+            self.emit(envelope("", Payload::TailscaleStatus(status)));
+        }
+    }
+
+    /// Reports the last Tailscale status on a new stream (after `Welcome`).
+    pub fn report_current_tailscale(&self) {
+        if let Some(s) = crate::mesh::serve::last_status() {
+            self.report_tailscale(s);
+        }
+    }
+
     /// Whether a control stream is up.
     #[must_use]
     pub fn connected(&self) -> bool {

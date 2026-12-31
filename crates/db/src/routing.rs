@@ -60,12 +60,25 @@ pub struct Domain {
     pub upstream_scheme: String,
     /// Skip the HTTPS backend's certificate check.
     pub upstream_insecure: bool,
+    /// The stored choice: `public` or `tailscale` (decision n94).
+    pub access: String,
+    /// The project makes every domain in it Tailscale only.
+    pub project_tailscale_only: bool,
     /// Creator.
     pub created_by: Option<UserId>,
     /// Created.
     pub created_at: OffsetDateTime,
     /// Updated.
     pub updated_at: OffsetDateTime,
+}
+
+impl Domain {
+    /// Whether only the server's tailnet may reach it: its own choice or
+    /// its project's. Anything but `public` is private.
+    #[must_use]
+    pub fn tailscale(&self) -> bool {
+        self.project_tailscale_only || self.access != "public"
+    }
 }
 
 /// Everything written on create/update (IDs and ownership fixed on
@@ -104,6 +117,8 @@ pub struct DomainWrite {
     pub upstream_scheme: String,
     /// Skip the HTTPS backend's certificate check.
     pub upstream_insecure: bool,
+    /// `public` or `tailscale`.
+    pub access: String,
 }
 
 /// Domains of a resource (hostname, path order).
@@ -119,6 +134,8 @@ pub async fn list_for_resource<'e>(
            strip_prefix, target_port, https_redirect, www_redirect, request_headers,
            response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
            basic_auth_users, basic_auth_sealed, kind, upstream_scheme, upstream_insecure,
+           access, (SELECT p.tailscale_only FROM projects p WHERE p.id = domains.project_id)
+               AS "project_tailscale_only!",
            created_by AS "created_by: UserId", created_at, updated_at
            FROM domains WHERE resource_id = $1 ORDER BY hostname, path_prefix, id"#,
         resource as ResourceId,
@@ -141,6 +158,8 @@ pub async fn list_for_resources<'e>(
            strip_prefix, target_port, https_redirect, www_redirect, request_headers,
            response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
            basic_auth_users, basic_auth_sealed, kind, upstream_scheme, upstream_insecure,
+           access, (SELECT p.tailscale_only FROM projects p WHERE p.id = domains.project_id)
+               AS "project_tailscale_only!",
            created_by AS "created_by: UserId", created_at, updated_at
            FROM domains WHERE resource_id = ANY($1)
            ORDER BY resource_id, hostname, path_prefix, id"#,
@@ -160,6 +179,8 @@ pub async fn get<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<Option<Domain>,
            strip_prefix, target_port, https_redirect, www_redirect, request_headers,
            response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
            basic_auth_users, basic_auth_sealed, kind, upstream_scheme, upstream_insecure,
+           access, (SELECT p.tailscale_only FROM projects p WHERE p.id = domains.project_id)
+               AS "project_tailscale_only!",
            created_by AS "created_by: UserId", created_at, updated_at
            FROM domains WHERE id = $1"#,
         id,
@@ -181,6 +202,8 @@ pub async fn by_hostname<'e>(
            strip_prefix, target_port, https_redirect, www_redirect, request_headers,
            response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
            basic_auth_users, basic_auth_sealed, kind, upstream_scheme, upstream_insecure,
+           access, (SELECT p.tailscale_only FROM projects p WHERE p.id = domains.project_id)
+               AS "project_tailscale_only!",
            created_by AS "created_by: UserId", created_at, updated_at
            FROM domains WHERE hostname = $1 ORDER BY path_prefix"#,
         hostname,
@@ -203,6 +226,8 @@ pub async fn alias_owners<'e>(
            strip_prefix, target_port, https_redirect, www_redirect, request_headers,
            response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
            basic_auth_users, basic_auth_sealed, kind, upstream_scheme, upstream_insecure,
+           access, (SELECT p.tailscale_only FROM projects p WHERE p.id = domains.project_id)
+               AS "project_tailscale_only!",
            created_by AS "created_by: UserId", created_at, updated_at
            FROM domains
            WHERE (www_redirect = 'www_to_apex' AND 'www.' || hostname = $1)
@@ -287,9 +312,9 @@ pub async fn insert(
                hostname, path_prefix, strip_prefix, target_port, https_redirect, www_redirect,
                request_headers, response_headers, ip_allowlist, rate_limit_average,
                rate_limit_burst, basic_auth_users, basic_auth_sealed, kind, created_by,
-               upstream_scheme, upstream_insecure)
+               upstream_scheme, upstream_insecure, access)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                   $18, $19, $20, $21, $22, $23)"#,
+                   $18, $19, $20, $21, $22, $23, $24)"#,
         id,
         org as OrgId,
         project as ProjectId,
@@ -313,6 +338,7 @@ pub async fn insert(
         created_by as Option<UserId>,
         w.upstream_scheme,
         w.upstream_insecure,
+        w.access,
     )
     .execute(conn)
     .await?;
@@ -327,7 +353,7 @@ pub async fn update(conn: &mut PgConnection, id: Uuid, w: &DomainWrite) -> Resul
                request_headers = $9, response_headers = $10, ip_allowlist = $11,
                rate_limit_average = $12, rate_limit_burst = $13, basic_auth_users = $14,
                basic_auth_sealed = $15, upstream_scheme = $16, upstream_insecure = $17,
-               updated_at = now()
+               access = $18, updated_at = now()
            WHERE id = $1"#,
         id,
         w.component,
@@ -346,6 +372,7 @@ pub async fn update(conn: &mut PgConnection, id: Uuid, w: &DomainWrite) -> Resul
         w.basic_auth_sealed,
         w.upstream_scheme,
         w.upstream_insecure,
+        w.access,
     )
     .execute(conn)
     .await?;
@@ -375,6 +402,7 @@ pub async fn routed_on_server<'e>(
            d.strip_prefix, d.target_port, d.https_redirect, d.www_redirect, d.request_headers,
            d.response_headers, d.ip_allowlist, d.rate_limit_average, d.rate_limit_burst,
            d.basic_auth_users, d.basic_auth_sealed, d.kind, d.upstream_scheme, d.upstream_insecure,
+           d.access, p.tailscale_only AS project_tailscale_only,
            d.created_by AS "created_by: UserId", d.created_at, d.updated_at
            FROM domains d
            JOIN resources r ON r.id = d.resource_id
@@ -454,6 +482,7 @@ pub async fn routed_everywhere<'e>(
            d.strip_prefix, d.target_port, d.https_redirect, d.www_redirect, d.request_headers,
            d.response_headers, d.ip_allowlist, d.rate_limit_average, d.rate_limit_burst,
            d.basic_auth_users, d.basic_auth_sealed, d.kind, d.upstream_scheme, d.upstream_insecure,
+           d.access, p.tailscale_only AS project_tailscale_only,
            d.created_by AS "created_by: UserId", d.created_at, d.updated_at
            FROM domains d
            JOIN resources r ON r.id = d.resource_id
@@ -493,6 +522,8 @@ pub async fn routed_everywhere<'e>(
                     kind: r.kind,
                     upstream_scheme: r.upstream_scheme,
                     upstream_insecure: r.upstream_insecure,
+                    access: r.access,
+                    project_tailscale_only: r.project_tailscale_only,
                     created_by: r.created_by,
                     created_at: r.created_at,
                     updated_at: r.updated_at,
@@ -728,6 +759,8 @@ pub struct GeneratedCandidate {
     pub spec: Value,
     /// The environment is an active pull request preview.
     pub preview: bool,
+    /// The project is Tailscale only (decision n94).
+    pub tailscale_only: bool,
 }
 
 /// Resources placed on a server that have no generated or preview domain
@@ -747,7 +780,7 @@ pub async fn generated_candidates<'e>(
                   r.server_id AS "server_id!: ServerId", r.spec,
                   EXISTS (SELECT 1 FROM github_previews g
                           WHERE g.environment_id = r.environment_id AND g.state = 'active')
-                      AS "preview!"
+                      AS "preview!", p.tailscale_only
            FROM resources r
            JOIN environments en ON en.id = r.environment_id
            JOIN projects p ON p.id = r.project_id
@@ -783,7 +816,7 @@ pub async fn generated_candidate<'e>(
                   r.server_id AS "server_id!: ServerId", r.spec,
                   EXISTS (SELECT 1 FROM github_previews g
                           WHERE g.environment_id = r.environment_id AND g.state = 'active')
-                      AS "preview!"
+                      AS "preview!", p.tailscale_only
            FROM resources r
            JOIN environments en ON en.id = r.environment_id
            JOIN projects p ON p.id = r.project_id
@@ -893,6 +926,12 @@ pub struct ServerRouting {
     pub warnings: Vec<String>,
     /// Published host ports.
     pub published: Vec<String>,
+    /// Names the server may still answer on the internet: of the current
+    /// document and of every one before it that it has not confirmed
+    /// replaced (`None`: unknown).
+    pub public_names: Option<Vec<String>>,
+    /// The document [`Self::public_names`] was last brought up to date for.
+    pub names_revision: Option<i64>,
 }
 
 /// The routing row of a server.
@@ -903,7 +942,8 @@ pub async fn server_routing<'e>(
     Ok(sqlx::query_as!(
         ServerRouting,
         r#"SELECT server_id AS "server_id: ServerId", public_address, revision, spec_hash,
-                  applied_revision, applied_at, last_error, front_door, warnings, published
+                  applied_revision, applied_at, last_error, front_door, warnings, published,
+                  public_names, names_revision
            FROM server_routing WHERE server_id = $1"#,
         server as ServerId,
     )
@@ -925,7 +965,8 @@ pub async fn lock_server_routing(
     Ok(sqlx::query_as!(
         ServerRouting,
         r#"SELECT server_id AS "server_id: ServerId", public_address, revision, spec_hash,
-                  applied_revision, applied_at, last_error, front_door, warnings, published
+                  applied_revision, applied_at, last_error, front_door, warnings, published,
+                  public_names, names_revision
            FROM server_routing WHERE server_id = $1 FOR UPDATE"#,
         server as ServerId,
     )
@@ -952,7 +993,48 @@ pub async fn set_revision(
     Ok(())
 }
 
-/// Records the agent's answer (never moves `applied_revision` back).
+/// Records the public names of the document of `revision` (decision n94),
+/// with the row as [`lock_server_routing`] read it: `public_names` keeps
+/// those of earlier documents until the server confirms this one, and is
+/// unknown when an older release wrote the document before it.
+pub async fn set_public_names(
+    conn: &mut PgConnection,
+    before: &ServerRouting,
+    revision: i64,
+    names: &[String],
+) -> Result<(), DbError> {
+    let known = before.revision == 0 || before.names_revision == Some(before.revision);
+    if known && before.revision == revision {
+        return Ok(());
+    }
+    let mut all = if !known {
+        // The same document, already confirmed: these names and no others.
+        (before.revision == revision && before.applied_revision >= revision).then(Vec::new)
+    } else if before.revision == 0 {
+        Some(Vec::new())
+    } else {
+        before.public_names.clone()
+    };
+    if let Some(all) = &mut all {
+        all.extend_from_slice(names);
+        all.sort_unstable();
+        all.dedup();
+    }
+    sqlx::query!(
+        r#"UPDATE server_routing SET public_names = $2, document_names = $3, names_revision = $4
+           WHERE server_id = $1"#,
+        before.server_id as ServerId,
+        all.as_deref(),
+        names,
+        revision,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records the agent's answer (never moves `applied_revision` back). The
+/// current document confirmed: no earlier one's names are served any more.
 pub async fn record_applied<'e>(
     e: impl PgExecutor<'e>,
     server: ServerId,
@@ -964,7 +1046,9 @@ pub async fn record_applied<'e>(
     sqlx::query!(
         r#"UPDATE server_routing SET applied_revision = GREATEST(applied_revision, $2),
                applied_at = now(), last_error = NULL, front_door = $3, warnings = $4,
-               published = $5, updated_at = now()
+               published = $5, updated_at = now(),
+               public_names = CASE WHEN $2 >= revision AND names_revision = revision
+                                   THEN document_names ELSE public_names END
            WHERE server_id = $1"#,
         server as ServerId,
         revision,

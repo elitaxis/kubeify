@@ -46,7 +46,9 @@ use std::time::Duration;
 
 use bollard::Docker;
 use kubeify_core::deploy::naming;
-use kubeify_core::routing::model::{AcmeTarget, MESH_WEB_PORT, MESH_WEBSECURE_PORT, Upstream};
+use kubeify_core::routing::model::{
+    AcmeTarget, MESH_WEB_PORT, MESH_WEBSECURE_PORT, TAIL_WEB_PORT, TAIL_WEBSECURE_PORT, Upstream,
+};
 use kubeify_core::routing::{ServerRouting, traefik as render};
 use kubeify_proto::agent::v1 as pb;
 use serde::{Deserialize, Serialize};
@@ -215,6 +217,18 @@ pub struct Layout {
     /// Cloudflare's ranges (decision n77): `web`, `websecure` and
     /// `meshsecure` trust `X-Forwarded-*` from these. Empty: from nobody.
     pub cloudflare: Vec<String>,
+    /// Tailscale entrypoints `tailweb`/`tailsecure` (decision n94),
+    /// published on the host's `127.0.0.1` only.
+    pub tail: Option<TailLayout>,
+}
+
+/// The edge's Tailscale entrypoints.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TailLayout {
+    /// Sources whose PROXY protocol header is believed (`/32`s): the
+    /// addresses connections made on the host itself arrive from, i.e. the
+    /// gateways of the edge's Docker networks. Never a container's.
+    pub trusted: Vec<String>,
 }
 
 /// The edge's mesh entrypoints.
@@ -264,6 +278,10 @@ impl Layout {
                 let tag: String = d.iter().take(8).map(|b| format!("{b:02x}")).collect();
                 l.push_str(&format!(";cf={tag}"));
             }
+            // Only with Tailscale-only domains (no recreation otherwise).
+            if let Some(t) = &self.tail {
+                l.push_str(&format!(";tail={}", t.trusted.join(",")));
+            }
         }
         l
     }
@@ -285,7 +303,15 @@ impl Layout {
         self.mesh.as_ref().filter(|_| self.http)
     }
 
-    /// Host ports the container publishes.
+    /// The Tailscale entrypoints when HTTP is served.
+    #[must_use]
+    pub fn tail(&self) -> Option<&TailLayout> {
+        self.tail.as_ref().filter(|_| self.http)
+    }
+
+    /// Host ports the container publishes to the network. Not the mesh or
+    /// Tailscale entrypoints: they bind to one address each, and the
+    /// firewall must never open them.
     #[must_use]
     pub fn host_ports(&self) -> BTreeSet<(u16, String)> {
         let mut out = self.raw.clone();
@@ -383,6 +409,28 @@ pub fn traefik_args(layout: &Layout) -> Vec<String> {
                 render::MESH_WEBSECURE,
                 layout.cloudflare.join(",")
             ));
+        }
+    }
+    if let Some(t) = layout.tail() {
+        // What `tailscale serve` on this host forwards (n94), each
+        // connection with the device's address in a PROXY protocol header.
+        // The header is believed only from the host itself: a container
+        // next to the edge that sends one keeps its own address.
+        // `X-Forwarded-*` is believed from nobody.
+        for (ep, port) in [
+            (render::TAIL_WEB, TAIL_WEB_PORT),
+            (render::TAIL_WEBSECURE, TAIL_WEBSECURE_PORT),
+        ] {
+            args.push(format!("--entrypoints.{ep}.address=:{port}"));
+            args.push(format!(
+                "--entrypoints.{ep}.transport.lifecycle.gracetimeout=10s"
+            ));
+            if !t.trusted.is_empty() {
+                args.push(format!(
+                    "--entrypoints.{ep}.proxyprotocol.trustedips={}",
+                    t.trusted.join(",")
+                ));
+            }
         }
     }
     args
@@ -1175,6 +1223,8 @@ struct Desired {
     /// Why the mesh entrypoints and forwarding were left out, if they were
     /// (reported to the control plane as a warning).
     mesh_warning: Option<String>,
+    /// Why the Tailscale entrypoints and routes were left out, if they were.
+    tail_warning: Option<String>,
 }
 
 impl Desired {
@@ -1236,6 +1286,8 @@ impl Desired {
                 .as_ref()
                 .map(|c| c.ranges.clone())
                 .unwrap_or_default(),
+            // The sources are filled in by `settle_tail`.
+            tail: routing.tailscale.as_ref().map(|_| TailLayout::default()),
         };
         let local_acme = cp
             .as_ref()
@@ -1249,7 +1301,17 @@ impl Desired {
             missing_networks: BTreeSet::new(),
             internal: Vec::new(),
             mesh_warning,
+            tail_warning: None,
         }
+    }
+
+    /// Leaves out the Tailscale entrypoints and the private routes (the
+    /// entrypoints cannot be published): those domains answer nowhere.
+    fn drop_tail(&mut self, warning: String) {
+        self.routing.tailscale = None;
+        self.layout.tail = None;
+        self.layout.http = self.routing.http_enabled();
+        self.tail_warning = Some(warning);
     }
 
     /// Leaves out the mesh entrypoints and forwarding (they cannot be
@@ -1309,7 +1371,10 @@ impl Desired {
                 render::to_file(&routing).into_bytes(),
             ));
             if self.layout.http && crate::not_found::available() {
-                out.push(not_found_file(self.layout.mesh().is_some()));
+                out.push(not_found_file(
+                    self.layout.mesh().is_some(),
+                    self.layout.tail().is_some(),
+                ));
             }
         }
         out
@@ -1333,11 +1398,23 @@ impl Desired {
         if self.layout.mesh().is_some() {
             eps.push(render::MESH_WEBSECURE);
         }
+        // `tailsecure`: on the tailnet address, port 443 leads to this edge
+        // even where the installer's Traefik owns it (n94). There the
+        // agents' own names go on to it too: servers may join and connect
+        // through the tailnet address.
+        let mut agents = Vec::new();
+        if self.layout.tail().is_some() {
+            eps.push(render::TAIL_WEBSECURE);
+            if self.layout.websecure.is_none() {
+                agents.push(render::TAIL_WEBSECURE);
+            }
+        }
         render::edge_control_plane_passthrough(
             section,
             &format!("{}:{}", cp.name, cp.websecure_port),
             cp.proxy_trusted,
             &eps,
+            &agents,
         )
     }
 
@@ -1347,11 +1424,11 @@ impl Desired {
             .routes
             .iter()
             .filter(|r| {
-                !r.ports.is_empty() || self.routing.routes.iter().any(|h| h.key == r.resource_id)
+                !r.ports.is_empty() || self.routing.all_routes().any(|h| h.key == r.resource_id)
             })
             .map(|r| r.network.clone())
             .collect();
-        n.extend(self.routing.routes.iter().map(|r| r.network.clone()));
+        n.extend(self.routing.all_routes().map(|r| r.network.clone()));
         if let Some(net) = self.cp.as_ref().and_then(|c| c.network.clone()) {
             n.insert(net);
         }
@@ -1360,14 +1437,19 @@ impl Desired {
     }
 }
 
-/// The catch-all file of an edge serving HTTP (with `mesh` entrypoints or
-/// not): unknown host names get the agent's "no site here" page (decision
+/// The catch-all file of an edge serving HTTP (with `mesh` and Tailscale
+/// (`tail`) entrypoints or not): unknown host names get the agent's "no site here" page (decision
 /// n65, [`crate::not_found`]).
 #[must_use]
-pub fn not_found_file(mesh: bool) -> (String, Vec<u8>) {
+pub fn not_found_file(mesh: bool, tail: bool) -> (String, Vec<u8>) {
     (
         render::NOT_FOUND_FILE.to_owned(),
-        render::to_file(&render::not_found_routing(render::NOT_FOUND_ADDR, mesh)).into_bytes(),
+        render::to_file(&render::not_found_routing(
+            render::NOT_FOUND_ADDR,
+            mesh,
+            tail,
+        ))
+        .into_bytes(),
     )
 }
 
@@ -1383,7 +1465,7 @@ pub async fn install_not_found(docker: &Docker) -> Result<bool, RuntimeError> {
     let Some(http) = label.split_once(";web=").map(|(_, rest)| rest) else {
         return Ok(false);
     };
-    let file = not_found_file(http.contains(";mesh="));
+    let file = not_found_file(http.contains(";mesh="), http.contains(";tail="));
     upload_files(docker, naming::EDGE_CONTAINER, &[file], true).await?;
     Ok(true)
 }
@@ -1585,6 +1667,13 @@ async fn recreate(
     if let Some(m) = d.layout.mesh() {
         for port in [MESH_WEB_PORT, MESH_WEBSECURE_PORT] {
             bind(port, "tcp", port, Some(m.address.to_string()));
+        }
+    }
+    // The Tailscale entrypoints: on the host's loopback only, where
+    // `tailscale serve` connects (n94).
+    if d.layout.tail().is_some() {
+        for port in [TAIL_WEB_PORT, TAIL_WEBSECURE_PORT] {
+            bind(port, "tcp", port, Some(TAIL_HOST.to_string()));
         }
     }
     let labels = HashMap::from([
@@ -1815,8 +1904,7 @@ enum Change<'a> {
     Routing,
 }
 
-/// Brings the edge to the state files. Returns whether the edge was
-/// recreated.
+/// Brings the edge to the state files.
 async fn converge(
     docker: &Docker,
     edge_dir: &Path,
@@ -1824,7 +1912,23 @@ async fn converge(
     change: &Change<'_>,
     report: &dyn super::Report,
 ) -> Result<Desired, RuntimeError> {
+    converge_tail(docker, edge_dir, settings, change, report, None).await
+}
+
+/// [`converge`]; `without_tail`: leave the Tailscale entrypoints out, and
+/// why.
+async fn converge_tail(
+    docker: &Docker,
+    edge_dir: &Path,
+    settings: &pb::EdgeSettings,
+    change: &Change<'_>,
+    report: &dyn super::Report,
+    without_tail: Option<String>,
+) -> Result<Desired, RuntimeError> {
     let mut d = Desired::load(docker, edge_dir, settings).await;
+    if let Some(why) = without_tail.filter(|_| d.layout.tail().is_some()) {
+        d.drop_tail(why);
+    }
     // A network created since the routing file was written (another
     // tenant's first deploy) re-renders it: allowlisted routes refuse it.
     let ranges_changed = refresh_internal(docker, edge_dir, &mut d).await;
@@ -1860,6 +1964,7 @@ async fn converge(
             d.drop_mesh(warning);
         }
     }
+    settle_tail(docker, &mut d, current.as_ref()).await;
     let up_to_date = current.as_ref().is_some_and(|(label, running, image)| {
         *running && *label == d.layout.label() && *image == settings.image
     });
@@ -1886,6 +1991,7 @@ async fn converge(
             super::stop_and_remove(docker, naming::EDGE_CONTAINER, 5).await?;
             save_published(edge_dir, &BTreeSet::new());
             save_web_ports(edge_dir, &BTreeSet::new());
+            save_tail(edge_dir, &d);
             return Ok(d);
         }
         // Ports the running edge does not hold yet must be free on the
@@ -1916,6 +2022,7 @@ async fn converge(
     save_published(edge_dir, &d.layout.host_ports());
     save_web_ports(edge_dir, &d.layout.web_ports());
     save_internal(edge_dir, &d);
+    save_tail(edge_dir, &d);
     Ok(d)
 }
 
@@ -1963,7 +2070,35 @@ async fn restore_edge(
     );
     if let Err(e) = converge(docker, edge_dir, settings, &Change::Routing, report).await {
         tracing::error!(error = %e.message, "cannot restore the edge router");
+        if let Err(e) = serve_stored(docker, edge_dir, settings).await {
+            tracing::error!(error = %e.message, "cannot give the edge its stored routes");
+        }
     }
+}
+
+/// Gives the running edge, as it is, the routes of the state files: when it
+/// can be neither changed nor recreated it must still stop answering names
+/// that were taken off the internet (decision n94).
+async fn serve_stored(
+    docker: &Docker,
+    edge_dir: &Path,
+    settings: &pb::EdgeSettings,
+) -> Result<(), RuntimeError> {
+    let Some((label, true, _)) = current_edge(docker).await else {
+        return Ok(());
+    };
+    let mut d = Desired::load(docker, edge_dir, settings).await;
+    refresh_internal(docker, edge_dir, &mut d).await;
+    // Only entrypoints it has.
+    if tail_trust(&label).is_none() && d.layout.tail().is_some() {
+        d.drop_tail(String::new());
+    }
+    if !label.contains(";mesh=") && d.layout.mesh().is_some() {
+        d.drop_mesh(String::new());
+    }
+    let files = d.files(None);
+    upload_files(docker, naming::EDGE_CONTAINER, &files, true).await?;
+    prune_files(docker, &files).await
 }
 
 /// Puts a resource's routes back to `previous` (or forgets them).
@@ -1992,8 +2127,7 @@ pub async fn apply(
     let previous = load(edge_dir, &routes.resource_id);
     save(edge_dir, &routes)?;
     let has_http = load_routing(edge_dir)
-        .routes
-        .iter()
+        .all_routes()
         .any(|r| r.key == routes.resource_id);
     if routes.ports.is_empty() && previous.as_ref().is_none_or(|p| p.ports.is_empty()) && !has_http
     {
@@ -2025,8 +2159,7 @@ pub async fn remove(
     std::fs::remove_file(&path).map_err(io_err)?;
     let mattered = previous.as_ref().is_some_and(|p| !p.ports.is_empty())
         || load_routing(edge_dir)
-            .routes
-            .iter()
+            .all_routes()
             .any(|r| r.key == resource_id);
     if !mattered {
         return Ok(());
@@ -2036,12 +2169,12 @@ pub async fn remove(
     }
     // The key's file becomes empty (or keeps empty HTTP services for its
     // domains, which then answer 503).
-    let d = Desired::load(docker, edge_dir, settings).await;
-    let up_to_date = current_edge(docker)
-        .await
-        .is_some_and(|(label, running, image)| {
-            running && label == d.layout.label() && image == settings.image
-        });
+    let mut d = Desired::load(docker, edge_dir, settings).await;
+    let current = current_edge(docker).await;
+    settle_tail(docker, &mut d, current.as_ref()).await;
+    let up_to_date = current.is_some_and(|(label, running, image)| {
+        running && label == d.layout.label() && image == settings.image
+    });
     if up_to_date {
         let mut files = d.files(Some(resource_id));
         if files.is_empty() {
@@ -2150,7 +2283,7 @@ pub async fn apply_routing(
 ) -> Result<pb::EdgeRoutingStatus, RuntimeError> {
     let mut spec = parse_routing(&cmd.spec)?;
     spec.revision = cmd.revision;
-    if let Some(bad) = spec.routes.iter().find(|r| !valid_key(&r.key)) {
+    if let Some(bad) = spec.all_routes().find(|r| !valid_key(&r.key)) {
         return Err(RuntimeError::new(
             "invalid_command",
             format!("invalid route key {:?}", bad.key),
@@ -2176,7 +2309,7 @@ pub async fn apply_routing(
                 .collect(),
         });
     }
-    for r in &spec.routes {
+    for r in spec.all_routes() {
         if load(edge_dir, &r.key).is_none()
             && let Some(found) = discover(docker, &r.key, &r.network).await
         {
@@ -2187,8 +2320,14 @@ pub async fn apply_routing(
     let d = match converge(docker, edge_dir, &settings, &Change::Routing, report).await {
         Ok(d) => d,
         Err(e) => {
-            let _ = save_routing(edge_dir, &previous);
-            restore_edge(docker, edge_dir, &settings, report).await;
+            // Never the names that just became Tailscale only (n94), and
+            // with the settings the edge had: the new ones may be what
+            // failed.
+            let mut back = previous;
+            back.withdraw_private(&spec);
+            let _ = save_routing(edge_dir, &back);
+            let had = load_settings(edge_dir).unwrap_or(settings);
+            restore_edge(docker, edge_dir, &had, report).await;
             return Err(e);
         }
     };
@@ -2200,6 +2339,8 @@ pub async fn apply_routing(
     save_settings(edge_dir, &settings);
     let status = routing_status(&d, &spec, warnings);
     save_status(edge_dir, &status);
+    // `tailscale serve` follows the entrypoints (n94).
+    crate::mesh::serve::kick();
     Ok(status)
 }
 
@@ -2210,7 +2351,8 @@ fn routing_status(
     mut warnings: Vec<String>,
 ) -> pb::EdgeRoutingStatus {
     warnings.extend(d.mesh_warning.clone());
-    for r in &spec.routes {
+    warnings.extend(d.tail_warning.clone());
+    for r in spec.all_routes() {
         if d.missing_networks.contains(&r.network) {
             warnings.push(format!(
                 "{} waits for its environment network {}: it answers 503 until the environment is deployed on this server",
@@ -2229,6 +2371,267 @@ fn routing_status(
             .map(|(p, t)| format!("{p}/{t}"))
             .collect(),
     }
+}
+
+// ------------------------------------------------- Tailscale entrypoints
+
+/// Where the Tailscale entrypoints are published.
+pub const TAIL_HOST: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
+
+/// State file of [`tail_state`].
+const TAIL_FILE: &str = "tailscale.json";
+
+/// What the edge offers `tailscale serve` (decision n94).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailState {
+    /// The server has Tailscale-only domains.
+    pub wanted: bool,
+    /// The running edge publishes the Tailscale entrypoints.
+    pub ready: bool,
+    /// Why it does not, when it could not.
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+/// What the edge offered when it last changed.
+#[must_use]
+pub fn tail_state(edge_dir: &Path) -> TailState {
+    std::fs::read(edge_dir.join(TAIL_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_tail(edge_dir: &Path, d: &Desired) {
+    let state = TailState {
+        wanted: d.routing.tailscale.is_some() || d.tail_warning.is_some(),
+        ready: d.layout.tail().is_some(),
+        problem: d.tail_warning.clone(),
+    };
+    // No file on servers that never had a Tailscale-only domain.
+    if state == TailState::default() && !edge_dir.join(TAIL_FILE).exists() {
+        return;
+    }
+    if let Ok(b) = serde_json::to_vec(&state)
+        && let Err(e) = write_atomic(&edge_dir.join(TAIL_FILE), &b, 0o600)
+    {
+        tracing::warn!(error = %e.message, "cannot remember the Tailscale entrypoints");
+    }
+}
+
+/// The sources an edge's label says its Tailscale entrypoints trust.
+fn tail_trust(label: &str) -> Option<Vec<String>> {
+    let v = label.split(';').find_map(|kv| kv.strip_prefix("tail="))?;
+    Some(
+        v.split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// An IPv4 network of the edge: its subnet and gateway.
+type Gateway = (ipnet::Ipv4Net, std::net::Ipv4Addr);
+
+/// Whether every source `old` trusts may still be trusted: none is an
+/// address a container on one of the edge's networks could have now (the
+/// network it was the gateway of is gone and its addresses were reused).
+fn still_gateways(old: &[String], networks: &[Gateway]) -> bool {
+    old.iter().all(|s| {
+        s.strip_suffix("/32")
+            .and_then(|a| a.parse::<std::net::Ipv4Addr>().ok())
+            .is_some_and(|ip| {
+                networks
+                    .iter()
+                    .all(|(net, gw)| !net.contains(&ip) || *gw == ip)
+            })
+    })
+}
+
+/// The gateways of the networks the edge is (or will be) on, Docker's
+/// default bridge included. A connection made on the host itself to a port
+/// published on `127.0.0.1` arrives from one of them.
+async fn edge_gateways(docker: &Docker, d: &Desired) -> Vec<Gateway> {
+    let mut names = d.networks();
+    names.insert("bridge".to_owned());
+    let mut out = Vec::new();
+    for n in names {
+        let Ok(net) = docker
+            .inspect_network(&n, None::<bollard::query_parameters::InspectNetworkOptions>)
+            .await
+        else {
+            continue;
+        };
+        if net.internal == Some(true) {
+            continue;
+        }
+        for c in net.ipam.and_then(|i| i.config).unwrap_or_default() {
+            let Some(subnet) = c
+                .subnet
+                .as_deref()
+                .and_then(|s| s.parse::<ipnet::Ipv4Net>().ok())
+            else {
+                continue;
+            };
+            let gateway = c
+                .gateway
+                .as_deref()
+                .and_then(|g| g.split('/').next())
+                .and_then(|g| g.parse().ok())
+                .or_else(|| subnet.hosts().next());
+            if let Some(g) = gateway {
+                out.push((subnet, g));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The default gateway in the text of `/proc/net/route`.
+fn default_route(text: &str) -> Option<std::net::Ipv4Addr> {
+    text.lines().skip(1).find_map(|l| {
+        let mut f = l.split_whitespace().skip(1);
+        let (dest, gw) = (f.next()?, f.next()?);
+        let mask = f.nth(4)?;
+        if dest != "00000000" || mask != "00000000" || gw == "00000000" {
+            return None;
+        }
+        // Little-endian hex.
+        u32::from_str_radix(gw, 16)
+            .ok()
+            .map(|v| std::net::Ipv4Addr::from(v.to_le_bytes()))
+    })
+}
+
+/// The address connections made on the host arrive from in the running
+/// edge: the gateway of the network Docker publishes its ports through,
+/// which is also its default route.
+async fn host_source(docker: &Docker) -> Option<std::net::Ipv4Addr> {
+    let out = exec(
+        docker,
+        naming::EDGE_CONTAINER,
+        vec!["cat".into(), "/proc/net/route".into()],
+        Duration::from_secs(5),
+    )
+    .await
+    .ok()?;
+    (out.exit_code == 0)
+        .then(|| default_route(&out.output))
+        .flatten()
+}
+
+/// Completes the Tailscale entrypoints of `d` (decision n94): leaves them
+/// out when another program holds their ports, else says whom they trust
+/// for the PROXY protocol. The trusted sources are part of the static
+/// configuration, so the running edge keeps its own while they still fit
+/// (a new environment network does not recreate it): the address the host
+/// connects from is among them and none can belong to a container.
+async fn settle_tail(docker: &Docker, d: &mut Desired, current: Option<&(String, bool, String)>) {
+    if d.layout.tail().is_none() {
+        return;
+    }
+    let old = current
+        .filter(|(_, running, _)| *running)
+        .and_then(|(label, _, _)| tail_trust(label));
+    if old.is_none() {
+        let busy = busy_ports(TAIL_HOST.into(), &[TAIL_WEB_PORT, TAIL_WEBSECURE_PORT]);
+        if !busy.is_empty() {
+            let mut holders = Vec::new();
+            for port in busy {
+                holders.push(match port_holder(docker, port).await {
+                    Some(c) => format!("{port}/tcp (published by container {c})"),
+                    None => format!("{port}/tcp (held by another program)"),
+                });
+            }
+            let warning = format!(
+                "Port {} on {TAIL_HOST} is busy. Kubeify needs it for Tailscale-only domains. Move the program using it to another port. Until then, those domains can’t be reached.",
+                holders.join(", ")
+            );
+            tracing::warn!(warning = %warning, "not serving Tailscale-only domains");
+            d.drop_tail(warning);
+            return;
+        }
+    }
+    if let Some(old) = old.filter(|o| !o.is_empty()) {
+        // New networks first: Docker may publish through one of them.
+        if let Err(e) = attach(docker, d, naming::EDGE_CONTAINER).await {
+            tracing::debug!(error = %e.message, "attaching the edge");
+        }
+        let networks = edge_gateways(docker, d).await;
+        let fits = host_source(docker)
+            .await
+            .is_none_or(|ip| old.contains(&format!("{ip}/32")));
+        if fits && still_gateways(&old, &networks) {
+            d.layout.tail = Some(TailLayout { trusted: old });
+            return;
+        }
+    }
+    let trusted: BTreeSet<String> = edge_gateways(docker, d)
+        .await
+        .into_iter()
+        .map(|(_, gw)| format!("{gw}/32"))
+        .collect();
+    d.layout.tail = Some(TailLayout {
+        trusted: trusted.into_iter().collect(),
+    });
+}
+
+/// Whether the Tailscale entrypoints need another look: the host's
+/// connections no longer arrive from a source they trust (Docker moved the
+/// published ports to another network because one went away), or their ports
+/// were busy and are free now.
+async fn tail_due(docker: &Docker, edge_dir: &Path) -> bool {
+    let state = tail_state(edge_dir);
+    if state.ready {
+        return match (current_edge(docker).await, host_source(docker).await) {
+            (Some((label, true, _)), Some(ip)) => {
+                tail_trust(&label).is_some_and(|t| !t.contains(&format!("{ip}/32")))
+            }
+            _ => false,
+        };
+    }
+    state.wanted && busy_ports(TAIL_HOST.into(), &[TAIL_WEB_PORT, TAIL_WEBSECURE_PORT]).is_empty()
+}
+
+/// Re-converges the edge when its Tailscale entrypoints need it
+/// ([`tail_due`]). Returns its new status, for the control plane. When it
+/// fails, the edge comes back without them: the public routes must not go
+/// down over a retry nobody asked for.
+pub async fn tail_check(
+    docker: &Docker,
+    edge_dir: &Path,
+    report: &dyn super::Report,
+) -> Result<Option<pb::EdgeRoutingStatus>, RuntimeError> {
+    let Some(settings) = load_settings(edge_dir) else {
+        return Ok(None);
+    };
+    if !tail_due(docker, edge_dir).await {
+        return Ok(None);
+    }
+    let _guard = LOCK.lock().await;
+    // A routing command may have run meanwhile.
+    if !tail_due(docker, edge_dir).await {
+        return Ok(None);
+    }
+    tracing::info!("the edge's Tailscale entrypoints changed: recreating the edge");
+    let spec = load_routing(edge_dir);
+    let change = Change::Routing;
+    let d = match converge(docker, edge_dir, &settings, &change, report).await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e.message, "serving without the Tailscale entrypoints");
+            let why = format!(
+                "The web router couldn’t open its ports for Tailscale-only domains. Until it can, those domains can’t be reached. Details: {}",
+                e.message
+            );
+            converge_tail(docker, edge_dir, &settings, &change, report, Some(why)).await?
+        }
+    };
+    let status = routing_status(&d, &spec, Vec::new());
+    save_status(edge_dir, &status);
+    Ok(Some(status))
 }
 
 // --------------------------------------------------- front door watch
@@ -2546,6 +2949,91 @@ mod tests {
         assert!(!traefik_args(&off).iter().any(|a| a.contains("mesh")));
     }
 
+    /// Behind Tailscale (n94): the entrypoints exist only with the section,
+    /// bind to loopback (so never appear among the ports the firewall
+    /// opens), and believe the PROXY protocol from the trusted sources only;
+    /// without the section the label and arguments are what they were.
+    #[test]
+    fn tailscale_entrypoints_are_loopback_only_and_optional() {
+        let http = Layout {
+            http: true,
+            web: 80,
+            websecure: Some(443),
+            ..Layout::default()
+        };
+        assert_eq!(http.label(), ";web=80;websecure=443;proxy=");
+        assert!(!traefik_args(&http).iter().any(|a| a.contains("tail")));
+        let tail = Layout {
+            tail: Some(TailLayout {
+                trusted: vec!["172.17.0.1/32".into(), "172.20.0.1/32".into()],
+            }),
+            ..http.clone()
+        };
+        assert_eq!(
+            tail.label(),
+            ";web=80;websecure=443;proxy=;tail=172.17.0.1/32,172.20.0.1/32"
+        );
+        assert_eq!(
+            tail_trust(&tail.label()).unwrap(),
+            ["172.17.0.1/32", "172.20.0.1/32"]
+        );
+        assert_eq!(tail_trust(&http.label()), None);
+        assert_eq!(tail.host_ports(), http.host_ports());
+        assert_eq!(parse_ports_label(&tail.label()), http.host_ports());
+        let args = traefik_args(&tail);
+        for want in [
+            "--entrypoints.tailweb.address=:8452",
+            "--entrypoints.tailsecure.address=:8453",
+            "--entrypoints.tailweb.proxyprotocol.trustedips=172.17.0.1/32,172.20.0.1/32",
+            "--entrypoints.tailsecure.proxyprotocol.trustedips=172.17.0.1/32,172.20.0.1/32",
+        ] {
+            assert!(args.contains(&want.to_owned()), "{want}: {args:?}");
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("tail") && a.contains("forwardedheaders"))
+        );
+        // Nobody to trust: no header is believed (never "from anyone").
+        let none = Layout {
+            tail: Some(TailLayout::default()),
+            ..http
+        };
+        assert!(
+            !traefik_args(&none)
+                .iter()
+                .any(|a| a.contains("proxyprotocol"))
+        );
+        let off = Layout {
+            http: false,
+            ..tail
+        };
+        assert!(off.tail().is_none());
+        assert!(!off.label().contains("tail"));
+    }
+
+    #[test]
+    fn host_sources_are_gateways_never_container_addresses() {
+        let route = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+                     eth1\t000014AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+                     eth0\t00000000\t010011AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+        assert_eq!(default_route(route), Some("172.17.0.1".parse().unwrap()));
+        assert_eq!(default_route("Iface\n"), None);
+        let nets: Vec<Gateway> = vec![
+            (
+                "172.17.0.0/16".parse().unwrap(),
+                "172.17.0.1".parse().unwrap(),
+            ),
+            ("10.0.0.0/8".parse().unwrap(), "10.0.0.1".parse().unwrap()),
+        ];
+        assert!(still_gateways(&["172.17.0.1/32".into()], &nets));
+        // A network that went away, its addresses unused: harmless.
+        assert!(still_gateways(&["192.168.9.1/32".into()], &nets));
+        // ... or now inside another network, where a container may have it.
+        assert!(!still_gateways(&["10.4.0.1/32".into()], &nets));
+        assert!(!still_gateways(&["bad".into()], &nets));
+    }
+
     /// Behind Cloudflare (n77): `web`, `websecure` and `meshsecure` trust
     /// forwarded headers from Cloudflare's ranges only (`meshweb` keeps
     /// trusting the peers only); the label changes (the edge is recreated
@@ -2691,6 +3179,7 @@ mod tests {
             missing_networks: BTreeSet::new(),
             internal: Vec::new(),
             mesh_warning: None,
+            tail_warning: None,
         };
         assert!(d.layout.mesh().is_some() && d.layout.needed());
         let warning = mesh_ports_busy_warning(
@@ -3027,7 +3516,7 @@ mod tests {
 
     #[test]
     fn the_not_found_file_matches_the_edge_entrypoints() {
-        let (name, body) = not_found_file(false);
+        let (name, body) = not_found_file(false, false);
         assert_eq!(name, render::NOT_FOUND_FILE);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
@@ -3040,7 +3529,7 @@ mod tests {
         );
         // With the mesh entrypoints (an edge whose static arguments have
         // them), on those too.
-        let (_, body) = not_found_file(true);
+        let (_, body) = not_found_file(true, false);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             v["http"]["routers"]["kubeify-not-found-web"]["entryPoints"],
@@ -3048,7 +3537,10 @@ mod tests {
         );
         // Part of the full set: confirmed like any routing object, and not
         // pruned as a stray file.
-        let files = vec![(ROUTING_FILE.to_owned(), Vec::new()), not_found_file(true)];
+        let files = vec![
+            (ROUTING_FILE.to_owned(), Vec::new()),
+            not_found_file(true, false),
+        ];
         let expected = expected_objects(&files);
         let list = json!([
             {"name": "kubeify-not-found-web@file", "provider": "file",
@@ -3578,11 +4070,13 @@ mod tests {
                     trusted: vec!["10.213.128.1/32".into(), "10.213.128.2/32".into()],
                 }),
                 cloudflare: Vec::new(),
+                tail: None,
             },
             local_acme: None,
             missing_networks: BTreeSet::new(),
             internal: Vec::new(),
             mesh_warning: None,
+            tail_warning: None,
         };
         let desired =
             |websecure: Option<u16>, cp: Option<CpTraefik>| desired_mesh(websecure, cp, false);

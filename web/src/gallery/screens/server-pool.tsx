@@ -93,6 +93,7 @@ function server(now: number, base: Partial<Server> & Pick<Server, "id" | "name">
     metrics: m,
     removed_at: null,
     build: { concurrency: null, effective_concurrency: 2, running: 0, cpus: null, memory_mb: null, platform: "linux/amd64", emulated_platforms: [] },
+    tailscale: { state: "not_installed", version: null, addresses: [], dns_name: null, message: null },
     ...base,
   }
 }
@@ -113,7 +114,7 @@ export function samplePool(now: number): Server[] {
     ),
     server(
       now,
-      { id: "0193b3f2-0003-7000-8000-000000000003", name: "fra-1", labels: { zone: "fra" }, enrolled_from: "198.51.100.7" },
+      { id: "0193b3f2-0003-7000-8000-000000000003", name: "fra-1", labels: { zone: "fra" }, enrolled_from: "198.51.100.7", tailscale: { state: "ready", version: "1.94.2", addresses: ["100.101.102.103", "fd7a:115c:a1e0::1234:5678"], dns_name: "fra-1.tail1a2b3.ts.net", message: null } },
       facts({ hostname: "fra-1", cores: 2, memory: 4 * GB, disk: 40 * GB }),
       sample(now, 25_000, 12, [1.4 * GB, 4 * GB], [35.2 * GB, 40 * GB], 18.4 * GB),
     ),

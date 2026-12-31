@@ -262,6 +262,9 @@ async fn preflight(
     renewal: bool,
     force: bool,
 ) -> Result<Option<(String, Duration)>, kubeify_db::DbError> {
+    if let Some(reason) = tailscale_blocked(state, cert).await? {
+        return Ok(Some((reason, BLOCKED_RETRY)));
+    }
     if let Some(reason) = http01_blocked(state, cert).await? {
         return Ok(Some((reason, BLOCKED_RETRY)));
     }
@@ -295,6 +298,28 @@ async fn preflight(
             w,
         )
     }))
+}
+
+/// Why `cert` cannot be ordered because of a name only a tailnet reaches
+/// (decision n94), if it cannot: the CA would fail to fetch the HTTP-01
+/// answer, and nothing answers DNS-01 for it. No order is placed then.
+async fn tailscale_blocked(
+    state: &AppState,
+    cert: &Certificate,
+) -> Result<Option<String>, kubeify_db::DbError> {
+    let private = kubeify_db::tailscale::names(&state.pool).await?;
+    for name in cert.domains.iter().filter(|d| private.contains(d)) {
+        let dns = cert.challenge.as_deref() == Some("dns-01") || name.starts_with("*.");
+        if !dns
+            || matches!(
+                acme::provider_row_for(state, cert, name).await,
+                Err(IssueError::Config(_))
+            )
+        {
+            return Ok(Some(crate::tailscale::needs_dns(name)));
+        }
+    }
+    Ok(None)
 }
 
 /// HTTP-01 names of `cert` that are routed, but only on servers without a

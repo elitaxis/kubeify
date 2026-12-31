@@ -1,0 +1,153 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id AS \"resource_id: ResourceId\", r.name, r.kind, r.spec,\n                  -- Stopped once a stop after its last start succeeded, or its\n                  -- containers were removed after it (deleted, moved).\n                  CASE WHEN NOT EXISTS (SELECT 1 FROM deployments s\n                                        WHERE s.resource_id = r.id AND s.trigger = 'stop'\n                                          AND s.state = 'succeeded' AND s.number > l.number)\n                        AND (r.torn_down_at IS NULL OR r.torn_down_at < l.ended)\n                        -- Nothing removes them from a server Kubeify gave up.\n                        AND NOT ((r.deleted_at IS NOT NULL OR en.deleted_at IS NOT NULL)\n                                 AND COALESCE(rs.removed_at IS NOT NULL OR rs.gone, FALSE))\n                       THEN d.config END AS \"running?\",\n                  f.config AS \"inflight?\",\n                  (r.desired_state = 'stopped') AS \"stopping!\",\n                  ((r.deleted_at IS NOT NULL AND $3::uuid IS NULL)\n                   OR (en.deleted_at IS NOT NULL AND $2::uuid IS NULL AND $3::uuid IS NULL))\n                      AS \"deleted!\",\n                  rs.name AS \"server?\",\n                  COALESCE(rs.status <> 'online', FALSE) AS \"offline!\",\n                  -- Its last teardown ended without removing them.\n                  CASE WHEN r.deleted_at IS NOT NULL OR en.deleted_at IS NOT NULL THEN (\n                      SELECT CASE WHEN j.state IN ('failed', 'cancelled')\n                                  THEN COALESCE(j.last_error, '') END\n                      FROM jobs j\n                      WHERE j.kind IN ('resource.teardown', 'k8s.teardown')\n                        AND j.payload ->> 'resource_id' = r.id::text\n                      ORDER BY j.created_at DESC LIMIT 1) END AS \"teardown_error?\",\n                  COALESCE((SELECT s.public FROM database_settings s\n                            WHERE s.resource_id = r.id), FALSE) AS \"public_database!\",\n                  (EXISTS (SELECT 1 FROM customer_domain_settings c WHERE c.resource_id = r.id)\n                   OR EXISTS (SELECT 1 FROM custom_hostnames h\n                              JOIN server_routing sr ON h.hostname = ANY(sr.public_names)\n                              JOIN servers sv ON sv.id = sr.server_id AND sv.removed_at IS NULL\n                                              AND NOT sv.gone\n                              WHERE h.resource_id = r.id)) AS \"customer_domains!\",\n                  (en.cluster_id IS NOT NULL) AS \"kubernetes!\",\n                  (SELECT count(*) FROM domains m WHERE m.resource_id = r.id) AS \"domains!\"\n           FROM resources r\n           JOIN environments en ON en.id = r.environment_id\n           LEFT JOIN servers rs ON rs.id = r.server_id\n           LEFT JOIN deployments d ON d.id = r.current_deployment_id\n           LEFT JOIN LATERAL (\n               SELECT x.number, COALESCE(x.finished_at, x.created_at) AS ended\n               FROM deployments x\n               WHERE x.resource_id = r.id AND x.state = 'succeeded' AND x.trigger <> 'stop'\n                 AND x.config -> 'build_only' IS DISTINCT FROM 'true'::jsonb\n               ORDER BY x.number DESC LIMIT 1\n           ) l ON TRUE\n           LEFT JOIN LATERAL (\n               SELECT x.config FROM deployments x\n               WHERE x.resource_id = r.id\n                 AND x.state IN ('queued', 'building', 'pushing', 'deploying')\n                 AND x.trigger <> 'stop'\n                 AND x.config -> 'build_only' IS DISTINCT FROM 'true'::jsonb\n               ORDER BY x.number DESC LIMIT 1\n           ) f ON TRUE\n           WHERE r.project_id = $1\n             AND ($2::uuid IS NULL OR r.environment_id = $2)\n             AND ($3::uuid IS NULL OR r.id = $3)\n           ORDER BY en.created_at, r.name, r.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "spec",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "spec"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "running?",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "inflight?",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "config"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "stopping!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "deleted!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "server?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "offline!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "teardown_error?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "public_database!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "customer_domains!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "kubernetes!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "domains!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      false,
+      null,
+      null,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "9b967e46d5b0ade4f8b8011f177b12069fc0eec22ff5d4f5b7e03df7c6619e75"
+}

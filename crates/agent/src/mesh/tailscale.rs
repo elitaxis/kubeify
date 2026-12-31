@@ -30,14 +30,70 @@ pub trait TsCli: Send + Sync + std::fmt::Debug {
     async fn status_json(&self) -> Result<serde_json::Value, MeshError>;
     /// `tailscale logout` (decommissioning).
     async fn logout(&self) -> Result<(), MeshError>;
+    /// `tailscale status --json --peers=false`: this device only.
+    async fn self_json(&self) -> Result<serde_json::Value, MeshError>;
+    /// `tailscale serve status --json` (decision n94).
+    async fn serve_json(&self) -> Result<serde_json::Value, MeshError>;
+    /// Forwards the tailnet address's TCP `port` to `target`
+    /// (`127.0.0.1:<port>`) in the background, with PROXY protocol v2 and
+    /// without ending TLS.
+    async fn serve_tcp(&self, port: u16, target: &str) -> Result<(), MeshError>;
+    /// Stops forwarding the tailnet address's TCP `port`.
+    async fn serve_off(&self, port: u16) -> Result<(), MeshError>;
 }
 
 /// The real CLI.
-#[derive(Debug, Clone, Default)]
-pub struct TailscaleCli;
+#[derive(Debug, Clone)]
+pub struct TailscaleCli {
+    /// The program and what comes before Tailscale's own arguments.
+    command: Vec<String>,
+}
 
-async fn ts(args: &[&str]) -> Result<String, MeshError> {
-    let out = tokio::process::Command::new("tailscale")
+impl Default for TailscaleCli {
+    fn default() -> Self {
+        Self::via(&["tailscale"])
+    }
+}
+
+impl TailscaleCli {
+    /// Runs `command` instead of `tailscale` (end-to-end tests: a
+    /// `tailscale` in a container, `docker exec <container> tailscale`).
+    #[must_use]
+    pub fn via(command: &[&str]) -> Self {
+        Self {
+            command: command.iter().map(|c| (*c).to_owned()).collect(),
+        }
+    }
+
+    async fn ts(&self, args: &[&str]) -> Result<String, MeshError> {
+        ts(&self.command, args).await
+    }
+
+    /// [`Self::ts`] for commands that only talk to the local `tailscaled`:
+    /// a hung one never blocks the caller.
+    async fn quick(&self, args: &[&str]) -> Result<String, MeshError> {
+        tokio::time::timeout(std::time::Duration::from_secs(15), self.ts(args))
+            .await
+            .map_err(|_| MeshError(format!("`tailscale {}` did not answer", args[0])))?
+    }
+
+    /// [`Self::quick`] for commands printing JSON (`null` and nothing are
+    /// empty).
+    async fn json(&self, args: &[&str]) -> Result<serde_json::Value, MeshError> {
+        let out = self.quick(args).await?;
+        if out.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_str(&out).map_err(|e| MeshError(format!("tailscale {}: {e}", args[0])))
+    }
+}
+
+async fn ts(command: &[String], args: &[&str]) -> Result<String, MeshError> {
+    let (program, before) = command
+        .split_first()
+        .ok_or_else(|| MeshError("no tailscale command".into()))?;
+    let out = tokio::process::Command::new(program)
+        .args(before)
         .args(args)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
@@ -58,13 +114,13 @@ async fn ts(args: &[&str]) -> Result<String, MeshError> {
 #[async_trait]
 impl TsCli for TailscaleCli {
     async fn version(&self) -> Option<String> {
-        ts(&["version"])
+        self.quick(&["version"])
             .await
             .ok()
             .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
     }
     async fn ip4(&self) -> Result<Option<String>, MeshError> {
-        match ts(&["ip", "-4"]).await {
+        match self.ts(&["ip", "-4"]).await {
             Ok(s) => Ok(s
                 .lines()
                 .next()
@@ -76,14 +132,37 @@ impl TsCli for TailscaleCli {
     async fn up(&self, args: &[String]) -> Result<(), MeshError> {
         let mut a: Vec<&str> = vec!["up"];
         a.extend(args.iter().map(String::as_str));
-        ts(&a).await.map(|_| ())
+        self.ts(&a).await.map(|_| ())
     }
     async fn status_json(&self) -> Result<serde_json::Value, MeshError> {
-        let s = ts(&["status", "--json"]).await?;
+        let s = self.ts(&["status", "--json"]).await?;
         serde_json::from_str(&s).map_err(|e| MeshError(format!("tailscale status: {e}")))
     }
     async fn logout(&self) -> Result<(), MeshError> {
-        ts(&["logout"]).await.map(|_| ())
+        self.ts(&["logout"]).await.map(|_| ())
+    }
+    async fn self_json(&self) -> Result<serde_json::Value, MeshError> {
+        self.json(&["status", "--json", "--peers=false"]).await
+    }
+    async fn serve_json(&self) -> Result<serde_json::Value, MeshError> {
+        self.json(&["serve", "status", "--json"]).await
+    }
+    async fn serve_tcp(&self, port: u16, target: &str) -> Result<(), MeshError> {
+        self.quick(&[
+            "serve",
+            "--bg",
+            "--yes",
+            &format!("--tcp={port}"),
+            "--proxy-protocol=2",
+            &format!("tcp://{target}"),
+        ])
+        .await
+        .map(|_| ())
+    }
+    async fn serve_off(&self, port: u16) -> Result<(), MeshError> {
+        self.quick(&["serve", "--yes", &format!("--tcp={port}"), "off"])
+            .await
+            .map(|_| ())
     }
 }
 
@@ -91,6 +170,7 @@ impl TsCli for TailscaleCli {
 #[derive(Debug)]
 pub struct TailscaleDriver {
     cli: Arc<dyn TsCli>,
+    serve: super::serve::Serve,
     paths: Paths,
     state: Mutex<Option<TsConfig>>,
     error: Mutex<Option<String>>,
@@ -121,11 +201,19 @@ impl TailscaleDriver {
     #[must_use]
     pub fn new(paths: &Paths, cli: Arc<dyn TsCli>) -> Self {
         Self {
+            serve: super::serve::Serve::new(cli.clone(), &paths.state_dir),
             cli,
             paths: paths.clone(),
             state: Mutex::new(None),
             error: Mutex::new(None),
         }
+    }
+
+    /// The reconciler of its `tailscale serve` handlers (decision n94),
+    /// which [`Self::clear_serve`] ends.
+    #[must_use]
+    pub fn serve(&self) -> super::serve::Serve {
+        self.serve.clone()
     }
 
     /// `tailscale version`, if installed.
@@ -305,6 +393,12 @@ impl TailscaleDriver {
         Ok(out)
     }
 
+    /// Removes Kubeify's `tailscale serve` handlers (decision n94), whoever
+    /// joined the tailnet. Returns whether there were any.
+    pub async fn clear_serve(&self) -> Result<bool, MeshError> {
+        self.serve.clear().await
+    }
+
     /// Leaves the tailnet (decommissioning).
     pub async fn teardown(&self) -> Result<(), MeshError> {
         self.leave().await.map(|_| ())
@@ -330,12 +424,27 @@ pub struct FakeTailscale {
     pub address: std::sync::Mutex<Option<String>>,
     /// Address to assign on `up`.
     pub assign: String,
+    /// What `tailscale serve status --json` shows (changed by the serve
+    /// calls the way `tailscaled` does).
+    pub serve: std::sync::Mutex<serde_json::Value>,
+    /// `tailscale version` instead of the default (`Some("")`: not
+    /// installed).
+    pub installed: std::sync::Mutex<Option<String>>,
+    /// `BackendState` instead of the one the address implies.
+    pub backend: std::sync::Mutex<Option<String>>,
+    /// The running daemon's version instead of [`Self::installed`]'s.
+    pub daemon: std::sync::Mutex<Option<String>>,
+    /// `tailscale serve` accepts `--proxy-protocol` but does not store it.
+    pub drops_proxy: std::sync::atomic::AtomicBool,
+    /// How long `tailscale serve` takes to store a handler.
+    pub serve_delay: std::time::Duration,
 }
 
 #[async_trait]
 impl TsCli for FakeTailscale {
     async fn version(&self) -> Option<String> {
-        Some("1.90.0".into())
+        let set = self.installed.lock().ok().and_then(|v| v.clone());
+        Some(set.unwrap_or_else(|| "1.98.1".into())).filter(|v| !v.is_empty())
     }
     async fn ip4(&self) -> Result<Option<String>, MeshError> {
         Ok(self.address.lock().ok().and_then(|a| a.clone()))
@@ -358,6 +467,60 @@ impl TsCli for FakeTailscale {
         }
         if let Ok(mut a) = self.address.lock() {
             *a = None;
+        }
+        Ok(())
+    }
+    async fn self_json(&self) -> Result<serde_json::Value, MeshError> {
+        let ip = self.address.lock().ok().and_then(|a| a.clone());
+        let state = self.backend.lock().ok().and_then(|b| b.clone());
+        let state = state.unwrap_or_else(|| {
+            if ip.is_some() {
+                "Running"
+            } else {
+                "NeedsLogin"
+            }
+            .to_owned()
+        });
+        let daemon = self.daemon.lock().ok().and_then(|v| v.clone());
+        Ok(serde_json::json!({
+            "Version": match daemon {
+                Some(v) => Some(v),
+                None => self.version().await,
+            },
+            "BackendState": state,
+            "Self": {"DNSName": "node.tail1234.ts.net.",
+                     "TailscaleIPs": ip.into_iter().collect::<Vec<_>>()},
+        }))
+    }
+    async fn serve_json(&self) -> Result<serde_json::Value, MeshError> {
+        Ok(self.serve.lock().map(|s| s.clone()).unwrap_or_default())
+    }
+    async fn serve_tcp(&self, port: u16, target: &str) -> Result<(), MeshError> {
+        if let Ok(mut c) = self.calls.lock() {
+            c.push(vec!["serve".into(), port.to_string(), target.to_owned()]);
+        }
+        tokio::time::sleep(self.serve_delay).await;
+        let proxy = !self.drops_proxy.load(std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut s) = self.serve.lock() {
+            if !s.is_object() {
+                *s = serde_json::json!({});
+            }
+            s["TCP"][port.to_string()] =
+                serde_json::json!({"TCPForward": target, "ProxyProtocol": 2});
+            if !proxy && let Some(h) = s["TCP"][port.to_string()].as_object_mut() {
+                h.remove("ProxyProtocol");
+            }
+        }
+        Ok(())
+    }
+    async fn serve_off(&self, port: u16) -> Result<(), MeshError> {
+        if let Ok(mut c) = self.calls.lock() {
+            c.push(vec!["serve-off".into(), port.to_string()]);
+        }
+        if let Ok(mut s) = self.serve.lock()
+            && let Some(t) = s.get_mut("TCP").and_then(|t| t.as_object_mut())
+        {
+            t.remove(&port.to_string());
         }
         Ok(())
     }

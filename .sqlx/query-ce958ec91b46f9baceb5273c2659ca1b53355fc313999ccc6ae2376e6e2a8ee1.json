@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE certificates SET challenge = 'dns-01', dns_for_tailscale = TRUE,\n                  next_attempt_at = NULL, last_error = NULL, last_error_at = NULL,\n                  updated_at = now()\n           WHERE auto AND source = 'acme' AND challenge = 'http-01'\n             AND issue_state <> 'issuing' AND domains && $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ce958ec91b46f9baceb5273c2659ca1b53355fc313999ccc6ae2376e6e2a8ee1"
+}

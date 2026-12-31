@@ -3,6 +3,7 @@ import geistUrl from "@fontsource-variable/geist/files/geist-latin-wght-normal.w
 import type { QueryClient } from "@tanstack/react-query"
 import { createRootRouteWithContext, HeadContent, Outlet, Scripts } from "@tanstack/react-router"
 import type { ReactNode } from "react"
+import iconUrl from "@/assets/icon.svg?url"
 import { NotFound } from "@/components/shell/message-page"
 import { themeBootScript, themeColors } from "@/components/theme/color-scheme"
 import { ThemePreferences } from "@/components/theme/theme-preferences"
@@ -24,7 +25,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
         { name: "robots", content: "noindex, nofollow" },
         { name: "color-scheme", content: "light dark" },
       ],
-      links: [font(geistUrl), font(geistMonoUrl)],
+      links: [{ rel: "icon", type: "image/svg+xml", href: iconUrl }, font(geistUrl), font(geistMonoUrl)],
     }
   },
   shellComponent: RootDocument,

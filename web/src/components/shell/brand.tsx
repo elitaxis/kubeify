@@ -2,12 +2,13 @@ import { Link } from "@/components/ui/link"
 import { HOME_ROUTE } from "./nav-items"
 import styles from "./shell.module.css"
 
-// An ink square with a drawn K: the only mark. It inverts with the theme.
+// A cube in two solid pieces, its top lifted off: the only mark. It takes the text color around it, so it follows the
+// theme. The site icon draws the same path (src/assets/icon.svg): change both.
 export function BrandMark({ className }: { className?: string }) {
   return (
     <span className={className ? `${styles.mark} ${className}` : styles.mark} aria-hidden="true">
-      <svg viewBox="0 0 12 12" focusable="false">
-        <path d="M3 1.75v8.5M3 6.25l5.5-4.5M5 4.6l4 5.65" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+      <svg viewBox="0 0 16 16" fill="currentColor" focusable="false">
+        <path d="M8 .75 15 4.5 8 8.25 1 4.5zM1 6.6 8 10.35l7-3.75v4.9L8 15.25 1 11.5z" />
       </svg>
     </span>
   )

@@ -16,6 +16,7 @@
 
 pub mod keys;
 pub mod relay;
+pub mod serve;
 pub mod tailscale;
 pub mod wg;
 pub mod wireguard;
@@ -77,6 +78,12 @@ pub trait MeshAgent: Send + Sync + fmt::Debug {
     /// Persists the control endpoints the control plane pushed with an
     /// assignment (`ApplyMesh`).
     async fn store_control_endpoints(&self, _endpoints: &[String]) {}
+
+    /// This host's `tailscale serve` handlers, whatever the mesh is: they
+    /// bring Tailscale-only domains to the edge ([`serve`], decision n94).
+    fn tailscale_serve(&self) -> Option<serve::Serve> {
+        None
+    }
 }
 
 /// Restores the persisted assignment; when that fails, keeps retrying in
@@ -425,6 +432,17 @@ impl MeshManager {
                 .errors
                 .push(format!("cannot remove the {INTERFACE} interface: {e}")),
         }
+        // Before leaving the tailnet: `tailscale serve` cannot be changed
+        // after it.
+        match self.ts.clear_serve().await {
+            Ok(true) => out
+                .actions
+                .push("Stopped sending Tailscale web traffic to Kubeify.".to_owned()),
+            Ok(false) => {}
+            Err(e) => out.errors.push(format!(
+                "cannot remove Kubeify's `tailscale serve` handlers: {e}"
+            )),
+        }
         match self.ts.down().await {
             Ok(true) => out
                 .actions
@@ -433,6 +451,12 @@ impl MeshManager {
             Err(e) => out.errors.push(format!("cannot leave the tailnet: {e}")),
         }
         out
+    }
+
+    /// `network up`: a running agent may serve Tailscale-only domains again
+    /// ([`Self::down`] ended that).
+    pub fn reopen_serve(&self) {
+        self.ts.serve().reopen();
     }
 
     async fn status_inner(&self) -> Option<pb::MeshStatus> {
@@ -481,6 +505,10 @@ impl MeshAgent for MeshManager {
 
     async fn teardown(&self) -> Result<(), MeshError> {
         let wg = self.wg.teardown().await;
+        // The edge goes with the server: nothing may keep pointing at it.
+        if let Err(e) = self.ts.clear_serve().await {
+            tracing::warn!(error = %e, "cannot remove Kubeify's `tailscale serve` handlers");
+        }
         let ts = self.ts.teardown().await;
         let _ = std::fs::remove_file(Self::assignment_file(&self.paths));
         self.record_error(None);
@@ -500,6 +528,10 @@ impl MeshAgent for MeshManager {
                 Err(e) => tracing::warn!(error = %e, "cannot store the control endpoints"),
             }
         }
+    }
+
+    fn tailscale_serve(&self) -> Option<serve::Serve> {
+        Some(self.ts.serve())
     }
 
     async fn status(&self) -> Option<pb::MeshStatus> {
@@ -575,7 +607,7 @@ pub fn host_network(paths: &Paths) -> (Arc<MeshManager>, Arc<firewall::Manager>)
     ));
     let ts = Arc::new(tailscale::TailscaleDriver::new(
         paths,
-        Arc::new(tailscale::TailscaleCli),
+        Arc::new(tailscale::TailscaleCli::default()),
     ));
     (
         Arc::new(MeshManager::new(paths, wgd, ts, Some(fw.clone()))),

@@ -609,6 +609,9 @@ pub struct Project {
     pub name: String,
     /// Description.
     pub description: String,
+    /// Every domain is Tailscale only and nothing may be published to the
+    /// internet (decision n94).
+    pub tailscale_only: bool,
     /// Created.
     pub created_at: OffsetDateTime,
     /// Updated.
@@ -631,7 +634,7 @@ pub async fn create_project<'e>(
         Project,
         r#"INSERT INTO projects (id, org_id, slug, name, description) VALUES ($1, $2, $3, $4, $5)
            RETURNING id AS "id: ProjectId", org_id AS "org_id: OrgId", slug, name, description,
-                     created_at, updated_at, deleted_at, purge_after"#,
+                     tailscale_only, created_at, updated_at, deleted_at, purge_after"#,
         ProjectId::generate() as ProjectId,
         org as OrgId,
         slug,
@@ -650,7 +653,7 @@ pub async fn get_project<'e>(
     Ok(sqlx::query_as!(
         Project,
         r#"SELECT id AS "id: ProjectId", org_id AS "org_id: OrgId", slug, name, description,
-                  created_at, updated_at, deleted_at, purge_after
+                  tailscale_only, created_at, updated_at, deleted_at, purge_after
            FROM projects WHERE id = $1"#,
         id as ProjectId,
     )
@@ -667,7 +670,7 @@ pub async fn list_projects<'e>(
     Ok(sqlx::query_as!(
         Project,
         r#"SELECT id AS "id: ProjectId", org_id AS "org_id: OrgId", slug, name, description,
-                  created_at, updated_at, deleted_at, purge_after
+                  tailscale_only, created_at, updated_at, deleted_at, purge_after
            FROM projects WHERE org_id = $1 AND (deleted_at IS NOT NULL) = $2
            ORDER BY name, id"#,
         org as OrgId,
@@ -690,7 +693,7 @@ pub async fn update_project<'e>(
         r#"UPDATE projects SET slug = $2, name = $3, description = $4, updated_at = now()
            WHERE id = $1 AND deleted_at IS NULL
            RETURNING id AS "id: ProjectId", org_id AS "org_id: OrgId", slug, name, description,
-                     created_at, updated_at, deleted_at, purge_after"#,
+                     tailscale_only, created_at, updated_at, deleted_at, purge_after"#,
         id as ProjectId,
         slug,
         name,
@@ -714,7 +717,7 @@ pub async fn soft_delete_project<'e>(
                purge_after = now() + make_interval(days => $3), updated_at = now()
            WHERE id = $1 AND deleted_at IS NULL
            RETURNING id AS "id: ProjectId", org_id AS "org_id: OrgId", slug, name, description,
-                     created_at, updated_at, deleted_at, purge_after"#,
+                     tailscale_only, created_at, updated_at, deleted_at, purge_after"#,
         id as ProjectId,
         by as Option<UserId>,
         retention_days,
@@ -735,7 +738,7 @@ pub async fn restore_project<'e>(
            SET deleted_at = NULL, deleted_by = NULL, purge_after = NULL, updated_at = now()
            WHERE id = $1 AND deleted_at IS NOT NULL
            RETURNING id AS "id: ProjectId", org_id AS "org_id: OrgId", slug, name, description,
-                     created_at, updated_at, deleted_at, purge_after"#,
+                     tailscale_only, created_at, updated_at, deleted_at, purge_after"#,
         id as ProjectId,
     )
     .fetch_optional(e)

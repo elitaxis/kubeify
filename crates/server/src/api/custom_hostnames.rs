@@ -489,6 +489,8 @@ fn origin_candidates(domains: &[kubeify_db::routing::Domain]) -> Vec<&kubeify_db
     domains
         .iter()
         .filter(|d| d.path_prefix == "/" && !d.hostname.starts_with("*.") && d.kind != "preview")
+        // Cloudflare cannot reach a Tailscale-only domain (decision n94).
+        .filter(|d| !d.tailscale())
         .collect()
 }
 
@@ -640,7 +642,7 @@ pub struct CustomHostnameSettingsRequest {
         (status = 200, description = "On; `status`/`problems` say what is missing.", body = CustomHostnameSettingsView),
         (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such resource (or no access).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Customer domains exist in another zone, the resource cannot have them (database, Kubernetes), or the origin domain's Cloudflare proxy is switched off.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Customer domains exist in another zone, the resource cannot have them (database, Kubernetes, a Tailscale-only project: `project_tailscale_only`), or the origin domain's Cloudflare proxy is switched off.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input (unknown connection, domain not the resource's or not in the zone).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -731,6 +733,28 @@ pub async fn put_settings(
         .into());
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Customer domains open the app to the internet (n94): not in a
+    // Tailscale-only project, nor through a domain that just became one
+    // (its write holds the name's lock).
+    crate::tailscale::guard(
+        m.conn(),
+        r.project_id,
+        crate::tailscale::OpeningKind::CustomerDomain,
+        "Customer domains can’t be used here.",
+    )
+    .await?;
+    kubeify_db::routing::lock_hostname(m.conn(), &origin).await?;
+    if kubeify_db::routing::by_hostname(&mut *m.conn(), &origin)
+        .await?
+        .iter()
+        .any(kubeify_db::routing::Domain::tailscale)
+    {
+        return Err(ApiError::invalid_field(
+            "origin_hostname",
+            "tailscale_only",
+            "This domain is Tailscale only, so Cloudflare can’t reach it. Choose a public one.",
+        ));
+    }
     let before = db::get_settings(&mut *m.conn(), r.id).await?;
     if let Some(b) = &before
         && b.zone_id != zone.id

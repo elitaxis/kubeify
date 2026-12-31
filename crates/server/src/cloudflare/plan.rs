@@ -146,6 +146,9 @@ pub struct Want {
     /// fallback origin record whose connection is no longer eligible is
     /// kept while it exists, never created again).
     pub may_create: bool,
+    /// Only the server's tailnet reaches it (decision n94): the target is
+    /// the tailnet addresses, always DNS only.
+    pub tailscale: bool,
 }
 
 /// A zone a connection holds.
@@ -209,6 +212,15 @@ pub fn universal_ssl_covers(host: &str, zone: &str) -> bool {
 /// Whether `want` is proxied, and why not when it is not.
 #[must_use]
 pub fn proxied(want: &Want, zone: &str) -> (bool, Option<String>) {
+    if want.tailscale {
+        return (
+            false,
+            Some(
+                "Only your tailnet reaches this domain, so Cloudflare’s network can’t serve it."
+                    .into(),
+            ),
+        );
+    }
     match want.kind {
         NameKind::Database if want.keep_proxied && want.pref != Some(false) => {
             return (
@@ -924,7 +936,39 @@ mod tests {
             adopted_grey: false,
             covers: Vec::new(),
             may_create: true,
+            tailscale: false,
         }
+    }
+
+    /// Decision n94: a Tailscale-only name gets its server's tailnet
+    /// addresses, DNS only, whatever was chosen or adopted before.
+    #[test]
+    fn tailscale_only_names_are_dns_only() {
+        let mut w = want("wiki.example.com", NameKind::Domain, None);
+        w.tailscale = true;
+        w.pref = Some(true);
+        w.keep_proxied = true;
+        w.target = Target {
+            cname: None,
+            addresses: vec![
+                "100.64.0.7".parse().unwrap(),
+                "fd7a:115c:a1e0::7".parse().unwrap(),
+            ],
+            ingress: None,
+        };
+        let (on, why) = proxied(&w, "example.com");
+        assert!(!on && why.is_some());
+        let got: Vec<(String, String)> = records(&w, on, false)
+            .into_iter()
+            .map(|d| (d.record_type, d.content))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("A".to_owned(), "100.64.0.7".to_owned()),
+                ("AAAA".to_owned(), "fd7a:115c:a1e0::7".to_owned()),
+            ]
+        );
     }
 
     const MARK: &str = "abcde12345";

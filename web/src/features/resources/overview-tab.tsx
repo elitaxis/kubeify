@@ -44,10 +44,13 @@ import {
 } from "./model"
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { ResourceBackupsCard } from "@/features/backups/resource-section"
-import { domainsKey, exposure, exposureLabel, isWildcard, needsDomainsForExposure, routed } from "./address"
+import { WrappingStatus } from "@/features/cloudflare/wrapping-status"
+import { domainsKey, exposure, exposureLabel, isTailscaleOnly, isWildcard, needsDomainsForExposure, routed } from "./address"
 import { KubernetesCluster, KubernetesEvents, KubernetesPods, useKubernetes } from "./kubernetes"
 import { useActorName } from "./actor"
 import { useResourceLinks } from "./links"
+import { accessState, tailscaleProblem } from "./tailscale"
+import { ProjectTailscaleOnly, TailscaleFix } from "./tailscale-parts"
 import { serverName, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
@@ -365,7 +368,7 @@ function Usage({ containers, loading }: { containers?: ContainerView[]; loading:
 }
 
 function Networking() {
-  const { resource, environment, servers, perms } = useResource()
+  const { resource, project, environment, servers, perms } = useResource()
   const links = useResourceLinks()
   const ports = resource.spec.ports ?? []
   const probe = resource.spec.health_check?.probe
@@ -374,8 +377,13 @@ function Networking() {
   // network makes them reachable at the server's address: say which, instead of leaving it blank.
   const placed = routed(resource) && Boolean(resource.server_id)
   const fallback = needsDomainsForExposure(resource)
-  const domains = useApi<DomainList>(placed && fallback ? domainsKey(resource.id) : null)
+  // A Tailscale-only name also needs the list: it says when nobody can open the name now, and why.
+  const domains = useApi<DomainList>(placed && (fallback || resource.exposure?.kind === "tailscale-domain") ? domainsKey(resource.id) : null)
   const reach = exposure(resource, domains.data)
+  const shown = reach.kind === "tailscale-domain" ? domains.data?.domains.find((item) => item.id === reach.domain.id && isTailscaleOnly(item)) : undefined
+  const problem = shown?.access_problem ? tailscaleProblem(shown.access_problem, server) : null
+  const problemState = shown?.access_problem ? accessState(shown.access_problem) : null
+  usePolling(problemState?.mayBePublic ? domainsKey(resource.id) : null, 10_000)
   const where = environment?.name ?? "this environment"
   const showAccess = routed(resource) && (!placed || !fallback || domains.data)
   const items: DetailItem[] = [
@@ -384,16 +392,34 @@ function Networking() {
           {
             term: "Access",
             value:
-              reach.kind === "public-domain" && isWildcard(reach.domain) ? (
-                <span className="mono" translate="no">
-                  {reach.domain.hostname}
+              "domain" in reach ? (
+                <span className={styles.stackedValue}>
+                  {isWildcard(reach.domain) ? (
+                    <span className="mono" translate="no">
+                      {reach.domain.hostname}
+                    </span>
+                  ) : (
+                    <a className="link mono" href={reach.domain.url} target="_blank" rel="noreferrer" translate="no">
+                      {reach.domain.hostname}
+                      {reach.domain.path_prefix === "/" ? "" : reach.domain.path_prefix}
+                      <span className="visually-hidden"> (opens in a new tab)</span>
+                    </a>
+                  )}
+                  {reach.kind === "tailscale-domain" ? (
+                    <span>
+                      Tailscale only <span className={styles.muted}>(only devices on your Tailscale network can open it)</span>
+                    </span>
+                  ) : null}
+                  {problem && problemState ? (
+                    <span>
+                      <WrappingStatus tone={problemState.tone} label={`${problemState.label}.`} />{" "}
+                      <span className={styles.muted}>
+                        {problemState.mayBePublic ? null : `${problem.problem} `}
+                        <TailscaleFix problem={problem} />
+                      </span>
+                    </span>
+                  ) : null}
                 </span>
-              ) : reach.kind === "public-domain" ? (
-                <a className="link mono" href={reach.domain.url} target="_blank" rel="noreferrer" translate="no">
-                  {reach.domain.hostname}
-                  {reach.domain.path_prefix === "/" ? "" : reach.domain.path_prefix}
-                  <span className="visually-hidden"> (opens in a new tab)</span>
-                </a>
               ) : reach.kind === "private" ? (
                 <span>
                   Private <span className={styles.muted}>(only other apps in {where} can reach it)</span>
@@ -452,7 +478,7 @@ function Networking() {
       {showAccess ? (
         <div className={styles.after}>
           <Link className="link" {...links.tab(resource.id, "domains")}>
-            {reach.kind === "private" && perms.can("domain:manage") ? "Set up a public address" : "View domains"}
+            {reach.kind === "private" && perms.can("domain:manage") ? (project?.tailscale_only ? "Set up an address" : "Set up a public address") : "View domains"}
           </Link>
         </div>
       ) : null}
@@ -489,10 +515,12 @@ function Connection({ database }: { database: DatabaseView }) {
 }
 
 function PublicAccess({ database }: { database: DatabaseView }) {
-  const { perms, reload } = useResource()
+  const { project, perms, reload } = useResource()
   const [confirming, setConfirming] = useState(false)
   const [pending, setPending] = useState(false)
   const allowed = perms.can("resource:update") && perms.can("deploy:create")
+  // Never while it is public: closing it has to stay possible.
+  const blocked = project?.tailscale_only && !database.public ? project : null
   const connection = database.connection
 
   const apply = async (next: boolean) => {
@@ -594,7 +622,7 @@ function PublicAccess({ database }: { database: DatabaseView }) {
             : "Only apps in this environment can connect."
         }
         checked={database.public}
-        disabled={!allowed || pending}
+        disabled={!allowed || pending || Boolean(blocked)}
         onCheckedChange={(checked: boolean) => {
           if (checked) {
             form.reset()
@@ -604,7 +632,13 @@ function PublicAccess({ database }: { database: DatabaseView }) {
           }
         }}
       />
-      {!allowed ? <p className={styles.note}>Needs permission to change and deploy this resource.</p> : null}
+      {blocked ? (
+        <p className={`${styles.note} ${styles.after}`}>
+          <ProjectTailscaleOnly project={blocked} what="Databases can’t be opened to the internet" />
+        </p>
+      ) : !allowed ? (
+        <p className={styles.note}>Needs permission to change and deploy this resource.</p>
+      ) : null}
       {items.length ? <DetailList items={items} termWidth="7rem" /> : null}
       <TaskDialog
         open={confirming}

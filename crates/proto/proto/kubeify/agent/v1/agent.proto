@@ -207,7 +207,27 @@ message Envelope {
     // nothing is linked to (unsolicited; `request_id` empty). The control
     // plane may order certificates for the page they got (n92).
     UnlinkedHosts unlinked_hosts = 44;
+    // agent -> control plane: Tailscale on this host (unsolicited;
+    // `request_id` empty), on every new stream and whenever it changes
+    // (decision n94).
+    TailscaleStatus tailscale_status = 45;
   }
+}
+
+// Whether the server's tailnet can reach its Tailscale-only domains
+// (decision n94). The agent only reads Tailscale's state and manages its
+// own two `tailscale serve` handlers; it never logs in or out for this.
+message TailscaleStatus {
+  // `not_installed`, `logged_out`, `too_old`, `conflict` or `ready`.
+  string state = 1;
+  // Installed version, e.g. "1.98.1" (empty: not installed).
+  string version = 2;
+  // The server's tailnet addresses (IPv4 first).
+  repeated string addresses = 3;
+  // Its MagicDNS name, without the final dot (empty: none).
+  string dns_name = 4;
+  // What to do about a state other than `ready`, in plain words.
+  string message = 5;
 }
 
 message UnlinkedHosts {

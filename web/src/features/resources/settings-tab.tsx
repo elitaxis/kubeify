@@ -30,6 +30,7 @@ import { RepositoryAccess } from "./repository-access"
 import { useResource } from "./resource-screen"
 import { updateResource, type ResourceChange } from "./update-resource"
 import { restoreResource } from "./restore"
+import { ProjectTailscaleOnly } from "./tailscale-parts"
 import { draftFromSource, SourceEditor, sourceFromDraft } from "./source-fields"
 import { errorAt, FilesEditor, HealthEditor, HookEditor, LimitsEditor, pathErrors, PortsEditor, unsealedWithoutContent, VolumesEditor, type FieldErrors, type FileDraft, type RuntimeLimits } from "./spec-fields"
 import styles from "./resources.module.css"
@@ -544,7 +545,7 @@ function RuntimeLimits({ canEdit }: { canEdit: boolean }) {
 
 // Ports and the health check: what traffic reaches the app and when it counts as ready for it.
 function RuntimeTraffic({ canEdit }: { canEdit: boolean }) {
-  const { resource } = useResource()
+  const { resource, project } = useResource()
   const spec = resource.spec
   const portsSave = useSpecSave()
   const healthSave = useSpecSave()
@@ -565,7 +566,7 @@ function RuntimeTraffic({ canEdit }: { canEdit: boolean }) {
       <Section id="ports" title="Ports" description={resource.ports.length ? `Open to the internet on ${resource.ports.map((port) => port.host_port).join(", ")}.` : undefined} layout="aside" level={3}>
         <form className={styles.form} onSubmit={saveForm(portsForm, portsSave.options)}>
           <fieldset disabled={!canEdit} className={styles.bare}>
-            <PortsEditor value={ports} onChange={(next) => portsForm.setFieldValue("ports", next)} errors={portsSave.errors} allocated={resource.ports} />
+            <PortsEditor value={ports} onChange={(next) => portsForm.setFieldValue("ports", next)} errors={portsSave.errors} allocated={resource.ports} publishBlocked={project?.tailscale_only ? <ProjectTailscaleOnly project={project} what="Ports can’t be opened to the internet" /> : undefined} />
           </fieldset>
           <SaveBar dirty={!same(ports, spec.ports ?? [])} pending={savingPorts} canEdit={canEdit} onDiscard={() => portsForm.reset()} />
         </form>

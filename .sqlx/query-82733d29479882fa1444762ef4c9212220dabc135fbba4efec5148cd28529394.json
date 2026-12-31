@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO server_tailscale (server_id, state, version, addresses, dns_name, message)\n           VALUES ($1, $2, $3, $4, $5, $6)\n           ON CONFLICT (server_id) DO UPDATE SET state = $2, version = $3, addresses = $4,\n               dns_name = $5, message = $6, updated_at = now()\n           WHERE (server_tailscale.state, server_tailscale.version, server_tailscale.addresses,\n                  server_tailscale.dns_name, server_tailscale.message)\n                 IS DISTINCT FROM ($2, $3, $4, $5, $6)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "TextArray",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "82733d29479882fa1444762ef4c9212220dabc135fbba4efec5148cd28529394"
+}

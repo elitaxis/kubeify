@@ -63,8 +63,11 @@ export function useTileAddresses(resources: readonly Resource[], enabled = true)
     if (!list) continue
     const reach = exposure(resource, list)
     out[resource.id] =
-      reach.kind === "public-domain"
-        ? { kind: "public", host: `${reach.domain.hostname}${reach.domain.path_prefix === "/" ? "" : reach.domain.path_prefix}` }
+      "domain" in reach
+        ? {
+            host: `${reach.domain.hostname}${reach.domain.path_prefix === "/" ? "" : reach.domain.path_prefix}`,
+            ...(reach.kind === "tailscale-domain" ? { kind: "tailscale" as const, mayBePublic: reach.domain.may_be_public ?? false } : { kind: "public" as const }),
+          }
         : { kind: reach.kind === "private" ? "private" : "exposed", label: exposureLabel(reach) }
   }
   return out

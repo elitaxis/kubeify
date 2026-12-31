@@ -42,7 +42,8 @@ use crate::state::AppState;
 
 /// What this release's control plane understands, announced with its
 /// heartbeat (`control_plane_instances.features`).
-pub const CONTROL_PLANE_FEATURES: &[&str] = &[BUILD_ONLY_MARKER];
+pub const CONTROL_PLANE_FEATURES: &[&str] =
+    &[BUILD_ONLY_MARKER, crate::tailscale::CONTROL_PLANE_FEATURE];
 
 /// The feature of releases that read build-only deployments
 /// (`config.build_only`) and run `deploy.upload` jobs (n88).

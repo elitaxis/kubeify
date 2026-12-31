@@ -188,6 +188,9 @@ pub struct Context {
     /// PriorityClasses the namespace's pods may not use (the system ones;
     /// [`apply::high_priority_classes`] adds the cluster's own).
     pub priority_classes: Vec<String>,
+    /// The project is Tailscale only (decision n94): no object may open it
+    /// to the internet, a patched one included.
+    pub tailscale_only: bool,
 }
 
 fn min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
@@ -252,8 +255,9 @@ impl Context {
         let ids: Vec<uuid::Uuid> = list.iter().map(|d| d.id).collect();
         let attached = kubeify_db::middlewares::attached(&state.pool, &ids).await?;
         'domains: for d in list {
-            // A database's domain is never an HTTP route.
-            if d.component.is_empty() && resource.kind != "database" {
+            // A database's domain is never an HTTP route, and a
+            // Tailscale-only one never a cluster's (decision n94).
+            if d.component.is_empty() && resource.kind != "database" && !d.tailscale() {
                 let mut route = crate::routing::http_route(state, &d).await?;
                 // Named middlewares become Middleware objects (n61); a
                 // domain whose middleware cannot be rendered is left out,
@@ -361,6 +365,8 @@ impl Context {
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
+            tailscale_only: kubeify_db::tailscale::project_only(&state.pool, resource.project_id)
+                .await?,
         })
     }
 
@@ -457,11 +463,17 @@ impl Context {
         // A never-deployed resource renders its saved spec (the YAML view):
         // its image is resolved and pinned at deploy.
         let deployed = releases.iter().all(|r| !r.id.as_uuid().is_nil());
-        super::policy::check_rendered(
+        let mut out = super::policy::check_rendered(
             objects,
             &images,
             deployed && self.policy.require_pinned_digest,
-        )
+        );
+        if self.tailscale_only {
+            out.extend(super::policy::openings(objects).into_iter().map(|o| {
+                format!("This project is Tailscale only, so nothing in it can be open to the internet: {o}")
+            }));
+        }
+        out
     }
 }
 

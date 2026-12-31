@@ -325,12 +325,14 @@ export interface ConfirmDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   tone?: "default" | "danger"
+  // Not yet: what the question lists is still loading, or couldn't be read.
+  confirmDisabled?: boolean
   // Options that change what the confirmation does (a checkbox, say).
   children?: ReactNode
 }
 
 // A yes/no question for actions that are easy to redo, like rotating keys or revoking an invite.
-export function ConfirmDialog({ title, description, confirmLabel, onConfirm, open, onOpenChange, tone = "default", children }: ConfirmDialogProps) {
+export function ConfirmDialog({ title, description, confirmLabel, onConfirm, open, onOpenChange, tone = "default", confirmDisabled = false, children }: ConfirmDialogProps) {
   const opener = useOpener(open)
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
@@ -344,6 +346,7 @@ export function ConfirmDialog({ title, description, confirmLabel, onConfirm, ope
         <AlertDialogClose
           value="confirm"
           className={buttonClass({ variant: tone === "danger" ? "danger" : "primary" })}
+          disabled={confirmDisabled}
           action={async () => {
             await onConfirm()
           }}

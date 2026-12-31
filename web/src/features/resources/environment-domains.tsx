@@ -13,7 +13,7 @@ import styles from "./resources.module.css"
 
 // Generated names for every app of an environment (environment settings → Domains). Off unless someone turns it on:
 // apps are private by default and each one is published from its own Domains tab (decision n56).
-export function EnvironmentDomains({ environment, canEdit }: { environment: Environment; canEdit: boolean }) {
+export function EnvironmentDomains({ environment, canEdit, tailscaleOnly = false }: { environment: Environment; canEdit: boolean; tailscaleOnly?: boolean }) {
   const key = `/environments/${environment.id}/routing`
   const routing = useApi<EnvironmentRouting>(key)
   const { instanceAdmin } = useWorkspace()
@@ -29,10 +29,12 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
       ) : (
         <div>
           <SwitchField
-            label="Publish every app under a generated name"
+            label={tailscaleOnly ? "Give every app a generated name" : "Publish every app under a generated name"}
             description={
               canEdit
-                ? "Every app with a port in this environment, now and later, becomes reachable from the internet. Names stay if you turn this off."
+                ? tailscaleOnly
+                  ? "Every app with a port in this environment, now and later, gets a name that only devices on your Tailscale network can open: the project is Tailscale only. Names stay if you turn this off."
+                  : "Every app with a port in this environment, now and later, becomes reachable from the internet. Names stay if you turn this off."
                 : "Ask an organization admin to change this."
             }
             checked={routing.data?.auto_domains ?? false}
@@ -41,7 +43,7 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
               try {
                 const next = await api.put<EnvironmentRouting>(key, { auto_domains: checked })
                 setCached(key, next)
-                announce(checked ? "Publishing every app under a generated name" : "New apps stay private")
+                announce(checked ? (tailscaleOnly ? "Every app gets a generated name" : "Publishing every app under a generated name") : "New apps stay private")
               } catch (caught) {
                 notify.error("Couldn’t save", { description: errorMessage(caught) })
               }
@@ -53,7 +55,9 @@ export function EnvironmentDomains({ environment, canEdit }: { environment: Envi
           <p className={styles.note}>
             Pull request previews always get a generated name. Names go under your organization’s domain for generated addresses (
             <Link to="/settings/certificates" hash="generated-domains">Settings, Domains and certificates</Link>)
-            {instanceAdmin ? (
+            {tailscaleOnly ? (
+              ", otherwise under this Kubeify’s. Instant addresses (sslip.io) are always public, so they aren’t used here."
+            ) : instanceAdmin ? (
               <>
                 , otherwise under this Kubeify’s, or instant addresses (sslip.io) (<Link to="/settings/instance/domains">Settings, Kubeify, Domains</Link>).
               </>

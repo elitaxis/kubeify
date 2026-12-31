@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH d AS (\n               SELECT d.hostname, d.www_redirect FROM domains d\n               JOIN projects p ON p.id = d.project_id\n               WHERE d.access <> 'public' OR p.tailscale_only\n           )\n           SELECT hostname AS \"name!\" FROM d\n           UNION SELECT 'www.' || hostname FROM d WHERE www_redirect = 'www_to_apex'\n           UNION SELECT substr(hostname, 5) FROM d WHERE www_redirect = 'apex_to_www'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a9dd41ab1ca4c86d61fdb47e493d359c86bb8dffef19d19b55aaed9e5d71d605"
+}

@@ -1858,6 +1858,80 @@ written, removed or moved re-syncs every server once per burst
 (`routing::peers_changed`), and a server whose document hash did not change
 gets no push.
 
+**Tailscale-only domains** (n94, `kubeify_server::tailscale`,
+`kubeify_agent::mesh::serve`).
+
+```text
+ device ─(tailnet)─▶ 100.x.y.z:443 ─ tailscaled ─(PROXY v2, still TLS)─▶ 127.0.0.1:8453 ─▶ edge `tailsecure`
+                     100.x.y.z:80  ─ tailscaled ─(PROXY v2)────────────▶ 127.0.0.1:8452 ─▶ edge `tailweb`
+```
+
+A domain is private when its own `domains.access` or its project's
+`projects.tailscale_only` says so (`db::routing::Domain::tailscale`; every
+reader of domains asks it). `routing::document` puts private routes into
+`ServerRouting.tailscale {routes, clients}`, only for agents that announce
+`routing_tailscale_ingress`, and `routing::forwarding` leaves them out. The
+renderer gives them routers `t-<id>-tls` and `t-<id>-web` on `tailsecure` and
+`tailweb` only, with `ClientIP(<clients>) && !ClientIP(<own containers>)`.
+Everything else that answers on the public entrypoints gets the two
+entrypoints as well, because `tailscaled` takes the tailnet address's 80 and
+443 before Docker does; on a host whose installer Traefik owns 443,
+`tailsecure` also passes `*.kubeify.internal` through to it.
+
+The two ports are published on `127.0.0.1`. Connections made on the host reach
+the container from the gateway of the Docker network that carries the
+published ports, so the entrypoints trust the PROXY protocol from the
+gateways of the edge's networks (`Layout.tail.trusted`, in the container's
+label). `edge::settle_tail` keeps the running edge's list while the current
+source (its default route) is in it and no address in it can belong to a
+container, so a new environment network does not recreate the edge.
+`edge::tail_check` repairs it when Docker moved the ports. When another
+program holds 8452 or 8453, the private routes are left out and the server
+reports why; `tail_check` puts them back once the ports are free.
+
+When the edge cannot apply a document, `edge::apply_routing` returns to the
+one before it, without what is private in the new one
+(`ServerRouting::withdraw_private`) and with the edge settings that worked;
+if even that fails, `serve_stored` gives the running edge the stored routes.
+On the control plane, `server_routing.public_names` holds every public name
+of the current document and of the ones before it that the server has not
+confirmed replaced. A private name listed there has the `access_problem`
+`not_applied`.
+
+`mesh::serve::watch` (every 15 s while there are private domains, else every
+5 minutes, and right after a routing change) reads `tailscale status` (the
+running daemon's version counts) and `tailscale serve status`, adds or
+corrects the two handlers and reads them back, removes them
+when the last private domain is gone, and leaves everything else alone. It
+sends `TailscaleStatus` (envelope tag 45: `not_installed`, `logged_out`,
+`too_old`, `conflict`, `ready`, with version, tailnet addresses and MagicDNS
+name) when it changes and on every new stream. The server stores it in
+`server_tailscale`; managed DNS records follow the addresses. Decommissioning
+and `kubeify-agent network down` remove the handlers first, for good: `Serve`
+does both under one lock (`tailscale-serve.lock` in the state directory, for
+the other process too), and a marker next to it stops later passes (the status
+is `conflict` then) until `network up` or the agent's next start.
+
+The project switch and every write that could open something meet on the
+project's row (`tailscale::switch` locks it, `guard`, `guard_spec`,
+`guard_config` and `guard_restore` share it). The deploy job checks the
+resolved configuration once more before anything starts. `db::openings`
+counts a release as running until a later stop succeeded or its containers
+were removed (`resources.torn_down_at`), deleted resources included.
+`deploy::requeue_teardowns` (housekeeping) queues a deleted resource's
+teardown again when none was recorded and its server is online.
+
+No release that does not know the feature may meet a private name:
+`tailscale::check_control_planes` refuses to make one while a main server or
+recent instance is on another release, `check_no_replacement` while one is
+being replaced (so an automatic rollback never finds any), and
+`refuses_rollback` stops a rollback to a release that never announced the
+feature here (`control_plane_releases`). A main server declared gone
+(`servers.gone`, a generated column: `declared_gone_at` is later than
+`last_seen_at`) counts nowhere. Behind all of these, the trigger
+`server_routing_unaware` refuses a new routing revision without
+`names_revision` while anything is Tailscale only.
+
 **Named middlewares and backends** (n61, n62). An org's
 `routing_middlewares` (typed `MiddlewareConfig`; basic auth sealed under
 `routing.middleware.basic_auth`) are attached in order through

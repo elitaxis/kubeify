@@ -84,6 +84,7 @@ pub mod routing;
 pub mod self_backup;
 pub mod self_update;
 pub mod servers;
+pub mod tailscale;
 pub mod tenancy;
 #[cfg(feature = "testing")]
 pub mod testing;

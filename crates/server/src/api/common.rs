@@ -63,6 +63,9 @@ pub struct ProjectView {
     pub name: String,
     /// Description.
     pub description: String,
+    /// Every domain in it is Tailscale only and nothing in it can be open
+    /// to the internet another way (decision n94).
+    pub tailscale_only: bool,
     /// Created.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -138,6 +141,7 @@ impl From<Project> for ProjectView {
             slug: p.slug,
             name: p.name,
             description: p.description,
+            tailscale_only: p.tailscale_only,
             created_at: p.created_at,
             updated_at: p.updated_at,
             deleted_at: p.deleted_at,

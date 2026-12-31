@@ -11,9 +11,11 @@ import { UsageMeter } from "@/components/ui/meter"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Sparkline } from "@/components/ui/sparkline"
-import { Status } from "@/components/ui/status"
+import { Status, type Tone } from "@/components/ui/status"
+import { tailscaleStateProblem } from "@/features/resources/tailscale"
+import { TailscaleFix } from "@/features/resources/tailscale-parts"
 import { errorMessage } from "@/lib/api/messages"
-import type { FirewallReport, MeshPeer, PingResult, Server, ServerEvent, ServerFirewall, ServerMesh, ServerMetrics } from "@/lib/api/types"
+import type { FirewallReport, MeshPeer, PingResult, Server, ServerEvent, ServerFirewall, ServerMesh, ServerMetrics, TailscaleState } from "@/lib/api/types"
 import { formatDate, formatDateTime, formatRelative, formatTimestamp } from "@/lib/format"
 import type { AppLink } from "@/lib/links"
 import { buildsLine, bytes, DISK_WARN, diskRatio, duration, isBuildServer, MEMORY_WARN, memoryRatio, uptime, warnings } from "./model"
@@ -444,6 +446,41 @@ function Mesh({ mesh, onRotateKey }: { mesh: Loaded<ServerMesh>; onRotateKey?: (
   )
 }
 
+const tailscaleStates: Record<TailscaleState, { tone: Tone; label: string }> = {
+  ready: { tone: "success", label: "Ready" },
+  not_installed: { tone: "idle", label: "Not installed" },
+  logged_out: { tone: "warning", label: "Not running" },
+  too_old: { tone: "warning", label: "Too old" },
+  conflict: { tone: "warning", label: "Ports in use" },
+  unknown: { tone: "idle", label: "Unknown" },
+}
+
+// Whether domains on this server can be Tailscale only (decision n94), and what to do when they can't. Not the private
+// network above: that one is Kubeify's own and may run on Tailscale too.
+function Tailscale({ server }: { server: Server }) {
+  const tailscale = server.tailscale
+  if (!tailscale || server.removed_at || isBuildServer(server)) return null
+  const { tone, label } = tailscaleStates[tailscale.state] ?? tailscaleStates.unknown
+  const problem = tailscaleStateProblem(tailscale, server.name)
+  const items: DetailItem[] = [
+    { term: "State", value: <Status tone={tone} label={label} detail={tailscale.version ? `version ${tailscale.version}` : undefined} /> },
+    ...tailscale.addresses.map((address) => ({ term: address.includes(":") ? "IPv6 address" : "IPv4 address", value: <Copyable value={address} label={`Tailscale ${address.includes(":") ? "IPv6" : "IPv4"} address`} /> })),
+    ...(tailscale.dns_name ? [{ term: "MagicDNS name", value: <Copyable value={tailscale.dns_name} label="MagicDNS name" /> }] : []),
+  ]
+  return (
+    <Section id="tailscale" title="Tailscale" description="for domains only your Tailscale network can open">
+      <div className={styles.blocks}>
+        <DetailList items={items} termWidth="7rem" label="Tailscale" />
+        {problem ? (
+          <p className={styles.quiet}>
+            {problem.problem} <TailscaleFix problem={problem} />
+          </p>
+        ) : null}
+      </div>
+    </Section>
+  )
+}
+
 function firewallState(report: FirewallReport): ReactNode {
   if (report.error) return <Status tone="danger" label="Failing" detail={report.error} />
   if (!report.managed) return <span className={styles.muted}>Not managed by Kubeify</span>
@@ -650,6 +687,7 @@ export function ServerOverview({ server, now, metrics, events, mesh, firewall, o
         <div className={styles.stack}>
           {server.removed_at ? null : <Purpose server={server} pool={pool} purposeLink={purposeLink} />}
           <Connection server={server} now={now} onPing={onPing} />
+          <Tailscale server={server} />
         </div>
       </div>
       <Events events={events} />

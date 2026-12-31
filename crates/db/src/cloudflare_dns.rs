@@ -740,6 +740,9 @@ pub struct RoutedName {
     pub database: bool,
     /// Proxy preference.
     pub proxied: Option<bool>,
+    /// Only the server's tailnet reaches it (decision n94): its record
+    /// names the tailnet addresses and is never proxied.
+    pub tailscale: bool,
 }
 
 /// Every live domain on a Docker server: HTTP domains of resources and
@@ -748,7 +751,7 @@ pub async fn routed_names<'e>(e: impl PgExecutor<'e>) -> Result<Vec<RoutedName>,
     Ok(sqlx::query!(
         r#"SELECT d.id, d.org_id AS "org_id: OrgId", r.server_id AS "server_id!: ServerId",
                   d.hostname, d.www_redirect, d.kind, (r.kind = 'database') AS "database!",
-                  d.cloudflare_proxied
+                  d.cloudflare_proxied, (d.access <> 'public' OR p.tailscale_only) AS "tailscale!"
            FROM domains d
            JOIN resources r ON r.id = d.resource_id
            JOIN environments en ON en.id = r.environment_id
@@ -771,6 +774,7 @@ pub async fn routed_names<'e>(e: impl PgExecutor<'e>) -> Result<Vec<RoutedName>,
         kind: r.kind,
         database: r.database,
         proxied: r.cloudflare_proxied,
+        tailscale: r.tailscale,
     })
     .collect())
 }
