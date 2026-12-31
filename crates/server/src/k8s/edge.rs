@@ -244,7 +244,9 @@ pub async fn routed_hosts(state: &AppState, cluster: Uuid) -> Result<Vec<RoutedH
             continue;
         }
         for d in kubeify_db::routing::list_for_resource(&state.pool, r.id).await? {
-            if !d.component.is_empty() {
+            // A cluster cannot serve a Tailscale-only name (decision n94):
+            // it is left out, never served to everyone.
+            if !d.component.is_empty() || d.tailscale() {
                 continue;
             }
             let route = crate::routing::http_route(state, &d).await?;

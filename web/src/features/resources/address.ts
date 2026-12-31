@@ -5,8 +5,10 @@ import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { Domain, Resource } from "@/lib/api/types"
 import { invalidate } from "@/lib/data"
+import { isTailscaleOnly } from "./exposure"
+import { accessState } from "./tailscale"
 
-export { exposure, exposureLabel, isWildcard, needsDomainsForExposure, servicesPhrase, shownDomain, type Exposure } from "./exposure"
+export { exposure, exposureLabel, isTailscaleOnly, isWildcard, needsDomainsForExposure, servicesPhrase, shownDomain, type Exposure } from "./exposure"
 
 // Where a resource answers. Every app is private by default (decision n56): only the other resources of its
 // environment reach it, by its slug and port, until someone generates a domain or adds their own.
@@ -62,10 +64,18 @@ export function useGenerateDomain(resource: Pick<Resource, "id" | "org_id" | "en
     setGenerating(true)
     try {
       const domain = await api.post<Domain>(`/resources/${resource.id}/domains/generate`)
-      notify.success(`Published at ${domain.hostname}`, {
-        description: "It starts working within seconds.",
-        action: { label: "Undo", onAction: () => void undo(domain) },
-      })
+      const tailnet = isTailscaleOnly(domain)
+      const action = { label: "Undo", onAction: () => void undo(domain) }
+      // A name nobody can open (or that may still be public) doesn't "work within seconds": what is wrong instead.
+      if (tailnet && domain.access_problem) {
+        const { label } = accessState(domain.access_problem)
+        notify.warning(`Added ${domain.hostname}`, { description: `${label}. ${domain.access_problem.message.replaceAll("`", "")}`, action })
+      } else {
+        notify.success(tailnet ? `Added ${domain.hostname}` : `Published at ${domain.hostname}`, {
+          description: tailnet ? "Only devices on your Tailscale network can open it, within seconds." : "It starts working within seconds.",
+          action,
+        })
+      }
       await refresh()
     } catch (caught) {
       notify.error("Couldn’t generate a domain", { description: errorMessage(caught) })

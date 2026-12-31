@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE server_routing SET public_names = $2, document_names = $3, names_revision = $4\n           WHERE server_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f960f103a8af32473a083703488961de5b060ac847427a98ba45cd0b5542de4a"
+}

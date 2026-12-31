@@ -83,6 +83,7 @@ pub mod selfbackup;
 pub mod selfupdate;
 pub mod server;
 pub mod state;
+pub mod tailscale;
 pub mod telemetry;
 pub mod tenancy;
 pub mod vulnscan;

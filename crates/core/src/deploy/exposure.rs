@@ -22,6 +22,8 @@ use super::spec::ResourceSpec;
 pub enum ExposureKind {
     /// At a domain (its own or a generated one).
     PublicDomain,
+    /// Only at domains the server's tailnet reaches (decision n94).
+    TailscaleDomain,
     /// At the server's address on published host ports.
     PublicPort,
     /// On the host's network: every port it listens on, at the server's
@@ -169,12 +171,14 @@ pub struct Reach {
 }
 
 /// Resolves the exposure of a resource from what makes it reachable:
-/// `has_domain` (any routed name, a wildcard included), its spec, the host
-/// ports allocated on its server, and, for a compose stack, what its
-/// services publish.
+/// `has_domain` (any public routed name, a wildcard included),
+/// `has_tailscale_domain` (any name only the tailnet reaches), its spec, the
+/// host ports allocated on its server, and, for a compose stack, what its
+/// services publish. What is public wins over a Tailscale-only name.
 #[must_use]
 pub fn resolve(
     has_domain: bool,
+    has_tailscale_domain: bool,
     spec: &ResourceSpec,
     allocated: &[u16],
     compose: Option<&ComposeReach>,
@@ -229,6 +233,9 @@ pub fn resolve(
             services,
         );
     }
+    if has_tailscale_domain {
+        return reach(ExposureKind::TailscaleDomain, Vec::new(), Vec::new());
+    }
     reach(ExposureKind::Private, Vec::new(), Vec::new())
 }
 
@@ -246,33 +253,47 @@ mod tests {
     fn a_domain_wins_then_host_network_then_ports() {
         let plain = spec(json!({"ports": [{"container_port": 80}]}));
         assert_eq!(
-            resolve(false, &plain, &[], None).kind,
+            resolve(false, false, &plain, &[], None).kind,
             ExposureKind::Private
         );
         assert_eq!(
-            resolve(true, &plain, &[], None).kind,
+            resolve(true, false, &plain, &[], None).kind,
             ExposureKind::PublicDomain
         );
         let host = spec(json!({"host_network": true}));
         assert_eq!(
-            resolve(false, &host, &[8080], None).kind,
+            resolve(false, false, &host, &[8080], None).kind,
             ExposureKind::PublicHostNetwork
         );
         let published = spec(json!({"ports": [
             {"container_port": 80, "publish": {"host_port": 8080}},
             {"container_port": 81, "publish": {}},
         ]}));
-        let r = resolve(false, &published, &[], None);
+        let r = resolve(false, false, &published, &[], None);
         assert_eq!(r.kind, ExposureKind::PublicPort);
         assert_eq!(r.ports, vec![8080]);
         // Allocated ports are what the server really published.
         assert_eq!(
-            resolve(false, &published, &[30001, 8080], None).ports,
+            resolve(false, false, &published, &[30001, 8080], None).ports,
             vec![8080, 30001]
+        );
+        // A Tailscale-only name: the kind of its own, unless something is
+        // public too.
+        assert_eq!(
+            resolve(false, true, &plain, &[], None).kind,
+            ExposureKind::TailscaleDomain
+        );
+        assert_eq!(
+            resolve(true, true, &plain, &[], None).kind,
+            ExposureKind::PublicDomain
+        );
+        assert_eq!(
+            resolve(false, true, &published, &[], None).kind,
+            ExposureKind::PublicPort
         );
         // A publish without a number before placement: public, port unknown.
         let unknown = spec(json!({"ports": [{"container_port": 80, "publish": {}}]}));
-        let r = resolve(false, &unknown, &[], None);
+        let r = resolve(false, false, &unknown, &[], None);
         assert_eq!(r.kind, ExposureKind::PublicPort);
         assert!(r.ports.is_empty());
     }
@@ -305,12 +326,12 @@ services:
         );
         assert_eq!(c.published_ports, vec![3001, 8080]);
         let stack = spec(json!({"source": {"type": "compose", "inline": text}}));
-        let r = resolve(false, &stack, &[], Some(&c));
+        let r = resolve(false, false, &stack, &[], Some(&c));
         assert_eq!(r.kind, ExposureKind::PublicHostNetwork);
         assert_eq!(r.services, vec!["agent".to_owned()]);
         // A domain on one of its services still names it.
         assert_eq!(
-            resolve(true, &stack, &[], Some(&c)).kind,
+            resolve(true, false, &stack, &[], Some(&c)).kind,
             ExposureKind::PublicDomain
         );
     }
@@ -323,7 +344,7 @@ services:
         assert_eq!(c, ComposeReach::default());
         let stack = spec(json!({"source": {"type": "compose", "inline": "x"}}));
         assert_eq!(
-            resolve(false, &stack, &[], Some(&c)).kind,
+            resolve(false, false, &stack, &[], Some(&c)).kind,
             ExposureKind::Private
         );
         // Not YAML: nothing (it cannot deploy).
@@ -337,7 +358,7 @@ services:
         );
         assert_eq!(c.published_services, vec!["web".to_owned()]);
         assert!(c.published_ports.is_empty());
-        let r = resolve(false, &stack, &[], Some(&c));
+        let r = resolve(false, false, &stack, &[], Some(&c));
         assert_eq!(r.kind, ExposureKind::PublicPort);
         assert!(r.ports.is_empty());
     }
@@ -361,7 +382,7 @@ services:
             host_network: Vec::new(),
             ..c
         };
-        let r = resolve(false, &stack, &[30005], Some(&without_host));
+        let r = resolve(false, false, &stack, &[30005], Some(&without_host));
         assert_eq!(r.kind, ExposureKind::PublicPort);
         assert_eq!(r.ports, vec![30005]);
         assert_eq!(r.services, vec!["api".to_owned()]);

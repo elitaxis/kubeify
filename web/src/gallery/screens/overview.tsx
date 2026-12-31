@@ -22,6 +22,7 @@ function project(now: number, id: string, name: string, over: Partial<NonNullabl
     slug: name,
     name,
     description: "",
+    tailscale_only: false,
     created_at: iso(60 * DAY),
     updated_at: iso(DAY),
     summary: { resources: 0, running: 0, degraded: 0, failed: 0, deploying: 0, stopped: 0, not_deployed: 0, unknown: 0, last_deployed_at: iso(deployedAgo), ...over },

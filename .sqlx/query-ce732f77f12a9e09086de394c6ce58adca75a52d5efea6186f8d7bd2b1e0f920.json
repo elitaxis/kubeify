@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, domains FROM certificates\n           WHERE dns_for_tailscale AND auto AND source = 'acme' AND challenge = 'dns-01'\n             AND issue_state <> 'issuing'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "domains",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "domains"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "ce732f77f12a9e09086de394c6ce58adca75a52d5efea6186f8d7bd2b1e0f920"
+}

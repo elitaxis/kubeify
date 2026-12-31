@@ -58,6 +58,14 @@ test("the server answers id routes, their scripts, the root and unknown paths", 
   const js = await request.get(asset!)
   expect(js.headers()["cache-control"]).toBe("public, max-age=31536000, immutable")
 
+  // The site's icon, on every page and on "Page not found".
+  const icon = /<link rel="icon" type="image\/svg\+xml" href="(\/assets\/[^"]+\.svg)"/.exec(html)?.[1]
+  expect(icon).toBeTruthy()
+  expect(await (await request.get("/no-such-page")).text()).toContain(`href="${icon}"`)
+  const svg = await request.get(icon!)
+  expect(svg.headers()["content-type"]).toBe("image/svg+xml")
+  expect(svg.headers()["cache-control"]).toBe("public, max-age=31536000, immutable")
+
   const root = await request.get("/", { maxRedirects: 0 })
   expect(root.status()).toBe(307)
   expect(root.headers()["location"]).toBe("/overview")

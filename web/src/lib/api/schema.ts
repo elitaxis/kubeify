@@ -3557,7 +3557,8 @@ export interface paths {
          *     update's contract step (`instance:update`; audited with the reason).
          *     Contract migrations otherwise wait until every control-plane host runs
          *     the new release; a declared host must not come back on the old release
-         *     (remove it from the pool, or reinstall it).
+         *     (reinstall it first). The same declaration as `POST
+         *     /servers/{id}/declare-gone`, also recorded on the run.
          */
         post: operations["ignoreContractHost"];
         delete?: never;
@@ -5271,7 +5272,10 @@ export interface paths {
         delete: operations["deleteProject"];
         options?: never;
         head?: never;
-        /** Updates a project (`project:update`). */
+        /**
+         * Updates a project (`project:update`; changing `tailscale_only` also
+         *     needs `domain:manage`).
+         */
         patch: operations["updateProject"];
         trace?: never;
     };
@@ -6850,7 +6854,8 @@ export interface paths {
          *     identity and stop. Type the server's name to confirm. Workloads on the
          *     server are not touched. A control-plane host cannot be removed (409,
          *     `reason: control_plane_server`): every agent reaches the control plane
-         *     through it; uninstall the control plane there instead.
+         *     through it; uninstall the control plane there instead, or declare one
+         *     that is gone for good (`POST /servers/{id}/declare-gone`).
          */
         delete: operations["removeServer"];
         options?: never;
@@ -6885,6 +6890,35 @@ export interface paths {
         get: operations["listServerContainers"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/declare-gone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Declares an offline main server gone for good (`instance:update`;
+         *     audited): Kubeify stops waiting for it. Updates finish without it, and
+         *     domains can become Tailscale only, which every main server's release has
+         *     to know (n94). It counts again as soon as its agent reports in. A main
+         *     server cannot be removed, so this is what to do about one that burned
+         *     down.
+         * @description If it comes back on a release that does not know Tailscale-only domains,
+         *     the database refuses its web traffic settings while there are any, so it
+         *     publishes none of them. Its API and dashboard work, though, and could
+         *     open a port or a database of a Tailscale-only project: reinstall the
+         *     machine before starting it again.
+         */
+        post: operations["declareServerGone"];
         delete?: never;
         options?: never;
         head?: never;
@@ -11199,6 +11233,13 @@ export interface components {
             /** @description Comment (required to reject; at most 1000 characters). */
             comment?: string;
         };
+        /** @description Declares a main server gone. */
+        DeclareGoneRequest: {
+            /** @description The server's name, typed to confirm. */
+            confirm: string;
+            /** @description Why it won't return (audited; 1–500 characters). */
+            reason: string;
+        };
         /**
          * @description Dedicates a server or cluster to an org, or returns it to the shared
          *     pool.
@@ -12046,6 +12087,7 @@ export interface components {
         };
         /** @description A host name to check before saving. */
         DnsCheckRequest: {
+            access?: components["schemas"]["DomainAccess"] | null;
             /** @description Host name (`app.example.com` or `*.example.com`). */
             hostname: string;
         };
@@ -12264,6 +12306,32 @@ export interface components {
             /** @description Target stage. */
             target?: string | null;
         };
+        /**
+         * @description Who can reach a domain (decision n94).
+         * @enum {string}
+         */
+        DomainAccess: "public" | "tailscale";
+        /**
+         * @description What is wrong with a Tailscale-only domain now: it may still be public
+         *     (`not_applied`), or nobody can reach it (every other code).
+         */
+        DomainAccessProblem: {
+            /**
+             * @description `not_applied`: a server has not confirmed yet that it stopped
+             *     answering the name on the internet, so the name may still be public.
+             *     It comes before every other: `tailscale_not_installed`,
+             *     `tailscale_logged_out`, `tailscale_too_old`, `tailscale_conflict`,
+             *     `agent_too_old` or `server_unknown`.
+             */
+            code: string;
+            /** @description What to do, in plain words. */
+            message: string;
+        };
+        /**
+         * @description Where a domain's effective access comes from.
+         * @enum {string}
+         */
+        DomainAccessSource: "domain" | "project";
         /** @description The user-editable part of a domain (API input; stored as columns). */
         DomainConfig: {
             /** @description Compose service (compose resources only). */
@@ -12332,7 +12400,8 @@ export interface components {
              * @description Why a generated name cannot be made now, when it cannot: the
              *     `reason` the generate endpoint would answer with (`no_generated_base`,
              *     `no_public_address`, `no_port`, `not_placed`, `compose`,
-             *     `kind_not_routed`). `null` when `generated_available`.
+             *     `kind_not_routed`, `tailscale_instant_address`). `null` when
+             *     `generated_available`.
              */
             generated_unavailable?: string | null;
             /**
@@ -12351,6 +12420,11 @@ export interface components {
              */
             route_from_any_server: boolean;
             routing?: components["schemas"]["ServerRoutingView"] | null;
+            /**
+             * @description Tailscale on the resource's server: what a Tailscale-only domain
+             *     points at (decision n94).
+             */
+            tailscale: components["schemas"]["DomainTailscale"];
         };
         /** @description The ordered middleware list of a domain. */
         DomainMiddlewares: {
@@ -12362,6 +12436,7 @@ export interface components {
         };
         /** @description Create or replace a domain. */
         DomainRequest: components["schemas"]["DomainConfig"] & {
+            access?: components["schemas"]["DomainAccess"] | null;
             /** @description Basic-auth users (replaces the list; empty = no basic auth). */
             basic_auth?: components["schemas"]["BasicAuthUser"][];
             cloudflare_proxy?: components["schemas"]["CloudflareProxyChoice"] | null;
@@ -12371,8 +12446,30 @@ export interface components {
              */
             middlewares?: string[] | null;
         };
+        /**
+         * @description Tailscale on the server a resource runs on: what a Tailscale-only domain
+         *     of it points at.
+         */
+        DomainTailscale: {
+            /**
+             * @description The server's tailnet addresses (IPv4 first): the DNS records of a
+             *     Tailscale-only domain.
+             */
+            addresses: string[];
+            /** @description Its MagicDNS name. */
+            dns_name?: string | null;
+            /** @description What is wrong and what to do, in plain words (null when ready). */
+            message?: string | null;
+            /** @description Whether the server can answer Tailscale-only domains. */
+            state: components["schemas"]["TailscaleState"];
+        };
         /** @description A domain as the API shows it (no password hashes). */
         DomainView: {
+            /** @description Who can reach it, as chosen on the domain. */
+            access: components["schemas"]["DomainAccess"];
+            access_problem?: components["schemas"]["DomainAccessProblem"] | null;
+            /** @description Whether that is the domain's own choice or its project's. */
+            access_source: components["schemas"]["DomainAccessSource"];
             /** @description Basic-auth user names. */
             basic_auth_users: string[];
             /**
@@ -12392,6 +12489,8 @@ export interface components {
              * @description Created.
              */
             created_at: string;
+            /** @description Who can reach it: Tailscale only when its project is. */
+            effective_access: components["schemas"]["DomainAccess"];
             /** @description Host name. */
             hostname: string;
             /** @description Plain HTTP redirects to HTTPS. */
@@ -12645,6 +12744,12 @@ export interface components {
             id: string;
             /** @description `custom`, `generated` or `preview`. */
             kind: string;
+            /**
+             * @description Tailscale only, but a server has not confirmed yet that it stopped
+             *     answering it on the internet (`access_problem: not_applied` of the
+             *     domain, n94).
+             */
+            may_be_public: boolean;
             /** @description Path prefix. */
             path_prefix: string;
             /** @description The URL it answers at. */
@@ -12654,7 +12759,7 @@ export interface components {
          * @description How a resource is reachable.
          * @enum {string}
          */
-        ExposureKind: "public-domain" | "public-port" | "public-host-network" | "private";
+        ExposureKind: "public-domain" | "tailscale-domain" | "public-port" | "public-host-network" | "private";
         /** @description Change public exposure. */
         ExposureRequest: {
             /** @description To publish: the database's slug, typed to confirm. */
@@ -16700,6 +16805,11 @@ export interface components {
             slug: string;
             summary?: components["schemas"]["ProjectStatusSummary"] | null;
             /**
+             * @description Every domain in it is Tailscale only and nothing in it can be open
+             *     to the internet another way (decision n94).
+             */
+            tailscale_only: boolean;
+            /**
              * Format: date-time
              * @description Updated.
              */
@@ -17572,7 +17682,8 @@ export interface components {
         ResourceExposure: {
             domain?: components["schemas"]["ExposedDomainView"] | null;
             /**
-             * @description `public-domain` (at `domain`), `public-port` (at the server's
+             * @description `public-domain` (at `domain`), `tailscale-domain` (at `domain`, only
+             *     for the server's tailnet), `public-port` (at the server's
              *     address on `ports`), `public-host-network` (on the host's network:
              *     every port it listens on) or `private` (only the resources of its
              *     environment reach it).
@@ -18658,6 +18769,7 @@ export interface components {
              * @description When the facts were collected.
              */
             facts_at?: string | null;
+            gone?: components["schemas"]["ServerGone"] | null;
             /** @description Host name reported by the agent. */
             hostname: string;
             /**
@@ -18696,6 +18808,11 @@ export interface components {
             removed_at?: string | null;
             /** @description State. */
             status: components["schemas"]["ServerState"];
+            /**
+             * @description Tailscale on the server: whether it can answer Tailscale-only
+             *     domains (decision n94).
+             */
+            tailscale: components["schemas"]["ServerTailscale"];
         };
         /** @description A server's build capacity and the platforms it builds (decision n86). */
         ServerBuild: {
@@ -18889,6 +19006,16 @@ export interface components {
              * @description When the agent last reported.
              */
             reported_at?: string | null;
+        };
+        /** @description A main server's declaration as gone for good. */
+        ServerGone: {
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            declared_at: string;
+            /** @description Why, as the admin gave it. */
+            reason: string;
         };
         /** @description A server's maintenance policy: its own settings and what applies. */
         ServerMaintenancePolicy: components["schemas"]["MaintenancePolicyOverride"] & {
@@ -19101,6 +19228,19 @@ export interface components {
          * @enum {string}
          */
         ServerState: "pending" | "online" | "offline" | "removed";
+        /** @description Tailscale on a server. */
+        ServerTailscale: {
+            /** @description The server's tailnet addresses (IPv4 first). */
+            addresses: string[];
+            /** @description Its MagicDNS name. */
+            dns_name?: string | null;
+            /** @description What is wrong and what to do, in plain words (null when ready). */
+            message?: string | null;
+            /** @description Whether it can answer Tailscale-only domains. */
+            state: components["schemas"]["TailscaleState"];
+            /** @description Installed version (null: none, or unknown). */
+            version?: string | null;
+        };
         /** @description The Updates section of a server. */
         ServerUpdates: {
             active_run?: components["schemas"]["HostUpdateRun"] | null;
@@ -19534,6 +19674,11 @@ export interface components {
             /** @description ACL tags nodes advertise. */
             tags: string[];
         };
+        /**
+         * @description Whether a server can answer Tailscale-only domains.
+         * @enum {string}
+         */
+        TailscaleState: "not_installed" | "logged_out" | "too_old" | "conflict" | "ready" | "unknown";
         /**
          * @description Taint effect.
          * @enum {string}
@@ -20156,6 +20301,13 @@ export interface components {
             name?: string | null;
             /** @description Slug. */
             slug?: string | null;
+            /**
+             * @description Makes every domain in the project Tailscale only, whatever its own
+             *     `access` says, and keeps everything in it from being opened to the
+             *     internet another way (decision n94). Needs `domain:manage` too.
+             *     Turning it off gives each domain its own `access` back.
+             */
+            tailscale_only?: boolean | null;
         };
         /**
          * @description Change a provider (omitted fields unchanged; omit `client_secret` to
@@ -21032,6 +21184,7 @@ export type SchemaCustomerRecord = components['schemas']['CustomerRecord'];
 export type SchemaDatabaseList = components['schemas']['DatabaseList'];
 export type SchemaDatabaseView = components['schemas']['DatabaseView'];
 export type SchemaDecisionRequest = components['schemas']['DecisionRequest'];
+export type SchemaDeclareGoneRequest = components['schemas']['DeclareGoneRequest'];
 export type SchemaDedicationRequest = components['schemas']['DedicationRequest'];
 export type SchemaDefaultOrgRequest = components['schemas']['DefaultOrgRequest'];
 export type SchemaDeleteClusterRequest = components['schemas']['DeleteClusterRequest'];
@@ -21076,10 +21229,14 @@ export type SchemaDockerPruneRequest = components['schemas']['DockerPruneRequest
 export type SchemaDockerPruneResult = components['schemas']['DockerPruneResult'];
 export type SchemaDockerState = components['schemas']['DockerState'];
 export type SchemaDockerfileSource = components['schemas']['DockerfileSource'];
+export type SchemaDomainAccess = components['schemas']['DomainAccess'];
+export type SchemaDomainAccessProblem = components['schemas']['DomainAccessProblem'];
+export type SchemaDomainAccessSource = components['schemas']['DomainAccessSource'];
 export type SchemaDomainConfig = components['schemas']['DomainConfig'];
 export type SchemaDomainList = components['schemas']['DomainList'];
 export type SchemaDomainMiddlewares = components['schemas']['DomainMiddlewares'];
 export type SchemaDomainRequest = components['schemas']['DomainRequest'];
+export type SchemaDomainTailscale = components['schemas']['DomainTailscale'];
 export type SchemaDomainView = components['schemas']['DomainView'];
 export type SchemaDrainNote = components['schemas']['DrainNote'];
 export type SchemaDrainPlan = components['schemas']['DrainPlan'];
@@ -21437,6 +21594,7 @@ export type SchemaServerContainers = components['schemas']['ServerContainers'];
 export type SchemaServerDisk = components['schemas']['ServerDisk'];
 export type SchemaServerEventView = components['schemas']['ServerEventView'];
 export type SchemaServerFirewallView = components['schemas']['ServerFirewallView'];
+export type SchemaServerGone = components['schemas']['ServerGone'];
 export type SchemaServerMaintenancePolicy = components['schemas']['ServerMaintenancePolicy'];
 export type SchemaServerMeshView = components['schemas']['ServerMeshView'];
 export type SchemaServerOriginRequest = components['schemas']['ServerOriginRequest'];
@@ -21447,6 +21605,7 @@ export type SchemaServerPurpose = components['schemas']['ServerPurpose'];
 export type SchemaServerRoutingRequest = components['schemas']['ServerRoutingRequest'];
 export type SchemaServerRoutingView = components['schemas']['ServerRoutingView'];
 export type SchemaServerState = components['schemas']['ServerState'];
+export type SchemaServerTailscale = components['schemas']['ServerTailscale'];
 export type SchemaServerUpdates = components['schemas']['ServerUpdates'];
 export type SchemaSessionInfo = components['schemas']['SessionInfo'];
 export type SchemaSessionUser = components['schemas']['SessionUser'];
@@ -21472,6 +21631,7 @@ export type SchemaStartManifestRequest = components['schemas']['StartManifestReq
 export type SchemaStartUpdate = components['schemas']['StartUpdate'];
 export type SchemaStatusReply = components['schemas']['StatusReply'];
 export type SchemaTailscaleSettingsView = components['schemas']['TailscaleSettingsView'];
+export type SchemaTailscaleState = components['schemas']['TailscaleState'];
 export type SchemaTaintEffect = components['schemas']['TaintEffect'];
 export type SchemaTerminalClientMessage = components['schemas']['TerminalClientMessage'];
 export type SchemaTerminalServerMessage = components['schemas']['TerminalServerMessage'];
@@ -24866,7 +25026,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A deployment is in progress or the port is taken. */
+            /** @description A deployment is in progress, the port is taken, or the project is Tailscale only (`project_tailscale_only`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -25687,7 +25847,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Invalid input. */
+            /** @description Invalid input. On `access`: `tailscale_kubernetes`, `tailscale_database`, `tailscale_customer_domains`, `tailscale_instant_address`, `tailscale_mixed_access`, `tailscale_split_servers`; on `cloudflare_proxy`: `tailscale_only`. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -26921,7 +27081,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Slug taken, no server available, or a host port conflict. */
+            /** @description Slug taken, no server available, a host port conflict, or it would open a Tailscale-only project to the internet (`project_tailscale_only`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -35727,7 +35887,7 @@ export interface operations {
                     "application/json": components["schemas"]["Project"];
                 };
             };
-            /** @description Missing project:update. */
+            /** @description Missing project:update (or domain:manage for `tailscale_only`). */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -35736,7 +35896,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Slug taken. */
+            /** @description Slug taken; or `tailscale_only` cannot change: `project_has_public_access` (with `blockers`: `resource_id`, `resource_name`, `kind`, `detail`), `project_shared_names` (with `hostnames`) or `tailscale_needs_upgrade`. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -36323,7 +36483,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Slug taken, port conflict, or moving a running resource. */
+            /** @description Slug taken, port conflict, moving a running resource, or it would open a Tailscale-only project to the internet (`project_tailscale_only`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -37114,7 +37274,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Customer domains exist in another zone, the resource cannot have them (database, Kubernetes), or the origin domain's Cloudflare proxy is switched off. */
+            /** @description Customer domains exist in another zone, the resource cannot have them (database, Kubernetes, a Tailscale-only project: `project_tailscale_only`), or the origin domain's Cloudflare proxy is switched off. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -37439,7 +37599,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The name (and path) is already in use, or it is the panel domain. */
+            /** @description The name (and path) is already in use, it is the panel domain, or a control-plane instance is too old for `access: tailscale` (`tailscale_needs_upgrade`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -37448,7 +37608,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Invalid input. */
+            /** @description Invalid input. On `access`: `tailscale_kubernetes`, `tailscale_database`, `tailscale_customer_domains`, `tailscale_instant_address`, `tailscale_mixed_access`, `tailscale_split_servers`; on `cloudflare_proxy`: `tailscale_only`. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -37552,7 +37712,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_public_address` (sslip.io-style names, but the resource's server has no usable public IP address), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`. */
+            /** @description No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_public_address` (sslip.io-style names, but the resource's server has no usable public IP address), `no_port`, `not_placed`, `compose`, `kind_not_routed`, `tailscale_instant_address` (a Tailscale-only project and only sslip.io-style names), or `name_taken`. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -40410,6 +40570,69 @@ export interface operations {
             };
             /** @description The server's agent is not reachable. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    declareServerGone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeclareGoneRequest"];
+            };
+        };
+        responses: {
+            /** @description Recorded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Server"];
+                };
+            };
+            /** @description Missing instance:update. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown or removed. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an offline main server. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Reason missing, or the confirmation does not match the name. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

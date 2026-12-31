@@ -31,6 +31,7 @@ import { formatDate, formatRelative, plural } from "@/lib/format"
 import { usePermissions } from "@/lib/workspace"
 import { restoreResource } from "@/features/resources/restore"
 import { linkTo } from "@/lib/links"
+import { ProjectAccess } from "./project-access"
 import { environmentErrors, NewEnvironmentDialog } from "./new-environment"
 import { projectErrors } from "./new-project-dialog"
 import styles from "@/features/shared/screens.module.css"
@@ -171,6 +172,7 @@ export function ProjectSettingsScreen({ projectId }: { projectId: string }) {
           <DataTable label="Preview environments" columns={columns} rows={previews} rowKey={(env) => env.id} dense defaultSort={{ key: "created", direction: "descending" }} />
         </Section>
       ) : null}
+      <ProjectAccess project={project} environments={environments} canUpdate={perms.can("project:update") && perms.can("domain:manage")} />
       <Section
         id="project-policy"
         title="Safety rules and limits"

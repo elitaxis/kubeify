@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <title>Kubeify</title>
+  <!-- The same path as BrandMark (src/components/shell/brand.tsx). The colors are the ink token's, light and dark. -->
+  <style>
+    path { fill: #121212 }
+    @media (prefers-color-scheme: dark) {
+      path { fill: #EDEDEA }
+    }
+  </style>
+  <path d="M8 .75 15 4.5 8 8.25 1 4.5zM1 6.6 8 10.35l7-3.75v4.9L8 15.25 1 11.5z"/>
+</svg>

@@ -138,8 +138,9 @@ enum UpdateCommand {
     /// before it replaces its host (one replacement at a time, never during
     /// an update run).
     Lease {
-        /// `acquire` or `release`.
-        #[arg(value_parser = ["acquire", "release"])]
+        /// `acquire`, `release`, or `reserve` (the new release, before it
+        /// replaces one that gave no lease).
+        #[arg(value_parser = ["acquire", "release", "reserve"])]
         action: String,
         /// Who takes it (`cli:<host>`).
         #[arg(long)]
@@ -995,6 +996,8 @@ async fn update(config: &Config, cmd: UpdateCommand) -> ExitCode {
         } => {
             if action == "release" {
                 admin::release_lease(&pool, &holder).await
+            } else if action == "reserve" {
+                admin::reserve_lease(&pool, &holder).await
             } else {
                 admin::acquire_lease(&pool, &holder, force, reason.as_deref()).await
             }

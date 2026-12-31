@@ -480,6 +480,7 @@ Without the installer, set the server settings yourself
 | `8445/tcp` on the mesh address only | Traefik `mesh` entrypoint | Agent control endpoint (mTLS), the HTTP-01 challenge route for other servers' edges and clusters, and the managed registry's token endpoint for k3s nodes (`/registry/token`), reachable only over the mesh. |
 | `8447/tcp` on the mesh address only | `kubeify-registry` (started with the first build) | The Kubeify-managed image registry (TLS from the internal CA, short-lived tokens), reachable only over the mesh. Nothing to open in cloud firewalls. Runs on the control-plane host unless an admin chooses another server (`PUT /api/v1/instance/registry`). |
 | `8450/tcp`, `8451/tcp` on the mesh address only | `kubeify-edge` mesh entrypoints (`meshweb`, `meshsecure`) | Route from any server (n60): other servers' edges forward the domains this server runs here (plain HTTP to 8450, TLS passed through with PROXY protocol to 8451). Bound to the mesh address; the forwarded client address (PROXY protocol, `X-Forwarded-For`) is trusted only from the other Kubeify servers' exact mesh addresses; the host firewall accepts the mesh interface and never lists them as public. If another program already holds one of them, the edge serves its own domains only and reports a warning. Nothing to open in cloud firewalls. |
+| `8452/tcp`, `8453/tcp` on `127.0.0.1` only | `kubeify-edge` Tailscale entrypoints (`tailweb`, `tailsecure`) | Only on servers with Tailscale-only domains (n94): `tailscale serve` leads ports 80 and 443 of the server's Tailscale address here, with the device's address in a PROXY protocol header. Never public, nothing to open in cloud firewalls. If another program holds one of them, the Tailscale-only domains of the server can't be reached and Kubeify says so. |
 | `8449/tcp` on the mesh address only | `kubeify-agent` mesh backup store (servers used as a mesh backup destination) | Other agents write backups here over the mesh (TLS 1.3, mutual node certificates, a token per destination). Port `backup_settings.mesh_store_port`; it may never equal the managed registry's port. Nothing to open in cloud firewalls. |
 
 Every server's `kubeify-edge` serves app domains on 80 and 443 (on a
@@ -1026,6 +1027,81 @@ makes registered passkeys stop working, so the installer refuses that
 `--allow-passkey-domain-change`; users then sign in with their password or
 a provider and register new passkeys. GitHub Apps created before a change
 are pointed at the new webhook URL when the server restarts.
+
+## Domains behind Tailscale
+
+A domain can be **Tailscale only**: just the devices on your tailnet open it.
+A project can be too, and then every domain in it is, and nothing in it can
+be opened to the internet another way. It works with any private mesh; you do
+not need `--mesh=tailscale`.
+
+1. **Install Tailscale on the server that runs the app**, version 1.92 or
+   newer (<https://tailscale.com/download/linux>), and connect it:
+
+   ```sh
+   curl -fsSL https://tailscale.com/install.sh | sh
+   tailscale up
+   ```
+
+   Kubeify notices within five minutes, or as soon as you make a domain on it
+   Tailscale only, and shows the server's Tailscale addresses on its page. It never asks for your Tailscale login. In the Tailscale
+   admin console, turn off key expiry for the server, or its domains stop
+   working when the key expires. With Headscale, use your own
+   `--login-server`; if it hands out other addresses than `100.64.0.0/10`,
+   list them in `agent.mesh.tailscale_prefixes`.
+2. **Choose the access.** On the app's Domains tab, set the domain to
+   *Tailscale only*. For a whole project, use the switch in the project's
+   settings. It is refused while something in the project is open another way
+   (a published port, the server's network, a public database, customer
+   domains) and lists what.
+3. **Point the name at the server's Tailscale addresses**, both of them:
+
+   ```text
+   wiki.example.com.  A     100.101.102.103
+   wiki.example.com.  AAAA  fd7a:115c:a1e0::6601:6667
+   ```
+
+   A public DNS record is fine: the addresses mean nothing outside your
+   tailnet. Your tailnet's own DNS works too. With a
+   [Cloudflare connection](#cloudflare) holding the zone, Kubeify keeps the
+   records itself, DNS only. Some home routers drop DNS answers with such
+   addresses ("rebind protection"); allow the domain there if a device cannot
+   resolve it.
+4. **Certificate.** Let's Encrypt cannot reach the name over the web, so
+   Kubeify needs a DNS provider for its zone (*Settings → Domains and
+   certificates*, or a Cloudflare connection), or upload your own
+   certificate. The domain's certificate status says so while neither is
+   there.
+
+What changes on the server: Kubeify runs `tailscale serve` for ports 80 and
+443 of the server's Tailscale address and leads them to its web router on
+`127.0.0.1` (8452 and 8453). Public domains, the dashboard and joining servers
+keep working through that address. The first and the last Tailscale-only
+domain on a server restart its web router once (about a second). When the last
+one is gone, or the server is removed, Kubeify takes its two handlers away
+again.
+
+If a domain says that something is wrong:
+
+| Reason | What to do |
+|---|---|
+| May still be open to the internet | A server that answered the name has not confirmed the change: it is offline, or its web router could not be changed (the Domains tab shows the error). Bring it back online. Until then it may go on answering the name publicly. |
+| Not installed, or signed out | Install Tailscale on that server, run `tailscale up`. |
+| Too old | `tailscale update` (1.92 or newer). After an update by the package manager, `systemctl restart tailscaled`: the program that runs counts. |
+| Conflict | Something else uses `tailscale serve` on port 80 or 443, or Funnel is on for them. `tailscale serve status` shows it. Kubeify never changes what isn't its own: move it to another port, or turn it off. A program on the server's ports 8452 or 8453 is reported the same way; once it is gone, the domains come back by themselves. |
+| Agent too old | Update the agent (Settings → Updates). |
+
+Except for the first row, nobody reaches the domain until
+then. A Tailscale-only domain never becomes public on its own.
+
+Limits: not for apps on Kubernetes, sslip.io-style addresses, database
+domains, or domains behind Cloudflare's proxy. All paths of one domain need
+the same access and the same server. A wildcard base for generated addresses
+usually points at your public addresses: in a Tailscale-only project, each
+generated name needs its own record at the server's Tailscale addresses
+(Kubeify makes it when it manages the zone). A public certificate's name can
+be looked up in Certificate Transparency logs; see
+[security.md](security.md#routing-and-domains-phase-5).
 
 ## TLS certificates
 
@@ -2755,12 +2831,53 @@ Their `deploy.upload` jobs stay queued under the older release (nothing
 claims them); after the next upgrade they find their deployment ended and
 finish.
 
+**Rolling back past Tailscale-only domains.** Releases before them (n94)
+do not know the setting and would open every such domain to the internet.
+So `kubeify rollback` and **Roll back** refuse to return to one while any
+domain or project is Tailscale only, and say which. Before rolling back:
+
+1. turn off *Tailscale only* in each project's settings and for each domain
+   that has it, or remove those domains. **Turning it off makes the domain
+   public**: remove the domain instead if nobody else may open it;
+2. then roll back.
+
+`--force` does not skip this while the control plane answers. When it does
+not answer, `kubeify rollback --force --reason "…"` warns and goes ahead.
+What is private stays private then: while anything is Tailscale only, the
+database refuses the web traffic settings of a release that does not know
+it. That goes for all of them, so on that release no domain can be added or
+changed on any server (its log says `routing refused`), and it does not keep
+a published port or a public database out of a Tailscale-only project.
+Update again as soon as the control plane runs.
+
+An update that fails its checks returns to the older release by itself.
+Nothing can be made Tailscale only before it is confirmed: `kubeify update`
+holds the replacement lease until then, and when the running release cannot
+give one (`--force` with the control plane down) the new release takes it
+right before it replaces the old one (after a failed update it can last up to
+three hours; the next `kubeify update` on that host is not held up by it).
+The same holds while a main server or control-plane instance runs another
+release (`409 tailscale_needs_upgrade`), one that is switched off included. A
+main server that is gone for good can be marked as gone: see below.
+
 **Several control-plane hosts.** Each host is updated in turn; a host's
 update checks only that host's own agent. Contract migrations run once
 every control-plane host and instance runs the new release; the control
-plane waits up to 30 minutes for that (a host that is gone for good can be
-declared so on the run, audited with a reason — or removed from the pool)
-and otherwise leaves them to the next update.
+plane waits up to 30 minutes for that and otherwise leaves them to the next
+update.
+
+**A main server that is gone for good** cannot be removed like another
+server. Mark it as gone: *Servers → the server → Settings → Mark as gone*
+(`POST /servers/{id}/declare-gone`, `instance:update`, audited with a reason;
+only while it is offline). Updates, contract migrations and Tailscale-only
+domains no longer wait for it, and names it may still answer are no longer
+reported. It counts again as soon as its agent reports in. **Do not start
+the machine again without reinstalling it.** If it comes back on a release
+that does not know Tailscale-only domains, it cannot open them to the
+internet (the database refuses its web traffic settings), but its dashboard
+and API work and do not stop anyone from publishing a port or a database of a
+Tailscale-only project; after contract migrations it may not work with the
+database at all.
 
 **Files** on the control-plane host: `/etc/kubeify/update.json` (current
 and previous release, whether the contract migrations are pending),

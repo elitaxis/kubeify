@@ -665,6 +665,71 @@ pub async fn use_dns_challenge<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Resul
         > 0)
 }
 
+/// Moves automatic ACME certificates of names only a tailnet reaches now
+/// from HTTP-01 to DNS-01 (decision n94), issued or not, and remembers that
+/// this is why ([`back_from_dns`]).
+pub async fn move_to_dns<'e>(exec: impl PgExecutor<'e>, names: &[String]) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE certificates SET challenge = 'dns-01', dns_for_tailscale = TRUE,
+                  next_attempt_at = NULL, last_error = NULL, last_error_at = NULL,
+                  updated_at = now()
+           WHERE auto AND source = 'acme' AND challenge = 'http-01'
+             AND issue_state <> 'issuing' AND domains && $1"#,
+        names
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Remembers that a new certificate uses DNS-01 only because its name is
+/// Tailscale only.
+pub async fn dns_for_tailscale<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE certificates SET dns_for_tailscale = TRUE WHERE id = $1",
+        id
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// The automatic certificates on DNS-01 only because their names were
+/// Tailscale only (`(ID, names)`).
+pub async fn moved_to_dns<'e>(
+    exec: impl PgExecutor<'e>,
+) -> Result<Vec<(Uuid, Vec<String>)>, DbError> {
+    Ok(sqlx::query!(
+        r#"SELECT id, domains FROM certificates
+           WHERE dns_for_tailscale AND auto AND source = 'acme' AND challenge = 'dns-01'
+             AND issue_state <> 'issuing'"#
+    )
+    .fetch_all(exec)
+    .await?
+    .into_iter()
+    .map(|r| (r.id, r.domains))
+    .collect())
+}
+
+/// Moves a certificate of [`moved_to_dns`] back to HTTP-01, issued or not:
+/// its names are public again. An attempt that failed for want of a DNS
+/// provider is retried at once.
+pub async fn back_from_dns<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE certificates SET challenge = 'http-01', dns_for_tailscale = FALSE,
+                  next_attempt_at = NULL, last_error = NULL, last_error_at = NULL,
+                  updated_at = now()
+           WHERE id = $1 AND dns_for_tailscale AND auto AND source = 'acme'
+             AND challenge = 'dns-01' AND issue_state <> 'issuing'
+             AND NOT EXISTS (SELECT 1 FROM unnest(domains) d WHERE d LIKE '*.%')"#,
+        id
+    )
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
 /// Switches an automatic ACME order without material from DNS-01 back to
 /// HTTP-01 (its names are published DNS only again), retried at once with
 /// the old challenge's error cleared. False when the row no longer

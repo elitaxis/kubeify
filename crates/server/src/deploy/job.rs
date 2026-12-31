@@ -987,6 +987,29 @@ impl DeployHandler {
             return finish(state, &d, &mut stages, End::failed(&code, msg, true)).await;
         }
 
+        // A Tailscale-only project (n94), with the compose file as the
+        // build read it from the repository: nothing starts that would open
+        // the project to the internet.
+        {
+            let mut conn = state
+                .pool
+                .acquire()
+                .await
+                .map_err(kubeify_db::DbError::from)?;
+            if let Some(m) =
+                crate::tailscale::deploy_refusal(&mut conn, resource.project_id, &d.config).await?
+            {
+                drop(conn);
+                return finish(
+                    state,
+                    &d,
+                    &mut stages,
+                    End::failed(crate::tailscale::PROJECT_ONLY, m, true),
+                )
+                .await;
+            }
+        }
+
         let secrets = d
             .secrets_ciphertext
             .as_deref()
@@ -1259,6 +1282,8 @@ impl JobHandler for TeardownHandler {
             .await
             .map_err(|e| JobError::retryable(e.to_string()))?;
         if out.state == CommandState::Succeeded {
+            // What it published answers no more (`tailscale::switch`).
+            db::torn_down(&self.state.pool, job.resource_id, Some(job.server_id)).await?;
             Ok(())
         } else {
             let (c, m) = command_failure(&out);

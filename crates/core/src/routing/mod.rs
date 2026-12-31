@@ -37,6 +37,6 @@ pub mod traefik;
 
 pub use middleware::{MiddlewareConfig, MiddlewareKind};
 pub use model::{
-    ControlPlaneRouting, DomainConfig, Forwarding, HttpRoute, MeshIngress, RateLimit,
-    ServerRouting, Upstream, UpstreamScheme, WwwRedirect,
+    ControlPlaneRouting, DomainAccess, DomainConfig, Forwarding, HttpRoute, MeshIngress, RateLimit,
+    ServerRouting, TailscaleIngress, Upstream, UpstreamScheme, WwwRedirect,
 };

@@ -1917,6 +1917,66 @@ async fn unsolicited_edge_status_updates_the_front_door() {
     s.shutdown().await;
 }
 
+/// Decision n94: what an agent says about Tailscale reaches the server's
+/// view. It becomes DNS records, so anything but a tailnet address is
+/// dropped, and a state this release does not know changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_tailscale_status_reaches_the_server_view() {
+    use kubeify_proto::agent::v1 as pb;
+    use pb::envelope::Payload;
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let endpoint = format!("127.0.0.1:{}", ports.control);
+    let s = server(&db, &common::master_key(), &ports, &endpoint).await;
+    let api = Api::new(&s, Some(&owner));
+    let dir = tempfile::tempdir().unwrap();
+    let RawAgent {
+        server_id,
+        tx,
+        beat,
+        ..
+    } = raw_agent(&s, &api, &endpoint, dir.path(), "ts").await;
+    let view = || async {
+        expect(&api.get(&format!("/api/v1/servers/{server_id}")).await, 200)["tailscale"].clone()
+    };
+    assert_eq!(view().await["state"], "unknown");
+    let report = |state: &str, addresses: &[&str]| {
+        kubeify_agent::commands::envelope(
+            "",
+            Payload::TailscaleStatus(pb::TailscaleStatus {
+                state: state.to_owned(),
+                version: "1.98.1".to_owned(),
+                addresses: addresses.iter().map(|a| (*a).to_owned()).collect(),
+                dns_name: "node.tail1234.ts.net".to_owned(),
+                message: String::new(),
+            }),
+        )
+    };
+    tx.send(report("whatever", &["100.64.0.1"])).await.unwrap();
+    tx.send(report(
+        "ready",
+        &["100.64.0.7", "203.0.113.9", "fd7a:115c:a1e0::7", "nonsense"],
+    ))
+    .await
+    .unwrap();
+    wait_for(
+        "the Tailscale state recorded",
+        Duration::from_secs(10),
+        || async { view().await["state"] == "ready" },
+    )
+    .await;
+    let v = view().await;
+    assert_eq!(
+        v["addresses"],
+        serde_json::json!(["100.64.0.7", "fd7a:115c:a1e0::7"]),
+        "{v}"
+    );
+    assert_eq!(v["dns_name"], "node.tail1234.ts.net");
+    beat.abort();
+    s.shutdown().await;
+}
+
 /// Live test (2026-12-12, second run): re-running `kubeify install
 /// --join-port 0` restarts the control plane, the agent's front-door watch
 /// moves the edge onto 443 and queues its new status, and then the

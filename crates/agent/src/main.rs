@@ -450,6 +450,7 @@ async fn network(paths: &Paths, cmd: NetworkCommand) -> ExitCode {
     match cmd {
         NetworkCommand::Up => {
             let mut ok = true;
+            mesh.reopen_serve();
             // A pending apply whose revert timer did not survive the reboot
             // (transient) is reverted (or re-armed) before anything else.
             match fw.settle_pending().await {

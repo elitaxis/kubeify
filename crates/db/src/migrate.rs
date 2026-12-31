@@ -795,6 +795,12 @@ mod tests {
             "same: `method` is new with default 'archive', so the previous release's inserts \
              always pass",
         ),
+        (
+            "20280503120000_tailscale_domains.sql",
+            "update resources r set torn_down_at = now()",
+            "writes only `torn_down_at`, added in the same migration: the previous release \
+             does not read it",
+        ),
     ];
 
     /// Whether `part` of `file` is a reviewed exception.

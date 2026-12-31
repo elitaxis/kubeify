@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id AS \"id: ResourceId\"\n           FROM resources r\n           JOIN environments en ON en.id = r.environment_id\n           JOIN projects p ON p.id = r.project_id\n           LEFT JOIN servers s ON s.id = r.server_id\n           WHERE (r.deleted_at IS NOT NULL OR en.deleted_at IS NOT NULL OR p.deleted_at IS NOT NULL)\n             AND (CASE WHEN r.server_id IS NULL THEN en.cluster_id IS NOT NULL\n                       ELSE s.status = 'online' AND s.removed_at IS NULL END)\n             AND EXISTS (SELECT 1 FROM deployments d\n                         WHERE d.resource_id = r.id AND d.state = 'succeeded' AND d.trigger <> 'stop'\n                           AND (r.torn_down_at IS NULL\n                                OR r.torn_down_at < COALESCE(d.finished_at, d.created_at)))\n             AND NOT EXISTS (SELECT 1 FROM jobs j\n                             WHERE j.kind IN ('resource.teardown', 'k8s.teardown')\n                               AND j.payload ->> 'resource_id' = r.id::text\n                               -- One that ended: again after an hour, or once\n                               -- the server came back since.\n                               AND (j.state IN ('queued', 'running')\n                                    OR j.created_at > GREATEST(now() - interval '1 hour',\n                                                               s.session_started_at)))\n           ORDER BY r.updated_at, r.id LIMIT $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0bb16f39a3f33a67fada8124e601a33746dbd0f9becb041856e70af07aeb3a39"
+}

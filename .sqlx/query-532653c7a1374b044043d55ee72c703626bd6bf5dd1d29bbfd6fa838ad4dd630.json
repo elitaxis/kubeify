@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT n.name AS \"name!\", s.name AS server\n           FROM server_routing r\n           JOIN servers s ON s.id = r.server_id AND s.removed_at IS NULL AND NOT s.gone\n           CROSS JOIN unnest($1::text[]) AS n(name)\n           WHERE r.revision > 0\n             AND (r.public_names IS NULL OR r.names_revision IS DISTINCT FROM r.revision\n                  OR n.name = ANY(r.public_names))\n           ORDER BY 1, 2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "server",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      false
+    ]
+  },
+  "hash": "532653c7a1374b044043d55ee72c703626bd6bf5dd1d29bbfd6fa838ad4dd630"
+}

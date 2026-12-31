@@ -14,7 +14,7 @@ use axum::Json;
 use axum::extract::State;
 use http::StatusCode;
 use kubeify_core::authz::{InstancePermission, Permission};
-use kubeify_core::routing::model::{is_reserved_hostname, parse_hostname};
+use kubeify_core::routing::model::{DomainAccess, is_reserved_hostname, parse_hostname};
 use kubeify_core::validate::domain::{DomainName, DomainPolicy};
 use kubeify_core::{EnvironmentId, Error as CoreError, OrgId, ResourceId, ServerId};
 use kubeify_db::routing as db;
@@ -140,7 +140,8 @@ pub struct DomainList {
     /// Why a generated name cannot be made now, when it cannot: the
     /// `reason` the generate endpoint would answer with (`no_generated_base`,
     /// `no_public_address`, `no_port`, `not_placed`, `compose`,
-    /// `kind_not_routed`). `null` when `generated_available`.
+    /// `kind_not_routed`, `tailscale_instant_address`). `null` when
+    /// `generated_available`.
     pub generated_unavailable: Option<String>,
     /// Its environment gives apps a generated name automatically (an
     /// explicit opt-in; off for every new environment).
@@ -151,6 +152,9 @@ pub struct DomainList {
     /// The instance's ingress host name: point domains at it with a CNAME
     /// (null: not set).
     pub ingress_hostname: Option<String>,
+    /// Tailscale on the resource's server: what a Tailscale-only domain
+    /// points at (decision n94).
+    pub tailscale: crate::tailscale::DomainTailscaleView,
 }
 
 fn generate_refused(reason: &str, message: impl Into<String>) -> ApiError {
@@ -199,6 +203,17 @@ async fn generated_blocker(
         )));
     };
     match crate::routing::generated_base(state, r.org_id, server).await? {
+        // They always lead to the server's public address (n94).
+        Some(kubeify_core::routing::names::Base::Sslip { suffix, .. })
+            if kubeify_db::tailscale::project_only(&state.pool, r.project_id).await? =>
+        {
+            Ok(Err((
+                "tailscale_instant_address",
+                format!(
+                    "This project is Tailscale only, and instant addresses ({suffix}) are always public. Ask an organization admin to choose a domain for generated addresses in Settings → Domains and certificates, or add your own."
+                ),
+            )))
+        }
         Some(base) => Ok(Ok((base, port))),
         // sslip.io-style names are on, but they are made from the server's
         // public IP address and this server has none Kubeify can use.
@@ -249,7 +264,15 @@ pub async fn list_domains(
         .map(|(reason, _)| reason.to_owned());
     let mut views: Vec<DomainView> = list.iter().map(DomainView::from).collect();
     domains::with_middlewares(&state.pool, &mut views).await?;
-    fill_cloudflare(&state, &mut views).await?;
+    fill_details(&state, &mut views).await?;
+    let tailscale = {
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        crate::tailscale::of_server(&mut conn, r.server_id).await?
+    };
     let settings = db::settings(&state.pool).await?;
     Ok(Json(DomainList {
         domains: views,
@@ -261,6 +284,7 @@ pub async fn list_domains(
         auto_domains: db::auto_domains(&state.pool, r.environment_id).await?,
         route_from_any_server: settings.route_from_any_server,
         ingress_hostname: settings.ingress_hostname,
+        tailscale,
     }))
 }
 
@@ -272,7 +296,7 @@ pub async fn list_domains(
         (status = 200, description = "It already has a generated (or preview) name: that one.", body = DomainView),
         (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such resource (or no access).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_public_address` (sslip.io-style names, but the resource's server has no usable public IP address), `no_port`, `not_placed`, `compose`, `kind_not_routed`, or `name_taken`.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "No name can be generated: `no_generated_base` (no wildcard base or sslip.io-style names), `no_public_address` (sslip.io-style names, but the resource's server has no usable public IP address), `no_port`, `not_placed`, `compose`, `kind_not_routed`, `tailscale_instant_address` (a Tailscale-only project and only sslip.io-style names), or `name_taken`.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 /// Gives one app or service a generated name now (decision n55), whatever
@@ -286,10 +310,13 @@ pub async fn generate_domain(
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse as _;
     // Nothing changed: the name it already has, not audited.
-    let existing = |d: &db::Domain| {
-        let mut res = (StatusCode::OK, Json(DomainView::from(d))).into_response();
+    let existing = async |d: &db::Domain| -> Result<axum::response::Response, ApiError> {
+        let mut view = DomainView::from(d);
+        domains::with_middlewares(&state.pool, std::slice::from_mut(&mut view)).await?;
+        fill_details(&state, std::slice::from_mut(&mut view)).await?;
+        let mut res = (StatusCode::OK, Json(view)).into_response();
         res.extensions_mut().insert(crate::audit::AuditExempt);
-        res
+        Ok(res)
     };
     let r = load_authorized(
         &state,
@@ -303,7 +330,7 @@ pub async fn generate_domain(
         .into_iter()
         .find(|d| d.kind != "custom")
     {
-        return Ok(existing(&d));
+        return existing(&d).await;
     }
     let (base, port) = generated_blocker(&state, &r)
         .await?
@@ -322,7 +349,7 @@ pub async fn generate_domain(
             .into_iter()
             .find(|d| d.kind != "custom")
         {
-            return Ok(existing(&d));
+            return existing(&d).await;
         }
         return Err(generate_refused(
             "name_taken",
@@ -336,7 +363,8 @@ pub async fn generate_domain(
     let d = db::get(&mut *m.conn(), g.id)
         .await?
         .ok_or_else(|| not_found("domain", g.id))?;
-    let view = DomainView::from(&d);
+    let mut view = DomainView::from(&d);
+    crate::tailscale::with_problems(m.conn(), std::slice::from_mut(&mut view)).await?;
     m.commit(
         AuditEntry::new("domain.generate", domain_audit(&d))
             .diff(None::<&DomainView>, Some(&view))
@@ -360,8 +388,8 @@ pub async fn generate_domain(
         (status = 201, description = "Created; the edge is updated in the background.", body = DomainView),
         (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such resource (or no access).", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "The name (and path) is already in use, or it is the panel domain.", body = Problem, content_type = "application/problem+json"),
-        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The name (and path) is already in use, it is the panel domain, or a control-plane instance is too old for `access: tailscale` (`tailscale_needs_upgrade`).", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input. On `access`: `tailscale_kubernetes`, `tailscale_database`, `tailscale_customer_domains`, `tailscale_instant_address`, `tailscale_mixed_access`, `tailscale_split_servers`; on `cloudflare_proxy`: `tailscale_only`.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn create_domain(
@@ -380,14 +408,36 @@ pub async fn create_domain(
     let id = Uuid::now_v7();
     let attach = req.middlewares.clone();
     let proxy = check_proxy_choice(&r, req.cloudflare_proxy)?;
-    let w = domains::prepare(&state, &r, id, None, req).await?;
+    let access = req.access;
+    if access == Some(DomainAccess::Tailscale) {
+        crate::tailscale::check_control_planes(&state).await?;
+    }
+    let mut w = domains::prepare(&state, &r, id, None, req).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if access == Some(DomainAccess::Tailscale) {
+        crate::tailscale::check_no_replacement(m.conn()).await?;
+    }
+    let project_only = kubeify_db::tailscale::share_project(m.conn(), r.project_id).await?;
     domains::lock_database_domain(m.conn(), &r, id).await?;
     if let Some(list) = &attach {
         domains::check_middleware_list(m.conn(), r.org_id, r.kind == "database", list).await?;
     }
     let public_host = crate::routing::public_base_host(&state);
     domains::check_conflicts(m.conn(), r.org_id, id, &w, public_host.as_deref()).await?;
+    domains::check_access(
+        m.conn(),
+        &r,
+        id,
+        &mut w,
+        domains::AccessWrite {
+            existing: None,
+            requested: access,
+            proxy,
+        },
+        project_only,
+        |_| false,
+    )
+    .await?;
     db::insert(
         m.conn(),
         id,
@@ -413,6 +463,7 @@ pub async fn create_domain(
     let mut view = DomainView::from(&d);
     domains::with_middlewares(m.conn(), std::slice::from_mut(&mut view)).await?;
     domains::with_cloudflare(m.conn(), std::slice::from_mut(&mut view)).await?;
+    crate::tailscale::with_problems(m.conn(), std::slice::from_mut(&mut view)).await?;
     m.commit(
         AuditEntry::new("domain.create", domain_audit(&d))
             .diff(None::<&DomainView>, Some(&view))
@@ -426,14 +477,19 @@ pub async fn create_domain(
     Ok((StatusCode::CREATED, Json(view)))
 }
 
-/// The Cloudflare views of domains (n78).
-async fn fill_cloudflare(state: &AppState, views: &mut [DomainView]) -> Result<(), ApiError> {
+/// The Cloudflare views of domains (n78) and what is wrong with
+/// Tailscale-only ones now (n94).
+pub(crate) async fn fill_details(
+    state: &AppState,
+    views: &mut [DomainView],
+) -> Result<(), ApiError> {
     let mut conn = state
         .pool
         .acquire()
         .await
         .map_err(kubeify_db::DbError::from)?;
     domains::with_cloudflare(&mut conn, views).await?;
+    crate::tailscale::with_problems(&mut conn, views).await?;
     Ok(())
 }
 
@@ -502,7 +558,7 @@ pub async fn get_domain(
     let (d, _) = load_domain(&state, &caller, domain_id, Permission::ResourceRead).await?;
     let mut view = DomainView::from(&d);
     domains::with_middlewares(&state.pool, std::slice::from_mut(&mut view)).await?;
-    fill_cloudflare(&state, std::slice::from_mut(&mut view)).await?;
+    fill_details(&state, std::slice::from_mut(&mut view)).await?;
     Ok(Json(view))
 }
 
@@ -515,7 +571,7 @@ pub async fn get_domain(
         (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such domain (or no access).", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "The name (and path) is already in use, or `cloudflare_proxy: off` on the origin of the resource's customer domains.", body = Problem, content_type = "application/problem+json"),
-        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input. On `access`: `tailscale_kubernetes`, `tailscale_database`, `tailscale_customer_domains`, `tailscale_instant_address`, `tailscale_mixed_access`, `tailscale_split_servers`; on `cloudflare_proxy`: `tailscale_only`.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn update_domain(
@@ -527,7 +583,13 @@ pub async fn update_domain(
     let (before, r) = load_domain(&state, &caller, domain_id, Permission::DomainManage).await?;
     let attach = req.middlewares.clone();
     let proxy = check_proxy_choice(&r, req.cloudflare_proxy)?;
-    let w = domains::prepare(&state, &r, before.id, Some(&before), req).await?;
+    let access = req.access;
+    let becomes_private = access == Some(DomainAccess::Tailscale) && before.access == "public";
+    if becomes_private {
+        crate::tailscale::check_control_planes(&state).await?;
+    }
+    let access_kept = access.is_none();
+    let mut w = domains::prepare(&state, &r, before.id, Some(&before), req).await?;
     // Generated and preview names belong to Kubeify (the preview URL, the
     // label under the wildcard base): their routing options can change,
     // their name cannot. Add a custom domain for another name.
@@ -543,6 +605,10 @@ pub async fn update_domain(
         .into());
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if becomes_private {
+        crate::tailscale::check_no_replacement(m.conn()).await?;
+    }
+    let project_only = kubeify_db::tailscale::share_project(m.conn(), r.project_id).await?;
     domains::lock_database_domain(m.conn(), &r, before.id).await?;
     if let Some(list) = &attach {
         domains::check_middleware_list(m.conn(), r.org_id, r.kind == "database", list).await?;
@@ -551,6 +617,29 @@ pub async fn update_domain(
     domains::check_origin_proxy(m.conn(), &before, proxy).await?;
     let public_host = crate::routing::public_base_host(&state);
     domains::check_conflicts(m.conn(), r.org_id, before.id, &w, public_host.as_deref()).await?;
+    // A request that leaves `access` out keeps what is stored now (another
+    // write may have changed it since it was read).
+    if access_kept && let Some(now) = db::get(&mut *m.conn(), before.id).await? {
+        w.access = now.access;
+    }
+    let others = domains::check_access(
+        m.conn(),
+        &r,
+        before.id,
+        &mut w,
+        domains::AccessWrite {
+            existing: Some(&before),
+            requested: access,
+            proxy,
+        },
+        project_only,
+        |t| {
+            caller
+                .authorize(Permission::DomainManage, &resource_target(t))
+                .is_ok()
+        },
+    )
+    .await?;
     let mut old = DomainView::from(&before);
     domains::with_middlewares(m.conn(), std::slice::from_mut(&mut old)).await?;
     domains::with_cloudflare(m.conn(), std::slice::from_mut(&mut old)).await?;
@@ -570,17 +659,39 @@ pub async fn update_domain(
     let mut view = DomainView::from(&d);
     domains::with_middlewares(m.conn(), std::slice::from_mut(&mut view)).await?;
     domains::with_cloudflare(m.conn(), std::slice::from_mut(&mut view)).await?;
+    crate::tailscale::with_problems(m.conn(), std::slice::from_mut(&mut view)).await?;
     let mut meta = serde_json::json!({"resource_id": r.id});
     if before.basic_auth_sealed != d.basic_auth_sealed {
         meta["basic_auth_changed"] = serde_json::Value::Bool(true);
     }
-    m.commit(
+    let mut entries = vec![
         AuditEntry::new("domain.update", domain_audit(&d))
             .diff(Some(&old), Some(&view))
             .metadata(meta),
-    )
-    .await?;
-    if let Some(s) = r.server_id {
+    ];
+    // The other paths of the name changed with it (n94).
+    for (o, _) in &others {
+        entries.push(
+            AuditEntry::new("domain.update", domain_audit(o))
+                .diff(
+                    Some(&serde_json::json!({"access": o.access})),
+                    Some(&serde_json::json!({"access": w.access})),
+                )
+                .metadata(serde_json::json!({
+                    "resource_id": o.resource_id, "path_prefix": o.path_prefix,
+                    "changed_with": d.id,
+                })),
+        );
+    }
+    m.commit_many(entries).await?;
+    let mut servers: Vec<ServerId> = others
+        .iter()
+        .filter_map(|(_, t)| t.server_id)
+        .chain(r.server_id)
+        .collect();
+    servers.sort_unstable();
+    servers.dedup();
+    for s in servers {
         crate::routing::kick(&state, s);
     }
     database_domain_changed(&state, &r).await;
@@ -660,6 +771,30 @@ pub(crate) async fn managed_dns_check(
     Ok(row.as_ref().and_then(dns::managed))
 }
 
+/// The DNS check of a Tailscale-only domain (decision n94): its records
+/// must name the server's tailnet addresses.
+pub(crate) async fn tailscale_dns_check(
+    state: &AppState,
+    hostname: &str,
+    server: Option<ServerId>,
+) -> Result<DnsCheck, ApiError> {
+    let host = hostname.trim_end_matches('.').to_ascii_lowercase();
+    // Only a record of its own: the generated names' wildcard leads to the
+    // public addresses.
+    if let Some(row) = kubeify_db::cloudflare_dns::get_name(&state.pool, &host).await?
+        && let Some(check) = dns::managed(&row)
+        && check.status == "ok"
+    {
+        return Ok(check);
+    }
+    let expected = match server {
+        Some(s) => crate::tailscale::addresses(state, s).await?,
+        None => Vec::new(),
+    };
+    let cf = crate::cloudflare::ranges::current(&state.pool).await;
+    Ok(dns::check_tailscale(&cf, hostname, &expected).await)
+}
+
 /// A DNS check of `hostname` routed on `server` for a resource of
 /// `environment`: with route from any server (n60) any Kubeify server's
 /// public address, or the ingress host name's addresses, is fine. Not for
@@ -715,6 +850,11 @@ pub async fn check_domain_dns(
     ApiPath(domain_id): ApiPath<Uuid>,
 ) -> Result<Json<DnsCheck>, ApiError> {
     let (d, r) = load_domain(&state, &caller, domain_id, Permission::ResourceRead).await?;
+    if d.tailscale() {
+        return Ok(Json(
+            tailscale_dns_check(&state, &d.hostname, r.server_id).await?,
+        ));
+    }
     Ok(Json(
         dns_check(&state, &d.hostname, r.server_id, r.environment_id).await?,
     ))
@@ -725,6 +865,11 @@ pub async fn check_domain_dns(
 pub struct DnsCheckRequest {
     /// Host name (`app.example.com` or `*.example.com`).
     pub hostname: String,
+    /// Who it will be for (decision n94): a `tailscale` name is compared
+    /// with the server's tailnet addresses. Omitted: public, or Tailscale
+    /// only when the project is.
+    #[serde(default)]
+    pub access: Option<DomainAccess>,
 }
 
 #[utoipa::path(
@@ -758,7 +903,13 @@ pub async fn check_hostname_dns(
             message,
         }])
     })?;
-    let check = dns_check(&state, host.as_str(), r.server_id, r.environment_id).await?;
+    let private = req.access == Some(DomainAccess::Tailscale)
+        || kubeify_db::tailscale::project_only(&state.pool, r.project_id).await?;
+    let check = if private {
+        tailscale_dns_check(&state, host.as_str(), r.server_id).await?
+    } else {
+        dns_check(&state, host.as_str(), r.server_id, r.environment_id).await?
+    };
     // A lookup, not a change (POST only to carry the host name).
     let mut res = Json(check).into_response();
     res.extensions_mut().insert(crate::audit::AuditExempt);

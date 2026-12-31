@@ -582,6 +582,20 @@ fn check_container(
     }
 }
 
+/// The objects that let traffic in from outside the cluster (decision n94):
+/// Services other than `ClusterIP`, and Traefik or Ingress routes.
+#[must_use]
+pub fn openings(objects: &[super::render::Object]) -> Vec<String> {
+    objects
+        .iter()
+        .filter(|o| match o.body["kind"].as_str().unwrap_or_default() {
+            "Service" => !matches!(o.body["spec"]["type"].as_str(), None | Some("ClusterIP")),
+            k => k.starts_with("Ingress"),
+        })
+        .map(super::render::Object::key)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

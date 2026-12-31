@@ -3,6 +3,8 @@ import { useWorkspace } from "@/lib/workspace"
 export interface ServerAccess {
   // Join tokens, renaming, labels, removal, mesh and firewall status.
   canManage: boolean
+  // Kubeify's own updates, and what they wait for.
+  canUpdate: boolean
   loading: boolean
 }
 
@@ -14,6 +16,7 @@ export function useServerAccess(): ServerAccess {
   const { permissions } = useWorkspace()
   return {
     canManage: permissions.data?.instance_permissions.includes("instance:servers") ?? false,
+    canUpdate: permissions.data?.instance_permissions.includes("instance:update") ?? false,
     loading: permissions.loading,
   }
 }

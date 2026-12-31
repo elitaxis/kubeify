@@ -450,7 +450,7 @@
   overflow-wrap: anywhere;
 }
 
-/* Where it answers, at the foot's end: the public host name, or "Private" (the default). */
+/* Where it answers, at the foot's end: the host name, or "Private" (the default). */
 .tileAddress {
   min-width: 0;
   max-width: 55%;
@@ -464,6 +464,28 @@
 
 .tileAddress:global(.mono) {
   font-size: var(--text-mono);
+}
+
+/* A name only some can open says who on a second line, so neither is cut short by the other. */
+.tileAddress[data-lines="2"] {
+  display: grid;
+  text-align: end;
+}
+
+.tileAddress[data-lines="2"] > span:not(:global(.visually-hidden)) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Meant for a tailnet, and maybe still open to everyone: the one address state that is a danger. */
+.tileWarning {
+  color: var(--color-text);
+}
+
+.tileWarning > :first-child {
+  display: inline-block;
+  margin-inline-end: var(--space-1);
 }
 
 .tilePending {

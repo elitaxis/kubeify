@@ -2,7 +2,7 @@
 //! configuration, placement, host ports, registry credentials, file mounts
 //! and live container status. Deploying them lives in `deployments`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::State;
@@ -253,12 +253,14 @@ pub struct ResourceView {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[schema(as = ResourceExposure)]
 pub struct ExposureView {
-    /// `public-domain` (at `domain`), `public-port` (at the server's
+    /// `public-domain` (at `domain`), `tailscale-domain` (at `domain`, only
+    /// for the server's tailnet), `public-port` (at the server's
     /// address on `ports`), `public-host-network` (on the host's network:
     /// every port it listens on) or `private` (only the resources of its
     /// environment reach it).
     pub kind: ExposureKind,
-    /// The name shown as its public address (`public-domain`): its first
+    /// The name shown as its address (`public-domain`, `tailscale-domain`;
+    /// a public one before a Tailscale-only one): its first
     /// own name, else its generated one, else (when it has only wildcard
     /// names) its first wildcard, as `*.example.com`.
     pub domain: Option<ExposedDomainView>,
@@ -283,6 +285,10 @@ pub struct ExposedDomainView {
     pub kind: String,
     /// The URL it answers at.
     pub url: String,
+    /// Tailscale only, but a server has not confirmed yet that it stopped
+    /// answering it on the internet (`access_problem: not_applied` of the
+    /// domain, n94).
+    pub may_be_public: bool,
 }
 
 /// Resolves who can reach `r` (see [`ExposureView`]).
@@ -292,10 +298,17 @@ async fn exposure(
     spec: &ResourceSpec,
     allocated: &[u16],
     domains: &[kubeify_db::routing::Domain],
+    maybe_public: &HashSet<String>,
 ) -> Result<ExposureView, ApiError> {
     // The address to show: its own name before a generated one, and a
     // wildcard only when it has nothing else (a wildcard still routes every
     // name under it, so it makes the resource public).
+    // What is public is shown before what only the tailnet reaches (n94).
+    let has_public = domains.iter().any(|d| !d.tailscale());
+    let domains: Vec<_> = domains
+        .iter()
+        .filter(|d| has_public != d.tailscale())
+        .collect();
     let named: Vec<_> = domains
         .iter()
         .filter(|d| !d.hostname.starts_with("*."))
@@ -307,8 +320,12 @@ async fn exposure(
         .copied()
         .or_else(|| domains.first())
         .map(|d| {
-            let v = crate::routing::domains::DomainView::from(d);
+            let v = crate::routing::domains::DomainView::from(*d);
             ExposedDomainView {
+                may_be_public: d.tailscale()
+                    && std::iter::once(&v.hostname)
+                        .chain(&v.www_alias)
+                        .any(|n| maybe_public.contains(n)),
                 id: v.id,
                 hostname: v.hostname,
                 path_prefix: v.path_prefix,
@@ -331,14 +348,21 @@ async fn exposure(
         _ => None,
     };
     let reach = kubeify_core::deploy::exposure::resolve(
-        domain.is_some(),
+        has_public,
+        domain.is_some() && !has_public,
         spec,
         allocated,
         compose.as_ref(),
     );
     Ok(ExposureView {
         kind: reach.kind,
-        domain,
+        // A published port wins over a Tailscale-only name.
+        domain: domain.filter(|_| {
+            matches!(
+                reach.kind,
+                ExposureKind::PublicDomain | ExposureKind::TailscaleDomain
+            )
+        }),
         ports: reach.ports,
         services: reach.services,
     })
@@ -455,6 +479,8 @@ struct Related {
     files: HashMap<ResourceId, Vec<StoredFile>>,
     domains: HashMap<ResourceId, Vec<kubeify_db::routing::Domain>>,
     releases: HashMap<ResourceId, kubeify_db::activity::ReleaseSummary>,
+    /// Tailscale-only names a server may still answer on the internet.
+    maybe_public: HashSet<String>,
 }
 
 impl Related {
@@ -471,6 +497,23 @@ impl Related {
         }
         for d in kubeify_db::routing::list_for_resources(&state.pool, ids).await? {
             out.domains.entry(d.resource_id).or_default().push(d);
+        }
+        let private: Vec<String> = out
+            .domains
+            .values()
+            .flatten()
+            .filter(|d| d.tailscale())
+            .flat_map(|d| {
+                let v = crate::routing::domains::DomainView::from(d);
+                std::iter::once(v.hostname).chain(v.www_alias)
+            })
+            .collect();
+        if !private.is_empty() {
+            out.maybe_public = kubeify_db::tailscale::maybe_public(&state.pool, &private)
+                .await?
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
         }
         out.releases = kubeify_db::activity::release_summaries(&state.pool, ids).await?;
         Ok(out)
@@ -529,7 +572,15 @@ async fn view_with(
         .filter_map(|p| u16::try_from(p.host_port).ok())
         .collect();
     let domains = related.domains.remove(&r.id).unwrap_or_default();
-    let exposure = exposure(state, &r, &spec, &allocated, &domains).await?;
+    let exposure = exposure(
+        state,
+        &r,
+        &spec,
+        &allocated,
+        &domains,
+        &related.maybe_public,
+    )
+    .await?;
     let release = related.releases.remove(&r.id).map(ReleaseSummaryView::from);
     Ok(ResourceView {
         id: r.id.as_uuid(),
@@ -970,7 +1021,7 @@ fn check_kubernetes(
     responses(
         (status = 201, description = "Created.", body = ResourceView),
         (status = 403, description = "Missing resource:create.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Slug taken, no server available, or a host port conflict.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Slug taken, no server available, a host port conflict, or it would open a Tailscale-only project to the internet (`project_tailscale_only`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -1038,6 +1089,8 @@ pub async fn create_resource(
     let spec_json = serde_json::to_value(&spec).map_err(internal)?;
     let placement_json = serde_json::to_value(&req.placement).map_err(internal)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Nothing opens a Tailscale-only project to the internet (n94).
+    crate::tailscale::guard_spec(m.conn(), env.project_id, &spec).await?;
     // Deploy controls: the new resource must fit the quotas (spec §4).
     crate::deploy::controls::quota::enforce_subject(
         m.conn(),
@@ -1205,7 +1258,7 @@ pub struct UpdateResourceRequest {
     responses(
         (status = 200, description = "Updated.", body = ResourceView),
         (status = 403, description = "Missing resource:update.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Slug taken, port conflict, or moving a running resource.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Slug taken, port conflict, moving a running resource, or it would open a Tailscale-only project to the internet (`project_tailscale_only`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -1291,6 +1344,7 @@ pub async fn update_resource(
             .and_then(|s| crate::routing::generated_port(&s))
             .is_none();
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    crate::tailscale::guard_spec(m.conn(), r.project_id, &spec).await?;
     let locked = db::lock_resource(m.conn(), r.id)
         .await?
         .filter(|x| x.deleted_at.is_none())
@@ -1442,6 +1496,8 @@ pub async fn restore_resource(
     let r = load_resource(&state, &caller, ResourceId::from_uuid(resource_id), true).await?;
     caller.authorize(Permission::ResourceDelete, &resource_target(&r))?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // What was open when it was deleted would be again (n94).
+    crate::tailscale::guard_restore(m.conn(), r.project_id, None, Some(r.id)).await?;
     if let Ok(spec) = serde_json::from_value::<ResourceSpec>(r.spec.clone()) {
         crate::deploy::controls::quota::enforce(m.conn(), &r, &spec, false).await?;
     }

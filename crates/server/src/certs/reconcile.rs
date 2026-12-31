@@ -127,6 +127,33 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
     // Names routed in provisioned clusters: issued and renewed like the
     // others; the Kubernetes renderer delivers them (TLS Secrets).
     let cluster_routed = db::list_cluster_routed_hosts(&state.pool).await?;
+    // Names only a tailnet reaches (decision n94): the CA cannot fetch an
+    // HTTP-01 answer from them, so they only ever use DNS-01.
+    let private: HashSet<String> = {
+        let names = kubeify_db::tailscale::names(&state.pool).await?;
+        if !names.is_empty() {
+            db::move_to_dns(&state.pool, &names).await?;
+        }
+        names.into_iter().collect()
+    };
+    let proxied = {
+        let mut conn = state.pool.acquire().await?;
+        crate::cloudflare::proxied::Proxied::load_all(&mut conn).await?
+    };
+    // And back once every name of them is public again, unless Cloudflare's
+    // records need DNS-01 now (certificates on DNS-01 for another reason
+    // are not among these).
+    for (id, names) in db::moved_to_dns(&state.pool).await? {
+        if names
+            .iter()
+            .any(|h| private.contains(h) || h.starts_with("*.") || proxied.needs_dns_challenge(h))
+        {
+            continue;
+        }
+        if db::back_from_dns(&state.pool, id).await? {
+            tracing::info!(certificate = %id, "its names are public again: back to HTTP-01");
+        }
+    }
     let mut certs = db::list_all_certificates(&state.pool).await?;
 
     // 1. Names without a usable certificate or a pending order. Generated
@@ -138,10 +165,6 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
     //    instead (decision n78), for their own name or the managed
     //    wildcard covering them; Let's Encrypt only while that one is not
     //    coming (failing) or once the name leaves the proxy.
-    let proxied = {
-        let mut conn = state.pool.acquire().await?;
-        crate::cloudflare::proxied::Proxied::load_all(&mut conn).await?
-    };
     let base_wildcard = preview_base_wildcard(state).await;
     let mut wanted: BTreeSet<(Option<OrgId>, String)> = BTreeSet::new();
     let mut origin_wanted: BTreeSet<(Option<OrgId>, String, Uuid)> = BTreeSet::new();
@@ -228,7 +251,9 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             let id = Uuid::now_v7();
             // Until cutover, the name may be absent or point at the old
             // origin. Only DNS-01 can validate it reliably.
-            let dns_challenge = host.starts_with("*.") || proxied.needs_dns_challenge(&host);
+            let dns_challenge = host.starts_with("*.")
+                || proxied.needs_dns_challenge(&host)
+                || private.contains(&host);
             let c = db::insert_certificate(
                 &mut tx,
                 &db::NewCertificate {
@@ -245,6 +270,13 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
                 },
             )
             .await?;
+            // Only because of n94: back to HTTP-01 when the name is public.
+            if private.contains(&host)
+                && !host.starts_with("*.")
+                && !proxied.needs_dns_challenge(&host)
+            {
+                db::dns_for_tailscale(&mut *tx, c.id).await?;
+            }
             // Queued below (step 2), once its routing is confirmed.
             tracing::info!(hostname = %host, "ordering a certificate for a routed name");
             certs.push(c);
@@ -318,6 +350,7 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             && c.issue_state != "issuing"
             && c.domains.iter().all(|h| {
                 !h.starts_with("*.")
+                    && !private.contains(h)
                     && !proxied.unpublished(h)
                     && proxied.entry(h).is_some_and(|e| e.published && !e.wanted)
             })

@@ -357,17 +357,24 @@ pub struct UpdateProjectRequest {
     /// Description.
     #[serde(default)]
     pub description: Option<String>,
+    /// Makes every domain in the project Tailscale only, whatever its own
+    /// `access` says, and keeps everything in it from being opened to the
+    /// internet another way (decision n94). Needs `domain:manage` too.
+    /// Turning it off gives each domain its own `access` back.
+    #[serde(default)]
+    pub tailscale_only: Option<bool>,
 }
 
-/// Updates a project (`project:update`).
+/// Updates a project (`project:update`; changing `tailscale_only` also
+/// needs `domain:manage`).
 #[utoipa::path(
     patch, path = "/api/v1/projects/{project_id}", tag = "projects", operation_id = "updateProject",
     params(("project_id" = Uuid, Path, description = "Project ID")),
     request_body = UpdateProjectRequest,
     responses(
         (status = 200, description = "Updated.", body = ProjectView),
-        (status = 403, description = "Missing project:update.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Slug taken.", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Missing project:update (or domain:manage for `tailscale_only`).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Slug taken; or `tailscale_only` cannot change: `project_has_public_access` (with `blockers`: `resource_id`, `resource_name`, `kind`, `detail`), `project_shared_names` (with `hostnames`) or `tailscale_needs_upgrade`.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -395,7 +402,22 @@ pub async fn update_project(
         return Err(missing());
     };
     let before = ProjectView::from(p.clone());
+    let switch = req.tailscale_only.filter(|on| *on != p.tailscale_only);
+    if let Some(on) = switch {
+        caller.authorize(Permission::DomainManage, &project_target(&p))?;
+        if on {
+            crate::tailscale::check_control_planes(&state).await?;
+        }
+    }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if switch == Some(true) {
+        crate::tailscale::check_no_replacement(m.conn()).await?;
+    }
+    if let Some(on) = switch {
+        crate::tailscale::switch(m.conn(), p.id, on).await?;
+        // Certificates of its names are ordered another way now.
+        kubeify_db::certs::notify_changed(m.conn()).await?;
+    }
     let updated =
         tenancy::update_project(m.conn(), p.id, slug.as_str(), name.as_str(), &description)
             .await
@@ -411,6 +433,11 @@ pub async fn update_project(
         AuditEntry::new("project.update", project_audit(&after)).diff(Some(&before), Some(&after)),
     )
     .await?;
+    if switch.is_some() {
+        // Every server: its own routes, what the others forward to it, and
+        // the managed DNS records.
+        crate::routing::kick_all(&state);
+    }
     Ok(Json(after))
 }
 
@@ -804,6 +831,8 @@ pub async fn restore_environment(
             "Kubeify couldn’t restore this environment. Details: {msg}"
         )));
     }
+    // What was open in it would be again (n94).
+    crate::tailscale::guard_restore(m.conn(), e.project_id, Some(e.id), None).await?;
     let restored = tenancy::restore_environment(m.conn(), e.id)
         .await
         .map_err(|err| conflict_on_unique(err, "environment", &e.slug))?

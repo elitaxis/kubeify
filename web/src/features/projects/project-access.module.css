@@ -1,0 +1,44 @@
+.access {
+  display: grid;
+  min-width: 0;
+  max-width: 40rem;
+  gap: var(--space-4);
+}
+
+/* What the question is about: every name, one per ruled row. A long list scrolls with the dialog. */
+.names,
+.changes,
+.blockers {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--color-border);
+  list-style: none;
+}
+
+.names li,
+.changes li {
+  min-width: 0;
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--color-border);
+  overflow-wrap: anywhere;
+}
+
+.changes li {
+  color: var(--color-text-2);
+}
+
+.blockers li {
+  display: grid;
+  grid-template-columns: minmax(6rem, 12rem) minmax(0, 1fr);
+  gap: var(--space-1) var(--space-4);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--color-border);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 30rem) {
+  .blockers li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

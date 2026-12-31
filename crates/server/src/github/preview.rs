@@ -548,6 +548,10 @@ async fn create_environment(
     pr: &PullRequest,
     secrets: bool,
 ) -> Result<Result<Environment, String>, CoreError> {
+    // Held until the copies exist: a preview is as private as its project
+    // (n94), and nothing it copies may open it.
+    let tailscale_only =
+        kubeify_db::tailscale::share_project(&mut *conn, template.project_id).await?;
     let slug = preview_slug(pr.number, &template.slug, pr.repository_id);
     let name: String = format!("PR #{} ({})", pr.number, template.name)
         .chars()
@@ -595,6 +599,16 @@ async fn create_environment(
             ResourceKind::App | ResourceKind::Service | ResourceKind::Volume
         ) {
             continue;
+        }
+        if tailscale_only
+            && let Ok(spec) = serde_json::from_value::<ResourceSpec>(r.spec.clone())
+            && let Err(e) = crate::tailscale::guard_spec(conn, template.project_id, &spec).await
+        {
+            return Ok(Err(format!(
+                "{}: {}",
+                r.name,
+                e.to_problem().detail.unwrap_or_default()
+            )));
         }
         if let Err(why) = copy_resource(state, conn, &r, &env, pr, secrets).await? {
             return Ok(Err(format!("it does not fit the quotas: {why}")));

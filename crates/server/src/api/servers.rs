@@ -151,6 +151,23 @@ pub struct ServerView {
     pub cluster: Option<ServerClusterView>,
     /// Build capacity and platforms (decision n86).
     pub build: ServerBuildView,
+    /// Tailscale on the server: whether it can answer Tailscale-only
+    /// domains (decision n94).
+    pub tailscale: crate::tailscale::ServerTailscaleView,
+    /// A main server declared gone for good (null: not, or its agent has
+    /// reported in since).
+    pub gone: Option<ServerGoneView>,
+}
+
+/// A main server's declaration as gone for good.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = ServerGone)]
+pub struct ServerGoneView {
+    /// When.
+    #[serde(with = "time::serde::rfc3339")]
+    pub declared_at: OffsetDateTime,
+    /// Why, as the admin gave it.
+    pub reason: String,
 }
 
 /// A server's build capacity and the platforms it builds (decision n86).
@@ -214,13 +231,16 @@ impl ServerBuildView {
     }
 }
 
-/// Fills in the build capacity of `views` (settings and running builds).
-async fn fill_build(pool: &sqlx::PgPool, views: &mut [ServerView]) -> Result<(), ApiError> {
+/// Fills in the build capacity of `views` (settings and running builds) and
+/// what their agents say about Tailscale.
+async fn fill_details(pool: &sqlx::PgPool, views: &mut [ServerView]) -> Result<(), ApiError> {
     use kubeify_db::build_capacity as cap;
     let settings: BTreeMap<ServerId, cap::ServerBuildSettings> =
         cap::all_settings(pool).await?.into_iter().collect();
     let mut running: BTreeMap<ServerId, i64> =
         cap::running_builds(pool).await?.into_iter().collect();
+    let ids: Vec<ServerId> = views.iter().map(|v| ServerId::from_uuid(v.id)).collect();
+    let tailscale = kubeify_db::tailscale::statuses(pool, Some(&ids)).await?;
     for (s, n) in kubeify_db::builds::running_detections(pool).await? {
         *running.entry(s).or_default() += n;
     }
@@ -230,6 +250,7 @@ async fn fill_build(pool: &sqlx::PgPool, views: &mut [ServerView]) -> Result<(),
             settings.get(&id).copied().unwrap_or_default(),
             running.get(&id).copied().unwrap_or(0),
         );
+        v.tailscale = tailscale.iter().find(|t| t.server_id == id).into();
     }
     Ok(())
 }
@@ -274,7 +295,7 @@ async fn view_of(
         cluster,
         ..ServerView::new(s, metrics)
     }];
-    fill_build(pool, &mut v).await?;
+    fill_details(pool, &mut v).await?;
     let [v] = v;
     Ok(v)
 }
@@ -315,6 +336,14 @@ impl ServerView {
             removed_at: s.removed_at,
             cluster: None,
             build,
+            tailscale: None.into(),
+            gone: s
+                .declared_gone_at
+                .filter(|_| s.gone)
+                .map(|declared_at| ServerGoneView {
+                    declared_at,
+                    reason: s.declared_gone_reason,
+                }),
         }
     }
 }
@@ -361,7 +390,7 @@ pub async fn list_servers(
             }
         })
         .collect();
-    fill_build(&state.pool, &mut views).await?;
+    fill_details(&state.pool, &mut views).await?;
     Ok(Json(views))
 }
 
@@ -832,13 +861,77 @@ pub async fn set_server_dedication(
     Ok(Json(view_of(&state.pool, s, None).await?))
 }
 
+/// Declares a main server gone.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeclareGoneRequest {
+    /// The server's name, typed to confirm.
+    pub confirm: String,
+    /// Why it won't return (audited; 1–500 characters).
+    pub reason: String,
+}
+
+/// Declares an offline main server gone for good (`instance:update`;
+/// audited): Kubeify stops waiting for it. Updates finish without it, and
+/// domains can become Tailscale only, which every main server's release has
+/// to know (n94). It counts again as soon as its agent reports in. A main
+/// server cannot be removed, so this is what to do about one that burned
+/// down.
+///
+/// If it comes back on a release that does not know Tailscale-only domains,
+/// the database refuses its web traffic settings while there are any, so it
+/// publishes none of them. Its API and dashboard work, though, and could
+/// open a port or a database of a Tailscale-only project: reinstall the
+/// machine before starting it again.
+#[utoipa::path(
+    post, path = "/api/v1/servers/{server_id}/declare-gone", tag = "servers", operation_id = "declareServerGone",
+    params(("server_id" = Uuid, Path, description = "Server ID.")),
+    request_body = DeclareGoneRequest,
+    responses(
+        (status = 200, description = "Recorded.", body = ServerView),
+        (status = 403, description = "Missing instance:update.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Unknown or removed.", body = Problem, content_type = "application/problem+json"),
+        (status = 412, description = "Not an offline main server.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Reason missing, or the confirmation does not match the name.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn declare_gone(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(server_id): Path<Uuid>,
+    ApiJson(req): ApiJson<DeclareGoneRequest>,
+) -> Result<Json<ServerView>, ApiError> {
+    caller.authorize_instance(InstancePermission::Update)?;
+    let s = load(&state, server_id).await?;
+    check_confirm(&req.confirm, &s.name)?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let meta = crate::selfupdate::run::declare_host_gone(
+        m.conn(),
+        s.id,
+        &req.reason,
+        caller.user_id().map(|u| u.as_uuid()),
+    )
+    .await?;
+    m.commit(
+        AuditEntry::new(
+            "server.declare_gone",
+            AuditTarget::instance("server", Some(s.id.to_string()), s.name.clone()),
+        )
+        .metadata(meta),
+    )
+    .await?;
+    let s = load(&state, server_id).await?;
+    Ok(Json(view_of(&state.pool, s, None).await?))
+}
+
 /// Removes a server from the pool (`instance:servers`): its certificate is
 /// revoked immediately (rejected at the next TLS handshake on every
 /// control-plane instance), a connected agent is told to delete its
 /// identity and stop. Type the server's name to confirm. Workloads on the
 /// server are not touched. A control-plane host cannot be removed (409,
 /// `reason: control_plane_server`): every agent reaches the control plane
-/// through it; uninstall the control plane there instead.
+/// through it; uninstall the control plane there instead, or declare one
+/// that is gone for good (`POST /servers/{id}/declare-gone`).
 #[utoipa::path(
     delete, path = "/api/v1/servers/{server_id}", tag = "servers", operation_id = "removeServer",
     params(("server_id" = Uuid, Path, description = "Server ID.")),

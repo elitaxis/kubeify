@@ -124,6 +124,21 @@ export const Tile = forwardRef<HTMLButtonElement, TileProps>(function Tile({ nod
               <span className="visually-hidden">, at </span>
               {node.address.host}
             </span>
+          ) : node.address.kind === "tailscale" ? (
+            <span className={styles.tileAddress} data-lines="2">
+              <span className="visually-hidden">, at </span>
+              <span className="mono" translate="no">
+                {node.address.host}
+              </span>
+              <span className="visually-hidden">, </span>
+              {node.address.mayBePublic ? (
+                <span className={styles.tileWarning}>
+                  <StatusDot tone="danger" /> Maybe public
+                </span>
+              ) : (
+                <span>Tailscale only</span>
+              )}
+            </span>
           ) : (
             <span className={styles.tileAddress}>
               <span className="visually-hidden">, </span>

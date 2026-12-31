@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use kubeify_core::deploy::spec::{ResourceSpec, Source};
 use kubeify_core::error::FieldError;
-use kubeify_core::routing::model::{DomainConfig, valid_basic_auth_user, www_alias};
-use kubeify_core::{Error as CoreError, OrgId};
+use kubeify_core::routing::model::{DomainAccess, DomainConfig, valid_basic_auth_user, www_alias};
+use kubeify_core::{Error as CoreError, OrgId, ServerId};
 use kubeify_db::deploy::Resource;
 use kubeify_db::routing as db;
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,22 @@ pub struct DomainRequest {
     /// only.
     #[serde(default)]
     pub cloudflare_proxy: Option<crate::cloudflare::dns::ProxyChoice>,
+    /// Who can reach it (decision n94): `public` (default) or `tailscale`,
+    /// only devices on the tailnet of the server that runs the app. Omit on
+    /// update to keep it. Every path of one host name has the same access:
+    /// changing it on one changes the others.
+    #[serde(default)]
+    pub access: Option<DomainAccess>,
+}
+
+/// Where a domain's effective access comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DomainAccessSource {
+    /// Its own choice.
+    Domain,
+    /// Its project is Tailscale only.
+    Project,
 }
 
 /// A named middleware attached to a domain.
@@ -125,6 +141,15 @@ pub struct DomainView {
     /// The records Kubeify manages at Cloudflare for the name and its www
     /// alias (empty: no connection holds its zone, or not synced yet).
     pub cloudflare: Vec<crate::cloudflare::dns::NameView>,
+    /// Who can reach it, as chosen on the domain.
+    pub access: DomainAccess,
+    /// Who can reach it: Tailscale only when its project is.
+    pub effective_access: DomainAccess,
+    /// Whether that is the domain's own choice or its project's.
+    pub access_source: DomainAccessSource,
+    /// Tailscale only: that it may still be public, or why nobody can reach
+    /// it now (null: neither).
+    pub access_problem: Option<crate::tailscale::AccessProblem>,
     /// Created.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: time::OffsetDateTime,
@@ -175,6 +200,18 @@ impl From<&db::Domain> for DomainView {
             middlewares: Vec::new(),
             cloudflare_proxy: crate::cloudflare::dns::ProxyChoice::Auto,
             cloudflare: Vec::new(),
+            access: DomainAccess::parse(&d.access),
+            effective_access: if d.tailscale() {
+                DomainAccess::Tailscale
+            } else {
+                DomainAccess::Public
+            },
+            access_source: if d.project_tailscale_only {
+                DomainAccessSource::Project
+            } else {
+                DomainAccessSource::Domain
+            },
+            access_problem: None,
             url: format!(
                 "{scheme}://{}{path}",
                 d.hostname.replace("*.", "<subdomain>.")
@@ -361,7 +398,215 @@ pub async fn prepare(
         basic_auth_sealed: sealed,
         upstream_scheme: c.upstream_scheme.as_str().to_owned(),
         upstream_insecure: c.upstream_insecure_skip_verify,
+        access: req.access.map_or_else(
+            || {
+                existing.map_or_else(
+                    || DomainAccess::Public.as_str().to_owned(),
+                    |d| d.access.clone(),
+                )
+            },
+            |a| a.as_str().to_owned(),
+        ),
     })
+}
+
+/// What a domain write asks for about access, next to its row.
+#[derive(Debug, Clone, Copy)]
+pub struct AccessWrite<'a> {
+    /// The domain being updated (`None`: a new one).
+    pub existing: Option<&'a db::Domain>,
+    /// The request's `access`.
+    pub requested: Option<DomainAccess>,
+    /// The request's `cloudflare_proxy`.
+    pub proxy: Option<crate::cloudflare::dns::ProxyChoice>,
+}
+
+/// The access rules of domain `id` of `r` about to be written as `w`
+/// (decision n94), in the write's transaction after [`check_conflicts`]
+/// (which holds the host name's lock). `project_only`: the project's switch,
+/// read with its row held (`kubeify_db::tailscale::share_project`) before
+/// any other lock.
+///
+/// Every path of one host name has the same access, stored and effective.
+/// Changing it on one path changes the others with it when the caller may
+/// manage them (`may_manage`); their rows as they were are returned, for the
+/// audit log and to sync their servers.
+///
+/// # Errors
+///
+/// `InvalidInput` on `access` (or `cloudflare_proxy`), or
+/// `project_tailscale_only`; database errors.
+pub async fn check_access(
+    conn: &mut PgConnection,
+    r: &Resource,
+    id: Uuid,
+    w: &mut db::DomainWrite,
+    asked: AccessWrite<'_>,
+    project_only: bool,
+    may_manage: impl Fn(&Resource) -> bool,
+) -> Result<Vec<(db::Domain, Resource)>, crate::error::ApiError> {
+    let refuse =
+        |code: &str, message: String| Err(invalid(vec![field("access", code, message)]).into());
+    let siblings: Vec<db::Domain> = db::by_hostname(&mut *conn, &w.hostname)
+        .await?
+        .into_iter()
+        .filter(|d| d.id != id)
+        .collect();
+    // Inside a Tailscale-only project the stored choice changes nothing
+    // now: a new path takes its host name's.
+    if asked.existing.is_none()
+        && asked.requested.is_none()
+        && project_only
+        && let Some(s) = siblings.first()
+    {
+        w.access.clone_from(&s.access);
+    }
+    let private = project_only || w.access != "public";
+    if private {
+        private_rules(conn, r, asked.existing, w, asked.proxy, project_only).await?;
+    }
+    let renamed = asked.existing.is_none_or(|d| d.hostname != w.hostname);
+    let mut others = Vec::new();
+    for s in siblings {
+        let target = kubeify_db::deploy::get_resource(&mut *conn, s.resource_id).await?;
+        // Only the server a path runs on serves it to the tailnet: nothing
+        // forwards a private name to another server.
+        if private
+            && let Some(t) = &target
+            && t.deleted_at.is_none()
+            && servers_differ(t.server_id, r.server_id)
+        {
+            return refuse(
+                "tailscale_split_servers",
+                format!(
+                    "Apps on different servers share “{}” by path. A Tailscale-only domain needs all of them on one server.",
+                    w.hostname
+                ),
+            );
+        }
+        if s.access == w.access && s.tailscale() == private {
+            continue;
+        }
+        let follows = !renamed
+            && asked.requested.is_some()
+            && s.project_tailscale_only == project_only
+            && target
+                .as_ref()
+                .is_some_and(|t| t.deleted_at.is_none() && may_manage(t));
+        let Some(t) = target.filter(|_| follows) else {
+            return refuse(
+                "tailscale_mixed_access",
+                format!(
+                    "Another path of “{}” is {}. Every path of a domain needs the same access.",
+                    w.hostname,
+                    if s.tailscale() {
+                        "Tailscale only"
+                    } else {
+                        "public"
+                    }
+                ),
+            );
+        };
+        if private {
+            private_rules(conn, &t, Some(&s), w, None, project_only).await?;
+        }
+        others.push((s, t));
+    }
+    if !others.is_empty() {
+        kubeify_db::tailscale::set_access_of_name(conn, &w.hostname, id, &w.access).await?;
+    }
+    Ok(others)
+}
+
+fn servers_differ(a: Option<ServerId>, b: Option<ServerId>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| a != b)
+}
+
+/// What cannot be Tailscale only (decision n94).
+async fn private_rules(
+    conn: &mut PgConnection,
+    r: &Resource,
+    existing: Option<&db::Domain>,
+    w: &db::DomainWrite,
+    proxy: Option<crate::cloudflare::dns::ProxyChoice>,
+    project_only: bool,
+) -> Result<(), crate::error::ApiError> {
+    let refuse = |f: &str, code: &str, message: String| {
+        Err(crate::error::ApiError::from(invalid(vec![field(
+            f, code, message,
+        )])))
+    };
+    let by_project = if project_only {
+        "This project is Tailscale only. "
+    } else {
+        ""
+    };
+    if r.kind == "database" {
+        return refuse(
+            "access",
+            "tailscale_database",
+            format!(
+                "{by_project}A database domain points to its public port, so it can’t be Tailscale only."
+            ),
+        );
+    }
+    if kubeify_db::clusters::environment_cluster(&mut *conn, r.environment_id)
+        .await?
+        .is_some()
+    {
+        return refuse(
+            "access",
+            "tailscale_kubernetes",
+            format!("{by_project}Kubernetes environments can’t serve Tailscale-only domains."),
+        );
+    }
+    let settings = db::settings(&mut *conn).await?;
+    if existing.is_some_and(|d| d.kind != "custom")
+        && crate::routing::origin::sslip_name(&settings, &w.hostname)
+    {
+        return refuse(
+            "access",
+            "tailscale_instant_address",
+            format!(
+                "{by_project}Instant addresses ({}) always lead to the server’s public address. Set a domain for generated addresses, or add your own.",
+                settings.sslip_suffix
+            ),
+        );
+    }
+    let mut origins = vec![w.hostname.as_str()];
+    origins.extend(existing.map(|d| d.hostname.as_str()));
+    for h in origins {
+        if kubeify_db::custom_hostnames::origin_users(&mut *conn, r.id, h).await? {
+            return refuse(
+                "access",
+                "tailscale_customer_domains",
+                format!(
+                    "Customer domains reach the app through “{h}”, so it has to stay public. Turn them off or move them to another address first."
+                ),
+            );
+        }
+    }
+    // Cloudflare's proxy is on the internet, not on the tailnet. A stored
+    // "On" of a domain in a Tailscale-only project just does not apply.
+    let on = Some(crate::cloudflare::dns::ProxyChoice::On);
+    let stored_on = !project_only
+        && proxy.is_none()
+        && match existing {
+            Some(d) => {
+                kubeify_db::cloudflare_dns::domain_proxied(&mut *conn, d.id).await? == Some(true)
+            }
+            None => false,
+        };
+    if proxy == on || stored_on {
+        return refuse(
+            "cloudflare_proxy",
+            "tailscale_only",
+            format!(
+                "{by_project}Cloudflare can’t reach a Tailscale-only domain. Set Cloudflare to Automatic or Direct (DNS only)."
+            ),
+        );
+    }
+    Ok(())
 }
 
 /// Hashes basic-auth users for storage: `user:bcrypt` lines (sealed by the

@@ -1101,6 +1101,21 @@ async fn create_acme(
     authorize_certs(caller, owner)?;
     let domains = parse_domains("domains", &req.domains, true)?;
     let wildcard = domains.iter().any(|d| d.starts_with("*."));
+    // Names only a tailnet reaches (n94) cannot answer over the web.
+    let private = {
+        let names = kubeify_db::tailscale::names(&state.pool).await?;
+        domains.iter().find(|d| names.contains(d)).cloned()
+    };
+    if let Some(name) = &private
+        && req.challenge.as_deref() == Some("http-01")
+    {
+        return Err(ApiError::invalid_field(
+            "challenge",
+            "tailscale_needs_dns01",
+            crate::tailscale::needs_dns(name),
+        ));
+    }
+    let wildcard = wildcard || private.is_some();
     let challenge = match req.challenge.as_deref() {
         None if wildcard => "dns-01",
         None | Some("http-01") if !wildcard => "http-01",

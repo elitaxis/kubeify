@@ -70,6 +70,14 @@ fn docker(args: &[&str]) -> String {
         .args(args)
         .output()
         .expect("docker CLI");
+    if !out.status.success() {
+        // An assertion on the (empty) output would not say why.
+        eprintln!(
+            "docker {args:?}: {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 

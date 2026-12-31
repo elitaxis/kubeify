@@ -911,6 +911,31 @@ pub async fn take_replacement_lease(
     Ok(r.rows_affected() == 1)
 }
 
+/// Marks a lease taken by the new release for a `kubeify update` that got
+/// none ([`release_reserved`] gives it back).
+const RESERVED: &str = "reserved by the new release";
+
+/// Takes the lease for `holder` unless it is held already. Call after
+/// [`lock_replacement`].
+pub async fn reserve_replacement(
+    conn: &mut PgConnection,
+    holder: &str,
+    ttl_secs: i64,
+) -> Result<bool, DbError> {
+    take_replacement_lease(conn, holder, ttl_secs, false, Some(RESERVED)).await
+}
+
+/// Gives back a lease of [`reserve_replacement`]: the update is confirmed.
+pub async fn release_reserved<'e>(e: impl PgExecutor<'e>) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM control_plane_replacement_lease WHERE reason = $1",
+        RESERVED
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
 /// Gives the lease back (only `holder`'s).
 pub async fn release_replacement_lease<'e>(
     e: impl PgExecutor<'e>,

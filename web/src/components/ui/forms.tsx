@@ -633,12 +633,13 @@ export interface RadioFieldProps {
   onValueChange: (value: string) => void
   disabled?: boolean
   name?: string
+  error?: string
 }
 
 // A few options, all visible, each with a line of explanation.
-export function RadioField({ label, options, value, onValueChange, disabled, name }: RadioFieldProps) {
+export function RadioField({ label, options, value, onValueChange, disabled, name, error }: RadioFieldProps) {
   return (
-    <Field disabled={disabled} className={styles.field}>
+    <Field disabled={disabled} invalid={error ? true : undefined} className={styles.field}>
       <FieldLabel className={styles.label}>{label}</FieldLabel>
       <RadioGroup<string> value={value} onValueChange={(next) => (next ? onValueChange(next) : undefined)} disabled={disabled} name={name} className={styles.radioGroup}>
         {options.map((option) => (
@@ -653,6 +654,9 @@ export function RadioField({ label, options, value, onValueChange, disabled, nam
           </Field>
         ))}
       </RadioGroup>
+      <FieldError className={styles.error} match={error ? true : undefined}>
+        {error}
+      </FieldError>
     </Field>
   )
 }

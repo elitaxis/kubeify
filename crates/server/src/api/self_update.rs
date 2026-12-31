@@ -814,7 +814,8 @@ pub async fn cancel_run(
 /// update's contract step (`instance:update`; audited with the reason).
 /// Contract migrations otherwise wait until every control-plane host runs
 /// the new release; a declared host must not come back on the old release
-/// (remove it from the pool, or reinstall it).
+/// (reinstall it first). The same declaration as `POST
+/// /servers/{id}/declare-gone`, also recorded on the run.
 #[utoipa::path(
     post, path = "/api/v1/instance/updates/runs/{id}/contract-ignore-host", tag = "updates", operation_id = "ignoreContractHost",
     params(("id" = Uuid, Path, description = "Run ID.")),
@@ -837,7 +838,6 @@ pub async fn ignore_contract_host(
     caller.authorize_instance(InstancePermission::Update)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let meta = run::ignore_contract_host(
-        &state,
         m.conn(),
         id,
         ServerId::from_uuid(req.server_id),

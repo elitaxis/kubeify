@@ -175,6 +175,9 @@ pub enum RoutingEvent {
     /// forwarding, decision n60), or another process asked for a re-sync
     /// ([`db::ROUTING_CHANGED`]).
     Changed,
+    /// A server's agent reported something new about Tailscale (its tailnet
+    /// address, decision n94).
+    Tailscale,
 }
 
 /// Shared state of the hub.
@@ -340,6 +343,12 @@ impl AgentHub {
             &pool,
             instance_id,
             &crate::server::hostname(),
+            crate::build_info::VERSION,
+            crate::deploy::cli_build::CONTROL_PLANE_FEATURES,
+        )
+        .await?;
+        db::record_release(
+            &pool,
             crate::build_info::VERSION,
             crate::deploy::cli_build::CONTROL_PLANE_FEATURES,
         )

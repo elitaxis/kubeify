@@ -186,6 +186,18 @@ pub async fn run(
             stop.clone(),
         ));
     }
+    // Tailscale-only domains (decision n94): `tailscale serve` leads the
+    // tailnet's web traffic to the edge while there are any.
+    if let Some(serve) = mesh.tailscale_serve() {
+        let (executor, edge) = (executor.clone(), executor.clone());
+        tokio::spawn(crate::mesh::serve::watch(
+            rt.clone(),
+            serve,
+            move |s| executor.report_tailscale(s),
+            move |s| edge.report_edge_status(s),
+            stop.clone(),
+        ));
+    }
     {
         let executor = executor.clone();
         let pages = crate::not_found::Pages::new(rt.edge_dir());
@@ -530,6 +542,7 @@ async fn session(
     crate::selfupdate::confirm(paths);
     executor.attach(tx.clone());
     executor.report_current_edge();
+    executor.report_current_tailscale();
 
     let started = Instant::now();
     let mut last_heard = Instant::now();
@@ -688,6 +701,9 @@ fn capabilities(mesh: &dyn MeshAgent, github_runner: bool) -> Vec<String> {
         // The Cloudflare section of routing documents: router variants for
         // Cloudflare's ranges and the Cloudflare-only firewall (n77).
         kubeify_core::routing::model::CLOUDFLARE_ORIGIN_CAPABILITY.to_owned(),
+        // The Tailscale section of routing documents: private routes on
+        // the entrypoints `tailscale serve` leads to (n94).
+        kubeify_core::routing::model::TAILSCALE_INGRESS_CAPABILITY.to_owned(),
         // `ImageScan` (vulnerability scans of local images), reporting
         // the platform image scanned.
         kubeify_core::vulnscan::CAPABILITY.to_owned(),

@@ -304,9 +304,88 @@ pub fn classify_any(
     )
 }
 
+/// Resolves the name of a Tailscale-only domain (decision n94) and compares
+/// it with its server's tailnet addresses (`expected`).
+pub async fn check_tailscale(cf: &Ranges, hostname: &str, expected: &[IpAddr]) -> DnsCheck {
+    let name = probe_name(hostname);
+    let resolved = resolve(&name).await;
+    classify_tailscale(cf, &name, &resolved, expected)
+}
+
+/// The classification behind [`check_tailscale`].
+#[must_use]
+pub fn classify_tailscale(
+    cf: &Ranges,
+    hostname: &str,
+    resolved: &[IpAddr],
+    expected: &[IpAddr],
+) -> DnsCheck {
+    let (status, message) = if expected.is_empty() {
+        (
+            "unknown",
+            "Kubeify doesn’t know this server’s Tailscale address yet. Connect the server to your tailnet first.".to_owned(),
+        )
+    } else if resolved.is_empty() {
+        (
+            "unresolved",
+            format!(
+                "Kubeify can’t find {hostname}. At your domain provider, add records pointing at this server’s Tailscale addresses ({}). If only your tailnet’s own DNS knows the name, that’s fine.",
+                join(expected)
+            ),
+        )
+    } else if resolved.iter().all(|ip| expected.contains(ip)) {
+        (
+            "ok",
+            format!("{hostname} points at this server’s Tailscale address."),
+        )
+    } else if resolved.iter().all(|ip| cf.contains(ip)) {
+        (
+            "proxied",
+            format!(
+                "{hostname} goes through Cloudflare, which can’t reach your tailnet. Set the record to DNS only and point it at {}.",
+                join(expected)
+            ),
+        )
+    } else {
+        // One address elsewhere is enough: devices would try it too.
+        (
+            "mismatch",
+            format!(
+                "{hostname} points to {}. Your devices need it to point only at this server’s Tailscale addresses ({}). Update the record at your domain provider.",
+                join(resolved),
+                join(expected)
+            ),
+        )
+    };
+    DnsCheck {
+        hostname: hostname.to_owned(),
+        resolved: resolved.iter().map(ToString::to_string).collect(),
+        expected: expected.iter().map(ToString::to_string).collect(),
+        status: status.to_owned(),
+        message,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decision n94: a Tailscale-only name is right only at the tailnet
+    /// addresses, never at the public one or behind Cloudflare.
+    #[test]
+    fn tailscale_names_point_at_the_tailnet() {
+        let want = [ip("100.64.0.7"), ip("fd7a:115c:a1e0::7")];
+        let status = |resolved: &[IpAddr], expected: &[IpAddr]| {
+            classify_tailscale(&ranges(), "wiki.example.com", resolved, expected).status
+        };
+        assert_eq!(status(&want, &want), "ok");
+        assert_eq!(status(&want[..1], &want), "ok");
+        assert_eq!(status(&[ip("198.51.99.1")], &want), "mismatch");
+        assert_eq!(status(&[want[0], ip("198.51.99.1")], &want), "mismatch");
+        assert_eq!(status(&[ip("104.21.14.239")], &want), "proxied");
+        assert_eq!(status(&[], &want), "unresolved");
+        assert_eq!(status(&want, &[]), "unknown");
+    }
 
     fn ranges() -> Ranges {
         Ranges::builtin()

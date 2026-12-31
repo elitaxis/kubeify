@@ -251,7 +251,8 @@ pub async fn control_plane_hosts(state: &AppState) -> Result<Vec<servers_db::Ser
     let mut hosts: Vec<_> = servers_db::list_servers(&state.pool, false)
         .await?
         .into_iter()
-        .filter(|s| s.is_control_plane)
+        // One declared gone for good is never updated or waited for.
+        .filter(|s| s.is_control_plane && !s.gone)
         .collect();
     hosts.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(hosts)

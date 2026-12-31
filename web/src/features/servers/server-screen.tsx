@@ -1,10 +1,11 @@
 import { useSelector } from "@tanstack/react-form"
 import { useNavigate } from "@tanstack/react-router"
 import { useState, type ReactNode } from "react"
-import { saveForm, showFieldErrors, useAppForm } from "@/components/ui/app-form"
+import { saveForm, showFieldErrors, submitDialog, useAppForm } from "@/components/ui/app-form"
 import { KeepDraft } from "@/components/ui/keep-draft"
 import { SaveBar } from "@/components/ui/save-bar"
-import { DestructiveConfirm } from "@/components/ui/dialog"
+import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
+import { Notice } from "@/components/ui/notice"
 import { Tag } from "@/components/ui/tag"
 import { LabelsInput } from "@/components/ui/forms"
 import { PageHeader } from "@/components/ui/page-header"
@@ -33,6 +34,7 @@ import { GithubRunnersSection } from "./github-runners"
 import { ServerRoutingSection } from "./server-routing"
 import { UpdatesTab } from "./server-updates"
 import { serverLink } from "./servers-table"
+import styles from "./servers.module.css"
 
 export type ServerTab = "overview" | "workloads" | "updates" | "terminal" | "settings"
 
@@ -154,6 +156,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
           <p className={shared.muted}>
             Kubeify itself runs here and every other server connects through it, so removing it would cut them all off. To retire this machine, move Kubeify to another server first, or run <span className="mono">kubeify uninstall</span> on it.
           </p>
+          <MarkGone server={server} />
         </Section>
       ) : editable ? (
         <Section id="remove-server" title="Remove server" description="Takes it out of the server list. Its apps stay where they are." layout="aside">
@@ -180,6 +183,50 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
           </div>
         </Section>
       ) : null}
+    </div>
+  )
+}
+
+// A main server that is gone for good can't be removed, but updates and Tailscale-only domains would wait for it for
+// ever (decision n94). Only while it is offline, and only until it reports in again.
+function MarkGone({ server }: { server: Server }) {
+  const { canUpdate } = useServerAccess()
+  const form = useAppForm({
+    defaultValues: { reason: "", confirm: "" },
+    onSubmit: async ({ value }) => {
+      setCached(`/servers/${server.id}`, await api.post<Server>(`/servers/${server.id}/declare-gone`, { reason: value.reason.trim(), confirm: value.confirm.trim() }))
+      notify.success(`Marked ${server.name} as gone`)
+      await invalidate("/servers")
+    },
+  })
+  const ready = useSelector(form.store, (state) => state.values.reason.trim() !== "" && state.values.confirm.trim() === server.name)
+  if (server.gone) {
+    return (
+      <Notice tone="warning" title="Marked as gone for good">
+        Reason: {server.gone.reason} Kubeify doesn’t wait for it any more. It counts again as soon as it reports in, so reinstall the machine before you start it again.
+      </Notice>
+    )
+  }
+  if (!canUpdate || server.status !== "offline") return null
+  return (
+    <div>
+      <TaskDialog
+        trigger={{ label: "Mark as gone…" }}
+        onOpenChange={(open) => (open ? undefined : form.reset())}
+        title={`Mark ${server.name} as gone?`}
+        description="Only if this machine won’t come back. Kubeify stops waiting for it: updates finish without it, and domains can be made Tailscale only."
+        submitLabel="Mark as gone"
+        submitDisabled={!ready}
+        onSubmit={() => submitDialog(form, { errorsFor: (error) => ({ reason: fieldErrors(error).reason, confirm: fieldErrors(error).confirm }) })}
+      >
+        <ul className={styles.goneList}>
+          <li>Reinstall the machine before you start it again. It counts as a main server again as soon as it reports in.</li>
+          <li>If it comes back on an older version, it can’t open your Tailscale-only domains to the internet. But its dashboard still works, and people using it could open a port or a database of a Tailscale-only project.</li>
+          <li>Kubeify no longer says which domains this server may still answer.</li>
+        </ul>
+        <form.AppField name="reason">{(field) => <field.Text label="Why won’t it come back?" description="Kept in the audit log." name="gone-reason" autoFocus />}</form.AppField>
+        <form.AppField name="confirm">{(field) => <field.Text label={`Type ${server.name} to confirm`} name="gone-confirm" mono spellCheck={false} autoCapitalize="off" />}</form.AppField>
+      </TaskDialog>
     </div>
   )
 }

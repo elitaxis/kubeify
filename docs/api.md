@@ -652,7 +652,11 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   agent stops, workloads are not touched, run `kubeify uninstall` on the
   server to remove the agent files; joining it again needs a new token). A
   control-plane host cannot be removed: `409` with `reason:
-  control_plane_server` — do not offer Remove for it.
+  control_plane_server` — do not offer Remove for it. One that is gone for good:
+  `POST /servers/{id}/declare-gone` `{confirm, reason}` (`instance:update`,
+  audited `server.declare_gone`; `412` unless it is an offline main server).
+  Updates and Tailscale-only domains stop waiting for it, and `ServerView.gone`
+  is `{declared_at, reason}` until its agent reports in again.
 - Tokens: `GET /join-tokens` (`state`: `active`, `used`, `expired`,
   `revoked`), revoke `DELETE /join-tokens/{id}` (`409` once used/revoked).
 
@@ -1251,7 +1255,7 @@ edge).
 
 | Route | Purpose |
 |---|---|
-| `GET /resources/{id}/domains` | `{domains: [DomainView], ports, compose, routing, generated_available, generated_unavailable, auto_domains, route_from_any_server, ingress_hostname}` (the last two: decision [n60](decisions.md#n60), for setup instructions): the resource's domains, the container ports a domain may target (empty for compose: any port of the chosen service), the routing state of its server (`revision`, `applied_revision`, `in_sync`, `last_error`, `front_door`, `published`, `warnings`, `public_address`), whether `POST …/domains/generate` would succeed now (an app or service on a server, with a TCP port, not compose, and a base for its org and server) and, when not, the `reason` it would give (`generated_unavailable`), and whether its environment generates names automatically. An app without domains is private (n56): other resources of its environment reach it at `<slug>:<port>` (the resource's `slug` and `spec.ports`). |
+| `GET /resources/{id}/domains` | `{domains: [DomainView], ports, compose, routing, generated_available, generated_unavailable, auto_domains, route_from_any_server, ingress_hostname}` (the last two: decision [n60](decisions.md#n60), for setup instructions) and `tailscale` `{state, addresses, dns_name}` of its server (n94): the resource's domains, the container ports a domain may target (empty for compose: any port of the chosen service), the routing state of its server (`revision`, `applied_revision`, `in_sync`, `last_error`, `front_door`, `published`, `warnings`, `public_address`), whether `POST …/domains/generate` would succeed now (an app or service on a server, with a TCP port, not compose, and a base for its org and server) and, when not, the `reason` it would give (`generated_unavailable`), and whether its environment generates names automatically. An app without domains is private (n56): other resources of its environment reach it at `<slug>:<port>` (the resource's `slug` and `spec.ports`). |
 | `POST /resources/{id}/domains/generate` | Decision [n55](decisions.md#n55): gives this app or service its generated name now (`<resource>-<environment>-<project>` under the org's or instance's wildcard base, else an sslip.io-style name when turned on), whatever the environment's setting, routing the first TCP port, and clears an earlier removal. `201` + `DomainView` (audited `domain.generate` by the caller); `200` with the existing one when it already has a generated or preview name. `409` with `reason`: `no_generated_base`, `no_port`, `not_placed`, `compose`, `kind_not_routed` (databases, volumes, cron jobs), `name_taken`. |
 | `POST /resources/{id}/domains` on a database | Decision [n58](decisions.md#n58): a public database (Docker mode) may have one custom domain naming its public port: only `hostname` (no wildcard; path, headers, redirects, basic auth, rate limit, allow-list are `422 database_domain`). `409` with `reason`: `database_private`, `database_domain_exists`, `database_domain_unsupported` (Kubernetes environments); the first two are checked again under the database's resource row lock when the domain is written, so concurrent requests store at most one. Kubeify orders a Let's Encrypt certificate for it and installs it in the database (see `GET /databases/{id}` `connection.tls`). |
 | `POST /resources/{id}/domains` | `DomainRequest`: `hostname` (exact or `*.base`), `path_prefix` (`/`), `strip_prefix`, `target_port` (default: the first port), `component` (compose service, required for compose), `https_redirect` (default `true`), `www_redirect` (`none`, `www_to_apex` on the apex, `apex_to_www` on the www name), `request_headers`/`response_headers` (`{name: value}`, empty value removes), `ip_allowlist` (IPs/CIDRs), `rate_limit` (`{average, burst}` or `null`), `basic_auth: [{username, password?}]` (replaces the list; omit a stored user's password to keep it), `upstream_scheme` (`http` default, `https`) and `upstream_insecure_skip_verify` (only with `https`: `422 requires_https`; Kubernetes environments `422 unsupported_in_kubernetes`; n62), `middlewares` (optional ordered list of the org's middleware IDs, replaces the list; omit to keep it; n61). `201` + `DomainView` (with `upstream_scheme`, `upstream_insecure_skip_verify` and `middlewares: [{id, name, kind}]`); `409` name/path taken (also by another org's domain, a www alias, the panel domain or the public base URL's host), a wildcard covering another org's name (or the panel domain, the public base URL's host or the instance's wildcard base), a name under another org's wildcard or wildcard base, a name directly under the instance's wildcard base, or a wildcard base itself (the instance's or another org's); header values may not contain `{`, `}` or backticks (`header_value_invalid`); `422` per-field codes (`domain_reserved`, `path_prefix_invalid`, `port_not_exposed`, `header_forbidden`, `header_value_invalid`, `cidr_invalid`, `rate_limit_invalid`, `www_redirect_invalid`, `username_invalid`, `password_length`, …; nested fields like `ip_allowlist/2`, `basic_auth/0/password`). |
@@ -1260,7 +1264,7 @@ edge).
 | `GET/POST /orgs/{id}/middlewares` | Decision [n61](decisions.md#n61): the org's named middlewares `{middlewares: [MiddlewareView]}` (`id`, `name`, `kind`, typed `config`, `description`, `domains` = how many use it) [`org:read`]; POST `MiddlewareRequest` `{name, config, description?, basic_auth?}` [`domain:manage` at the org], `201`. `config` is tagged by `type`: `forward_auth` `{address, auth_response_headers, auth_request_headers}` (address: an `https://` URL with a public host name or address, no query or credentials: `422 forward_auth_address_invalid`; the service always gets the `X-Forwarded-*` headers the edge set, and `trust_forward_header` is accepted but ignored, stored as `true`), `basic_auth` (users in `basic_auth: [{username, password?}]`; hashed and sealed, views list names only), `ip_allow_list` `{source_range}`, `headers` `{request, response}`, `rate_limit` `{average, burst}`, `redirect_regex` `{regex, replacement, permanent}` (`regex_invalid`, `replacement_invalid`). Unknown types and fields are refused (`422`); `409 name_taken`; `409 too_many` past 200 per org. Audited `middleware.create`. |
 | `GET/PUT/DELETE /middlewares/{id}` | One middleware with `used_by: [{domain_id, hostname, path_prefix, resource_id}]` (domains in the trash are not listed or counted); PUT replaces it (its type is fixed: `422 kind_immutable`; a basic-auth user without a password keeps it) and re-pushes the servers whose domains use it; DELETE `204`, or `409 middleware_in_use` while a domain outside the trash uses it (domains in the trash lose it and come back without it; the audit entry lists them as `detached_from_trash`). Audited `middleware.update` / `middleware.delete`. Non-members get `404`. |
 | `GET/PUT/POST /domains/{id}/middlewares`, `DELETE /domains/{id}/middlewares/{middleware_id}` | A domain's ordered middlewares `[{id, name, kind}]`. PUT `{middlewares: [id…]}` replaces the list; POST `{middleware_id, position?}` attaches one (default last; attaching one already there moves it); DELETE detaches one. At most 10, no duplicates, only the domain's org's (`422 not_found` / `duplicate` / `too_many`), none on a database's domain. [`domain:manage` on the resource]; audited `domain.middlewares.update` (a request that changes nothing is not). They run after the domain's own allowlist, rate limit and basic auth, on the server that runs the app. |
-| `POST /resources/{id}/domains/dns-check` | Same for a name not saved yet (`{hostname}`). |
+| `POST /resources/{id}/domains/dns-check` | Same for a name not saved yet (`{hostname, access?}`; `access: "tailscale"` compares with the server's tailnet addresses; omitted: public, or Tailscale only when the project is). |
 | `GET/PUT /instance/routing` | `panel_domain`, `panel_domain_pending`, `bootstrap_disabled`, `preview_base_domain`, `sslip_enabled`, `sslip_suffix`, `route_from_any_server` (n60, default `true`: every server's edge forwards every domain to its server over the mesh) `ingress_hostname` (the name app domains CNAME to; instructions and DNS hints only, `""` clears) and `behind_cloudflare` (n77, default `false`: edges trust `X-Forwarded-For` from Cloudflare's ranges and allowlists, rate limits and apps see the visitor; the panel reads `CF-Connecting-IP` from them; servers in `auto` admit only Cloudflare on 80/443 when every name they answer is proxied; changing it recreates every edge once). PUT: omitted fields unchanged, `""` clears a name (clearing the panel domain re-enables the bootstrap port). `bootstrap_disabled: true` needs `confirm` (the panel domain) and a passing panel check, else `422` / `412 precondition_failed`. While the bootstrap port is closed a new `panel_domain` must pass the same check: otherwise it is saved as `panel_domain_pending` (routed and certified next to the current name) and the PUT answers `412`; sending it again switches once it passes, sending the current name cancels it. `409` when an org routes the new panel domain, covers it with a wildcard or holds it under (or as) its wildcard base, or when an org owns the new `preview_base_domain`, has `*.<base>` or uses it as its base. The view carries `warnings`: after a new wildcard base, the custom names orgs already use one label under it (they keep working; generated names avoid them). |
 | `GET/PUT /orgs/{id}/routing` | `{preview_base_domain}`: the org's wildcard base for generated names (`null`: the instance's). `409` when names under the base are used by another org or the instance, or the base (its apex or wildcard) is the instance's base, under it, another org's, or covers the panel domain or the public base URL's host (allowed while the instance has a single org, n63). |
 | `POST /instance/routing/panel-check` | `{panel_domain, dns, certificate, https_ok, instance_ok, ready, message}`: DNS hint against the control-plane hosts, the certificate state (`valid` counts only when delivered to every control-plane Traefik) and `GET https://<panel>[:<deploy.edge_websecure_port>]/api/v1/ready?probe=<nonce>` from the control plane; `instance_ok` when the answer carries the probe's answer only this installation stores (another server reached through the name fails it). `ready` needs the certificate, HTTPS and `instance_ok`. With `instance_ok`, a `mismatch` DNS result becomes `proxied`: a proxy in front of the control plane, confirmed. |
@@ -1268,6 +1272,90 @@ edge).
 | `GET/PUT /servers/{id}/routing` | The server's routing state (as in the domain list); PUT `{public_address}` overrides the address used for DNS hints and sslip.io-style names (`null`: detected). |
 | `GET/PUT /servers/{id}/origin` | Decision [n77](decisions.md#n77) [`instance:servers`]: `{server_id, server_name, cloudflare_only, trusts_cloudflare, cloudflare_only_active, blockers, on_refused, exposures, in_sync}`. `cloudflare_only`: `auto` (default; active when the instance is behind Cloudflare, every name the server's edge answers — its domains, the names it forwards, the panel's — is proxied, and its agent applies it), `on`, `off`. `blockers` say why it is not active, `exposures` what reveals the server's address; both are `[{kind, subject, message}]` (kinds: `unproxied_name`, `sslip_name`, `raw_port`, `database_domain`, `web_ports_open`, `join_endpoint`, `firewall_unmanaged`, `not_behind_cloudflare`, `turned_off`, `no_names`, `kubernetes_node`, `agent_too_old`, `no_ranges`, `edge_unknown`, `installer_host` — the installer's `--host` name on a control-plane host while Cloudflare does not proxy it; it blocks `auto` only when the public base URL is on 443/80, otherwise it serves only the dashboard port and the join endpoint). PUT `{cloudflare_only}` (audited `server.origin.update`, pushed to the server); `409` with `reason` `join_endpoint` (a control-plane host whose installer Traefik owns 443: the join endpoint and mesh relay share it; re-run `kubeify install --join-port 0` or another join port), `edge_unknown` (not reported yet) or `kubernetes_node` for `on`. |
 | `GET /instance/origin` | [`instance:settings` and `instance:servers`] `{behind_cloudflare, setting_behind_cloudflare, managed_proxied, cloudflare_ranges, ranges_source, exposures, servers: [ServerOriginView]}` (`behind_cloudflare`: the switch, or a record Kubeify manages is proxied, n78): instance exposures are `panel_unproxied`, `ingress_unproxied`, `sslip_enabled`; `ranges_source` is `fetched` (Cloudflare's `/ips`, refreshed daily, see `GET /instance/cloudflare/ip-ranges`) or `built_in` (Kubeify's list, until a fetch succeeded). |
+
+### Domains and projects behind Tailscale (n94)
+
+Decision [n94](decisions.md#n94). A domain is reached by everyone or only by
+devices on the tailnet of the server that runs the app.
+
+**Domain writes** take `access`: `"public"` (default) or `"tailscale"`.
+Omitted on `PUT`, it stays as it is. Every path of one host name has the same
+access: a `PUT` that changes it on one path changes the others the caller may
+manage (each audited as `domain.update` with `changed_with`), else it is
+refused.
+
+**`DomainView`** adds:
+
+- `access`: the stored choice.
+- `effective_access`: `tailscale` as well when the project is Tailscale only.
+- `access_source`: `domain` or `project`, whose choice `effective_access` is.
+- `access_problem`: `null`, or `{code, message}` when it is Tailscale only and
+  something is wrong. `not_applied`: a server that answered the name on the
+  internet has not confirmed yet that it stopped (it is offline, or the change
+  failed there), so **the name may still be public**; also for the first
+  seconds after a change. It comes before every other code. With those nobody
+  can reach the name now: `tailscale_not_installed`, `tailscale_logged_out`,
+  `tailscale_too_old`, `tailscale_conflict`, `agent_too_old`,
+  `server_unknown` (not placed on a server yet, or the server has not
+  reported).
+
+`GET /resources/{id}/domains` has `tailscale: {state, addresses, dns_name,
+message}` of the resource's server; `GET /servers` and `GET /servers/{id}` have
+`tailscale: {state, version, addresses, dns_name, message}`. `state`:
+`not_installed`, `logged_out`, `too_old`, `conflict`, `ready`, `unknown`.
+`ResourceExposure.kind` is `tailscale-domain` (same shape as `public-domain`)
+when a resource has Tailscale-only domains and nothing public; its
+`domain.may_be_public` says that the shown one is `not_applied`. The DNS check
+of such a domain expects the tailnet addresses.
+
+Refusals of a domain write, `422` with the code in `errors`:
+
+| `field` | `code` | When |
+|---|---|---|
+| `access` | `tailscale_kubernetes` | The app runs on Kubernetes. |
+| `access` | `tailscale_database` | A public database's domain. |
+| `access` | `tailscale_customer_domains` | Customer domains (n79) reach the app through it. |
+| `access` | `tailscale_instant_address` | A generated sslip.io-style name. |
+| `access` | `tailscale_mixed_access` | Another path of the host name has the other access. |
+| `access` | `tailscale_split_servers` | Another path of the host name runs on another server. |
+| `cloudflare_proxy` | `tailscale_only` | Cloudflare's proxy is on, in the request or stored. |
+
+`409 reason: tailscale_needs_upgrade`: a main server (offline ones included) or
+a recent control-plane instance is on another release, or the control plane is
+being updated or rolled back. A main server declared gone does not count. `POST …/domains/generate` answers `409 reason:
+tailscale_instant_address` in a Tailscale-only project without a wildcard
+base. Ordering a certificate for such a name with `challenge: "http-01"` is
+`422 tailscale_needs_dns01`.
+
+**`PATCH /projects/{id}` `{tailscale_only}`** (`project:update` and
+`domain:manage`; in every `ProjectView`). Turning it on is refused with `409`
+(`code: conflict`) and extension members of the problem document:
+
+```json
+{
+  "code": "conflict",
+  "reason": "project_has_public_access",
+  "blockers": [
+    { "resource_id": "0193…", "resource_name": "api", "kind": "port",
+      "detail": "It publishes port 8080/tcp on the server." }
+  ]
+}
+```
+
+`kind`: `port`, `host_network`, `database`, `customer_domain`, `kubernetes`.
+A resource whose settings are fine but whose running release still publishes
+something is listed until it is deployed again; one being stopped, deleted or
+closed until its server has done it (`detail` says which). `reason:
+project_shared_names` (with `hostnames`) in either direction: another project
+has other paths of the same host name.
+
+While it is on, whatever would open the project is `409 reason:
+project_tailscale_only` with the same `kind`: creating or updating a resource
+that publishes a port or uses the host network (inline compose files
+included), deploying, starting or rolling back to such a configuration,
+making a database public, customer domains, restoring a resource or an
+environment. A deployment whose compose file came from the repository fails
+with the error code `project_tailscale_only`.
 
 ### Domains screens (Phase 5)
 
@@ -2088,8 +2176,8 @@ versions, which `instance:servers` may do too.
 | `GET/POST /instance/updates/runs` | History; start `{version, backup_override_reason?}` → `202` with the run. `409` while another run is active; `412` when blocked or the self-backup is too old without a reason |
 | `GET /instance/updates/runs/{id}` | The run with its plan and steps (`preflight`, `control_plane:<server>`, `contract`, `agents`; rollback runs `rollback:<server>`), each with state, detail and log |
 | `POST /instance/updates/runs/{id}/cancel` | Before the point of no return only (`409` after) |
-| `POST /instance/updates/runs/{id}/contract-ignore-host` | `{server_id, reason}`: declares an **offline** control-plane host gone for good for this run's `contract` step (audited `self_update.contract_host_ignored` with the reason). The contract step otherwise waits (up to 30 min, then leaves the contract migrations for the next update) until every instance row and every control-plane host runs the new release. `412` for an online or non-control-plane host, `409` when the run is not waiting for its contract migrations, `422` without a reason. Runs list them in `contract_ignored_hosts` |
-| `POST /instance/updates/rollback` | Back to the previous release (`412` once its contract migrations ran) |
+| `POST /instance/updates/runs/{id}/contract-ignore-host` | `{server_id, reason}`: declares an **offline** control-plane host gone for good (as `POST /servers/{id}/declare-gone` does) for this run's `contract` step (audited `self_update.contract_host_ignored` with the reason). The contract step otherwise waits (up to 30 min, then leaves the contract migrations for the next update) until every instance row and every control-plane host runs the new release. `412` for an online or non-control-plane host, `409` when the run is not waiting for its contract migrations, `422` without a reason. Runs list them in `contract_ignored_hosts` |
+| `POST /instance/updates/rollback` | Back to the previous release (`412` once its contract migrations ran, or while something is Tailscale only and that release does not know it, n94) |
 | `GET /instance/updates/agents` | Every server's agent: `current_version`, `target_version` (the control plane's release), `update_available`, `can_update` + `blocked_reason`, `last_update` |
 | `GET/POST /servers/{id}/agent-update` | One server's agent (the server's Updates tab); `POST` updates it now (`202`, `last_update.state = updating`); `412` while that agent is being updated or an update run is in progress |
 
@@ -2283,6 +2371,9 @@ certificates (`key_mismatch`, `key_invalid`, `certificate_invalid`,
 `provider_invalid`, `address_not_allowed` — field codes in `errors`),
 clusters (`cluster_in_use`, `imported_cluster`, `control_plane_size`,
 `environment_has_resources`, `cluster_not_ready`, `server_in_cluster`),
+Tailscale (`project_has_public_access`, `project_shared_names`,
+`project_tailscale_only`, `tailscale_needs_upgrade`,
+`tailscale_instant_address`),
 host maintenance (`run_active`),
 `operation_running` (`409` on `POST /instance/cloudflare/reset-ownership`),
 origin protection (`join_endpoint`, `edge_unknown`, `kubernetes_node` on

@@ -449,6 +449,62 @@ pub async fn set_status<'e>(
     Ok(())
 }
 
+/// Deleted resources (or of a deleted environment or project) whose
+/// containers were never recorded as removed since they last ran, whose
+/// server is back (or which run in a cluster), and with no teardown under
+/// way: it failed for good while the server was offline, or an earlier
+/// release did it and recorded nothing.
+pub async fn missing_teardowns<'e>(
+    e: impl PgExecutor<'e>,
+    limit: i64,
+) -> Result<Vec<ResourceId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT r.id AS "id: ResourceId"
+           FROM resources r
+           JOIN environments en ON en.id = r.environment_id
+           JOIN projects p ON p.id = r.project_id
+           LEFT JOIN servers s ON s.id = r.server_id
+           WHERE (r.deleted_at IS NOT NULL OR en.deleted_at IS NOT NULL OR p.deleted_at IS NOT NULL)
+             AND (CASE WHEN r.server_id IS NULL THEN en.cluster_id IS NOT NULL
+                       ELSE s.status = 'online' AND s.removed_at IS NULL END)
+             AND EXISTS (SELECT 1 FROM deployments d
+                         WHERE d.resource_id = r.id AND d.state = 'succeeded' AND d.trigger <> 'stop'
+                           AND (r.torn_down_at IS NULL
+                                OR r.torn_down_at < COALESCE(d.finished_at, d.created_at)))
+             AND NOT EXISTS (SELECT 1 FROM jobs j
+                             WHERE j.kind IN ('resource.teardown', 'k8s.teardown')
+                               AND j.payload ->> 'resource_id' = r.id::text
+                               -- One that ended: again after an hour, or once
+                               -- the server came back since.
+                               AND (j.state IN ('queued', 'running')
+                                    OR j.created_at > GREATEST(now() - interval '1 hour',
+                                                               s.session_started_at)))
+           ORDER BY r.updated_at, r.id LIMIT $1"#,
+        limit,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Records that a resource's containers are gone from `server` (`None`: a
+/// cluster). Nothing when it is placed elsewhere by now: what runs there is
+/// another matter.
+pub async fn torn_down<'e>(
+    e: impl PgExecutor<'e>,
+    id: ResourceId,
+    server: Option<ServerId>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE resources SET torn_down_at = now()
+           WHERE id = $1 AND server_id IS NOT DISTINCT FROM $2"#,
+        id as ResourceId,
+        server as Option<ServerId>,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
 /// Soft-deletes a live resource.
 pub async fn soft_delete_resource(
     conn: &mut PgConnection,

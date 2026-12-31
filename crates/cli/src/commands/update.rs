@@ -87,6 +87,11 @@ pub struct ServerStatus {
     pub active_run: Option<String>,
     /// Who holds the control-plane replacement lease.
     pub replacement_lease: Option<String>,
+    /// Something is Tailscale only: why a release that does not know it
+    /// cannot be rolled back to.
+    pub tailscale_only: Option<String>,
+    /// The releases that ran here and know Tailscale-only domains.
+    pub tailscale_releases: Vec<String>,
 }
 
 impl ServerStatus {
@@ -434,17 +439,9 @@ pub async fn run(cli: &Cli, args: &UpdateArgs) -> Result<ExitCode> {
         &mut p,
     )
     .await;
-    if let Some(holder) = &lease {
-        let argv = [
-            SERVER_BIN, "update", "lease", "release", "--holder", holder, "--json",
-        ]
-        .map(String::from);
-        if let Err(e) = run_json::<serde_json::Value>(&engine, &st.prefix, &argv).await {
-            ui::warn(&format!(
-                "could not give back the control-plane replacement lease ({e}); it expires by \
-                 itself"
-            ));
-        }
+    if args.run_id.is_none() {
+        // Also the one the new release reserved when this one got none.
+        release_lease(&engine, &st.prefix, &lease.unwrap_or_else(lease_holder)).await;
     }
     match outcome {
         Ok(()) => {
@@ -518,6 +515,14 @@ pub(crate) struct LeaseReply {
     pub(crate) reason: String,
 }
 
+/// Who holds this host's lease.
+fn lease_holder() -> String {
+    format!(
+        "cli:{}",
+        crate::host::hostname().unwrap_or_else(|| "unknown-host".into())
+    )
+}
+
 /// Takes the control-plane replacement lease (`Some(holder)`), or decides
 /// that this update may go ahead without one (`None`).
 async fn take_lease(
@@ -526,10 +531,7 @@ async fn take_lease(
     status: Option<&ServerStatus>,
     args: &UpdateArgs,
 ) -> Result<Option<String>> {
-    let holder = format!(
-        "cli:{}",
-        crate::host::hostname().unwrap_or_else(|| "unknown-host".into())
-    );
+    let holder = lease_holder();
     let mut argv: Vec<String> = [
         SERVER_BIN, "update", "lease", "acquire", "--holder", &holder, "--json",
     ]
@@ -905,6 +907,27 @@ fn rollback_gate(
     }
 }
 
+/// Refuses going back to a release that would open Tailscale-only domains
+/// to the internet (it does not know them). Not even `--force` skips it
+/// while the control plane answers: turning the setting off does.
+fn tailscale_gate(status: Option<&ServerStatus>, previous: &Version) -> Result<()> {
+    let Some(s) = status else {
+        ui::warn(&format!(
+            "--force: rolling back without asking the control plane whether anything is \
+             Tailscale only. If Kubeify {previous} doesn't know Tailscale-only domains, the \
+             database refuses its web traffic settings while there are any: they stay private, \
+             but no domain can be changed until you update again"
+        ));
+        return Ok(());
+    };
+    match &s.tailscale_only {
+        Some(why) if !s.tailscale_releases.contains(&previous.to_string()) => {
+            Err(Error::Conflict(format!("Kubeify {previous} {why}")))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `kubeify rollback` replaces this host's control plane like an update,
 /// so it takes the control-plane replacement lease the same way (DS 7–8
 /// N9): refused while an update run is active or another host holds it,
@@ -979,6 +1002,7 @@ pub async fn rollback(cli: &Cli, args: &RollbackArgs) -> Result<ExitCode> {
         Err(e) => Err(Error::Conflict(e.to_string())),
     };
     rollback_gate(applied, args.force, &us.current, &previous)?;
+    tailscale_gate(status.as_ref().ok(), &previous)?;
     ui::out(&format!(
         "Roll back Kubeify {} -> {previous} (the contract migrations of {} have not run, so \
          {previous} works with the database).",
@@ -995,6 +1019,17 @@ pub async fn rollback(cli: &Cli, args: &RollbackArgs) -> Result<ExitCode> {
     let _lock = Lock::take(&layout)?;
     let docker = engine.as_ref().map(|e| e as &dyn DockerApi);
     let lease = take_rollback_lease(docker, &st.prefix, status.as_ref().ok(), args).await?;
+    // Again now that nothing can become Tailscale only any more (the lease,
+    // or the dashboard's run, refuses it).
+    if let Some(engine) = &engine {
+        let now = server_status(engine, &st.prefix).await;
+        if let Err(e) = tailscale_gate(now.as_ref().ok().or(status.as_ref().ok()), &previous) {
+            if let Some(holder) = &lease {
+                release_lease(engine, &st.prefix, holder).await;
+            }
+            return Err(e);
+        }
+    }
     let mut p = Progress::new(
         args.status_file.clone(),
         args.run_id.as_deref().unwrap_or("cli"),
@@ -1069,6 +1104,18 @@ pub async fn stage(cli: &Cli, args: &UpdateStageArgs) -> Result<ExitCode> {
                     }
                 })?;
             ui::detail("expand migrations applied");
+            // The release that runs this update may have got no lease (its
+            // server does not answer: `--force`). Without one, something
+            // could become Tailscale only while the new release is being
+            // checked, and an automatic rollback would bring back a release
+            // that does not know it (n94).
+            su::run_server_container(
+                &engine,
+                &st.prefix,
+                &images.server,
+                &su::reserve_args(&lease_holder()),
+            )
+            .await?;
             Ok(ExitCode::SUCCESS)
         }
         UpdateStage::ContractApplied => {
@@ -1206,6 +1253,23 @@ mod tests {
         assert!(e.to_string().contains("--force"), "{e}");
         assert!(e.to_string().contains("no longer") || e.to_string().contains("cannot use"));
         assert!(rollback_gate(down(), true, &cur, &prev).is_ok());
+    }
+
+    /// n94: a release that does not know Tailscale-only domains would open
+    /// them to the internet.
+    #[test]
+    fn rollback_refuses_a_release_that_would_open_private_domains() {
+        let prev: Version = "1.0.0".parse().unwrap();
+        let mut s = two_hosts(&[("a", "1.1.0")], &[("host-a", "1.1.0", true)]);
+        assert!(
+            tailscale_gate(Some(&s), &prev).is_ok(),
+            "nothing is private"
+        );
+        s.tailscale_only = Some("doesn't know them. First turn off X".into());
+        s.tailscale_releases = vec!["1.1.0".into()];
+        let e = tailscale_gate(Some(&s), &prev).unwrap_err().to_string();
+        assert!(e.contains("1.0.0") && e.contains("First turn off X"), "{e}");
+        assert!(tailscale_gate(Some(&s), &"1.1.0".parse().unwrap()).is_ok());
     }
 
     /// Council R1 (DS F3): without the lease, only a single-host control

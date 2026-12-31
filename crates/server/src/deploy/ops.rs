@@ -693,6 +693,17 @@ async fn start_fresh(
             .await
             .map_err(controls::policy_refusal)?;
     }
+    // A Tailscale-only project (n94) runs nothing that opens it, an older
+    // release that still published a port included. Told before an approval
+    // is asked for; decided again where the deployment is stored.
+    if !matches!(req.trigger, Trigger::Stop | Trigger::Build) {
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        crate::tailscale::guard_config(&mut conn, resource.project_id, &source.config).await?;
+    }
     let mut quota_spec = run_spec.clone();
     quota_spec.replicas = u32::try_from(source.replicas.max(0)).unwrap_or(0);
     let protection = controls::requests::protection(state, env).await?;
@@ -915,6 +926,9 @@ pub(crate) async fn insert_and_enqueue(
             "Deploy #{} is still {}. Wait for it to finish or cancel it.",
             active.number, active.state
         )));
+    }
+    if !matches!(e.trigger, Trigger::Stop | Trigger::Build) {
+        crate::tailscale::guard_config(&mut *conn, e.resource.project_id, &e.source.config).await?;
     }
     let id = DeploymentId::generate();
     // An image update reuses its release's built images.

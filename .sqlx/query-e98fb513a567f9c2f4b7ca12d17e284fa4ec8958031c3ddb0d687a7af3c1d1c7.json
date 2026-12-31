@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE certificates SET dns_for_tailscale = TRUE WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e98fb513a567f9c2f4b7ca12d17e284fa4ec8958031c3ddb0d687a7af3c1d1c7"
+}

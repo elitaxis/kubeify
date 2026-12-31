@@ -112,6 +112,7 @@ impl JobHandler for TeardownHandler {
         .await
         .map_err(|e| JobError::retryable(e.to_string()))?;
         tracing::info!(resource = %job.resource_id, removed = removed.len(), "Kubernetes objects removed");
+        kubeify_db::deploy::torn_down(&self.state.pool, job.resource_id, None).await?;
         // The row is gone with the resource; keep it while the resource
         // exists (stopped) so a later deploy knows the cluster.
         if job.remove_volumes {
@@ -139,12 +140,14 @@ pub fn register(
 /// Queues the removal of a Kubernetes-mode resource's objects (in
 /// `conn`'s transaction): from the cluster it was recorded on, else (no
 /// release ever succeeded there, e.g. a failed first deploy) from its
-/// environment's cluster. Nothing to do in Docker mode.
+/// environment's cluster. Nothing to do in Docker mode. `key` tells it from
+/// other teardowns (`deploy::queue_teardown`).
 pub async fn queue_teardown(
     state: &AppState,
     conn: &mut sqlx::PgConnection,
     resource: &kubeify_db::deploy::Resource,
     remove_volumes: bool,
+    key: &str,
 ) -> Result<(), DbError> {
     let (cluster_id, namespace) = match kubeify_db::k8s::get(&mut *conn, resource.id).await? {
         Some(w) => (w.cluster_id, w.namespace),
@@ -157,15 +160,6 @@ pub async fn queue_teardown(
             }
         }
     };
-    let key = if remove_volumes {
-        format!("k8s-teardown:{}:volumes", resource.id)
-    } else {
-        format!(
-            "k8s-teardown:{}:{}",
-            resource.id,
-            resource.updated_at.unix_timestamp_nanos()
-        )
-    };
     state
         .queue
         .enqueue_in(
@@ -177,7 +171,7 @@ pub async fn queue_teardown(
                 remove_volumes,
             },
             EnqueueOptions::new()
-                .idempotency_key(key)
+                .idempotency_key(format!("k8s-teardown:{key}"))
                 .fairness_key(crate::jobs::org_key(resource.org_id.as_uuid())),
         )
         .await?;
