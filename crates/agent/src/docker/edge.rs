@@ -2098,7 +2098,10 @@ async fn serve_stored(
     }
     let files = d.files(None);
     upload_files(docker, naming::EDGE_CONTAINER, &files, true).await?;
-    prune_files(docker, &files).await
+    prune_files(docker, &files).await?;
+    // Traefik loads files some time after they change, and may miss one:
+    // until it is seen to serve these, a withdrawn name can still answer.
+    confirm_all(docker, &d, &Change::Routing, &files).await
 }
 
 /// Puts a resource's routes back to `previous` (or forgets them).
