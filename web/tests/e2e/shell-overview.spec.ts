@@ -331,7 +331,15 @@ test("the live overview shows the real attention list", async ({ page }) => {
   await page.goto("/overview")
   await hydrated(page)
   const list = page.locator("[data-attention-list]")
-  await expect(list.getByRole("link", { name: /Email isn’t set up/ })).toBeVisible()
+  await expect(list).toBeVisible()
+  const viewAll = overviewRegion(page, "Needs attention").getByRole("button", { name: /^View all \d+$/ })
+  let scope = list
+  if (await viewAll.isVisible()) {
+    await viewAll.click()
+    scope = page.getByRole("dialog", { name: "Needs attention" })
+  }
+  await expect(scope.getByRole("link", { name: /Email isn’t set up/ })).toBeVisible()
+  if (scope !== list) await page.keyboard.press("Escape")
   await expect(mainNav(page).getByRole("link", { name: /^Settings — \d+ items? needs? attention$/ })).toBeVisible()
   // Other specs may have made a project by now; until then the next step stands in for the list.
   await expect(overviewRegion(page, "Projects").or(page.getByRole("heading", { name: /^(Add a server first|Create your first project)$/ })).first()).toBeVisible()

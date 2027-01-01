@@ -230,11 +230,17 @@ test("needs attention: the Overview lists both, and the Security and Updates tab
   // A fixable critical one among them: a problem.
   await expect(vulnerable).toHaveAttribute("data-tone", "danger")
   await expect(vulnerable).toContainText("worst is critical")
-  const pending = list.getByRole("link", { name: new RegExp(`3 security updates on ${serverName}`) })
+  const viewAll = page.getByRole("region", { name: "Needs attention" }).getByRole("button", { name: /^View all \d+$/ })
+  let scope = list
+  if (await viewAll.isVisible()) {
+    await viewAll.click()
+    scope = page.getByRole("dialog", { name: "Needs attention" })
+  }
+  const pending = scope.getByRole("link", { name: new RegExp(`3 security updates on ${serverName}`) })
   await expect(pending).toHaveAttribute("href", `/servers/${serverId}/updates`)
   await expect(pending).toHaveAttribute("data-tone", "warning")
 
-  await vulnerable.click()
+  await scope.getByRole("link", { name: /3 fixable vulnerabilities in pyapi/ }).click()
   await expect(page).toHaveURL(new RegExp(`/resources/${resourceId}/security$`))
   await settledPage(page)
   const tabs = page.getByRole("tablist", { name: "pyapi" })
