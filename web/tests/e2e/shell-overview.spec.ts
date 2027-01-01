@@ -182,7 +182,12 @@ test.describe("overview", () => {
     await expect(list.getByRole("link", { name: /fra-1 is offline/ })).toHaveAttribute("href", `/servers/${sampleIds.servers.fra1}`)
     await expect(list.getByRole("link", { name: /api is failing/ })).toHaveAttribute("href", `/resources/${sampleIds.res.api}`)
     await expect(list.getByRole("link", { name: /Kubeify 1\.3\.0 is available/ })).toHaveAttribute("href", "/settings/instance/updates")
-    await expect(page.getByRole("group", { name: "At a glance" })).toContainText("need attention")
+    await expect(list.getByRole("link", { name: /Kubeify’s own backup failed/ })).toHaveAttribute("href", "/backups/kubeify")
+    const head = page.locator("[data-page-head]")
+    await expect(head).toContainText("3 problems, 2 warnings")
+    await expect(head.getByRole("link", { name: "4 projects, 8 resources" })).toHaveAttribute("href", "/projects")
+    await expect(head.getByRole("link", { name: "3 of 3 servers online" })).toHaveAttribute("href", "/servers")
+    await expect(head.getByRole("button", { name: "New project" })).toHaveCount(0) // No project:create grant.
     await expect(page.getByRole("region", { name: "Projects" }).getByRole("table", { name: "Projects" })).toBeVisible()
     // An org with apps shows every area and no first step.
     for (const name of ["Recent deploys", "Backups", "Servers"]) await expect(overviewRegion(page, name)).toBeVisible()
@@ -220,7 +225,7 @@ test.describe("overview, first run", () => {
     await expect(page.locator("[data-attention-list]").getByRole("link", { name: /Email isn’t set up/ })).toBeVisible()
     for (const name of ["Projects", "Recent deploys", "Backups", "Servers"]) await expect(overviewRegion(page, name)).toHaveCount(0)
     await expect(page.getByRole("main").getByRole("table")).toHaveCount(0)
-    await expect(page.getByRole("group", { name: "At a glance" })).toHaveCount(0)
+    await expect(page.locator("[data-page-head]")).toHaveText("Overview")
   })
 
   test("with a server: creating a project opens right here, and the server stays listed", async ({ page }) => {
@@ -326,7 +331,15 @@ test("the live overview shows the real attention list", async ({ page }) => {
   await page.goto("/overview")
   await hydrated(page)
   const list = page.locator("[data-attention-list]")
-  await expect(list.getByRole("link", { name: /Email isn’t set up/ })).toBeVisible()
+  await expect(list).toBeVisible()
+  const viewAll = overviewRegion(page, "Needs attention").getByRole("button", { name: /^View all \d+$/ })
+  let scope = list
+  if (await viewAll.isVisible()) {
+    await viewAll.click()
+    scope = page.getByRole("dialog", { name: "Needs attention" })
+  }
+  await expect(scope.getByRole("link", { name: /Email isn’t set up/ })).toBeVisible()
+  if (scope !== list) await page.keyboard.press("Escape")
   await expect(mainNav(page).getByRole("link", { name: /^Settings — \d+ items? needs? attention$/ })).toBeVisible()
   // Other specs may have made a project by now; until then the next step stands in for the list.
   await expect(overviewRegion(page, "Projects").or(page.getByRole("heading", { name: /^(Add a server first|Create your first project)$/ })).first()).toBeVisible()

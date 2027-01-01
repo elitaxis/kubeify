@@ -134,7 +134,7 @@ const deploymentColumns: Column<Deployment>[] = [
 const mocks: { link: AppLink; title: string; note: string }[] = [
   { link: mockRoutes.setup, title: "First-run setup", note: "Create the owner account on a fresh install" },
   { link: mockRoutes.signIn, title: "Sign in", note: "Password, passkey, GitHub and SSO" },
-  { link: mockRoutes.overview, title: "Overview", note: "The org at a glance: counts, what needs attention, projects, deploys, servers, backups" },
+  { link: mockRoutes.overview, title: "Overview", note: "The org at a glance: status summary, what needs attention, projects, deploys, servers, backups" },
   { link: mockRoutes.projects, title: "Projects", note: "The list, with a filter" },
   { link: mockRoutes.project, title: "Project overview", note: "Environments, approval, resources, Activity" },
   { link: mockRoutes.create, title: "Add a resource", note: "The ranked list, detection, and Resume after a failed step" },
