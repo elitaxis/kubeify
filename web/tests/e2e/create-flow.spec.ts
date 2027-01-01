@@ -469,6 +469,9 @@ test.describe("add a resource", () => {
     const path = `/resources/${sampleIds.res.web}`
     const resource = sampleData(Date.now()).resources.find((item) => item.id === sampleIds.res.web)!
     resource.spec.source.image = "ghcr.io/acme/orbitid:latest"
+    // Compose rejects resource-level ports and replicas != 1; match a valid transition.
+    resource.spec.ports = []
+    resource.spec.replicas = 1
     let enabled = false
     const patches: Array<Record<string, unknown>> = []
     let holdNextGet = false
@@ -501,6 +504,7 @@ test.describe("add a resource", () => {
         await new Promise<void>((resolve) => {
           releaseHeldGet = resolve
         })
+        return route.fulfill({ json: { enabled: snapshot, eligible: true, interval_minutes: 15, images: [] } }).catch(() => undefined)
       }
       return route.fulfill({ json: { enabled: snapshot, eligible: true, interval_minutes: 15, images: [] } })
     })
@@ -528,14 +532,17 @@ test.describe("add a resource", () => {
     expect(patches.at(-1)?.image_updates).toBeUndefined()
     await expect(updates).not.toBeChecked()
 
-    // 2. A delayed GET refresh completing after a PUT must not revert the newly saved switch state.
+    // 2. A delayed GET refresh is cancelled when PUT updates the cache and cannot revert the switch.
     await waitHeldGet
-    await updates.click()
-    await expect(updates).toBeChecked()
-    releaseHeldGet!()
-    await page.waitForTimeout(100)
-    await expect(updates).toBeChecked()
-    await expect(automatic).toBeChecked()
+    const cancelled = page.waitForEvent("requestfailed", (request) => request.url().endsWith(`${path}/image-updates`) && request.method() === "GET")
+    try {
+      await updates.click()
+      await cancelled
+      await expect(updates).toBeChecked()
+      await expect(automatic).toBeChecked()
+    } finally {
+      releaseHeldGet?.()
+    }
 
     // 3. Unchecking auto-deploy then switching Source away from Image to Compose preserves { enabled: false }.
     await automatic.click()
@@ -544,6 +551,47 @@ test.describe("add a resource", () => {
     await save.click()
     await expect(save).toHaveCount(0)
     expect(patches.at(-1)).toMatchObject({ image_updates: { enabled: false }, spec: { source: { type: "compose" } } })
+  })
+
+  test("image: Settings blocks pinning until watch state loads and recovers on retry", async ({ page }) => {
+    await installSampleApi(page)
+    const path = `/resources/${sampleIds.res.web}`
+    const resource = sampleData(Date.now()).resources.find((item) => item.id === sampleIds.res.web)!
+    resource.spec.source.image = "ghcr.io/acme/orbitid:latest"
+    const patches: Array<Record<string, unknown>> = []
+    let failFirstGet = true
+    let enabled = true
+    await page.route(`**/api/v1${path}`, (route) => {
+      if (route.request().method() === "PATCH") {
+        const body = route.request().postDataJSON() as Record<string, unknown>
+        patches.push(body)
+        resource.spec = body.spec as typeof resource.spec
+        resource.updated_at = new Date().toISOString()
+        if (body.image_updates && typeof body.image_updates === "object" && "enabled" in body.image_updates) {
+          enabled = Boolean((body.image_updates as { enabled: boolean }).enabled)
+        }
+      }
+      return route.fulfill({ json: resource })
+    })
+    await page.route(`**/api/v1${path}/image-updates`, (route) => {
+      if (failFirstGet && route.request().method() === "GET") {
+        failFirstGet = false
+        return route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ type: "about:blank", title: "Server Error", status: 500, detail: "Temporary error." }) })
+      }
+      return route.fulfill({ json: { enabled, eligible: true, interval_minutes: 15, images: [] } })
+    })
+    await page.goto(`${path}/settings`)
+    await hydrated(page)
+    const source = page.getByRole("region", { name: "Source", exact: true })
+    const save = source.getByRole("button", { name: "Save", exact: true })
+    await source.getByRole("textbox", { name: "Image" }).fill(`ghcr.io/acme/orbitid@sha256:${"a".repeat(64)}`)
+    await expect(save).toBeDisabled()
+    await expect(source.getByText("Couldn’t load automatic update settings before pinning this image.")).toBeVisible()
+    await source.getByRole("button", { name: "Retry" }).click()
+    await expect(save).toBeEnabled()
+    await save.click()
+    await expect(save).toHaveCount(0)
+    expect(patches.at(-1)).toMatchObject({ image_updates: { enabled: false } })
   })
 
   test("GitHub not connected: the app is made in a new tab and the panel moves on only when the API reports it", async ({ page, context }) => {

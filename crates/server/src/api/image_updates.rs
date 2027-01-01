@@ -114,6 +114,7 @@ async fn configure(
     req: ImageUpdatesRequest,
     field: &'static str,
 ) -> Result<AuditEntry, ApiError> {
+    watches::lock_row(m.conn(), r.id).await?;
     let before = watches::get(m.conn(), r.id).await?;
     let seconds = req.interval_minutes.map_or_else(
         || {

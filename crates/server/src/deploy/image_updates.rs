@@ -982,9 +982,11 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
         let digest = match lookup(state, &r, &w.image).await {
             Ok(d) => d,
             Err(e) => {
+                let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+                watches::lock_row(&mut *tx, id).await?;
                 if let Some(wait) = e.retry_after {
                     watches::defer(
-                        &state.pool,
+                        &mut *tx,
                         id,
                         OffsetDateTime::now_utc()
                             + time::Duration::try_from(wait).unwrap_or(time::Duration::HOUR),
@@ -993,7 +995,7 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
                 }
                 let msg = format!("{what}{}", e.message);
                 watches::record(
-                    &state.pool,
+                    &mut *tx,
                     id,
                     &CheckResult {
                         result: "error",
@@ -1004,6 +1006,7 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
                     },
                 )
                 .await?;
+                tx.commit().await.map_err(DbError::from)?;
                 return Ok(());
             }
         };
@@ -1041,7 +1044,7 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
     let Some(current_watch) = watches::get(&state.pool, id).await? else {
         return Ok(());
     };
-    if !current_watch.enabled {
+    if !watch.enabled || !current_watch.enabled {
         watches::record(
             &state.pool,
             id,

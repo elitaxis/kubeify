@@ -21,7 +21,7 @@ import { ResourceBackupsSettings } from "@/features/backups/resource-section"
 import { canBackUp } from "@/features/backups/schedules"
 import { BuildCacheSection } from "@/features/builds/cache-panel"
 import { FileBrowser } from "./file-browser"
-import { imageUpdateChange } from "./image-tag"
+import { imageTag, imageUpdateChange } from "./image-tag"
 import { UpdatesSection, watchesImages } from "./image-updates"
 import { BuildPlanSummary } from "./build-plan"
 import { AdvancedSections, AutoscalingSection, ClaimFiles, ClusterPlacement, RolloutSection, SchedulingSection, StorageSection, useKubernetes } from "./kubernetes"
@@ -321,8 +321,10 @@ function SourceSection({ canEdit }: { canEdit: boolean }) {
   const key = `/resources/${resource.id}/image-updates`
   const watch = useApi<ImageUpdates>(key)
   const watchedEnabled = watch.data?.enabled
-  const canWatch = canEdit && perms.can("deploy:create") && Boolean(watch.data)
+  const mayWatch = canEdit && perms.can("deploy:create")
+  const canWatch = mayWatch && Boolean(watch.data)
   const changed = (source: typeof initial) => JSON.stringify(sourceFromDraft(source)) !== JSON.stringify(sourceFromDraft(initial))
+  const needsWatchToPin = (source: typeof initial) => mayWatch && !watch.data && source.type === "image" && changed(source) && imageTag(source.image).pinned
   const updates = (source: typeof initial) => {
     if (!canWatch) return undefined
     if (source.type === "image") return imageUpdateChange(source.image, source.imageUpdates, watchedEnabled, changed(source))
@@ -332,6 +334,7 @@ function SourceSection({ canEdit }: { canEdit: boolean }) {
   const form = useAppForm({
     defaultValues: { source: initial },
     onSubmit: async ({ value }) => {
+      if (needsWatchToPin(value.source)) throw new Error("Automatic update settings haven’t loaded yet. Try again before pinning this image.")
       const image_updates = updates(value.source)
       if (changed(value.source)) {
         await save(() => ({ source: sourceFromDraft(value.source) }), () => ({ image_updates }))
@@ -349,6 +352,7 @@ function SourceSection({ canEdit }: { canEdit: boolean }) {
   }, [form, watchedEnabled])
   const draft = useSelector(form.store, (state) => state.values.source)
   const pending = useSelector(form.store, (state) => state.isSubmitting)
+  const waitingWatch = needsWatchToPin(draft)
   const dirty = changed(draft) || Boolean(updates(draft))
   return (
     <Section id="source" title="Source" layout="aside" level={3}>
@@ -363,7 +367,21 @@ function SourceSection({ canEdit }: { canEdit: boolean }) {
             environmentId={resource.environment_id}
           />
         </fieldset>
-        <SaveBar dirty={dirty} pending={pending} canEdit={canEdit} onDiscard={() => form.reset()} />
+        {waitingWatch ? (
+          <div className={styles.formActions}>
+            <p className={styles.note}>
+              {watch.error
+                ? "Couldn’t load automatic update settings before pinning this image."
+                : "Loading automatic update settings before pinning this image…"}
+            </p>
+            {watch.error ? (
+              <Button type="button" size="sm" variant="secondary" onClick={() => void watch.reload()}>
+                Retry
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+        <SaveBar dirty={dirty} pending={pending} canEdit={canEdit} saveDisabled={waitingWatch} onDiscard={() => form.reset()} />
       </form>
     </Section>
   )

@@ -20,6 +20,13 @@ export async function refreshMatching(client: QueryClient, matches: Test): Promi
   await client.invalidateQueries({ predicate: matches })
 }
 
+// Replaces a cached answer and cancels any older in-flight read (such as a background poll) so a delayed response
+// cannot overwrite it and the query returns to idle for normal garbage collection.
+export function replaceCachedQuery<T>(client: QueryClient, queryKey: readonly unknown[], data: T): void {
+  void client.cancelQueries({ queryKey, exact: true }, { silent: true, revert: true })
+  client.setQueryData(queryKey, data)
+}
+
 // There is nothing to show yet, or someone asked for fresh data. A poll over an answer on screen isn't loading, whether
 // the last one worked or not.
 export function isLoading({ data, error, isStale }: { data: unknown; error: unknown; isStale: boolean }): boolean {

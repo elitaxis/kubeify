@@ -37,6 +37,17 @@ pub struct Watch {
     pub updated_at: OffsetDateTime,
 }
 
+/// Locks the resource's watch row (if present) for the duration of the
+/// surrounding transaction so concurrent watch updates and registry deferrals
+/// serialize.
+pub async fn lock_row<'e>(e: impl PgExecutor<'e>, id: ResourceId) -> Result<(), DbError> {
+    sqlx::query("SELECT 1 FROM image_update_watches WHERE resource_id = $1 FOR UPDATE")
+        .bind(id.as_uuid())
+        .fetch_optional(e)
+        .await?;
+    Ok(())
+}
+
 /// The watch of a resource.
 pub async fn get<'e>(e: impl PgExecutor<'e>, id: ResourceId) -> Result<Option<Watch>, DbError> {
     Ok(sqlx::query_as!(

@@ -1,7 +1,7 @@
 import { noop, QueryCache, QueryClient, queryOptions, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query"
 import { useCallback, useLayoutEffect, useMemo } from "react"
 import { apiFetch } from "./api/client"
-import { isLoading, pollDelay, refreshMatching } from "./query-rules"
+import { isLoading, pollDelay, refreshMatching, replaceCachedQuery } from "./query-rules"
 
 // Reads from the API through TanStack Query, keyed by API path: screens share responses, and changes refresh what
 // they touched with `invalidate("/orgs/…")`.
@@ -198,11 +198,8 @@ export function getCached<T>(key: string): T | undefined {
 
 // Replaces a cached answer without a request, for responses that already carry the new state.
 export function setCached<T>(key: string, data: T): void {
-  const client = getQueryClient()
-  // Cancel any older in-flight read (such as a background poll) so a delayed response cannot overwrite this value.
-  void client.cancelQueries({ queryKey: [API, key], exact: true }, { silent: true, revert: false })
   failures.delete(key)
-  client.setQueryData([API, key], data)
+  replaceCachedQuery(getQueryClient(), [API, key], data)
 }
 
 // Forget a deleted object so revisiting its page can't render the old answer.
