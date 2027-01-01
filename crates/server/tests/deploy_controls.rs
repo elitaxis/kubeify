@@ -2571,3 +2571,34 @@ async fn enabling_an_image_watch_during_a_manual_check_does_not_deploy() {
     );
     registry.abort();
 }
+
+#[tokio::test]
+async fn manual_image_check_initialization_does_not_overwrite_concurrent_enable() {
+    use kubeify_core::ResourceId;
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, server, spec) = watched_image_resource(&o, &db, &org.to_string(), false).await;
+    insert_release(&db, rid, server, 1, &spec, 2).await;
+    let path = format!("/api/v1/resources/{rid}");
+
+    // Enable with a custom interval, then simulate a racing manual check
+    // initializing the watch row via ensure_disabled.
+    expect(
+        &o.put(
+            &format!("{path}/image-updates"),
+            json!({"enabled": true, "interval_minutes": 15}),
+        )
+        .await,
+        200,
+    );
+    kubeify_db::image_updates::ensure_disabled(&db.pool, ResourceId::from_uuid(rid), org, 3600)
+        .await
+        .unwrap();
+
+    let v = expect(&o.get(&format!("{path}/image-updates")).await, 200);
+    assert_eq!(v["enabled"], true, "{v}");
+    assert_eq!(v["interval_minutes"], 15, "{v}");
+}

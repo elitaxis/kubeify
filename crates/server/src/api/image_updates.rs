@@ -320,17 +320,7 @@ pub async fn check_image_updates(
     )
     .await?;
     // A watch row records the result (off unless it was turned on).
-    if watches::get(&state.pool, r.id).await?.is_none() {
-        watches::configure(
-            &state.pool,
-            r.id,
-            r.org_id,
-            false,
-            DEFAULT_INTERVAL_SECONDS,
-            OffsetDateTime::now_utc(),
-        )
-        .await?;
-    }
+    watches::ensure_disabled(&state.pool, r.id, r.org_id, DEFAULT_INTERVAL_SECONDS).await?;
     iu::check(&state, r.id, true).await?;
     let v = view(&state, &r).await?;
     // Who asked, and what it found (a deploy it started is audited too).

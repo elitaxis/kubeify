@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test"
 import { COMPOSE_BAD, COMPOSE_OK, COMPOSE_SHAPES, COMPOSE_SPLIT } from "./support/compose-samples"
 import { hydrated, palette } from "./helpers"
+import { held } from "./support/mock-api"
 import { installSampleApi, sampleData, sampleIds, type CreateOptions } from "./support/sample-api"
 import { expectAccessibleInBothThemes } from "./support/ui"
 
@@ -475,11 +476,8 @@ test.describe("add a resource", () => {
     let enabled = false
     const patches: Array<Record<string, unknown>> = []
     let holdNextGet = false
-    let releaseHeldGet: (() => void) | null = null
-    let heldGetSeen: (() => void) | null = null
-    const waitHeldGet = new Promise<void>((resolve) => {
-      heldGetSeen = resolve
-    })
+    const heldGet = held()
+    const heldGetSeen = held()
     await page.route(`**/api/v1${path}`, (route) => {
       if (route.request().method() === "PATCH") {
         const body = route.request().postDataJSON() as Record<string, unknown>
@@ -500,10 +498,8 @@ test.describe("add a resource", () => {
       const snapshot = enabled
       if (holdNextGet) {
         holdNextGet = false
-        heldGetSeen?.()
-        await new Promise<void>((resolve) => {
-          releaseHeldGet = resolve
-        })
+        heldGetSeen.release()
+        await heldGet.wait
         return route.fulfill({ json: { enabled: snapshot, eligible: true, interval_minutes: 15, images: [] } }).catch(() => undefined)
       }
       return route.fulfill({ json: { enabled: snapshot, eligible: true, interval_minutes: 15, images: [] } })
@@ -533,7 +529,7 @@ test.describe("add a resource", () => {
     await expect(updates).not.toBeChecked()
 
     // 2. A delayed GET refresh is cancelled when PUT updates the cache and cannot revert the switch.
-    await waitHeldGet
+    await heldGetSeen.wait
     const cancelled = page.waitForEvent("requestfailed", (request) => request.url().endsWith(`${path}/image-updates`) && request.method() === "GET")
     try {
       await updates.click()
@@ -541,7 +537,7 @@ test.describe("add a resource", () => {
       await expect(updates).toBeChecked()
       await expect(automatic).toBeChecked()
     } finally {
-      releaseHeldGet?.()
+      heldGet.release()
     }
 
     // 3. Unchecking auto-deploy then switching Source away from Image to Compose preserves { enabled: false }.
