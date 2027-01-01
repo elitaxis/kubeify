@@ -365,7 +365,10 @@ pub async fn ensure_enabled_in(
     if started_key(trigger, config).is_none() {
         return Ok(());
     }
-    if watches::get(&mut *conn, id).await?.is_some_and(|w| w.enabled) {
+    if watches::get(&mut *conn, id)
+        .await?
+        .is_some_and(|w| w.enabled)
+    {
         return Ok(());
     }
     Err(crate::auth::with_reason(
