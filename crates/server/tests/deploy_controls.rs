@@ -2574,7 +2574,7 @@ async fn enabling_an_image_watch_during_a_manual_check_does_not_deploy() {
 
 #[tokio::test]
 async fn manual_image_check_initialization_does_not_overwrite_concurrent_enable() {
-    use kubeify_core::ResourceId;
+    use kubeify_core::{OrgId, ResourceId};
 
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
@@ -2594,9 +2594,14 @@ async fn manual_image_check_initialization_does_not_overwrite_concurrent_enable(
         .await,
         200,
     );
-    kubeify_db::image_updates::ensure_disabled(&db.pool, ResourceId::from_uuid(rid), org, 3600)
-        .await
-        .unwrap();
+    kubeify_db::image_updates::ensure_disabled(
+        &db.pool,
+        ResourceId::from_uuid(rid),
+        OrgId::from_uuid(org),
+        3600,
+    )
+    .await
+    .unwrap();
 
     let v = expect(&o.get(&format!("{path}/image-updates")).await, 200);
     assert_eq!(v["enabled"], true, "{v}");
