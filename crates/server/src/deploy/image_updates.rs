@@ -678,9 +678,12 @@ pub async fn remote_digest(
     image: &ImageRef,
     auth: Option<&pb::RegistryAuth>,
 ) -> Result<String, RegistryError> {
-    let tag = image.effective_tag().ok_or_else(|| {
-        RegistryError::new("This image uses an exact version and won’t update automatically.")
-    })?;
+    let tag = image
+        .effective_tag()
+        .filter(|_| !image.is_pinned())
+        .ok_or_else(|| {
+            RegistryError::new("This image uses an exact version and won’t update automatically.")
+        })?;
     let host = api_host(image);
     let scheme = scheme_for(&host);
     let url = Url::parse(&format!(
@@ -701,12 +704,16 @@ pub async fn remote_digest(
     let mut authorization = auth
         .filter(|a| !a.registry_token.is_empty())
         .map(|a| format!("Bearer {}", a.registry_token));
-    for attempt in 0..2 {
+    // At most one auth challenge and one fallback from HEAD to GET,
+    // in either order. Both requests respect the same backoff.
+    let mut method = reqwest::Method::HEAD;
+    let mut challenged = false;
+    loop {
         let mut headers = vec![("accept", ACCEPT.to_owned()), ("user-agent", ua.clone())];
         if let Some(a) = &authorization {
             headers.push(("authorization", a.clone()));
         }
-        let resp = guarded_request(state, reqwest::Method::HEAD, &url, &headers).await?;
+        let resp = guarded_request(state, method.clone(), &url, &headers).await?;
         let status = resp.status().as_u16();
         match status {
             200 => {
@@ -718,21 +725,24 @@ pub async fn remote_digest(
                 {
                     return Ok(d.to_owned());
                 }
-                // No digest header: hash the manifest itself.
-                let resp = guarded_request(state, reqwest::Method::GET, &url, &headers).await?;
-                if !resp.status().is_success() {
-                    return Err(RegistryError::new(format!(
-                        "The image registry couldn’t provide version details. Response: {}",
-                        resp.status().as_u16()
-                    )));
+                if method == reqwest::Method::HEAD {
+                    method = reqwest::Method::GET;
+                    continue;
                 }
-                let body = crate::outbound::read_prefix(resp, MAX_MANIFEST + 1).await;
-                if body.len() > MAX_MANIFEST {
-                    return Err(RegistryError::new("The image version file is too large."));
+                // Never deploy a hash of an error page or truncated download.
+                let body = crate::outbound::read_capped(resp, MAX_MANIFEST)
+                    .await
+                    .map_err(|_| RegistryError::new("The image registry didn’t return a complete manifest within the size limit."))?;
+                if !serde_json::from_slice::<Value>(&body).is_ok_and(|v| v["schemaVersion"] == 2) {
+                    return Err(RegistryError::new(
+                        "The image registry returned an invalid manifest.",
+                    ));
                 }
                 return Ok(format!("sha256:{}", hex::encode(Sha256::digest(&body))));
             }
-            401 if attempt == 0 => {
+            405 | 501 if method == reqwest::Method::HEAD => method = reqwest::Method::GET,
+            401 if !challenged => {
+                challenged = true;
                 let challenge = resp
                     .headers()
                     .get("www-authenticate")
@@ -795,9 +805,6 @@ pub async fn remote_digest(
             }
         }
     }
-    Err(RegistryError::new(
-        "The image registry kept asking for sign-in details. Check the resource’s image registry settings.",
-    ))
 }
 
 /// A bearer token from the registry's token service (Docker's token

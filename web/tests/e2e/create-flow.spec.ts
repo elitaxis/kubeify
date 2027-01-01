@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test"
 import { COMPOSE_BAD, COMPOSE_OK, COMPOSE_SHAPES, COMPOSE_SPLIT } from "./support/compose-samples"
 import { hydrated, palette } from "./helpers"
-import { installSampleApi, sampleIds, type CreateOptions } from "./support/sample-api"
+import { installSampleApi, sampleData, sampleIds, type CreateOptions } from "./support/sample-api"
 import { expectAccessibleInBothThemes } from "./support/ui"
 
 // The add-a-resource flow on the sample larchwood project (support/sample-api.ts answers detection, compose
@@ -407,6 +407,63 @@ test.describe("add a resource", () => {
     expect(sample.made.creates[0]).toMatchObject({ kind: "app", spec: { source: { type: "image", image: "nginx:1.27" }, ports: [{ container_port: 80 }] } })
   })
 
+  test("image: tracking a pinned repository opts into updates on latest", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=image"))
+    const field = panel(page).getByRole("textbox", { name: "Image" })
+    await field.fill(`ghcr.io/acme/orbitid@sha256:${"a".repeat(64)}`)
+    await panel(page).getByRole("button", { name: "Track :latest automatically" }).click()
+    await expect(field).toHaveValue("ghcr.io/acme/orbitid:latest")
+    await expect(panel(page).getByRole("checkbox", { name: "Deploy automatically when this tag changes" })).toBeChecked()
+    await submit(page).click()
+    await expect(page).toHaveURL(/resource=orbitid/)
+    expect(sample.made.creates[0]).toMatchObject({ image_updates: { enabled: true }, spec: { source: { type: "image", image: "ghcr.io/acme/orbitid:latest" } } })
+  })
+
+  test("image: Settings keeps the source and Automatic updates in sync", async ({ page }) => {
+    await installSampleApi(page)
+    const path = `/resources/${sampleIds.res.web}`
+    const resource = sampleData(Date.now()).resources.find((item) => item.id === sampleIds.res.web)!
+    resource.spec.source.image = `ghcr.io/acme/orbitid@sha256:${"a".repeat(64)}`
+    let enabled = false
+    await page.route(`**/api/v1${path}`, (route) => {
+      if (route.request().method() === "PATCH") {
+        const body = route.request().postDataJSON()
+        resource.spec = body.spec
+        resource.updated_at = new Date().toISOString()
+        enabled = body.image_updates.enabled
+      }
+      return route.fulfill({ json: resource })
+    })
+    await page.route(`**/api/v1${path}/image-updates`, (route) => {
+      if (route.request().method() === "PUT") enabled = route.request().postDataJSON().enabled
+      return route.fulfill({ json: { enabled, eligible: false, interval_minutes: 15, images: [] } })
+    })
+    await page.goto(`${path}/settings`)
+    await hydrated(page)
+    const source = page.getByRole("region", { name: "Source", exact: true })
+    const automatic = source.getByRole("checkbox", { name: "Deploy automatically when this tag changes" })
+    const updates = page.getByRole("switch", { name: "Deploy new versions of the image automatically" })
+    const save = source.getByRole("button", { name: "Save", exact: true })
+    await source.getByRole("button", { name: "Track :latest automatically" }).click()
+    await save.click()
+    await expect(updates).toBeChecked()
+    await expect(save).toHaveCount(0)
+    expect(resource.spec.source.image).toBe("ghcr.io/acme/orbitid:latest")
+    await updates.click()
+    await expect(automatic).not.toBeChecked()
+    await automatic.click()
+    await save.click()
+    await expect(updates).toBeChecked()
+    await updates.click()
+    await expect(automatic).not.toBeChecked()
+    // Changing the draft back to the saved value also leaves it following the switch.
+    await automatic.click()
+    await automatic.click()
+    await updates.click()
+    await expect(automatic).toBeChecked()
+    await expect(save).toHaveCount(0)
+  })
+
   test("GitHub not connected: the app is made in a new tab and the panel moves on only when the API reports it", async ({ page, context }) => {
     await context.route("https://github.example/**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "<title>GitHub</title>" }))
     const sample = await open(page, canvas("staging", "&new=github"), { github: "none", installAfterPolls: 4 })
@@ -441,13 +498,17 @@ test.describe("add a resource", () => {
   })
 
   test("More options opens the full form with what was entered so far", async ({ page }) => {
-    await open(page, canvas("staging", "&new=image"))
+    const sample = await open(page, canvas("staging", "&new=image"))
     await panel(page).getByRole("textbox", { name: "Image" }).fill("ghcr.io/acme/worker:2.1")
+    await panel(page).getByRole("checkbox", { name: "Deploy automatically when this tag changes" }).click()
     await panel(page).getByRole("link", { name: "More options" }).click()
     await expect(page).toHaveURL(/\/projects\/[^/]+\/new\?/)
     await expect(page.getByRole("textbox", { name: "Image" })).toHaveValue("ghcr.io/acme/worker:2.1")
+    await expect(page.getByRole("checkbox", { name: "Deploy automatically when this tag changes" })).toBeChecked()
     // staging already has a worker.
     await expect(page.getByRole("textbox", { name: "Name", exact: true })).toHaveValue("worker-2")
+    await page.getByRole("button", { name: "Create background service" }).click()
+    await expect.poll(() => sample.made.creates[0]).toMatchObject({ image_updates: { enabled: true }, spec: { source: { type: "image", image: "ghcr.io/acme/worker:2.1" } } })
   })
 
   test("the ghost tile mirrors the name and never moves the canvas", async ({ page }) => {

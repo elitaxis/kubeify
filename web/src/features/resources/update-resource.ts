@@ -1,5 +1,5 @@
 import { api } from "@/lib/api"
-import type { Resource, ResourceSpec } from "@/lib/api/types"
+import type { CreateResourceRequest, Resource, ResourceSpec } from "@/lib/api/types"
 
 export interface ResourceChange {
   name?: string
@@ -7,6 +7,7 @@ export interface ResourceChange {
   description?: string
   placement?: Resource["placement"]
   spec?: ResourceSpec
+  image_updates?: CreateResourceRequest["image_updates"]
   files?: { path: string; content: string }[]
 }
 

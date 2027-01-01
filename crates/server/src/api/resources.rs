@@ -26,6 +26,7 @@ use super::common::{
     ConfirmRequest, Fields, check_confirm, check_description, conflict_on_unique, load_environment,
     name_and_slug,
 };
+use super::image_updates::{ImageUpdatesRequest, configure_image_tag};
 use crate::actor::Caller;
 use crate::audit::{self, AuditEntry, Mutation};
 use crate::deploy::ops::resource_audit;
@@ -710,6 +711,10 @@ pub struct CreateResourceRequest {
     /// Configuration.
     #[serde(default)]
     pub spec: ResourceSpec,
+    /// Optional automatic deploys for an image tag. Requires `resource:update`
+    /// and `deploy:create`. Checks start once this tag is deployed.
+    #[serde(default)]
+    pub image_updates: Option<ImageUpdatesRequest>,
     /// Private registry credentials.
     #[serde(default)]
     pub registry: Option<RegistryCredentials>,
@@ -1139,11 +1144,14 @@ pub async fn create_resource(
             db::set_registry_auth(m.conn(), r.id, Some((&ct, &user, &server))).await?;
         }
     }
-    m.commit(
+    let mut entries = vec![
         AuditEntry::new("resource.create", resource_audit(&r))
             .diff::<(), _>(None, Some(&audit_view(&r))),
-    )
-    .await?;
+    ];
+    if let Some(updates) = req.image_updates {
+        entries.push(configure_image_tag(&mut m, &caller, &r, &spec, updates).await?);
+    }
+    m.commit_many(entries).await?;
     let r = db::get_resource(&state.pool, id)
         .await?
         .ok_or_else(|| not_found("resource", id))?;
@@ -1245,6 +1253,10 @@ pub struct UpdateResourceRequest {
     /// Configuration (replaced as a whole).
     #[serde(default)]
     pub spec: Option<ResourceSpec>,
+    /// Optional automatic deploys for an image tag. Requires `resource:update`
+    /// and `deploy:create`. Checks start once this tag is deployed.
+    #[serde(default)]
+    pub image_updates: Option<ImageUpdatesRequest>,
     /// New contents for files listed in the spec.
     #[serde(default)]
     pub files: Vec<FileContent>,
@@ -1400,12 +1412,15 @@ pub async fn update_resource(
     if server != locked.server_id {
         crate::deploy::queue_teardown(&state, m.conn(), &locked, false).await?;
     }
-    m.commit(
+    let mut entries = vec![
         AuditEntry::new("resource.update", resource_audit(&updated))
             .diff(Some(&audit_view(&locked)), Some(&audit_view(&updated)))
             .metadata(serde_json::json!({"files_written": files_changed})),
-    )
-    .await?;
+    ];
+    if let Some(updates) = req.image_updates {
+        entries.push(configure_image_tag(&mut m, &caller, &updated, &spec, updates).await?);
+    }
+    m.commit_many(entries).await?;
     if server != locked.server_id {
         // Its domains leave the old server's edge and join the new one's
         // (none on Kubernetes) now, not at the routing backstop.

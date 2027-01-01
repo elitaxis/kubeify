@@ -24,6 +24,7 @@ import { PREFILL_KEY } from "@/features/create/model"
 import { linkTo } from "@/lib/links"
 import { resourceLink } from "./pages"
 import { resourceTrail } from "./resource-screen"
+import { imageUpdateChange } from "./image-tag"
 import { emptySource, SourceEditor, sourceFromDraft, type SourceDraft } from "./source-fields"
 import { errorAt, FilesEditor, HealthEditor, HookEditor, LimitsEditor, pathErrors, PortsEditor, VolumesEditor, type FieldErrors, type FileDraft, type RuntimeLimits } from "./spec-fields"
 import styles from "./resources.module.css"
@@ -63,7 +64,7 @@ function readPrefill(query: URLSearchParams) {
   let source: SourceDraft = emptySource
   switch (get("source")) {
     case "image":
-      source = { ...emptySource, type: "image", image: get("image") }
+      source = { ...emptySource, type: "image", image: get("image"), imageUpdates: get("image_updates") === "true" }
       break
     case "dockerfile":
       source = { ...emptySource, ...build, type: "dockerfile", url: get("url"), ref: get("ref") || "main" }
@@ -175,6 +176,7 @@ export function NewResourceScreen({ projectId }: { projectId: string }) {
       environmentId={environment.id}
       initialKind={initialKind}
       canDeploy={perms.can("deploy:create")}
+      canUpdate={perms.can("resource:update")}
       prefill={query}
     />
   )
@@ -231,6 +233,7 @@ function NewResourceForm({
   environmentId,
   initialKind,
   canDeploy,
+  canUpdate,
   prefill,
 }: {
   projectId: string
@@ -239,8 +242,10 @@ function NewResourceForm({
   initialKind: Kind
   // Databases are created with their first deploy only for people who can deploy.
   canDeploy: boolean
+  canUpdate: boolean
   prefill: URLSearchParams
 }) {
+  const canWatch = canDeploy && canUpdate
   const navigate = useNavigate()
   const environment = detail.environments.find((env) => env.id === environmentId)!
   const servers = useApi<Server[]>("/servers")
@@ -299,6 +304,7 @@ function NewResourceForm({
           slug: slug.trim() || null,
           placement,
           spec,
+          image_updates: canWatch && spec.source?.type === "image" ? imageUpdateChange(source.image, source.imageUpdates) : undefined,
           files: compose ? [] : files.filter((file) => file.path).map((file) => ({ path: file.path, content: file.content })),
           registry: registry.use && source.type === "image" ? { username: registry.username, password: registry.password, server: registry.server.trim() || null } : null,
         }
@@ -421,7 +427,7 @@ function NewResourceForm({
         {kind === "app" || kind === "service" ? (
           <Section id="source" title="What it runs" layout="aside">
             <div className={styles.form}>
-              <SourceEditor value={source} onChange={(next) => form.setFieldValue("source", next)} errors={errors} environmentId={environmentId} />
+              <SourceEditor canWatch={canWatch} value={source} onChange={(next) => form.setFieldValue("source", next)} errors={errors} environmentId={environmentId} />
               {source.type === "image" ? (
                 <>
                   <form.AppField name="registry.use">

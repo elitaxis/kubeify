@@ -70,7 +70,7 @@ export function AddPanel(props: AddPanelProps) {
   const github = useGithubRepos(project.org_id)
   const catalogue = useApi<Catalogue>("/databases/catalogue")
   const can = useMemo(
-    () => ({ create: perms.can("resource:create"), deploy: perms.can("deploy:create"), envWrite: perms.can("env:write"), providerManage: perms.can("provider:manage") }),
+    () => ({ create: perms.can("resource:create"), update: perms.can("resource:update"), deploy: perms.can("deploy:create"), envWrite: perms.can("env:write"), providerManage: perms.can("provider:manage") }),
     [perms],
   )
 

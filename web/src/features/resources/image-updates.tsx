@@ -14,10 +14,11 @@ import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ImageUpdates, Resource } from "@/lib/api/types"
-import { setCached, useApi } from "@/lib/data"
+import { setCached, useApi, usePolling } from "@/lib/data"
 import { formatRelative } from "@/lib/format"
 import { LoadError } from "@/features/shared/load-error"
 import { useNow } from "@/lib/clock"
+import { imageTag } from "./image-tag"
 import { useResourceLinks } from "./links"
 import { useResource } from "./resource-screen"
 import styles from "./resources.module.css"
@@ -77,6 +78,7 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
   const links = useResourceLinks()
   const key = `/resources/${resource.id}/image-updates`
   const state = useApi<ImageUpdates>(key)
+  usePolling(key, 30_000)
   const now = useNow(30_000)
   const canDeploy = perms.can("deploy:create")
   const put = async (enabled: boolean, intervalMinutes: number) => setCached(key, await api.put<ImageUpdates>(key, { enabled, interval_minutes: intervalMinutes }))
@@ -97,6 +99,7 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
   if (!data) return <p className={styles.muted}>Loading automatic updates…</p>
   const minutes = interval ?? data.interval_minutes
   const editable = canEdit && canDeploy
+  const tagged = resource.spec.source?.type === "image" && !imageTag(resource.spec.source.image).pinned
 
   const turn = async (enabled: boolean) => {
     setRunning("save")
@@ -162,7 +165,7 @@ function ImageUpdatesForm({ canEdit }: { canEdit: boolean }) {
             : (data.ineligible_reason ?? "Nothing to watch yet.")
         }
         checked={data.enabled}
-        disabled={!editable || pending !== null || (!data.eligible && !data.enabled)}
+        disabled={!editable || pending !== null || (!data.eligible && !tagged && !data.enabled)}
         onCheckedChange={(checked: boolean) => void turn(checked)}
       />
       {data.enabled || data.eligible ? (

@@ -7,6 +7,7 @@ import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { Builder, ComposeService, ComposeValidation, ResourceSource } from "@/lib/api/types"
 import { GithubRepositoryPicker, type GithubSourceValue } from "@/features/github/github-source"
+import { ImageTagField } from "./image-tag-field"
 import { problemLine } from "./compose-problems"
 import { errorAt, type FieldErrors } from "./spec-fields"
 import styles from "./resources.module.css"
@@ -23,6 +24,7 @@ const sourceHelp: Record<SourceType, string> = {
 export interface SourceDraft {
   type: SourceType
   image: string
+  imageUpdates: boolean | null
   url: string
   ref: string
   dockerfile: string
@@ -45,6 +47,7 @@ export interface SourceDraft {
 export const emptySource: SourceDraft = {
   type: "image",
   image: "",
+  imageUpdates: null,
   url: "",
   ref: "main",
   dockerfile: "Dockerfile",
@@ -178,12 +181,16 @@ export function SourceEditor({
   errors = {},
   environmentId,
   lockType = false,
+  canWatch,
+  watching = false,
 }: {
   value: SourceDraft
   onChange: (next: SourceDraft) => void
   errors?: FieldErrors
   environmentId: string
   lockType?: boolean
+  canWatch: boolean
+  watching?: boolean
 }) {
   const set = (patch: Partial<SourceDraft>) => onChange({ ...value, ...patch })
   // Folded away unless something in it is set when the form opens, or is wrong.
@@ -230,9 +237,17 @@ export function SourceEditor({
         </>
       ) : null}
       {value.type === "image" ? (
-        <FormField label="Image" description="From any image registry. Add the exact version (digest) to deploy exactly that build." error={errorAt(errors, "source/image")}>
-          <TextInput mono value={value.image} onValueChange={(next: string) => set({ image: next })} placeholder="ghcr.io/acme/api:1.4" spellCheck={false} autoCapitalize="off" name="image" />
-        </FormField>
+        <>
+          <FormField label="Image" description="Use a tag such as :latest or add @sha256:… to pin one build." error={errorAt(errors, "source/image") ?? errorAt(errors, "image_updates/enabled")}>
+            <TextInput mono value={value.image} onValueChange={(next: string) => set({ image: next })} placeholder="ghcr.io/acme/api:latest" spellCheck={false} autoCapitalize="off" name="image" />
+          </FormField>
+          <ImageTagField
+            image={value.image}
+            enabled={canWatch ? (value.imageUpdates ?? watching) : watching}
+            disabled={!canWatch}
+            onChange={(enabled, image) => set({ image, imageUpdates: enabled === watching ? null : enabled })}
+          />
+        </>
       ) : null}
       {value.type === "dockerfile" || (value.type === "compose" && value.composeFrom === "repository") ? (
         <div className={styles.formRow}>

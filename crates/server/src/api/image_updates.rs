@@ -5,6 +5,9 @@ use axum::Json;
 use axum::extract::State;
 use kubeify_core::ResourceId;
 use kubeify_core::authz::Permission;
+use kubeify_core::deploy::spec::{ResourceSpec, Source};
+use kubeify_core::validate::ImageRef;
+use kubeify_db::deploy::Resource;
 use kubeify_db::image_updates as watches;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -70,9 +73,72 @@ pub struct ImageUpdatesView {
 pub struct ImageUpdatesRequest {
     /// Roll out new digests automatically.
     pub enabled: bool,
-    /// Minutes between checks (5–10080; default 60).
+    /// Minutes between checks (5–10080). Omit to keep the current interval (initially 60).
     #[serde(default)]
     pub interval_minutes: Option<u32>,
+}
+
+// A watch may be configured before the first deploy or while a new
+// source is staged. The worker still requires a matching running release.
+fn tagged_image(kind: &str, spec: &ResourceSpec) -> bool {
+    matches!(kind, "app" | "service")
+        && matches!(&spec.source, Some(Source::Image { image })
+            if ImageRef::parse(image).is_ok_and(|i| !i.is_pinned()))
+}
+
+/// Save a tag watch and its audit event in the resource mutation.
+pub(super) async fn configure_image_tag(
+    m: &mut Mutation<'_>,
+    caller: &Caller,
+    r: &Resource,
+    spec: &ResourceSpec,
+    req: ImageUpdatesRequest,
+) -> Result<AuditEntry, ApiError> {
+    caller.authorize(Permission::ResourceUpdate, &resource_target(r))?;
+    caller.authorize(Permission::DeployCreate, &resource_target(r))?;
+    if req.enabled && !tagged_image(&r.kind, spec) {
+        return Err(ApiError::invalid_field(
+            "image_updates/enabled",
+            "not_eligible",
+            "Choose an image tag such as :latest without an exact digest to deploy updates automatically.",
+        ));
+    }
+    configure(m, r, req, "image_updates/interval_minutes").await
+}
+
+async fn configure(
+    m: &mut Mutation<'_>,
+    r: &Resource,
+    req: ImageUpdatesRequest,
+    field: &'static str,
+) -> Result<AuditEntry, ApiError> {
+    let before = watches::get(m.conn(), r.id).await?;
+    let seconds = req.interval_minutes.map_or_else(
+        || {
+            before
+                .as_ref()
+                .map_or(DEFAULT_INTERVAL_SECONDS, |w| w.interval_seconds)
+        },
+        |minutes| i32::try_from(minutes.saturating_mul(60)).unwrap_or(i32::MAX),
+    );
+    if !(MIN_INTERVAL_SECONDS..=MAX_INTERVAL_SECONDS).contains(&seconds) {
+        return Err(ApiError::invalid_field(
+            field,
+            "out_of_range",
+            "Choose a duration from 5 minutes to 7 days (10080 minutes).",
+        ));
+    }
+    let first = OffsetDateTime::now_utc() + time::Duration::seconds(30);
+    watches::configure(m.conn(), r.id, r.org_id, req.enabled, seconds, first).await?;
+    Ok(
+        AuditEntry::new("resource.image_updates", resource_audit(r)).diff(
+            Some(&serde_json::json!({
+                "enabled": before.as_ref().is_some_and(|w| w.enabled),
+                "interval_minutes": before.as_ref().map(|w| w.interval_seconds / 60),
+            })),
+            Some(&serde_json::json!({"enabled": req.enabled, "interval_minutes": seconds / 60})),
+        ),
+    )
 }
 
 async fn view(
@@ -187,18 +253,9 @@ pub async fn set_image_updates(
     )
     .await?;
     caller.authorize(Permission::DeployCreate, &resource_target(&r))?;
-    let minutes = req
-        .interval_minutes
-        .unwrap_or(u32::try_from(DEFAULT_INTERVAL_SECONDS / 60).unwrap_or(60));
-    let seconds = i32::try_from(minutes.saturating_mul(60)).unwrap_or(i32::MAX);
-    if !(MIN_INTERVAL_SECONDS..=MAX_INTERVAL_SECONDS).contains(&seconds) {
-        return Err(ApiError::invalid_field(
-            "interval_minutes",
-            "out_of_range",
-            "Choose a duration from 5 minutes to 7 days (10080 minutes).",
-        ));
-    }
     if req.enabled
+        && !serde_json::from_value::<ResourceSpec>(r.spec.clone())
+            .is_ok_and(|spec| tagged_image(&r.kind, &spec))
         && let Err(why) = iu::watched(&state, &r).await?
     {
         return Err(crate::auth::with_reason(
@@ -208,21 +265,9 @@ pub async fn set_image_updates(
             "not_eligible",
         ));
     }
-    let before = watches::get(&state.pool, r.id).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    // The first check of a watch just turned on comes within a minute.
-    let first = OffsetDateTime::now_utc() + time::Duration::seconds(30);
-    watches::configure(m.conn(), r.id, r.org_id, req.enabled, seconds, first).await?;
-    m.commit(
-        AuditEntry::new("resource.image_updates", resource_audit(&r)).diff(
-            Some(&serde_json::json!({
-                "enabled": before.as_ref().is_some_and(|w| w.enabled),
-                "interval_minutes": before.as_ref().map(|w| w.interval_seconds / 60),
-            })),
-            Some(&serde_json::json!({"enabled": req.enabled, "interval_minutes": minutes})),
-        ),
-    )
-    .await?;
+    let entry = configure(&mut m, &r, req, "interval_minutes").await?;
+    m.commit(entry).await?;
     Ok(Json(view(&state, &r).await?))
 }
 
