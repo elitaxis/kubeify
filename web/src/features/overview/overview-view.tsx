@@ -28,7 +28,7 @@ export interface OverviewDeploy {
   text: ReactNode
   project: string
   projectLink?: AppLink
-  detail?: string
+  detail?: ReactNode
   at: string
 }
 
