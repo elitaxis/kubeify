@@ -10617,6 +10617,7 @@ export interface components {
             description?: string;
             /** @description Contents of the files listed in `spec.files`. */
             files?: components["schemas"]["FileContent"][];
+            image_updates?: components["schemas"]["ImageUpdatesRequest"] | null;
             /** @description Kind (`app`, `service`, `volume`; `database` and `cron` arrive later). */
             kind: components["schemas"]["ResourceKind"];
             /** @description Display name. */
@@ -13994,7 +13995,7 @@ export interface components {
             enabled: boolean;
             /**
              * Format: int32
-             * @description Minutes between checks (5–10080; default 60).
+             * @description Minutes between checks (5–10080). Omit to keep the current interval (initially 60).
              */
             interval_minutes?: number | null;
         };
@@ -20338,6 +20339,7 @@ export interface components {
             description?: string | null;
             /** @description New contents for files listed in the spec. */
             files?: components["schemas"]["FileContent"][];
+            image_updates?: components["schemas"]["ImageUpdatesRequest"] | null;
             /** @description Display name. */
             name?: string | null;
             placement?: components["schemas"]["Placement"] | null;
@@ -27072,7 +27074,7 @@ export interface operations {
                     "application/json": components["schemas"]["Resource"];
                 };
             };
-            /** @description Missing resource:create. */
+            /** @description Missing resource:create (or resource:update and deploy:create when setting image_updates). */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -36474,7 +36476,7 @@ export interface operations {
                     "application/json": components["schemas"]["Resource"];
                 };
             };
-            /** @description Missing resource:update. */
+            /** @description Missing resource:update (or deploy:create when setting image_updates). */
             403: {
                 headers: {
                     [name: string]: unknown;

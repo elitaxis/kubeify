@@ -1346,6 +1346,14 @@ async fn an_image_update_keeps_the_applied_replicas() {
             .await,
         200,
     );
+    sqlx::query(
+        "INSERT INTO image_update_watches (resource_id, org_id, enabled)
+         SELECT id, org_id, true FROM resources WHERE id = $1",
+    )
+    .bind(rid)
+    .execute(&db.pool)
+    .await
+    .unwrap();
 
     let state = s.state();
     let r = kubeify_db::deploy::get_resource(&state.pool, ResourceId::from_uuid(rid))
@@ -2167,4 +2175,435 @@ async fn reusing_an_image_update_release_does_not_mark_its_digest_set() {
         assert_eq!(triggered, None, "{trigger:?}");
         assert_eq!(result.as_deref(), Some("skipped"), "{trigger:?}");
     }
+}
+
+#[tokio::test]
+async fn image_updates_can_be_saved_with_a_tag_before_deploy() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, server, spec) = watched_image_resource(&o, &db, &org.to_string(), false).await;
+    let original = format!("/api/v1/resources/{rid}");
+    let env = expect(&o.get(&original).await, 200)["environment_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = format!("/api/v1/environments/{env}/resources");
+    let pinned = format!("ghcr.io/acme/api:stable@sha256:{}", "b".repeat(64));
+    let mut body = json!({
+        "name": "Worker", "kind": "service", "placement": {"server_id": server},
+        "spec": {"source": {"type": "image", "image": pinned}},
+        "image_updates": {"enabled": true, "interval_minutes": 15}
+    });
+    // Refusing an invalid watch rolls back creation too.
+    expect(&o.post(&path, body.clone()).await, 422);
+    body["spec"]["source"]["image"] = json!("nginx");
+    let created = expect(&o.post(&path, body).await, 201);
+    let worker = format!("/api/v1/resources/{}", created["id"].as_str().unwrap());
+    let watch = format!("{worker}/image-updates");
+    let v = expect(&o.get(&watch).await, 200);
+    assert_eq!(v["enabled"], true);
+    assert_eq!(v["interval_minutes"], 15);
+    assert_eq!(v["eligible"], false);
+    assert!(v["next_check_at"].is_string());
+    let pinned_spec = json!({"source": {"type": "image", "image": pinned}});
+    expect(
+        &o.patch(
+            &worker,
+            json!({"spec": pinned_spec, "image_updates": {"enabled": true}}),
+        )
+        .await,
+        422,
+    );
+    assert_eq!(
+        expect(&o.get(&worker).await, 200)["spec"]["source"]["image"],
+        "nginx"
+    );
+    expect(
+        &o.patch(
+            &worker,
+            json!({"spec": pinned_spec, "image_updates": {"enabled": false}}),
+        )
+        .await,
+        200,
+    );
+    expect(&o.put(&watch, json!({"enabled": true})).await, 409);
+    let v = expect(&o.get(&watch).await, 200);
+    assert_eq!(v["enabled"], false);
+    assert!(v["next_check_at"].is_null());
+    // The new tag is staged. Only a deploy of this tag can make it eligible.
+    insert_release(&db, rid, server, 1, &spec, 2).await;
+    let mut patch = json!({"spec": {"source": {"type": "image", "image": "nginx:latest"}}, "image_updates": {"enabled": true, "interval_minutes": 4}});
+    expect(&o.patch(&original, patch.clone()).await, 422);
+    patch["image_updates"] = json!({"enabled": true});
+    expect(&o.patch(&original, patch).await, 200);
+    let v = expect(&o.get(&format!("{original}/image-updates")).await, 200);
+    assert_eq!(v["enabled"], true);
+    assert_eq!(v["eligible"], false);
+    assert_eq!(v["interval_minutes"], 60);
+    expect(&o.patch(&worker, json!({"spec": {"source": {"type": "image", "image": "ghcr.io/acme/api:stable"}}, "image_updates": {"enabled": true}})).await, 200);
+    assert_eq!(expect(&o.get(&watch).await, 200)["interval_minutes"], 15);
+}
+
+#[tokio::test]
+async fn image_update_checks_the_private_index_and_only_deploys_a_change_once() {
+    use axum::http::{HeaderMap, Method, StatusCode};
+    use axum::response::IntoResponse;
+    use kubeify_core::ResourceId;
+    use kubeify_server::deploy::image_updates;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    const INDEX: &str = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let image = format!(
+        "localhost:{}/team/web",
+        listener.local_addr().unwrap().port()
+    );
+    let mode = Arc::new(AtomicU8::new(0));
+    let response = mode.clone();
+    let route = axum::routing::any(move |headers: HeaderMap, method: Method| async move {
+        if headers.get("authorization").and_then(|h| h.to_str().ok()) != Some("Basic dXNlcjpwYXNz")
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [("www-authenticate", "Basic realm=registry")],
+            )
+                .into_response();
+        }
+        assert!(
+            headers["accept"]
+                .to_str()
+                .unwrap()
+                .starts_with("application/vnd.oci.image.index.v1+json")
+        );
+        match response.load(Ordering::Relaxed) {
+            0 => [(
+                "docker-content-digest",
+                format!("sha256:{}", "d".repeat(64)),
+            )]
+            .into_response(),
+            _ if method == Method::HEAD => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            1 => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "7200")]).into_response(),
+            _ => INDEX.into_response(),
+        }
+    });
+    let app = axum::Router::new().route("/v2/team/web/manifests/latest", route);
+    let registry = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, server, mut spec) = watched_image_resource(&o, &db, &org.to_string(), false).await;
+    spec["source"]["image"] = json!(image);
+    let path = format!("/api/v1/resources/{rid}");
+    expect(
+        &o.patch(
+            &path,
+            json!({"spec": spec, "image_updates": {"enabled": true}}),
+        )
+        .await,
+        200,
+    );
+    expect(
+        &o.put(
+            &format!("{path}/registry-credentials"),
+            json!({"username":"user","password":"pass"}),
+        )
+        .await,
+        200,
+    );
+    let release = insert_release(&db, rid, server, 1, &spec, 2).await;
+    sqlx::query("UPDATE deployments SET image = $2 WHERE id = $1")
+        .bind(release)
+        .bind(&image)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let check = format!("{path}/image-updates/check");
+    let unchanged = expect(&o.post(&check, json!({})).await, 200);
+    assert_eq!(unchanged["last_result"], "up_to_date", "{unchanged}");
+    assert!(unchanged["last_deployment_id"].is_null());
+    mode.store(1, Ordering::Relaxed);
+    let limited = expect(&o.post(&check, json!({})).await, 200);
+    assert_eq!(limited["last_result"], "error");
+    // Replaying an identical enabled PATCH or changing the interval while
+    // rate-limited must not reset the registry's Retry-After deferral.
+    expect(
+        &o.patch(
+            &path,
+            json!({"spec": spec, "image_updates": {"enabled": true}}),
+        )
+        .await,
+        200,
+    );
+    expect(
+        &o.put(
+            &format!("{path}/image-updates"),
+            json!({"enabled": true, "interval_minutes": 15}),
+        )
+        .await,
+        200,
+    );
+    assert!(sqlx::query_scalar::<_, bool>("SELECT next_check_at > now() + interval '110 minutes' FROM image_update_watches WHERE resource_id=$1")
+        .bind(rid).fetch_one(&db.pool).await.unwrap());
+    mode.store(2, Ordering::Relaxed);
+    // The scheduled path and Check now share a durable key, even after a failure.
+    let id = ResourceId::from_uuid(rid);
+    sqlx::query("UPDATE image_update_watches SET next_check_at = now() WHERE resource_id = $1")
+        .bind(rid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(image_updates::schedule(s.state()).await.unwrap(), 1);
+    assert_eq!(image_updates::schedule(s.state()).await.unwrap(), 0);
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(INDEX)));
+    wait_for(
+        "scheduled image deployment",
+        Duration::from_secs(15),
+        || async {
+            kubeify_db::image_updates::get(&db.pool, id)
+                .await
+                .unwrap()
+                .is_some_and(|w| w.last_deployment_id.is_some() && w.latest[0]["digest"] == digest)
+        },
+    )
+    .await;
+    let v = expect(&o.get(&format!("{path}/image-updates")).await, 200);
+    assert_eq!(v["images"][0]["latest_digest"], digest, "{v}");
+    let deployment = v["last_deployment_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let config = sqlx::query_scalar::<_, Value>("SELECT config FROM deployments WHERE id=$1")
+        .bind(deployment)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(config["image_update"]["pins"][0]["digest"], digest);
+    sqlx::query("UPDATE deployments SET state='failed', finished_at=now() WHERE id=$1")
+        .bind(deployment)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let again = expect(&o.post(&check, json!({})).await, 200);
+    assert_eq!(again["last_deployment_id"], v["last_deployment_id"]);
+    assert!(
+        again["last_message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("An update for this version was already attempted"),
+        "{again}"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployments WHERE resource_id=$1")
+            .bind(rid)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        2
+    );
+    registry.abort();
+}
+
+#[tokio::test]
+async fn disabling_an_image_watch_during_a_check_prevents_deployment() {
+    use axum::response::IntoResponse;
+    use kubeify_core::ResourceId;
+    use kubeify_server::deploy::image_updates;
+    use tokio::sync::Notify;
+
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let arrived_route = arrived.clone();
+    let release_route = release.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let image = format!(
+        "localhost:{}/team/web:latest",
+        listener.local_addr().unwrap().port()
+    );
+    let new_digest = format!("sha256:{}", "e".repeat(64));
+    let digest_route = new_digest.clone();
+    let route = axum::routing::any(move || {
+        let arrived = arrived_route.clone();
+        let release = release_route.clone();
+        let digest = digest_route.clone();
+        async move {
+            arrived.notify_one();
+            release.notified().await;
+            [("docker-content-digest", digest)].into_response()
+        }
+    });
+    let app = axum::Router::new().route("/v2/team/web/manifests/latest", route);
+    let registry = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, server, mut spec) = watched_image_resource(&o, &db, &org.to_string(), false).await;
+    spec["source"]["image"] = json!(image);
+    let path = format!("/api/v1/resources/{rid}");
+    expect(
+        &o.patch(
+            &path,
+            json!({"spec": spec, "image_updates": {"enabled": true}}),
+        )
+        .await,
+        200,
+    );
+    let release_id = insert_release(&db, rid, server, 1, &spec, 2).await;
+    sqlx::query("UPDATE deployments SET image = $2 WHERE id = $1")
+        .bind(release_id)
+        .bind(&image)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let state = s.state().clone();
+    let id = ResourceId::from_uuid(rid);
+    let check_task = tokio::spawn(async move { image_updates::check(&state, id, false).await });
+    arrived.notified().await;
+
+    expect(
+        &o.put(&format!("{path}/image-updates"), json!({"enabled": false}))
+            .await,
+        200,
+    );
+    release.notify_one();
+    check_task.await.unwrap().unwrap();
+
+    let v = expect(&o.get(&format!("{path}/image-updates")).await, 200);
+    assert_eq!(v["enabled"], false, "{v}");
+    assert_eq!(v["last_result"], "update_found", "{v}");
+    assert!(v["last_deployment_id"].is_null(), "{v}");
+    assert_eq!(v["images"][0]["latest_digest"], new_digest, "{v}");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployments WHERE resource_id=$1")
+            .bind(rid)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        1
+    );
+    registry.abort();
+}
+
+#[tokio::test]
+async fn enabling_an_image_watch_during_a_manual_check_does_not_deploy() {
+    use axum::response::IntoResponse;
+    use kubeify_core::ResourceId;
+    use kubeify_server::deploy::image_updates;
+    use tokio::sync::Notify;
+
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let arrived_route = arrived.clone();
+    let release_route = release.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let image = format!(
+        "localhost:{}/team/web:latest",
+        listener.local_addr().unwrap().port()
+    );
+    let new_digest = format!("sha256:{}", "f".repeat(64));
+    let digest_route = new_digest.clone();
+    let route = axum::routing::any(move || {
+        let arrived = arrived_route.clone();
+        let release = release_route.clone();
+        let digest = digest_route.clone();
+        async move {
+            arrived.notify_one();
+            release.notified().await;
+            [("docker-content-digest", digest)].into_response()
+        }
+    });
+    let app = axum::Router::new().route("/v2/team/web/manifests/latest", route);
+    let registry = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, server, mut spec) = watched_image_resource(&o, &db, &org.to_string(), false).await;
+    spec["source"]["image"] = json!(image);
+    let path = format!("/api/v1/resources/{rid}");
+    expect(
+        &o.patch(
+            &path,
+            json!({"spec": spec, "image_updates": {"enabled": false}}),
+        )
+        .await,
+        200,
+    );
+    let release_id = insert_release(&db, rid, server, 1, &spec, 2).await;
+    sqlx::query("UPDATE deployments SET image = $2 WHERE id = $1")
+        .bind(release_id)
+        .bind(&image)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let state = s.state().clone();
+    let id = ResourceId::from_uuid(rid);
+    let check_task = tokio::spawn(async move { image_updates::check(&state, id, true).await });
+    arrived.notified().await;
+
+    expect(
+        &o.put(&format!("{path}/image-updates"), json!({"enabled": true}))
+            .await,
+        200,
+    );
+    release.notify_one();
+    check_task.await.unwrap().unwrap();
+
+    let v = expect(&o.get(&format!("{path}/image-updates")).await, 200);
+    assert_eq!(v["enabled"], true, "{v}");
+    assert_eq!(v["last_result"], "update_found", "{v}");
+    assert!(v["last_deployment_id"].is_null(), "{v}");
+    assert_eq!(v["images"][0]["latest_digest"], new_digest, "{v}");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployments WHERE resource_id=$1")
+            .bind(rid)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        1
+    );
+    registry.abort();
+}
+
+#[tokio::test]
+async fn manual_image_check_initialization_does_not_overwrite_concurrent_enable() {
+    use kubeify_core::{OrgId, ResourceId};
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, server, spec) = watched_image_resource(&o, &db, &org.to_string(), false).await;
+    insert_release(&db, rid, server, 1, &spec, 2).await;
+    let path = format!("/api/v1/resources/{rid}");
+
+    // Enable with a custom interval, then simulate a racing manual check
+    // initializing the watch row via ensure_disabled.
+    expect(
+        &o.put(
+            &format!("{path}/image-updates"),
+            json!({"enabled": true, "interval_minutes": 15}),
+        )
+        .await,
+        200,
+    );
+    kubeify_db::image_updates::ensure_disabled(
+        &db.pool,
+        ResourceId::from_uuid(rid),
+        OrgId::from_uuid(org),
+        3600,
+    )
+    .await
+    .unwrap();
+
+    let v = expect(&o.get(&format!("{path}/image-updates")).await, 200);
+    assert_eq!(v["enabled"], true, "{v}");
+    assert_eq!(v["interval_minutes"], 15, "{v}");
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { QueryClient, QueryObserver } from "@tanstack/react-query"
-import { isLoading, pollDelay, refreshMatching } from "../../src/lib/query-rules.ts"
+import { isLoading, pollDelay, refreshMatching, replaceCachedQuery } from "../../src/lib/query-rules.ts"
 
 // The defaults of src/lib/data.ts that these rules exist for.
 const newClient = () => new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false, retryOnMount: false, networkMode: "always" } } })
@@ -145,4 +145,23 @@ test("polling backs off while requests fail, up to a minute, with or without an 
   assert.equal(pollDelay({ status: "success", dataUpdatedAt: 1, errorUpdatedAt: 0, errorUpdateCount: 3 }, 5000), 5000)
   // Slow polls never get faster by failing.
   assert.equal(pollDelay({ status: "error", dataUpdatedAt: 0, errorUpdatedAt: 1, errorUpdateCount: 1 }, 300_000), 300_000)
+})
+
+test("replacing cached data cancels an in-flight read and returns the query to idle", async () => {
+  const client = newClient()
+  const key = ["api", "/resources/r1/image-updates"]
+  const { asked, read, show } = controlled(client, key)
+  const hide = show()
+  asked[0].resolve({ enabled: false })
+  await settle()
+  void client.refetchQueries({ queryKey: key, exact: true })
+  await settle()
+  assert.equal(asked.length, 2)
+  replaceCachedQuery(client, key, { enabled: true })
+  assert.equal(asked[1].signal.aborted, true)
+  asked[1].resolve({ enabled: false })
+  await settle()
+  assert.deepEqual(read(), { enabled: true })
+  assert.equal(client.getQueryState(key)?.fetchStatus, "idle")
+  hide()
 })

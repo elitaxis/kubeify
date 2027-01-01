@@ -684,10 +684,23 @@ All need an authenticated caller; permissions are checked on the resource
 (or environment/group) through the central policy; every mutation is
 audited.
 
+For an app or service with an image source, resource creation and PATCH
+accept an optional top-level `"image_updates": {"enabled": true}` with
+the same interval and permissions as PUT below. The source and watch
+are saved together. Omit the field to leave the watch unchanged (off for
+new resources). Use a tag such as `ghcr.io/acme/web:latest` or
+`nginx:stable`. A name without a tag follows `latest`. Enabling a watch
+on a digest pin returns 422. Deploy the selected tag once to start
+tracking it. The watch then deploys changes to that tag’s digest through
+the normal deployment controls, using the running release’s settings.
+
 | Route | Permission | Notes |
 |---|---|---|
-| `GET/POST /environments/{id}/resources` | `resource:read` / `resource:create` | create: `kind`, `name`, `slug?`, `placement {server_id? , labels}`, `spec`, `registry?`, `files [{path, content}]` |
+| `GET/POST /environments/{id}/resources` | `resource:read` / `resource:create` | create: `kind`, `name`, `slug?`, `placement {server_id? , labels}`, `spec`, `registry?`, `image_updates?`, `files [{path, content}]` |
 | `GET/PATCH/DELETE /resources/{id}`, `POST …/restore` | `resource:read` / `resource:update` / `resource:delete` | PATCH replaces `spec` as a whole; a file mount whose `secret` changes from true to false needs new content in `files` (`file_content_required` at `spec/files/{i}/secret`, 422); false to true seals the stored content. `spec.limits` takes `cpu_millicores`, `memory_mb` and, Docker mode only, `pids` (16–4194304; default 4096 processes per container). A database's spec may change only in `limits`, `storage_mb` and `kubernetes`, and takes no `files`: anything else is `422 database_managed` at `spec/<field>`; publish it with `PUT /databases/{id}/exposure`. DELETE needs `{"confirm": "<slug>"}` |
+| `GET /resources/{id}/image-updates` | `resource:read` | Watch settings, eligibility, running and latest digests, last result and next check |
+| `PUT /resources/{id}/image-updates` | `resource:update` and `deploy:create` | `{enabled, interval_minutes?}` with a 5–10080 minute interval. Omit the interval to keep the current value (initially 60). Supports image tags and eligible deployed Compose services. |
+| `POST /resources/{id}/image-updates/check` | `deploy:create` | Check now. Only an enabled watch starts a deployment. |
 | `PUT/DELETE /resources/{id}/registry-credentials` | `resource:update` | password write-only |
 | `POST /resources/{id}/files/reveal` | `env:read_secret` | audited |
 | `GET /resources/{id}/containers` | `resource:read` | live status (asks the server) |

@@ -12,8 +12,8 @@ import { announce } from "@/components/ui/announce"
 import { notify } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { BuildSettings, Resource, ResourceSpec } from "@/lib/api/types"
-import { invalidate } from "@/lib/data"
+import type { BuildSettings, ImageUpdates, Resource, ResourceSpec } from "@/lib/api/types"
+import { invalidate, setCached, useApi } from "@/lib/data"
 import { isBuildServer } from "@/features/servers/model"
 import { CliBuildTokenDialog } from "./cli-build"
 import { CronJobs } from "./cron-jobs"
@@ -21,6 +21,7 @@ import { ResourceBackupsSettings } from "@/features/backups/resource-section"
 import { canBackUp } from "@/features/backups/schedules"
 import { BuildCacheSection } from "@/features/builds/cache-panel"
 import { FileBrowser } from "./file-browser"
+import { imageTag, imageUpdateChange } from "./image-tag"
 import { UpdatesSection, watchesImages } from "./image-updates"
 import { BuildPlanSummary } from "./build-plan"
 import { AdvancedSections, AutoscalingSection, ClaimFiles, ClusterPlacement, RolloutSection, SchedulingSection, StorageSection, useKubernetes } from "./kubernetes"
@@ -40,7 +41,7 @@ import styles from "./resources.module.css"
 function useSpecSave() {
   const { resource, reload } = useResource()
   const [errors, setErrors] = useState<FieldErrors>({})
-  const save = async (patch: (stored: ResourceSpec) => Partial<ResourceSpec>, extra: (stored: Resource) => Pick<ResourceChange, "files" | "placement"> = () => ({})) => {
+  const save = async (patch: (stored: ResourceSpec) => Partial<ResourceSpec>, extra: (stored: Resource) => Pick<ResourceChange, "files" | "placement" | "image_updates"> = () => ({})) => {
     setErrors({})
     try {
       await updateResource(resource.id, (stored) => ({ spec: { ...stored.spec, ...patch(stored.spec) }, ...extra(stored) }))
@@ -315,23 +316,72 @@ function GeneralSection({ canEdit }: { canEdit: boolean }) {
 }
 
 function SourceSection({ canEdit }: { canEdit: boolean }) {
-  const { resource } = useResource()
+  const { resource, perms } = useResource()
   const initial = draftFromSource(resource.spec.source)
+  const key = `/resources/${resource.id}/image-updates`
+  const watch = useApi<ImageUpdates>(key)
+  const watchedEnabled = watch.data?.enabled
+  const mayWatch = canEdit && perms.can("deploy:create")
+  const canWatch = mayWatch && Boolean(watch.data)
+  const changed = (source: typeof initial) => JSON.stringify(sourceFromDraft(source)) !== JSON.stringify(sourceFromDraft(initial))
+  const needsWatchToPin = (source: typeof initial) => mayWatch && !watch.data && source.type === "image" && changed(source) && imageTag(source.image).pinned
+  const updates = (source: typeof initial) => {
+    if (!canWatch) return undefined
+    if (source.type === "image") return imageUpdateChange(source.image, source.imageUpdates, watchedEnabled, changed(source))
+    return source.imageUpdates === false && watchedEnabled ? { enabled: false } : undefined
+  }
   const { save, errors, options } = useSpecSave()
   const form = useAppForm({
     defaultValues: { source: initial },
-    onSubmit: ({ value }) => save(() => ({ source: sourceFromDraft(value.source) })),
+    onSubmit: async ({ value }) => {
+      if (needsWatchToPin(value.source)) throw new Error("Automatic update settings haven’t loaded yet. Try again before pinning this image.")
+      const image_updates = updates(value.source)
+      if (changed(value.source)) {
+        await save(() => ({ source: sourceFromDraft(value.source) }), () => ({ image_updates }))
+      } else if (image_updates) {
+        // A watch-only change takes effect immediately. Leave the stored spec alone.
+        setCached(key, await api.put<ImageUpdates>(key, image_updates))
+        if (form.state.values.source === value.source) form.reset()
+      }
+    },
   })
+  useEffect(() => {
+    if (watchedEnabled !== undefined && form.state.values.source.imageUpdates === watchedEnabled) {
+      form.setFieldValue("source", (current) => (current.imageUpdates === watchedEnabled ? { ...current, imageUpdates: null } : current))
+    }
+  }, [form, watchedEnabled])
   const draft = useSelector(form.store, (state) => state.values.source)
   const pending = useSelector(form.store, (state) => state.isSubmitting)
-  const dirty = JSON.stringify(sourceFromDraft(draft)) !== JSON.stringify(sourceFromDraft(initial))
+  const waitingWatch = needsWatchToPin(draft)
+  const dirty = changed(draft) || Boolean(updates(draft))
   return (
     <Section id="source" title="Source" layout="aside" level={3}>
-      <form className={styles.form} onSubmit={saveForm(form, options)}>
+      <form className={styles.form} onSubmit={saveForm(form, changed(draft) ? options : { ...options, note: undefined })}>
         <fieldset className={`${styles.form} ${styles.bare}`} disabled={!canEdit}>
-          <SourceEditor value={draft} onChange={(next) => form.setFieldValue("source", next)} errors={errors} environmentId={resource.environment_id} />
+          <SourceEditor
+            canWatch={canWatch}
+            watching={watchedEnabled}
+            value={draft}
+            onChange={(next) => form.setFieldValue("source", next)}
+            errors={errors}
+            environmentId={resource.environment_id}
+          />
         </fieldset>
-        <SaveBar dirty={dirty} pending={pending} canEdit={canEdit} onDiscard={() => form.reset()} />
+        {waitingWatch ? (
+          <div className={styles.formActions}>
+            <p className={styles.note}>
+              {watch.error
+                ? "Couldn’t load automatic update settings before pinning this image."
+                : "Loading automatic update settings before pinning this image…"}
+            </p>
+            {watch.error ? (
+              <Button type="button" size="sm" variant="secondary" onClick={() => void watch.reload()}>
+                Retry
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+        <SaveBar dirty={dirty} pending={pending} canEdit={canEdit} saveDisabled={waitingWatch} onDiscard={() => form.reset()} />
       </form>
     </Section>
   )

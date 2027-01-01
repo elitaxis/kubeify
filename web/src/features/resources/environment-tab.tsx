@@ -279,11 +279,12 @@ function VariableDialog({
     },
   })
   const { name, value, secret, build, runtime } = useSelector(form.store, (state) => state.values)
+  const submittingOrSaved = useSelector(form.store, (state) => state.isSubmitting || state.isSubmitSuccessful)
   const references = useMemo(() => referenceItems(resolved, siblings.data?.items ?? [], resource.slug), [resolved, siblings.data, resource.slug])
 
   const trimmed = name.trim()
   const nameError = trimmed && !NAME_RE.test(trimmed) ? "Use letters, digits and _ only, and don’t start with a digit." : trimmed.startsWith("KUBEIFY_") ? "Names starting with KUBEIFY_ are reserved." : undefined
-  const duplicate = !variable && existing.some((item) => item.name === trimmed) ? "A variable with this name already exists here." : undefined
+  const duplicate = !variable && !submittingOrSaved && existing.some((item) => item.name === trimmed) ? "A variable with this name already exists here." : undefined
   const keepSecret = Boolean(variable?.secret && secret && value === "")
   const changes = variable
     ? [

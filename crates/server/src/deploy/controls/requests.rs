@@ -191,6 +191,13 @@ pub async fn create(
     if n.only_if_running && locked.desired_state == "stopped" {
         return Err(ops::stopped_since());
     }
+    crate::deploy::image_updates::ensure_enabled_in(
+        m.conn(),
+        locked.id,
+        n.trigger,
+        &n.source.config,
+    )
+    .await?;
     // Quotas are checked when the request is made (and again on dispatch).
     super::quota::enforce(m.conn(), &locked, n.quota_spec, true).await?;
     let superseded = if settings.supersede_pending {

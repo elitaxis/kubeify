@@ -8,7 +8,7 @@ export interface StepContext {
   environment: Environment
   environments: readonly Environment[]
   resources: readonly Resource[]
-  can: { create: boolean; deploy: boolean; envWrite: boolean; providerManage: boolean }
+  can: { create: boolean; update: boolean; deploy: boolean; envWrite: boolean; providerManage: boolean }
   // Permissions are still loading: `can` reads false until they're in.
   permsLoading: boolean
   phone: boolean

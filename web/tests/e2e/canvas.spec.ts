@@ -430,6 +430,76 @@ test.describe("canvas", () => {
     await expect(edges).toHaveCount(5)
   })
 
+  test("adding a variable does not flash a duplicate-name error while refreshing", async ({ page }) => {
+    await openCanvas(page)
+    await tile(page, "worker").click()
+    await panel(page).getByRole("tab", { name: "Settings" }).click()
+    await panel(page).getByRole("tab", { name: "Variables" }).click()
+    await expect(panel(page).getByRole("button", { name: "Add variable" })).toBeVisible()
+
+    // Keep created variables with their real name and hold the resolved-variables refresh so the own-variables
+    // list updates with the new name while the Add variable dialog is still open.
+    const created: Array<Record<string, unknown>> = []
+    let releaseResolved: (() => void) | null = null
+    const resolvedHeld = new Promise<void>((resolve) => {
+      releaseResolved = resolve
+    })
+    let heldOnce = false
+    await page.route("**/api/v1/resources/*/variables", async (route) => {
+      const resourceId = route.request().url().match(/\/resources\/([^/]+)\/variables$/)?.[1] ?? "worker"
+      if (route.request().method() === "POST") {
+        const body = route.request().postDataJSON() as { name: string; value?: string; secret?: boolean; build?: boolean; runtime?: boolean }
+        const now = new Date().toISOString()
+        const item = {
+          id: `v-${body.name}`,
+          name: body.name,
+          value: body.value ?? "",
+          references: [],
+          secret: Boolean(body.secret),
+          build: Boolean(body.build),
+          runtime: body.runtime ?? true,
+          owner: { kind: "resource", id: resourceId },
+          created_at: now,
+          updated_at: now,
+        }
+        created.push(item)
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [item], warnings: [] }) })
+      }
+      if (route.request().method() === "GET") {
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: created }) })
+      }
+      await route.fallback()
+    })
+    await page.route("**/api/v1/resources/*/variables/resolved", async (route) => {
+      if (!heldOnce && route.request().method() === "GET") {
+        heldOnce = true
+        await resolvedHeld
+      }
+      await route.fallback()
+    })
+
+    await panel(page).getByRole("button", { name: "Add variable" }).click()
+    const dialog = page.getByRole("dialog", { name: "Add variable" })
+    await dialog.getByRole("textbox", { name: "Name" }).fill("NEW_FLAG")
+    await dialog.getByRole("textbox", { name: "Value" }).fill("1")
+
+    await dialog.getByRole("button", { name: "Add variable" }).click()
+    // The own-variables refetch has landed in the table behind the still-open dialog.
+    await expect(panel(page).getByRole("row", { name: /NEW_FLAG/ })).toContainText("1")
+    await expect(dialog).toBeVisible()
+    await expect(dialog.getByText("A variable with this name already exists here.")).toHaveCount(0)
+
+    releaseResolved!()
+    await expect(dialog).toBeHidden()
+
+    // Real duplicates are still caught before submitting.
+    await panel(page).getByRole("button", { name: "Add variable" }).click()
+    const duplicateDialog = page.getByRole("dialog", { name: "Add variable" })
+    await duplicateDialog.getByRole("textbox", { name: "Name" }).fill("NEW_FLAG")
+    await expect(duplicateDialog.getByText("A variable with this name already exists here.")).toBeVisible()
+    await expect(duplicateDialog.getByRole("button", { name: "Add variable" })).toBeDisabled()
+  })
+
   test("arrow selection pans a clipped tile into view", async ({ page }) => {
     // The tightest desktop canvas: 901 px with the sidebar collapsed to its rail and the panel open.
     await page.addInitScript(() => localStorage.setItem("kubeify-sidebar", "collapsed"))

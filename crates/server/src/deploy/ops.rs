@@ -765,6 +765,8 @@ async fn start_fresh(
     if locked.desired_state == "stopped" && req.only_if_running {
         return Err(stopped_since());
     }
+    super::image_updates::ensure_enabled_in(m.conn(), locked.id, req.trigger, &source.config)
+        .await?;
     // Every trigger that runs containers counts against the quotas
     // (restart too: it never runs a stopped resource, but a quota may have
     // been lowered since it started).

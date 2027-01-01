@@ -1,7 +1,8 @@
 import { expect, test, type Page } from "@playwright/test"
 import { COMPOSE_BAD, COMPOSE_OK, COMPOSE_SHAPES, COMPOSE_SPLIT } from "./support/compose-samples"
 import { hydrated, palette } from "./helpers"
-import { installSampleApi, sampleIds, type CreateOptions } from "./support/sample-api"
+import { held } from "./support/mock-api"
+import { installSampleApi, sampleData, sampleIds, type CreateOptions } from "./support/sample-api"
 import { expectAccessibleInBothThemes } from "./support/ui"
 
 // The add-a-resource flow on the sample larchwood project (support/sample-api.ts answers detection, compose
@@ -407,6 +408,188 @@ test.describe("add a resource", () => {
     expect(sample.made.creates[0]).toMatchObject({ kind: "app", spec: { source: { type: "image", image: "nginx:1.27" }, ports: [{ container_port: 80 }] } })
   })
 
+  test("image: tracking a pinned repository opts into updates on latest", async ({ page }) => {
+    const sample = await open(page, canvas("staging", "&new=image"))
+    const field = panel(page).getByRole("textbox", { name: "Image" })
+    await field.fill(`ghcr.io/acme/orbitid@sha256:${"a".repeat(64)}`)
+    await panel(page).getByRole("button", { name: "Track :latest automatically" }).click()
+    await expect(field).toHaveValue("ghcr.io/acme/orbitid:latest")
+    await expect(panel(page).getByRole("checkbox", { name: "Deploy automatically when this tag changes" })).toBeChecked()
+    await submit(page).click()
+    await expect(page).toHaveURL(/resource=orbitid/)
+    expect(sample.made.creates[0]).toMatchObject({ image_updates: { enabled: true }, spec: { source: { type: "image", image: "ghcr.io/acme/orbitid:latest" } } })
+  })
+
+  test("image: Settings keeps the source and Automatic updates in sync", async ({ page }) => {
+    await installSampleApi(page)
+    const path = `/resources/${sampleIds.res.web}`
+    const resource = sampleData(Date.now()).resources.find((item) => item.id === sampleIds.res.web)!
+    resource.spec.source.image = `ghcr.io/acme/orbitid@sha256:${"a".repeat(64)}`
+    let enabled = false
+    await page.route(`**/api/v1${path}`, (route) => {
+      if (route.request().method() === "PATCH") {
+        const body = route.request().postDataJSON()
+        resource.spec = body.spec
+        resource.updated_at = new Date().toISOString()
+        enabled = body.image_updates.enabled
+      }
+      return route.fulfill({ json: resource })
+    })
+    await page.route(`**/api/v1${path}/image-updates`, (route) => {
+      if (route.request().method() === "PUT") enabled = route.request().postDataJSON().enabled
+      return route.fulfill({ json: { enabled, eligible: false, interval_minutes: 15, images: [] } })
+    })
+    await page.goto(`${path}/settings`)
+    await hydrated(page)
+    const source = page.getByRole("region", { name: "Source", exact: true })
+    const automatic = source.getByRole("checkbox", { name: "Deploy automatically when this tag changes" })
+    const updates = page.getByRole("switch", { name: "Deploy new versions of the image automatically" })
+    const save = source.getByRole("button", { name: "Save", exact: true })
+    await source.getByRole("button", { name: "Track :latest automatically" }).click()
+    await save.click()
+    await expect(updates).toBeChecked()
+    await expect(save).toHaveCount(0)
+    expect(resource.spec.source.image).toBe("ghcr.io/acme/orbitid:latest")
+    await updates.click()
+    await expect(automatic).not.toBeChecked()
+    await automatic.click()
+    await save.click()
+    await expect(updates).toBeChecked()
+    await updates.click()
+    await expect(automatic).not.toBeChecked()
+    // Changing the draft back to the saved value also leaves it following the switch.
+    await automatic.click()
+    await automatic.click()
+    await updates.click()
+    await expect(automatic).toBeChecked()
+    await expect(save).toHaveCount(0)
+  })
+
+  test("image: Settings clears stale draft override, preserves opt-out on source switch, and ignores delayed polls", async ({ page }) => {
+    await installSampleApi(page)
+    const path = `/resources/${sampleIds.res.web}`
+    const resource = sampleData(Date.now()).resources.find((item) => item.id === sampleIds.res.web)!
+    resource.spec.source.image = "ghcr.io/acme/orbitid:latest"
+    // Compose rejects resource-level ports and replicas != 1; match a valid transition.
+    resource.spec.ports = []
+    resource.spec.replicas = 1
+    let enabled = false
+    const patches: Array<Record<string, unknown>> = []
+    let holdNextGet = false
+    const heldGet = held()
+    const heldGetSeen = held()
+    await page.route(`**/api/v1${path}`, (route) => {
+      if (route.request().method() === "PATCH") {
+        const body = route.request().postDataJSON() as Record<string, unknown>
+        patches.push(body)
+        resource.spec = body.spec as typeof resource.spec
+        resource.updated_at = new Date().toISOString()
+        if (body.image_updates && typeof body.image_updates === "object" && "enabled" in body.image_updates) {
+          enabled = Boolean((body.image_updates as { enabled: boolean }).enabled)
+        }
+      }
+      return route.fulfill({ json: resource })
+    })
+    await page.route(`**/api/v1${path}/image-updates`, async (route) => {
+      if (route.request().method() === "PUT") {
+        enabled = Boolean((route.request().postDataJSON() as { enabled: boolean }).enabled)
+        return route.fulfill({ json: { enabled, eligible: true, interval_minutes: 15, images: [] } })
+      }
+      const snapshot = enabled
+      if (holdNextGet) {
+        holdNextGet = false
+        heldGetSeen.release()
+        await heldGet.wait
+        return route.fulfill({ json: { enabled: snapshot, eligible: true, interval_minutes: 15, images: [] } }).catch(() => undefined)
+      }
+      return route.fulfill({ json: { enabled: snapshot, eligible: true, interval_minutes: 15, images: [] } })
+    })
+    await page.goto(`${path}/settings`)
+    await hydrated(page)
+    const source = page.getByRole("region", { name: "Source", exact: true })
+    const automatic = source.getByRole("checkbox", { name: "Deploy automatically when this tag changes" })
+    const updates = page.getByRole("switch", { name: "Deploy new versions of the image automatically" })
+    const save = source.getByRole("button", { name: "Save", exact: true })
+
+    // 1. Unsaved Source opt-in is cleared when Automatic updates turns on, so turning it off again stays clean.
+    await automatic.click()
+    await expect(save).toBeVisible()
+    await updates.click()
+    await expect(updates).toBeChecked()
+    await expect(save).toHaveCount(0)
+    await updates.click()
+    await expect(updates).not.toBeChecked()
+    await expect(automatic).not.toBeChecked()
+    await expect(save).toHaveCount(0)
+    await source.getByRole("textbox", { name: "Image" }).fill("ghcr.io/acme/orbitid:v2")
+    holdNextGet = true
+    await save.click()
+    await expect(save).toHaveCount(0)
+    expect(patches.at(-1)?.image_updates).toBeUndefined()
+    await expect(updates).not.toBeChecked()
+
+    // 2. A delayed GET refresh is cancelled when PUT updates the cache and cannot revert the switch.
+    await heldGetSeen.wait
+    const cancelled = page.waitForEvent("requestfailed", (request) => request.url().endsWith(`${path}/image-updates`) && request.method() === "GET")
+    try {
+      await updates.click()
+      await cancelled
+      await expect(updates).toBeChecked()
+      await expect(automatic).toBeChecked()
+    } finally {
+      heldGet.release()
+    }
+
+    // 3. Unchecking auto-deploy then switching Source away from Image to Compose preserves { enabled: false }.
+    await automatic.click()
+    await source.getByRole("radio", { name: "Compose file" }).click()
+    await source.getByRole("textbox", { name: "compose.yaml" }).fill("services:\n  web:\n    image: nginx:latest\n")
+    await save.click()
+    await expect(save).toHaveCount(0)
+    expect(patches.at(-1)).toMatchObject({ image_updates: { enabled: false }, spec: { source: { type: "compose" } } })
+  })
+
+  test("image: Settings blocks pinning until watch state loads and recovers on retry", async ({ page }) => {
+    await installSampleApi(page)
+    const path = `/resources/${sampleIds.res.web}`
+    const resource = sampleData(Date.now()).resources.find((item) => item.id === sampleIds.res.web)!
+    resource.spec.source.image = "ghcr.io/acme/orbitid:latest"
+    const patches: Array<Record<string, unknown>> = []
+    let failFirstGet = true
+    let enabled = true
+    await page.route(`**/api/v1${path}`, (route) => {
+      if (route.request().method() === "PATCH") {
+        const body = route.request().postDataJSON() as Record<string, unknown>
+        patches.push(body)
+        resource.spec = body.spec as typeof resource.spec
+        resource.updated_at = new Date().toISOString()
+        if (body.image_updates && typeof body.image_updates === "object" && "enabled" in body.image_updates) {
+          enabled = Boolean((body.image_updates as { enabled: boolean }).enabled)
+        }
+      }
+      return route.fulfill({ json: resource })
+    })
+    await page.route(`**/api/v1${path}/image-updates`, (route) => {
+      if (failFirstGet && route.request().method() === "GET") {
+        failFirstGet = false
+        return route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ type: "about:blank", title: "Server Error", status: 500, detail: "Temporary error." }) })
+      }
+      return route.fulfill({ json: { enabled, eligible: true, interval_minutes: 15, images: [] } })
+    })
+    await page.goto(`${path}/settings`)
+    await hydrated(page)
+    const source = page.getByRole("region", { name: "Source", exact: true })
+    const save = source.getByRole("button", { name: "Save", exact: true })
+    await source.getByRole("textbox", { name: "Image" }).fill(`ghcr.io/acme/orbitid@sha256:${"a".repeat(64)}`)
+    await expect(save).toBeDisabled()
+    await expect(source.getByText("Couldn’t load automatic update settings before pinning this image.")).toBeVisible()
+    await source.getByRole("button", { name: "Retry" }).click()
+    await expect(save).toBeEnabled()
+    await save.click()
+    await expect(save).toHaveCount(0)
+    expect(patches.at(-1)).toMatchObject({ image_updates: { enabled: false } })
+  })
+
   test("GitHub not connected: the app is made in a new tab and the panel moves on only when the API reports it", async ({ page, context }) => {
     await context.route("https://github.example/**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "<title>GitHub</title>" }))
     const sample = await open(page, canvas("staging", "&new=github"), { github: "none", installAfterPolls: 4 })
@@ -441,13 +624,17 @@ test.describe("add a resource", () => {
   })
 
   test("More options opens the full form with what was entered so far", async ({ page }) => {
-    await open(page, canvas("staging", "&new=image"))
+    const sample = await open(page, canvas("staging", "&new=image"))
     await panel(page).getByRole("textbox", { name: "Image" }).fill("ghcr.io/acme/worker:2.1")
+    await panel(page).getByRole("checkbox", { name: "Deploy automatically when this tag changes" }).click()
     await panel(page).getByRole("link", { name: "More options" }).click()
     await expect(page).toHaveURL(/\/projects\/[^/]+\/new\?/)
     await expect(page.getByRole("textbox", { name: "Image" })).toHaveValue("ghcr.io/acme/worker:2.1")
+    await expect(page.getByRole("checkbox", { name: "Deploy automatically when this tag changes" })).toBeChecked()
     // staging already has a worker.
     await expect(page.getByRole("textbox", { name: "Name", exact: true })).toHaveValue("worker-2")
+    await page.getByRole("button", { name: "Create background service" }).click()
+    await expect.poll(() => sample.made.creates[0]).toMatchObject({ image_updates: { enabled: true }, spec: { source: { type: "image", image: "ghcr.io/acme/worker:2.1" } } })
   })
 
   test("the ghost tile mirrors the name and never moves the canvas", async ({ page }) => {

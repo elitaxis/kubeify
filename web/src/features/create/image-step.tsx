@@ -1,6 +1,8 @@
 import { useSelector } from "@tanstack/react-form"
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { useAppForm } from "@/components/ui/app-form"
+import { ImageTagField } from "@/features/resources/image-tag-field"
+import { imageUpdateChange } from "@/features/resources/image-tag"
 import { errorAt } from "@/features/resources/spec-fields"
 import { shortImage } from "@/features/canvas/model"
 import { api } from "@/lib/api"
@@ -24,9 +26,11 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
   const taken = useMemo(() => ctx.resources.map((item) => item.slug), [ctx.resources])
   // The form holds what's typed; sending it, its errors and Resume are the flow's.
   const form = useAppForm({
-    defaultValues: { name: "", image: "", container_port: "", registry: { server: "", username: "", password: "" }, variables: "", server_id: "auto" },
+    defaultValues: { name: "", image: "", image_updates: false, container_port: "", registry: { server: "", username: "", password: "" }, variables: "", server_id: "auto" },
   })
-  const { name, image, container_port: port, registry, variables, server_id: server } = useSelector(form.store, (state) => state.values)
+  const { name, image, image_updates: automatic, container_port: port, registry, variables, server_id: server } = useSelector(form.store, (state) => state.values)
+  const canWatch = ctx.can.deploy && ctx.can.update
+  const updates = canWatch ? imageUpdateChange(image, automatic) : undefined
   const [nameTouched, setNameTouched] = useState(false)
   const created = Boolean(flow.state.bound)
   const portNumber = port.trim() ? Number(port.trim()) : null
@@ -77,6 +81,7 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
           slug: null,
           placement: server === "auto" ? {} : { server_id: server },
           spec: { source: { type: "image", image: image.trim() }, ports: portNumber ? [{ container_port: portNumber }] : [] },
+          image_updates: updates,
           registry: registry.username.trim() ? { username: registry.username.trim(), password: registry.password, server: registry.server.trim() || null } : null,
         }),
     })
@@ -111,8 +116,8 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
           {(field) => (
             <field.Text
               label="Image"
-              description="From any image registry. Add @sha256:… to run an exact version."
-              error={errorAt(flow.state.fieldErrors, "source/image")}
+              description="Use a tag such as :latest or add @sha256:… to pin one build."
+              error={errorAt(flow.state.fieldErrors, "source/image") ?? errorAt(flow.state.fieldErrors, "image_updates/enabled")}
               mono
               placeholder="ghcr.io/imgproxy/imgproxy:v3.27.2"
               spellCheck={false}
@@ -122,6 +127,15 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
             />
           )}
         </form.AppField>
+        <ImageTagField
+          image={image}
+          enabled={canWatch && automatic}
+          disabled={created || !canWatch}
+          onChange={(enabled, next) => {
+            if (next !== image) form.setFieldValue("image", next)
+            form.setFieldValue("image_updates", enabled)
+          }}
+        />
         <div className={styles.narrow}>
           <form.AppField name="container_port">
             {(field) => (
@@ -165,7 +179,7 @@ export function ImageStep({ ctx }: { ctx: StepContext }) {
         flow={flow.state}
         action={{ label: summary.label, blocked, summary: summary.summary }}
         more={ctx.more(
-          { kind: portNumber ? "app" : "service", source: "image", image: image.trim(), name: name.trim(), port: port.trim(), server: server === "auto" ? null : server, registry_server: registry.server.trim(), registry_user: registry.username.trim() },
+          { kind: portNumber ? "app" : "service", source: "image", image: image.trim(), image_updates: updates?.enabled ? "true" : null, name: name.trim(), port: port.trim(), server: server === "auto" ? null : server, registry_server: registry.server.trim(), registry_user: registry.username.trim() },
           {
             note:
               vars && registry.password

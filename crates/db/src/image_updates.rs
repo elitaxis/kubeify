@@ -37,6 +37,38 @@ pub struct Watch {
     pub updated_at: OffsetDateTime,
 }
 
+/// Ensures a watch row exists for `id` (initially disabled) without
+/// overwriting an existing or concurrently configured watch.
+pub async fn ensure_disabled<'e>(
+    e: impl PgExecutor<'e>,
+    id: ResourceId,
+    org: OrgId,
+    interval_seconds: i32,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO image_update_watches (resource_id, org_id, enabled, interval_seconds)
+         VALUES ($1, $2, false, $3)
+         ON CONFLICT (resource_id) DO NOTHING",
+    )
+    .bind(id.as_uuid())
+    .bind(org.as_uuid())
+    .bind(interval_seconds)
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Locks the resource's watch row (if present) for the duration of the
+/// surrounding transaction so concurrent watch updates and registry deferrals
+/// serialize.
+pub async fn lock_row<'e>(e: impl PgExecutor<'e>, id: ResourceId) -> Result<(), DbError> {
+    sqlx::query("SELECT 1 FROM image_update_watches WHERE resource_id = $1 FOR UPDATE")
+        .bind(id.as_uuid())
+        .fetch_optional(e)
+        .await?;
+    Ok(())
+}
+
 /// The watch of a resource.
 pub async fn get<'e>(e: impl PgExecutor<'e>, id: ResourceId) -> Result<Option<Watch>, DbError> {
     Ok(sqlx::query_as!(

@@ -49,7 +49,7 @@ use kubeify_core::authz::Actor;
 use kubeify_core::deploy::spec::ResourceSpec;
 use kubeify_core::deploy::{DeployOrigin, OriginKind, ResourceKind, Source, Trigger};
 use kubeify_core::validate::image::ImageRef;
-use kubeify_core::{DeploymentId, ResourceId};
+use kubeify_core::{DeploymentId, Error as CoreError, ResourceId};
 use kubeify_db::DbError;
 use kubeify_db::deploy::{self as db, Resource};
 use kubeify_db::image_updates::{self as watches, CheckResult, Watch};
@@ -342,6 +342,39 @@ pub async fn skipped(state: &AppState, id: ResourceId, message: &str, key: Optio
     if let Err(e) = done {
         tracing::warn!(resource = %id, error = %e, "cannot record a skipped image update");
     }
+}
+
+/// Reason code returned when an in-flight image update check finds that the
+/// watch was turned off before a deployment or approval request was stored.
+pub const WATCH_DISABLED: &str = "image_updates_disabled";
+
+/// Verifies under the caller's resource lock that automatic image updates are
+/// still enabled before inserting an image-update deployment or approval
+/// request. Non-image-update operations are unaffected.
+///
+/// # Errors
+///
+/// Returns a conflict with reason [`WATCH_DISABLED`] if the watch was disabled,
+/// or a database error.
+pub async fn ensure_enabled_in(
+    conn: &mut sqlx::PgConnection,
+    id: ResourceId,
+    trigger: Trigger,
+    config: &Value,
+) -> Result<(), ApiError> {
+    if started_key(trigger, config).is_none() {
+        return Ok(());
+    }
+    if watches::get(&mut *conn, id)
+        .await?
+        .is_some_and(|w| w.enabled)
+    {
+        return Ok(());
+    }
+    Err(crate::auth::with_reason(
+        CoreError::Conflict("Automatic image updates were turned off.".into()),
+        WATCH_DISABLED,
+    ))
 }
 
 /// Records that an image update started the digest set of `config` (the
@@ -678,9 +711,12 @@ pub async fn remote_digest(
     image: &ImageRef,
     auth: Option<&pb::RegistryAuth>,
 ) -> Result<String, RegistryError> {
-    let tag = image.effective_tag().ok_or_else(|| {
-        RegistryError::new("This image uses an exact version and won’t update automatically.")
-    })?;
+    let tag = image
+        .effective_tag()
+        .filter(|_| !image.is_pinned())
+        .ok_or_else(|| {
+            RegistryError::new("This image uses an exact version and won’t update automatically.")
+        })?;
     let host = api_host(image);
     let scheme = scheme_for(&host);
     let url = Url::parse(&format!(
@@ -701,12 +737,16 @@ pub async fn remote_digest(
     let mut authorization = auth
         .filter(|a| !a.registry_token.is_empty())
         .map(|a| format!("Bearer {}", a.registry_token));
-    for attempt in 0..2 {
+    // At most one auth challenge and one fallback from HEAD to GET,
+    // in either order. Both requests respect the same backoff.
+    let mut method = reqwest::Method::HEAD;
+    let mut challenged = false;
+    loop {
         let mut headers = vec![("accept", ACCEPT.to_owned()), ("user-agent", ua.clone())];
         if let Some(a) = &authorization {
             headers.push(("authorization", a.clone()));
         }
-        let resp = guarded_request(state, reqwest::Method::HEAD, &url, &headers).await?;
+        let resp = guarded_request(state, method.clone(), &url, &headers).await?;
         let status = resp.status().as_u16();
         match status {
             200 => {
@@ -718,21 +758,24 @@ pub async fn remote_digest(
                 {
                     return Ok(d.to_owned());
                 }
-                // No digest header: hash the manifest itself.
-                let resp = guarded_request(state, reqwest::Method::GET, &url, &headers).await?;
-                if !resp.status().is_success() {
-                    return Err(RegistryError::new(format!(
-                        "The image registry couldn’t provide version details. Response: {}",
-                        resp.status().as_u16()
-                    )));
+                if method == reqwest::Method::HEAD {
+                    method = reqwest::Method::GET;
+                    continue;
                 }
-                let body = crate::outbound::read_prefix(resp, MAX_MANIFEST + 1).await;
-                if body.len() > MAX_MANIFEST {
-                    return Err(RegistryError::new("The image version file is too large."));
+                // Never deploy a hash of an error page or truncated download.
+                let body = crate::outbound::read_capped(resp, MAX_MANIFEST)
+                    .await
+                    .map_err(|_| RegistryError::new("The image registry didn’t return a complete manifest within the size limit."))?;
+                if !serde_json::from_slice::<Value>(&body).is_ok_and(|v| v["schemaVersion"] == 2) {
+                    return Err(RegistryError::new(
+                        "The image registry returned an invalid manifest.",
+                    ));
                 }
                 return Ok(format!("sha256:{}", hex::encode(Sha256::digest(&body))));
             }
-            401 if attempt == 0 => {
+            405 | 501 if method == reqwest::Method::HEAD => method = reqwest::Method::GET,
+            401 if !challenged => {
+                challenged = true;
                 let challenge = resp
                     .headers()
                     .get("www-authenticate")
@@ -795,9 +838,6 @@ pub async fn remote_digest(
             }
         }
     }
-    Err(RegistryError::new(
-        "The image registry kept asking for sign-in details. Check the resource’s image registry settings.",
-    ))
 }
 
 /// A bearer token from the registry's token service (Docker's token
@@ -945,9 +985,11 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
         let digest = match lookup(state, &r, &w.image).await {
             Ok(d) => d,
             Err(e) => {
+                let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+                watches::lock_row(&mut *tx, id).await?;
                 if let Some(wait) = e.retry_after {
                     watches::defer(
-                        &state.pool,
+                        &mut *tx,
                         id,
                         OffsetDateTime::now_utc()
                             + time::Duration::try_from(wait).unwrap_or(time::Duration::HOUR),
@@ -956,7 +998,7 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
                 }
                 let msg = format!("{what}{}", e.message);
                 watches::record(
-                    &state.pool,
+                    &mut *tx,
                     id,
                     &CheckResult {
                         result: "error",
@@ -967,6 +1009,7 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
                     },
                 )
                 .await?;
+                tx.commit().await.map_err(DbError::from)?;
                 return Ok(());
             }
         };
@@ -1001,7 +1044,10 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
         .map(|(w, d)| format!("{}={d}", w.service.as_deref().unwrap_or("")))
         .collect::<Vec<_>>()
         .join(";");
-    if !watch.enabled {
+    let Some(current_watch) = watches::get(&state.pool, id).await? else {
+        return Ok(());
+    };
+    if !watch.enabled || !current_watch.enabled {
         watches::record(
             &state.pool,
             id,
@@ -1018,11 +1064,11 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
         .await?;
         return Ok(());
     }
-    if watch.last_triggered.as_deref() == Some(fingerprint.as_str()) {
+    if current_watch.last_triggered.as_deref() == Some(fingerprint.as_str()) {
         watches::record(&state.pool, id, &CheckResult {
             result: "update_found",
             message: Some(
-                "Kubeify already deployed this exact version. It will deploy again when a new version appears.",
+                "An update for this version was already attempted. Kubeify will try again when a new version appears.",
             ),
             latest: Some(&latest),
             triggered: None,
@@ -1160,6 +1206,22 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
             )
             .await?;
         }
+        Started::Disabled => {
+            watches::record(
+                &state.pool,
+                id,
+                &CheckResult {
+                    result: "update_found",
+                    message: Some(
+                        "A new image version is available. Turn on image updates or deploy to use it.",
+                    ),
+                    latest: Some(&latest),
+                    triggered: None,
+                    deployment: None,
+                },
+            )
+            .await?;
+        }
         Started::Refused(why) => {
             watches::record(
                 &state.pool,
@@ -1219,6 +1281,8 @@ enum Started {
     Refused(String),
     /// The saved settings no longer run the checked tags.
     Skipped(String),
+    /// Automatic image updates were turned off before the deploy was stored.
+    Disabled,
 }
 
 async fn start(
@@ -1257,7 +1321,9 @@ async fn start(
         Err(e) => {
             let reason = e.reason();
             let message = problem_text(&e);
-            if reason == Some(CONFIGURATION_CHANGED) {
+            if reason == Some(WATCH_DISABLED) {
+                Ok(Started::Disabled)
+            } else if reason == Some(CONFIGURATION_CHANGED) {
                 Ok(Started::Skipped(message))
             } else if reason == Some("frozen") || e.status() == http::StatusCode::CONFLICT {
                 Ok(Started::Waiting(message))
