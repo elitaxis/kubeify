@@ -1,16 +1,21 @@
-import type { ReactNode } from "react"
+import { ChevronRight } from "lucide-react"
+import { useState, type ReactNode } from "react"
+import { Button } from "@/components/ui/button"
+import { PageHeader } from "@/components/ui/page-header"
 import { Link } from "@/components/ui/link"
 import type { AttentionEntry } from "@/components/shell/attention"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { Section } from "@/components/ui/section"
+import { SidePanel } from "@/components/ui/side-panel"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status, StatusDot, type Tone } from "@/components/ui/status"
 import { backupRoutes, backupStatus, type Backup } from "@/features/backups/model"
 import { projectStatus } from "@/features/projects/projects-screen"
-import { serverLink, ServersTable } from "@/features/servers/servers-table"
+import { isBuildServer, memoryRatio, serverStatus } from "@/features/servers/model"
+import { serverLink } from "@/features/servers/servers-table"
 import { LoadError } from "@/features/shared/load-error"
 import type { Project, Server } from "@/lib/api/types"
-import { formatRelative, plural } from "@/lib/format"
+import { formatRelative, plural, timeAttrs } from "@/lib/format"
 import { linkTo, type AppLink } from "@/lib/links"
 import { hasApps, NextStep } from "./next-step"
 import styles from "./overview.module.css"
@@ -22,6 +27,8 @@ export interface OverviewDeploy {
   // The sentence, with its links.
   text: ReactNode
   project: string
+  projectLink?: AppLink
+  detail?: string
   at: string
 }
 
@@ -32,10 +39,10 @@ export interface LoadFailure {
 }
 
 export interface OverviewViewProps {
+  topbarEnd?: ReactNode
   attention: readonly AttentionEntry[]
   attentionLoading?: boolean
-  // What couldn't be loaded; its list is then undefined (attention: empty).
-  failures?: { attention?: LoadFailure; projects?: LoadFailure; servers?: LoadFailure; backups?: LoadFailure }
+  failures?: Partial<Record<"attention" | "projects" | "deploys" | "servers" | "clusters" | "backups" | "version", LoadFailure>>
   // undefined while loading.
   projects: readonly Project[] | undefined
   deploys: readonly OverviewDeploy[] | undefined
@@ -54,58 +61,70 @@ export interface OverviewViewProps {
   canAddApps?: boolean
 }
 
-const PROJECT_ROWS = 8
-const LIST_ROWS = 6
-
-function Figure({ value, label, tone, link }: { value: string; label: string; tone?: Tone; link?: AppLink }) {
-  const body = (
-    <>
-      <span className={styles.figureValue}>
-        {tone ? <StatusDot tone={tone} className={styles.figureDot} /> : null}
-        {value}
-      </span>
-      <span className={styles.figureLabel}>{label}</span>
-    </>
-  )
-  return link ? (
-    <Link {...link} className={styles.figure}>
-      {body}
-    </Link>
-  ) : (
-    <div className={styles.figure}>{body}</div>
-  )
-}
+const PROJECT_ROWS = 6
+const SERVER_ROWS = 5
+const DEPLOY_ROWS = 4
+const BACKUP_ROWS = 3
+const ATTENTION_COLLAPSED = 5
 
 function totals(projects: readonly Project[]) {
   let resources = 0
   let running = 0
-  let failing = 0
-  let degraded = 0
   let deploying = 0
   for (const project of projects) {
     const s = project.summary
     if (!s) continue
     resources += s.resources
     running += s.running
-    failing += s.failed
-    degraded += s.degraded
     deploying += s.deploying
   }
-  return { resources, running, failing, degraded, deploying }
+  return { resources, running, deploying }
 }
 
-const projectColumns: Column<Project>[] = [
-  { key: "name", header: "Project", cell: (row) => <StackedCell primary={<span translate="no">{row.name}</span>} secondary={row.summary ? plural(row.summary.resources, "resource") : undefined} /> },
-  {
-    key: "status",
-    header: "Status",
-    cell: (row) => {
-      const status = projectStatus(row.summary)
-      return status ? <Status tone={status.tone} label={status.label} /> : "—"
+function summaryStatus(problems: number, warnings: number, attentionKnown: boolean, sum: ReturnType<typeof totals> | null) {
+  if (problems) return <Status tone="danger" label={plural(problems, "problem")} detail={warnings ? plural(warnings, "warning") : undefined} />
+  if (warnings) return <Status tone="warning" label={plural(warnings, "warning")} />
+  if (sum?.deploying) return <Status tone="progress" label="Deploying" detail={sum.resources ? `${sum.running} of ${sum.resources} running` : undefined} />
+  if (sum?.resources) {
+    if (sum.running === sum.resources) return <Status tone="success" label={`All ${plural(sum.resources, "resource")} running`} />
+    return <Status tone="idle" label={`${sum.running} of ${sum.resources} running`} />
+  }
+  return attentionKnown ? <Status tone="success" label="No active alerts" /> : null
+}
+
+function projectColumns(now: number): Column<Project>[] {
+  return [
+    {
+      key: "name",
+      header: "Project",
+      cell: (row) => (
+        <span className={styles.projectCell}>
+          <span className={styles.projectName} translate="no">{row.name}</span>
+          {row.summary ? <span className={styles.projectCount}>{plural(row.summary.resources, "resource")}</span> : null}
+        </span>
+      ),
     },
-  },
-  { key: "deployed", header: "Last deploy", cell: (row) => formatRelative(row.summary?.last_deployed_at), muted: true, align: "end", hideOnNarrow: true },
-]
+    {
+      key: "status",
+      header: "Status",
+      cell: (row) => {
+        const status = projectStatus(row.summary)
+        return status ? <Status className={styles.tableStatus} tone={status.tone} label={status.label} /> : "—"
+      },
+    },
+    {
+      key: "deployed",
+      header: "Last deploy",
+      cell: (row) => {
+        const at = row.summary?.last_deployed_at
+        return at && now ? <time {...timeAttrs(at)}>{formatRelative(at, now)}</time> : "—"
+      },
+      muted: true,
+      align: "end",
+      hideOnNarrow: true,
+    },
+  ]
+}
 
 // Worst first, then the most recently deployed.
 function byAttention(a: Project, b: Project): number {
@@ -113,42 +132,158 @@ function byAttention(a: Project, b: Project): number {
   return rank(b) - rank(a) || (b.summary?.last_deployed_at ?? "").localeCompare(a.summary?.last_deployed_at ?? "") || a.name.localeCompare(b.name)
 }
 
-export function AttentionList({ entries, now, loading = false }: { entries: readonly AttentionEntry[]; now: number; loading?: boolean }) {
-  if (loading) return <SkeletonLines lines={3} label="Loading what needs attention…" />
-  if (entries.length === 0) return <Status tone="success" label="Nothing needs attention." />
+function serverMeta(server: Server) {
+  const { metrics } = server
+  if (server.status === "online" && metrics) {
+    return `CPU\u00a0${Math.round(metrics.cpu_percent)}% · Mem\u00a0${Math.round(memoryRatio(metrics) * 100)}%`
+  }
+  if (isBuildServer(server)) return "Build server"
+  if (server.is_control_plane) return "Main Kubeify server"
+  return null
+}
+
+function serverColumns(now: number): Column<Server>[] {
+  return [
+    { key: "name", header: "Server", cell: (row) => <StackedCell primary={<span translate="no">{row.name}</span>} secondary={serverMeta(row)} /> },
+    {
+      key: "status",
+      header: "Status",
+      cell: (row) => {
+        const state = serverStatus(row, now)
+        return <Status className={styles.tableStatus} tone={state.tone} label={state.label} detail={state.detail} />
+      },
+    },
+  ]
+}
+
+function RowTime({ at, now }: { at: string; now: number }) {
+  return now ? <time className={styles.rowTime} {...timeAttrs(at)}>{formatRelative(at, now)}</time> : null
+}
+
+function RowEnd({ time }: { time?: ReactNode }) {
   return (
-    <ul className={styles.list} data-attention-list="">
-      {entries.map((entry) => (
-        <li key={entry.id}>
-          <Link {...entry.link} className={styles.row} data-tone={entry.tone}>
-            <StatusDot tone={entry.tone} className={styles.rowDot} />
-            <span className={styles.rowText}>
-              <span className={styles.rowTitle}>{entry.title}</span>
-              {entry.detail ? <span className={styles.rowDetail}>{entry.detail}</span> : null}
-            </span>
-            <span className="visually-hidden">{entry.tone === "danger" ? "(problem)" : "(warning)"}</span>
-            {entry.at && now ? <span className={styles.rowTime}>{formatRelative(entry.at, now)}</span> : null}
-          </Link>
-        </li>
-      ))}
-    </ul>
+    <span className={styles.rowEnd}>
+      {time}
+      <ChevronRight aria-hidden="true" className={styles.chevron} />
+    </span>
   )
 }
 
-function Line({ tone, children, link, time }: { tone: Tone; children: ReactNode; link?: AppLink; time?: string }) {
+function AttentionRows({ entries, now, onSelect }: { entries: readonly AttentionEntry[]; now: number; onSelect?: () => void }) {
+  return entries.map((entry) => (
+    <li key={entry.id}>
+      <Link {...entry.link} className={onSelect ? styles.drawerRow : styles.triageRow} data-tone={entry.tone} onClick={onSelect}>
+        <StatusDot tone={entry.tone} className={styles.rowDot} />
+        <span className={onSelect ? styles.asideText : styles.rowText}>
+          <span className={styles.rowTitle}>
+            {entry.title}
+            <span className="visually-hidden">{entry.tone === "danger" ? " (problem)" : " (warning)"}</span>
+          </span>
+          {entry.detail ? <span className={styles.rowDetail}>{entry.detail}</span> : null}
+        </span>
+        <RowEnd time={entry.at ? <RowTime at={entry.at} now={now} /> : null} />
+      </Link>
+    </li>
+  ))
+}
+
+export function AttentionList({ entries, now, loading = false, limit }: {
+  entries: readonly AttentionEntry[]
+  now: number
+  loading?: boolean
+  limit?: number
+}) {
+  if (loading) return <SkeletonLines lines={3} label="Loading what needs attention…" />
+  if (entries.length === 0) return <Status tone="success" label="Nothing needs attention." />
+
+  return (
+    <div className={styles.triageBox}>
+      <ul className={styles.triage} data-attention-list="">
+        <AttentionRows entries={limit ? entries.slice(0, limit) : entries} now={now} />
+      </ul>
+    </div>
+  )
+}
+
+function AttentionDrawer({ attention, now, breakdown, allAlertsOpen, setAllAlertsOpen }: {
+  attention: readonly AttentionEntry[]
+  now: number
+  breakdown?: string
+  allAlertsOpen: boolean
+  setAllAlertsOpen: (open: boolean) => void
+}) {
+  const problemEntries = attention.filter((entry) => entry.tone === "danger")
+  const warningEntries = attention.filter((entry) => entry.tone !== "danger")
+  const list = (entries: readonly AttentionEntry[]) => (
+    <ul className={styles.drawerList}>
+      <AttentionRows entries={entries} now={now} onSelect={() => setAllAlertsOpen(false)} />
+    </ul>
+  )
+
+  return (
+    <SidePanel open={allAlertsOpen && attention.length > 0} onOpenChange={setAllAlertsOpen} title="Needs attention" description={breakdown}>
+      {problemEntries.length > 0 && warningEntries.length > 0 ? (
+        <>
+          <Section level={3} id="attention-drawer-problems" title="Problems" description={String(problemEntries.length)}>
+            {list(problemEntries)}
+          </Section>
+          <Section level={3} id="attention-drawer-warnings" title="Warnings" description={String(warningEntries.length)}>
+            {list(warningEntries)}
+          </Section>
+        </>
+      ) : list(attention)}
+    </SidePanel>
+  )
+}
+
+function Line({ tone, title, detail, link, time }: { tone: Tone; title: ReactNode; detail?: string; link?: AppLink; time?: ReactNode }) {
   const body = (
     <>
       <StatusDot tone={tone} className={styles.rowDot} />
-      <span className={styles.rowText}>{children}</span>
-      {time ? <span className={styles.rowTime}>{time}</span> : null}
+      <span className={styles.asideText}>
+        <span className={styles.rowTitle}>{title}</span>
+        {detail ? <span className={styles.rowDetail}>{detail}</span> : null}
+      </span>
+      {link ? <RowEnd time={time} /> : time ?? null}
     </>
   )
-  return <li>{link ? <Link {...link} className={styles.row}>{body}</Link> : <div className={styles.row}>{body}</div>}</li>
+  return <li>{link ? <Link {...link} className={styles.listRow}>{body}</Link> : <div className={styles.listRow}>{body}</div>}</li>
 }
 
-// The org at a glance: counts, what needs attention, then each area with a link to its page. Everything links. Until
-// there's an app, the next step leads and the areas that can't hold anything yet are left out.
+function RecentDeploys({ deploys, failure, now }: { deploys: readonly OverviewDeploy[] | undefined; failure?: LoadFailure; now: number }) {
+  if (!deploys && !failure) return <SkeletonLines lines={4} label="Loading deploys…" />
+  return (
+    <>
+      {failure ? <LoadError {...failure} what="recent deploys" /> : null}
+      {deploys?.length ? (
+        <ul className={styles.list} aria-label="Recent deploys">
+          {deploys.slice(0, DEPLOY_ROWS).map((deploy) => (
+            <li key={deploy.id} className={styles.deployRow}>
+              <StatusDot tone={deploy.tone ?? "idle"} className={styles.rowDot} />
+              <span className={styles.deployText}>
+                <span className={styles.deployTitle}>{deploy.text}</span>
+                <span className={styles.deployMeta}>
+                  {deploy.projectLink ? (
+                    <Link {...deploy.projectLink} className={styles.metaLink} translate="no">{deploy.project}</Link>
+                  ) : (
+                    <span translate="no">{deploy.project}</span>
+                  )}
+                  {deploy.detail ? <> · <span data-tone={deploy.tone}>{deploy.detail}</span></> : null}
+                </span>
+              </span>
+              <RowTime at={deploy.at} now={now} />
+            </li>
+          ))}
+        </ul>
+      ) : !failure ? (
+        <p className={styles.quiet}>Deploys will appear here after the first one.</p>
+      ) : null}
+    </>
+  )
+}
+
 export function OverviewView({
+  topbarEnd,
   attention,
   attentionLoading = false,
   failures = {},
@@ -165,12 +300,17 @@ export function OverviewView({
   addServerLink,
   canAddApps,
 }: OverviewViewProps) {
+  const [allAlertsOpen, setAllAlertsOpen] = useState(false)
   const sum = projects ? totals(projects) : null
   const online = servers ? servers.filter((server) => server.status === "online").length : 0
   const problems = attention.filter((entry) => entry.tone === "danger").length
-  // Unknown (loading, or it couldn't be loaded) counts as started: only a known empty org drops its areas.
+  const warnings = attention.length - problems
+  // Only a known empty organization switches to setup.
   const started = projects === undefined || hasApps(projects)
   const attentionKnown = !attentionLoading && !failures.attention
+  const attentionLimit = Math.max(ATTENTION_COLLAPSED, problems)
+  const hasMoreAttention = attentionKnown && attention.length > attentionLimit
+  const breakdown = attentionKnown && attention.length ? [problems && plural(problems, "problem"), warnings && plural(warnings, "warning")].filter(Boolean).join(", ") : undefined
   const ofKind = (...kinds: string[]) => attention.filter((entry) => kinds.includes(entry.kind ?? ""))
   const release = ofKind("kubeify_update")[0]
   const hostUpdates = ofKind("security_updates", "reboot_required", "host_update_failed", "auto_security_update_failed")
@@ -178,189 +318,201 @@ export function OverviewView({
   const backupProblems = attention.filter((entry) => entry.section === "/backups")
   const failedDeploys = ofKind("resource_failed", "deploy_failed").length
   const showProjects = projects === undefined || projects.length > 0
-  const showDeploys = !failures.projects && (started || Boolean(deploys?.length) || failedDeploys > 0)
   const showBackups = started || Boolean(backups?.length || failures.backups)
-  // With no servers the next step says so, unless it can’t be worked out.
   const showServers = servers !== null && (servers === undefined || servers.length > 0 || Boolean(failures.projects))
   const upToDate = attentionKnown && instanceUpdates
   const showHostsFine = attentionKnown && hostUpdates.length === 0 && Boolean(servers?.length)
   const showCertificatesFine = attentionKnown && certificates.length === 0 && started
-  const showMaintenance = Boolean(version && (started || release)) || hostUpdates.length > 0 || certificates.length > 0 || showHostsFine || showCertificatesFine
+  const showMaintenance = Boolean(failures.version || (version && (started || release))) || hostUpdates.length > 0 || certificates.length > 0 || showHostsFine || showCertificatesFine
+
+  const attentionSection = (
+    <Section
+      id="attention"
+      title="Needs attention"
+      description={breakdown}
+      actions={hasMoreAttention ? (
+        <button type="button" className={styles.sectionAction} onClick={() => setAllAlertsOpen(true)}>
+          View all {attention.length}
+        </button>
+      ) : undefined}
+    >
+      {failures.attention ? (
+        <LoadError {...failures.attention} what="what needs attention" />
+      ) : (
+        <AttentionList entries={attention} now={now} loading={attentionLoading} limit={attentionLimit} />
+      )}
+      {hasMoreAttention || allAlertsOpen ? (
+        <AttentionDrawer
+          attention={attention}
+          now={now}
+          breakdown={breakdown}
+          allAlertsOpen={allAlertsOpen}
+          setAllAlertsOpen={setAllAlertsOpen}
+        />
+      ) : null}
+    </Section>
+  )
+
+  const projectSection = showProjects ? (
+    <Section
+      id="projects"
+      title="Projects"
+      description={projects?.length ? String(projects.length) : undefined}
+      actions={<Link to="/projects" className="link muted">All projects</Link>}
+    >
+      {failures.projects ? (
+        <LoadError {...failures.projects} what="projects" />
+      ) : (
+        <DataTable
+          label="Projects"
+          columns={projectColumns(now)}
+          rows={[...(projects ?? [])].sort(byAttention).slice(0, PROJECT_ROWS)}
+          rowKey={(row) => row.id}
+          rowLink={(row) => linkTo({ to: "/projects/$projectId", params: { projectId: row.id } })}
+          loading={projects === undefined}
+          empty="Projects will appear here once one is created."
+          dense
+        />
+      )}
+    </Section>
+  ) : null
+
+  const serverSection = showServers ? (
+    <Section
+      id="servers"
+      title="Servers"
+      description={servers ? `${online} of ${servers.length} online` : undefined}
+      actions={<Link to="/servers" className="link muted">All servers</Link>}
+    >
+      {failures.servers ? (
+        <LoadError {...failures.servers} what="servers" />
+      ) : (
+        <DataTable
+          label="Servers"
+          columns={serverColumns(now)}
+          rows={[...(servers ?? [])].sort((a, b) => serverStatus(a, now).rank - serverStatus(b, now).rank || a.name.localeCompare(b.name)).slice(0, SERVER_ROWS)}
+          rowKey={(row) => row.id}
+          rowLink={serverLink}
+          loading={servers === undefined}
+          empty="Servers will appear here once one is added."
+          dense
+        />
+      )}
+    </Section>
+  ) : null
+
+  const backupsSection = showBackups ? (
+    <Section
+      id="backups"
+      title="Backups"
+      description={backupProblems.length ? `${backupProblems.length} ${backupProblems.length === 1 ? "needs" : "need"} attention` : undefined}
+      actions={<Link {...backupRoutes.overview} className="link muted">All backups</Link>}
+    >
+      {failures.backups ? (
+        <LoadError {...failures.backups} what="backups" />
+      ) : backups === undefined ? (
+        <SkeletonLines lines={4} label="Loading backups…" />
+      ) : backups.length === 0 ? (
+        <p className={styles.quiet}>Backups will appear here once a backup has run.</p>
+      ) : (
+        <ul className={styles.list} aria-label="Backups">
+          {backups.slice(0, BACKUP_ROWS).map((backup) => {
+            const status = backupStatus(backup)
+            return (
+              <Line
+                key={backup.id}
+                tone={status.tone}
+                link={backupRoutes.backup(backup.id)}
+                title={<span translate="no">{backup.resource_name}</span>}
+                detail={status.detail ? `${status.label}: ${status.detail}` : status.label}
+                time={<RowTime at={backup.finished_at ?? backup.created_at} now={now} />}
+              />
+            )
+          })}
+        </ul>
+      )}
+    </Section>
+  ) : null
+
+  const maintenanceSection = showMaintenance ? (
+    <Section id="maintenance" title="Updates and HTTPS certificates">
+      {failures.version ? <LoadError {...failures.version} what="the Kubeify version" /> : null}
+      {version || showHostsFine || hostUpdates.length || showCertificatesFine || certificates.length ? (
+        <ul className={styles.list} aria-label="Updates and HTTPS certificates">
+          {version ? (
+            <Line
+              tone={release ? "warning" : attentionKnown ? "success" : "idle"}
+              link={instanceUpdates ? linkTo({ to: "/settings/instance/updates" }) : undefined}
+              title={<span translate="no">Kubeify {version}</span>}
+              detail={release?.title ?? (upToDate ? "Up to date" : undefined)}
+            />
+          ) : null}
+          {showHostsFine ? <Line tone="success" link={linkTo({ to: "/servers" })} title="No security updates waiting or restarts needed" /> : null}
+          {hostUpdates.map((entry) => (
+            <Line key={entry.id} tone={entry.tone} link={entry.link} title={entry.title} detail={entry.detail} />
+          ))}
+          {showCertificatesFine ? <Line tone="success" link={linkTo({ to: "/settings/certificates" })} title="No HTTPS certificates expiring or failing" /> : null}
+          {certificates.map((entry) => (
+            <Line key={entry.id} tone={entry.tone} link={entry.link} title={entry.title} detail={entry.detail} time={entry.at ? <RowTime at={entry.at} now={now} /> : null} />
+          ))}
+        </ul>
+      ) : null}
+    </Section>
+  ) : null
+
+  if (!started) {
+    return (
+      <>
+        <PageHeader title="Overview" topbarEnd={topbarEnd} />
+        <div className={styles.onboarding}>
+          {failures.clusters ? <LoadError {...failures.clusters} what="clusters" /> : null}
+          <NextStep projects={nextStepReady ? projects : undefined} servers={servers} needsServer={needsServer} onNewProject={onNewProject} addServerLink={addServerLink} canAddApps={canAddApps} />
+          {attentionSection}
+          {projectSection}
+          {serverSection}
+          {backupsSection}
+          {maintenanceSection}
+        </div>
+      </>
+    )
+  }
 
   return (
-    <div className={styles.page}>
-      <NextStep projects={nextStepReady ? projects : undefined} servers={servers} needsServer={needsServer} onNewProject={onNewProject} addServerLink={addServerLink} canAddApps={canAddApps} />
-
-      {started ? (
-        <div className={styles.figures} role="group" aria-label="At a glance">
-          <Figure value={sum ? String(projects?.length ?? 0) : "—"} label={sum ? `${projects?.length === 1 ? "project" : "projects"}, ${plural(sum.resources, "resource")}` : "projects"} link={linkTo({ to: "/projects" })} />
-          <Figure value={sum ? String(sum.running) : "—"} label="running" tone={sum && sum.running > 0 ? "success" : undefined} link={linkTo({ to: "/projects" })} />
-          <Figure
-            value={sum ? String(sum.failing + sum.degraded) : "—"}
-            label={sum && sum.deploying ? `not working, ${sum.deploying} deploying` : "not working"}
-            tone={sum ? (sum.failing ? "danger" : sum.degraded ? "warning" : undefined) : undefined}
-            link={linkTo({ to: "/projects" })}
-          />
-          {servers !== null ? (
-            <Figure value={servers ? `${online}/${servers.length}` : "—"} label="servers online" tone={servers && servers.length > online ? "danger" : undefined} link={linkTo({ to: "/servers" })} />
+    <div className={styles.overview}>
+      <PageHeader
+        title="Overview"
+        topbarEnd={topbarEnd}
+        status={attentionKnown
+          ? summaryStatus(problems, warnings, true, sum)
+          : failures.attention && sum
+            ? summaryStatus(0, 0, false, sum)
+            : undefined}
+        meta={projects || servers?.length ? (
+          <>
+            {projects && sum ? <Link to="/projects" className="link muted">{plural(projects.length, "project")}, {plural(sum.resources, "resource")}</Link> : null}
+            {servers?.length ? <Link to="/servers" className="link muted">{online} of {servers.length} servers online</Link> : null}
+          </>
+        ) : undefined}
+        actions={onNewProject ? <Button variant="primary" onClick={onNewProject}>New project</Button> : undefined}
+      />
+      <div className={styles.layout}>
+        <div>
+          {attentionSection}
+          {projectSection}
+          {!failures.projects ? (
+            <Section id="deploys" title="Recent deploys" description={failedDeploys ? `${failedDeploys} failing` : undefined}>
+              <RecentDeploys deploys={deploys} failure={failures.deploys} now={now} />
+            </Section>
           ) : null}
-          <Figure value={attentionKnown ? String(attention.length) : "—"} label={`${attention.length === 1 ? "needs" : "need"} attention${problems ? `, ${problems} failing` : ""}`} tone={problems ? "danger" : attention.length ? "warning" : undefined} />
         </div>
-      ) : null}
-
-      <div className={styles.columns}>
-        <Section id="attention" title="Needs attention">
-          {failures.attention ? <LoadError {...failures.attention} what="what needs attention" /> : <AttentionList entries={attention} now={now} loading={attentionLoading} />}
-        </Section>
-
-        {showProjects ? (
-          <Section
-            id="projects"
-            title="Projects"
-            actions={
-              <Link to="/projects" className="link muted">
-                All projects
-              </Link>
-            }
-          >
-            {failures.projects ? (
-              <LoadError {...failures.projects} what="projects" />
-            ) : (
-              <DataTable
-                label="Projects"
-                columns={projectColumns}
-                rows={[...(projects ?? [])].sort(byAttention).slice(0, PROJECT_ROWS)}
-                rowKey={(row) => row.id}
-                rowLink={(row) => linkTo({ to: "/projects/$projectId", params: { projectId: row.id } })}
-                loading={projects === undefined}
-                empty="Projects will appear here once one is created."
-                dense
-              />
-            )}
-          </Section>
+        {showServers || showBackups || showMaintenance ? (
+          <div>
+            {serverSection}
+            {backupsSection}
+            {maintenanceSection}
+          </div>
         ) : null}
       </div>
-
-      {showDeploys || showBackups ? (
-        <div className={styles.columns}>
-          {showDeploys ? (
-            <Section id="deploys" title="Recent deploys" description={failedDeploys ? `${failedDeploys} failing` : undefined}>
-              {deploys === undefined ? (
-                <SkeletonLines lines={4} label="Loading deploys…" />
-              ) : deploys.length === 0 ? (
-                <p className={styles.quiet}>Deploys will appear here after the first one.</p>
-              ) : (
-                <ul className={styles.list} aria-label="Recent deploys">
-                  {deploys.slice(0, LIST_ROWS).map((deploy) => (
-                    <li key={deploy.id}>
-                      <div className={styles.row}>
-                        <StatusDot tone={deploy.tone ?? "idle"} className={styles.rowDot} />
-                        <span className={styles.rowText}>
-                          <span className={styles.rowTitle}>{deploy.text}</span>
-                          <span className={styles.rowDetail} translate="no">
-                            {deploy.project}
-                          </span>
-                        </span>
-                        {now ? <span className={styles.rowTime}>{formatRelative(deploy.at, now)}</span> : null}
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </Section>
-          ) : null}
-
-          {showBackups ? (
-            <Section
-              id="backups"
-              title="Backups"
-              description={backupProblems.length ? `${backupProblems.length} ${backupProblems.length === 1 ? "needs" : "need"} attention` : undefined}
-              actions={
-                <Link {...backupRoutes.overview} className="link muted">
-                  All backups
-                </Link>
-              }
-            >
-              {failures.backups ? (
-                <LoadError {...failures.backups} what="backups" />
-              ) : backups === undefined ? (
-                <SkeletonLines lines={4} label="Loading backups…" />
-              ) : backups.length === 0 ? (
-                <p className={styles.quiet}>Backups will appear here once a backup has run.</p>
-              ) : (
-                <ul className={styles.list} aria-label="Backups">
-                  {backups.slice(0, LIST_ROWS).map((backup) => {
-                    const status = backupStatus(backup)
-                    return (
-                      <Line key={backup.id} tone={status.tone} link={backupRoutes.backup(backup.id)} time={now ? formatRelative(backup.finished_at ?? backup.created_at, now) : undefined}>
-                        <span className={styles.rowTitle}>
-                          <span translate="no">{backup.resource_name}</span>
-                        </span>
-                        <span className={styles.rowDetail}>{status.label}</span>
-                      </Line>
-                    )
-                  })}
-                </ul>
-              )}
-            </Section>
-          ) : null}
-        </div>
-      ) : null}
-
-      {showServers ? (
-        <Section
-          id="servers"
-          title="Servers"
-          actions={
-            <Link to="/servers" className="link muted">
-              All servers
-            </Link>
-          }
-        >
-          {failures.servers ? (
-            <LoadError {...failures.servers} what="servers" />
-          ) : (
-            <ServersTable servers={servers ?? []} loading={servers === undefined} now={now} empty="Servers will appear here once one is added." linkFor={serverLink} />
-          )}
-        </Section>
-      ) : null}
-
-      {showMaintenance ? (
-        <Section id="maintenance" title="Updates and HTTPS certificates">
-          <ul className={styles.list} aria-label="Updates and HTTPS certificates">
-            {version ? (
-              <Line tone={release ? "warning" : attentionKnown ? "success" : "idle"} link={instanceUpdates ? linkTo({ to: "/settings/instance/updates" }) : undefined}>
-                <span className={styles.rowTitle}>
-                  <span translate="no">Kubeify {version}</span>
-                </span>
-                {release || upToDate ? <span className={styles.rowDetail}>{release ? release.title : "Up to date"}</span> : null}
-              </Line>
-            ) : null}
-            {showHostsFine ? (
-              <Line tone="success" link={linkTo({ to: "/servers" })}>
-                <span className={styles.rowTitle}>No security updates waiting or restarts needed</span>
-              </Line>
-            ) : null}
-            {hostUpdates.map((entry) => (
-              <Line key={entry.id} tone={entry.tone} link={entry.link}>
-                <span className={styles.rowTitle}>{entry.title}</span>
-                {entry.detail ? <span className={styles.rowDetail}>{entry.detail}</span> : null}
-              </Line>
-            ))}
-            {showCertificatesFine ? (
-              <Line tone="success" link={linkTo({ to: "/settings/certificates" })}>
-                <span className={styles.rowTitle}>No HTTPS certificates expiring or failing</span>
-              </Line>
-            ) : null}
-            {certificates.map((entry) => (
-              <Line key={entry.id} tone={entry.tone} link={entry.link} time={entry.at && now ? formatRelative(entry.at, now) : undefined}>
-                <span className={styles.rowTitle}>{entry.title}</span>
-                {entry.detail ? <span className={styles.rowDetail}>{entry.detail}</span> : null}
-              </Line>
-            ))}
-          </ul>
-        </Section>
-      ) : null}
     </div>
   )
 }

@@ -30,15 +30,25 @@ test.describe("phone", () => {
     await expect(account).toBeFocused()
   })
 
-  test("the attention total leads the four overview links on phones", async ({ page }) => {
+  test("the overview summary and action lead a single column without sideways scrolling", async ({ page }) => {
     await page.goto("/_gallery/screens/overview")
     await hydrated(page)
-    const totals = page.getByRole("group", { name: "At a glance" })
-    const links = totals.getByRole("link")
-    await expect(links).toHaveCount(4)
-    const attention = totals.getByText(/need attention/)
-    const bottom = await attention.evaluate((label) => label.getBoundingClientRect().bottom)
-    expect(await links.first().evaluate((link) => link.getBoundingClientRect().top)).toBeGreaterThan(bottom)
+    const head = page.locator("[data-page-head]")
+    await expect(head).toContainText("3 problems, 6 warnings")
+    await expect(head.getByRole("link", { name: "4 projects, 24 resources" })).toHaveAttribute("href", "/projects")
+    await expect(head.getByRole("link", { name: "3 of 4 servers online" })).toHaveAttribute("href", "/servers")
+    const action = head.getByRole("button", { name: "New project" })
+    await expect(action).toBeInViewport({ ratio: 1 })
+    expect((await action.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+    let bottom = await head.evaluate((el) => el.getBoundingClientRect().bottom)
+    for (const name of ["Needs attention", "Projects", "Recent deploys", "Servers", "Backups", "Updates and HTTPS certificates"]) {
+      const section = page.getByRole("main").getByRole("region", { name, exact: true })
+      const box = (await section.boundingBox())!
+      expect(box.y, name).toBeGreaterThanOrEqual(bottom)
+      bottom = box.y + box.height
+    }
+    await expect(page.getByRole("main").locator("[data-overflow]")).toHaveCount(0)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
   })
 
   test("a toast leaves the bottom navigation clear and its action reachable", async ({ page }) => {

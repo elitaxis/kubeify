@@ -14,6 +14,7 @@ import { LoadError } from "@/features/shared/load-error"
 import { ApiError } from "@/lib/api"
 import type { ActivityPage, Cluster, Server, VersionResponse } from "@/lib/api/types"
 import { apiKey, invalidate, useApi, useApiMany, usePolling } from "@/lib/data"
+import { linkTo } from "@/lib/links"
 import { useWorkspace } from "@/lib/workspace"
 import { useNow } from "@/lib/clock"
 import { hasApps } from "./next-step"
@@ -66,6 +67,7 @@ export function OverviewScreen() {
   )
   const feedKeys = useMemo(() => recent.map((project) => apiKey(`/projects/${project.id}/activity`, { kind: "deploys", limit: DEPLOY_EVENTS })), [recent])
   const feeds = useApiMany<ActivityPage>(feedKeys)
+  const failedFeeds = feedKeys.filter((key) => feeds.get(key)?.error && !feeds.get(key)?.data)
   const feedsLoading = projectsLoading || feedKeys.some((key) => !feeds.get(key)?.data && !feeds.get(key)?.error)
   const deploys = useMemo<OverviewDeploy[] | undefined>(() => {
     if (feedsLoading) return undefined
@@ -84,6 +86,8 @@ export function OverviewScreen() {
                 </>
               ),
               project: project.name,
+              projectLink: linkTo({ to: "/projects/$projectId", params: { projectId: project.id } }),
+              detail: entry.detail,
               at: event.occurred_at,
             }
           }),
@@ -108,7 +112,6 @@ export function OverviewScreen() {
 
   return (
     <>
-      <PageHeader title="Overview" />
       <OverviewView
         attention={entries}
         attentionLoading={orgsLoading || attentionLoading}
@@ -116,6 +119,9 @@ export function OverviewScreen() {
           attention: org && attentionError && !attentionAt ? { error: attentionError, onRetry: () => void invalidate(attentionKey(org.id)) } : undefined,
           projects: org && projectsFailed ? { error: projectsError, onRetry: () => void invalidate(`/orgs/${org.id}/projects`) } : undefined,
           servers: poolVisible && serverList.error && !serverList.data ? { error: serverList.error, onRetry: () => serverList.reload() } : undefined,
+          deploys: failedFeeds.length ? { error: feeds.get(failedFeeds[0]!)?.error, onRetry: () => void invalidate(...failedFeeds) } : undefined,
+          clusters: clusters.error && !clusters.data ? { error: clusters.error, onRetry: clusters.reload } : undefined,
+          version: version.error && !version.data ? { error: version.error, onRetry: version.reload } : undefined,
           backups: backups.error && !backups.data ? { error: backups.error, onRetry: () => backups.reload() } : undefined,
         }}
         projects={projectsLoading || projectsFailed ? undefined : projects}
@@ -125,7 +131,7 @@ export function OverviewScreen() {
         version={version.data?.version}
         instanceUpdates={instancePermissions.includes("instance:update")}
         now={now}
-        nextStepReady={Boolean(permissions.data) && (!checkClusters || !clusters.loading)}
+        nextStepReady={Boolean(permissions.data) && (!checkClusters || Boolean(clusters.data))}
         needsServer={checkClusters && clusters.data?.length === 0}
         onNewProject={permissions.can("project:create") ? () => setCreating(true) : undefined}
         addServerLink={canAddServer ? addServerLink() : undefined}
