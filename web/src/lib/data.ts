@@ -198,8 +198,11 @@ export function getCached<T>(key: string): T | undefined {
 
 // Replaces a cached answer without a request, for responses that already carry the new state.
 export function setCached<T>(key: string, data: T): void {
+  const client = getQueryClient()
+  // Cancel any older in-flight read (such as a background poll) so a delayed response cannot overwrite this value.
+  void client.cancelQueries({ queryKey: [API, key], exact: true }, { silent: true, revert: false })
   failures.delete(key)
-  getQueryClient().setQueryData([API, key], data)
+  client.setQueryData([API, key], data)
 }
 
 // Forget a deleted object so revisiting its page can't render the old answer.

@@ -7,13 +7,14 @@ use kubeify_core::ResourceId;
 use kubeify_core::authz::Permission;
 use kubeify_core::deploy::spec::{ResourceSpec, Source};
 use kubeify_core::validate::ImageRef;
-use kubeify_db::deploy::Resource;
+use kubeify_db::deploy::{self as db, Resource};
 use kubeify_db::image_updates as watches;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::deployments::not_found;
 use super::resources::{load_authorized, resource_target};
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, Mutation};
@@ -75,6 +76,7 @@ pub struct ImageUpdatesRequest {
     pub enabled: bool,
     /// Minutes between checks (5–10080). Omit to keep the current interval (initially 60).
     #[serde(default)]
+    #[schema(minimum = 5, maximum = 10080)]
     pub interval_minutes: Option<u32>,
 }
 
@@ -128,8 +130,24 @@ async fn configure(
             "Choose a duration from 5 minutes to 7 days (10080 minutes).",
         ));
     }
-    let first = OffsetDateTime::now_utc() + time::Duration::seconds(30);
-    watches::configure(m.conn(), r.id, r.org_id, req.enabled, seconds, first).await?;
+    let now = OffsetDateTime::now_utc();
+    // Turning on a disabled watch checks soon. An unchanged enabled watch, or
+    // one currently deferred after a registry error (e.g. Retry-After), keeps
+    // its scheduled time; shortening a healthy watch pulls the next check in
+    // to at most the new interval.
+    let next_check = match before.as_ref().filter(|w| w.enabled) {
+        Some(w) => match w.next_check_at {
+            Some(existing)
+                if seconds == w.interval_seconds || w.last_result.as_deref() == Some("error") =>
+            {
+                existing
+            }
+            Some(_) => now + time::Duration::seconds(i64::from(seconds)),
+            None => now + time::Duration::seconds(30),
+        },
+        None => now + time::Duration::seconds(30),
+    };
+    watches::configure(m.conn(), r.id, r.org_id, req.enabled, seconds, next_check).await?;
     Ok(
         AuditEntry::new("resource.image_updates", resource_audit(r)).diff(
             Some(&serde_json::json!({
@@ -266,9 +284,13 @@ pub async fn set_image_updates(
         ));
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    let entry = configure(&mut m, &r, req, "interval_minutes").await?;
+    let locked = db::lock_resource(m.conn(), r.id)
+        .await?
+        .filter(|x| x.deleted_at.is_none())
+        .ok_or_else(|| not_found("resource", r.id))?;
+    let entry = configure(&mut m, &locked, req, "interval_minutes").await?;
     m.commit(entry).await?;
-    Ok(Json(view(&state, &r).await?))
+    Ok(Json(view(&state, &locked).await?))
 }
 
 /// Checks the watched tags now (`deploy:create`; audited as

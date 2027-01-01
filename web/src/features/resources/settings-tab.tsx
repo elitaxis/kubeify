@@ -320,10 +320,14 @@ function SourceSection({ canEdit }: { canEdit: boolean }) {
   const initial = draftFromSource(resource.spec.source)
   const key = `/resources/${resource.id}/image-updates`
   const watch = useApi<ImageUpdates>(key)
+  const watchedEnabled = watch.data?.enabled
   const canWatch = canEdit && perms.can("deploy:create") && Boolean(watch.data)
-  const updates = (source: typeof initial) =>
-    canWatch && source.type === "image" ? imageUpdateChange(source.image, source.imageUpdates, watch.data?.enabled) : undefined
   const changed = (source: typeof initial) => JSON.stringify(sourceFromDraft(source)) !== JSON.stringify(sourceFromDraft(initial))
+  const updates = (source: typeof initial) => {
+    if (!canWatch) return undefined
+    if (source.type === "image") return imageUpdateChange(source.image, source.imageUpdates, watchedEnabled, changed(source))
+    return source.imageUpdates === false && watchedEnabled ? { enabled: false } : undefined
+  }
   const { save, errors, options } = useSpecSave()
   const form = useAppForm({
     defaultValues: { source: initial },
@@ -338,6 +342,11 @@ function SourceSection({ canEdit }: { canEdit: boolean }) {
       }
     },
   })
+  useEffect(() => {
+    if (watchedEnabled !== undefined && form.state.values.source.imageUpdates === watchedEnabled) {
+      form.setFieldValue("source", (current) => (current.imageUpdates === watchedEnabled ? { ...current, imageUpdates: null } : current))
+    }
+  }, [form, watchedEnabled])
   const draft = useSelector(form.store, (state) => state.values.source)
   const pending = useSelector(form.store, (state) => state.isSubmitting)
   const dirty = changed(draft) || Boolean(updates(draft))
@@ -347,7 +356,7 @@ function SourceSection({ canEdit }: { canEdit: boolean }) {
         <fieldset className={`${styles.form} ${styles.bare}`} disabled={!canEdit}>
           <SourceEditor
             canWatch={canWatch}
-            watching={watch.data?.enabled}
+            watching={watchedEnabled}
             value={draft}
             onChange={(next) => form.setFieldValue("source", next)}
             errors={errors}

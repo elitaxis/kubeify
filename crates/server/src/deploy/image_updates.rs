@@ -49,7 +49,7 @@ use kubeify_core::authz::Actor;
 use kubeify_core::deploy::spec::ResourceSpec;
 use kubeify_core::deploy::{DeployOrigin, OriginKind, ResourceKind, Source, Trigger};
 use kubeify_core::validate::image::ImageRef;
-use kubeify_core::{DeploymentId, ResourceId};
+use kubeify_core::{DeploymentId, Error as CoreError, ResourceId};
 use kubeify_db::DbError;
 use kubeify_db::deploy::{self as db, Resource};
 use kubeify_db::image_updates::{self as watches, CheckResult, Watch};
@@ -342,6 +342,36 @@ pub async fn skipped(state: &AppState, id: ResourceId, message: &str, key: Optio
     if let Err(e) = done {
         tracing::warn!(resource = %id, error = %e, "cannot record a skipped image update");
     }
+}
+
+/// Reason code returned when an in-flight image update check finds that the
+/// watch was turned off before a deployment or approval request was stored.
+pub const WATCH_DISABLED: &str = "image_updates_disabled";
+
+/// Verifies under the caller's resource lock that automatic image updates are
+/// still enabled before inserting an image-update deployment or approval
+/// request. Non-image-update operations are unaffected.
+///
+/// # Errors
+///
+/// Returns a conflict with reason [`WATCH_DISABLED`] if the watch was disabled,
+/// or a database error.
+pub async fn ensure_enabled_in(
+    conn: &mut sqlx::PgConnection,
+    id: ResourceId,
+    trigger: Trigger,
+    config: &Value,
+) -> Result<(), ApiError> {
+    if started_key(trigger, config).is_none() {
+        return Ok(());
+    }
+    if watches::get(&mut *conn, id).await?.is_some_and(|w| w.enabled) {
+        return Ok(());
+    }
+    Err(crate::auth::with_reason(
+        CoreError::Conflict("Automatic image updates were turned off.".into()),
+        WATCH_DISABLED,
+    ))
 }
 
 /// Records that an image update started the digest set of `config` (the
@@ -1008,7 +1038,10 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
         .map(|(w, d)| format!("{}={d}", w.service.as_deref().unwrap_or("")))
         .collect::<Vec<_>>()
         .join(";");
-    if !watch.enabled {
+    let Some(current_watch) = watches::get(&state.pool, id).await? else {
+        return Ok(());
+    };
+    if !current_watch.enabled {
         watches::record(
             &state.pool,
             id,
@@ -1025,11 +1058,11 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
         .await?;
         return Ok(());
     }
-    if watch.last_triggered.as_deref() == Some(fingerprint.as_str()) {
+    if current_watch.last_triggered.as_deref() == Some(fingerprint.as_str()) {
         watches::record(&state.pool, id, &CheckResult {
             result: "update_found",
             message: Some(
-                "Kubeify already deployed this exact version. It will deploy again when a new version appears.",
+                "An update for this version was already attempted. Kubeify will try again when a new version appears.",
             ),
             latest: Some(&latest),
             triggered: None,
@@ -1167,6 +1200,22 @@ pub async fn check(state: &AppState, id: ResourceId, manual: bool) -> Result<(),
             )
             .await?;
         }
+        Started::Disabled => {
+            watches::record(
+                &state.pool,
+                id,
+                &CheckResult {
+                    result: "update_found",
+                    message: Some(
+                        "A new image version is available. Turn on image updates or deploy to use it.",
+                    ),
+                    latest: Some(&latest),
+                    triggered: None,
+                    deployment: None,
+                },
+            )
+            .await?;
+        }
         Started::Refused(why) => {
             watches::record(
                 &state.pool,
@@ -1226,6 +1275,8 @@ enum Started {
     Refused(String),
     /// The saved settings no longer run the checked tags.
     Skipped(String),
+    /// Automatic image updates were turned off before the deploy was stored.
+    Disabled,
 }
 
 async fn start(
@@ -1264,7 +1315,9 @@ async fn start(
         Err(e) => {
             let reason = e.reason();
             let message = problem_text(&e);
-            if reason == Some(CONFIGURATION_CHANGED) {
+            if reason == Some(WATCH_DISABLED) {
+                Ok(Started::Disabled)
+            } else if reason == Some(CONFIGURATION_CHANGED) {
                 Ok(Started::Skipped(message))
             } else if reason == Some("frozen") || e.status() == http::StatusCode::CONFLICT {
                 Ok(Started::Waiting(message))

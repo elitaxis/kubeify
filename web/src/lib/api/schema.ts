@@ -27074,7 +27074,7 @@ export interface operations {
                     "application/json": components["schemas"]["Resource"];
                 };
             };
-            /** @description Missing resource:create. */
+            /** @description Missing resource:create (or resource:update and deploy:create when setting image_updates). */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -36476,7 +36476,7 @@ export interface operations {
                     "application/json": components["schemas"]["Resource"];
                 };
             };
-            /** @description Missing resource:update. */
+            /** @description Missing resource:update (or deploy:create when setting image_updates). */
             403: {
                 headers: {
                     [name: string]: unknown;

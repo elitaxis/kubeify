@@ -2320,6 +2320,24 @@ async fn image_update_checks_the_private_index_and_only_deploys_a_change_once() 
     mode.store(1, Ordering::Relaxed);
     let limited = expect(&o.post(&check, json!({})).await, 200);
     assert_eq!(limited["last_result"], "error");
+    // Replaying an identical enabled PATCH or changing the interval while
+    // rate-limited must not reset the registry's Retry-After deferral.
+    expect(
+        &o.patch(
+            &path,
+            json!({"spec": spec, "image_updates": {"enabled": true}}),
+        )
+        .await,
+        200,
+    );
+    expect(
+        &o.put(
+            &format!("{path}/image-updates"),
+            json!({"enabled": true, "interval_minutes": 15}),
+        )
+        .await,
+        200,
+    );
     assert!(sqlx::query_scalar::<_, bool>("SELECT next_check_at > now() + interval '110 minutes' FROM image_update_watches WHERE resource_id=$1")
         .bind(rid).fetch_one(&db.pool).await.unwrap());
     mode.store(2, Ordering::Relaxed);
@@ -2364,6 +2382,13 @@ async fn image_update_checks_the_private_index_and_only_deploys_a_change_once() 
         .unwrap();
     let again = expect(&o.post(&check, json!({})).await, 200);
     assert_eq!(again["last_deployment_id"], v["last_deployment_id"]);
+    assert!(
+        again["last_message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("An update for this version was already attempted"),
+        "{again}"
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployments WHERE resource_id=$1")
             .bind(rid)
@@ -2371,6 +2396,88 @@ async fn image_update_checks_the_private_index_and_only_deploys_a_change_once() 
             .await
             .unwrap(),
         2
+    );
+    registry.abort();
+}
+
+#[tokio::test]
+async fn disabling_an_image_watch_during_a_check_prevents_deployment() {
+    use axum::response::IntoResponse;
+    use kubeify_core::ResourceId;
+    use kubeify_server::deploy::image_updates;
+    use tokio::sync::Notify;
+
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let arrived_route = arrived.clone();
+    let release_route = release.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let image = format!(
+        "localhost:{}/team/web:latest",
+        listener.local_addr().unwrap().port()
+    );
+    let new_digest = format!("sha256:{}", "e".repeat(64));
+    let digest_route = new_digest.clone();
+    let route = axum::routing::any(move || {
+        let arrived = arrived_route.clone();
+        let release = release_route.clone();
+        let digest = digest_route.clone();
+        async move {
+            arrived.notify_one();
+            release.notified().await;
+            [("docker-content-digest", digest)].into_response()
+        }
+    });
+    let app = axum::Router::new().route("/v2/team/web/manifests/latest", route);
+    let registry = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let (rid, server, mut spec) = watched_image_resource(&o, &db, &org.to_string(), false).await;
+    spec["source"]["image"] = json!(image);
+    let path = format!("/api/v1/resources/{rid}");
+    expect(
+        &o.patch(
+            &path,
+            json!({"spec": spec, "image_updates": {"enabled": true}}),
+        )
+        .await,
+        200,
+    );
+    let release_id = insert_release(&db, rid, server, 1, &spec, 2).await;
+    sqlx::query("UPDATE deployments SET image = $2 WHERE id = $1")
+        .bind(release_id)
+        .bind(&image)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let state = s.state().clone();
+    let id = ResourceId::from_uuid(rid);
+    let check_task = tokio::spawn(async move { image_updates::check(&state, id, false).await });
+    arrived.notified().await;
+
+    expect(
+        &o.put(&format!("{path}/image-updates"), json!({"enabled": false}))
+            .await,
+        200,
+    );
+    release.notify_one();
+    check_task.await.unwrap().unwrap();
+
+    let v = expect(&o.get(&format!("{path}/image-updates")).await, 200);
+    assert_eq!(v["enabled"], false, "{v}");
+    assert_eq!(v["last_result"], "update_found", "{v}");
+    assert!(v["last_deployment_id"].is_null(), "{v}");
+    assert_eq!(v["images"][0]["latest_digest"], new_digest, "{v}");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployments WHERE resource_id=$1")
+            .bind(rid)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        1
     );
     registry.abort();
 }

@@ -464,6 +464,88 @@ test.describe("add a resource", () => {
     await expect(save).toHaveCount(0)
   })
 
+  test("image: Settings clears stale draft override, preserves opt-out on source switch, and ignores delayed polls", async ({ page }) => {
+    await installSampleApi(page)
+    const path = `/resources/${sampleIds.res.web}`
+    const resource = sampleData(Date.now()).resources.find((item) => item.id === sampleIds.res.web)!
+    resource.spec.source.image = "ghcr.io/acme/orbitid:latest"
+    let enabled = false
+    const patches: Array<Record<string, unknown>> = []
+    let holdNextGet = false
+    let releaseHeldGet: (() => void) | null = null
+    let heldGetSeen: (() => void) | null = null
+    const waitHeldGet = new Promise<void>((resolve) => {
+      heldGetSeen = resolve
+    })
+    await page.route(`**/api/v1${path}`, (route) => {
+      if (route.request().method() === "PATCH") {
+        const body = route.request().postDataJSON() as Record<string, unknown>
+        patches.push(body)
+        resource.spec = body.spec as typeof resource.spec
+        resource.updated_at = new Date().toISOString()
+        if (body.image_updates && typeof body.image_updates === "object" && "enabled" in body.image_updates) {
+          enabled = Boolean((body.image_updates as { enabled: boolean }).enabled)
+        }
+      }
+      return route.fulfill({ json: resource })
+    })
+    await page.route(`**/api/v1${path}/image-updates`, async (route) => {
+      if (route.request().method() === "PUT") {
+        enabled = Boolean((route.request().postDataJSON() as { enabled: boolean }).enabled)
+        return route.fulfill({ json: { enabled, eligible: true, interval_minutes: 15, images: [] } })
+      }
+      const snapshot = enabled
+      if (holdNextGet) {
+        holdNextGet = false
+        heldGetSeen?.()
+        await new Promise<void>((resolve) => {
+          releaseHeldGet = resolve
+        })
+      }
+      return route.fulfill({ json: { enabled: snapshot, eligible: true, interval_minutes: 15, images: [] } })
+    })
+    await page.goto(`${path}/settings`)
+    await hydrated(page)
+    const source = page.getByRole("region", { name: "Source", exact: true })
+    const automatic = source.getByRole("checkbox", { name: "Deploy automatically when this tag changes" })
+    const updates = page.getByRole("switch", { name: "Deploy new versions of the image automatically" })
+    const save = source.getByRole("button", { name: "Save", exact: true })
+
+    // 1. Unsaved Source opt-in is cleared when Automatic updates turns on, so turning it off again stays clean.
+    await automatic.click()
+    await expect(save).toBeVisible()
+    await updates.click()
+    await expect(updates).toBeChecked()
+    await expect(save).toHaveCount(0)
+    await updates.click()
+    await expect(updates).not.toBeChecked()
+    await expect(automatic).not.toBeChecked()
+    await expect(save).toHaveCount(0)
+    await source.getByRole("textbox", { name: "Image" }).fill("ghcr.io/acme/orbitid:v2")
+    holdNextGet = true
+    await save.click()
+    await expect(save).toHaveCount(0)
+    expect(patches.at(-1)?.image_updates).toBeUndefined()
+    await expect(updates).not.toBeChecked()
+
+    // 2. A delayed GET refresh completing after a PUT must not revert the newly saved switch state.
+    await waitHeldGet
+    await updates.click()
+    await expect(updates).toBeChecked()
+    releaseHeldGet!()
+    await page.waitForTimeout(100)
+    await expect(updates).toBeChecked()
+    await expect(automatic).toBeChecked()
+
+    // 3. Unchecking auto-deploy then switching Source away from Image to Compose preserves { enabled: false }.
+    await automatic.click()
+    await source.getByRole("radio", { name: "Compose file" }).click()
+    await source.getByRole("textbox", { name: "compose.yaml" }).fill("services:\n  web:\n    image: nginx:latest\n")
+    await save.click()
+    await expect(save).toHaveCount(0)
+    expect(patches.at(-1)).toMatchObject({ image_updates: { enabled: false }, spec: { source: { type: "compose" } } })
+  })
+
   test("GitHub not connected: the app is made in a new tab and the panel moves on only when the API reports it", async ({ page, context }) => {
     await context.route("https://github.example/**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "<title>GitHub</title>" }))
     const sample = await open(page, canvas("staging", "&new=github"), { github: "none", installAfterPolls: 4 })

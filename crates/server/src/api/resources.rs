@@ -1025,7 +1025,7 @@ fn check_kubernetes(
     request_body = CreateResourceRequest,
     responses(
         (status = 201, description = "Created.", body = ResourceView),
-        (status = 403, description = "Missing resource:create.", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Missing resource:create (or resource:update and deploy:create when setting image_updates).", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "Slug taken, no server available, a host port conflict, or it would open a Tailscale-only project to the internet (`project_tailscale_only`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
@@ -1269,7 +1269,7 @@ pub struct UpdateResourceRequest {
     request_body = UpdateResourceRequest,
     responses(
         (status = 200, description = "Updated.", body = ResourceView),
-        (status = 403, description = "Missing resource:update.", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Missing resource:update (or deploy:create when setting image_updates).", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "Slug taken, port conflict, moving a running resource, or it would open a Tailscale-only project to the internet (`project_tailscale_only`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
